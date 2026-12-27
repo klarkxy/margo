@@ -218,7 +218,7 @@ func TestAstraFanoutRequiresMeasuredSavingsAndKeepsWindowLimits(t *testing.T) {
 		wantFull       bool
 	}{
 		{"hot", "magpie", 272_000, warm, true},
-		{"other provider", "other", 272_000, warm, false},
+		{"other provider warm measured", "other", 272_000, warm, true},
 		{"no fresh usage", "magpie", 272_000, plannerCache{warm: true}, false},
 		{"expired", "magpie", 272_000, surveyCache(false, oneTurn, measured), false},
 		{"multiple planner turns", "magpie", 272_000, surveyCache(true, agent.Stats{Turns: 2}, measured), false},
@@ -227,6 +227,8 @@ func TestAstraFanoutRequiresMeasuredSavingsAndKeepsWindowLimits(t *testing.T) {
 		{"reported prompt too large", "magpie", 272_000, surveyCache(true, oneTurn, llm.Usage{CacheRead: 95_000}), false},
 		{"window too small", "magpie", 100_000, warm, false},
 		{"reported input exceeds share", "magpie", 120_000, warm, false},
+		{"1M flash window retains 250k survey", "magpie", 1_048_576, surveyCache(true, oneTurn, llm.Usage{CacheRead: 245_000, UncachedInput: 5_000}), true},
+		{"1M flash window slims >400k survey", "magpie", 1_048_576, surveyCache(true, oneTurn, llm.Usage{CacheRead: 405_000, UncachedInput: 5_000}), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			opts := Options{Model: "codex/gpt-6.3-astra", EndpointModel: "//codex/gpt-6.3-astra", ContextWindow: tc.window,
@@ -330,16 +332,52 @@ func TestWarmSurveyDoesNotRetainLargeUncitedOutput(t *testing.T) {
 		want              bool
 	}{
 		{1_000, 100, true},
-		{1_000, 300, false},
-		{20_000, 2_049, false},
+		{1_000, 1_500, false},
+		{20_000, 25_000, false},
+		{50_000, 35_000, false},
 	} {
 		prefix := llm.TextMessage("user", strings.Repeat("d", 150_000))
 		history := func(n int) []llm.Message {
 			return []llm.Message{prefix, llm.TextMessage("assistant", strings.Repeat("x", 4*n))}
 		}
 		if got := worthKeepingSurvey(history(tc.summary+tc.overhead), history(tc.summary)); got != tc.want {
-			t.Errorf("summary=%d overhead=%d kept=%v", tc.summary, tc.overhead, got)
+			t.Errorf("summary=%d overhead=%d kept=%v want=%v", tc.summary, tc.overhead, got, tc.want)
 		}
+	}
+	// Cached reasoning tokens in raw Survey turns must not count as removable waste.
+	prefix := llm.TextMessage("user", strings.Repeat("d", 150_000))
+	rawWithReasoning := []llm.Message{
+		prefix,
+		{Role: "assistant", Parts: []llm.Part{
+			{Kind: llm.PartReasoning, Reasoning: &llm.ReasoningBlock{Text: strings.Repeat("think ", 20_000)}},
+			{Kind: llm.PartText, Text: strings.Repeat("x", 4*10_000)},
+		}},
+	}
+	compact := []llm.Message{prefix, llm.TextMessage("assistant", strings.Repeat("x", 4*10_000))}
+	if !worthKeepingSurvey(rawWithReasoning, compact) {
+		t.Fatal("cached PartReasoning tokens should not disqualify keeping warm survey verbatim")
+	}
+}
+
+func TestCachedSurveyPrefixIgnoresReasoningOverhead(t *testing.T) {
+	common := CommonPrompts{Repository: "repo", Change: "diff"}
+	survey := agent.Result{
+		Text: "Check a.go:1.",
+		Messages: []llm.Message{
+			{Role: "user", Parts: surveyInitialParts(common, "task")},
+			{Role: "assistant", Parts: []llm.Part{
+				{Kind: llm.PartReasoning, Reasoning: &llm.ReasoningBlock{Text: strings.Repeat("thought ", 4_000)}},
+				{Kind: llm.PartToolUse, ToolUse: &llm.ToolUse{ID: "r1", Name: "read_file", Args: json.RawMessage(`{"path":"a.go"}`)}},
+			}},
+			{Role: "user", Parts: []llm.Part{
+				{Kind: llm.PartToolResult, ToolResult: &llm.ToolResult{ToolUseID: "r1", Content: "a.go (lines 1-1 of 1)\n    1  func A() {}\n"}},
+			}},
+			llm.TextMessage("assistant", "Check a.go:1."),
+		},
+	}
+	warm := slimSurveyHistory(common, "task", survey, 256_000, true)
+	if len(warm) != 4 || !reflect.DeepEqual(warm[:3], survey.Messages[:3]) {
+		t.Fatalf("expected warm slimming to salvage cited turn despite large reasoning, got %d messages", len(warm))
 	}
 }
 
@@ -353,8 +391,14 @@ func TestIsPlannerCacheWarm(t *testing.T) {
 	if isPlannerCacheWarm(llm.Usage{UncachedInput: 800, CacheRead: 200}, 5*time.Second, false) {
 		t.Fatal("20% hit rate should be cold")
 	}
-	if isPlannerCacheWarm(llm.Usage{UncachedInput: 100, CacheRead: 900}, 2*time.Minute, false) {
-		t.Fatal("slow planner (>90s) should be treated as cold")
+	if !isPlannerCacheWarm(llm.Usage{UncachedInput: 100, CacheRead: 900}, 2*time.Minute, false) {
+		t.Fatal("90% measured hit rate within 3m active duration should remain warm")
+	}
+	if isPlannerCacheWarm(llm.Usage{UncachedInput: 400, CacheRead: 600}, 2*time.Minute, false) {
+		t.Fatal("60% hit rate >90s should be treated as cold")
+	}
+	if isPlannerCacheWarm(llm.Usage{UncachedInput: 100, CacheRead: 900}, 4*time.Minute, false) {
+		t.Fatal("slow planner (>3m) should be treated as cold")
 	}
 	if isPlannerCacheWarm(llm.Usage{}, 5*time.Second, true) {
 		t.Fatal("planner fallback should be treated as cold")

@@ -57,7 +57,7 @@ func repairRange(start, end *int) (int, int, []string, error) {
 	return s, e, notes, nil
 }
 
-func readWindow(start, end int, given bool, total int) (int, int, bool, error) {
+func readWindow(start, end int, given bool, total, maxLines int) (int, int, bool, error) {
 	if total == 0 {
 		if given && start > 1 {
 			return 0, 0, false, fmt.Errorf("start_line %d is beyond the end of the file (0 lines)", start)
@@ -69,8 +69,8 @@ func readWindow(start, end int, given bool, total int) (int, int, bool, error) {
 	}
 	if end <= 0 {
 		span := total - start + 1
-		if span > defaultReadLines {
-			hi := start + defaultReadLines - 1
+		if span > maxLines {
+			hi := start + maxLines - 1
 			return start, hi, true, nil
 		}
 		return start, total, false, nil
@@ -259,9 +259,13 @@ func (p preparedRead) renderSingle(limit int) string {
 
 func (p preparedRead) render(limit int) string {
 	if p.outline {
-		return renderOutline(p.prefix, p.lines, p.lo, p.hi, limit, p.notes, p.extra, p.complete)
+		return renderOutline(p.prefix, p.lines, p.lo, p.hi, limit, p.notes, p.extra, p.complete, p.limited)
 	}
 	return p.renderBody(limit)
+}
+
+func (env Env) isWideRead() bool {
+	return env.PageCap <= 0 && env.cap() == agent.ProgramOutputCap
 }
 
 func (env Env) buildPreparedRead(rel, content, pathNote string, a rangeArgs, base bool, extra []string) (preparedRead, error) {
@@ -284,7 +288,12 @@ func (env Env) buildPreparedRead(rel, content, pathNote string, a rangeArgs, bas
 	lines := env.cache.sourceLines(rel, base, content)
 	total := len(lines)
 	given := a.StartLine != nil || a.EndLine != nil
-	lo, hi, limited, err := readWindow(start, end, given, total)
+	wide := env.isWideRead()
+	maxLines := defaultReadLines
+	if wide {
+		maxLines = wideDefaultReadLines
+	}
+	lo, hi, limited, err := readWindow(start, end, given, total, maxLines)
 	if err != nil {
 		if base && start > total && total > 0 {
 			return preparedRead{}, fmt.Errorf("%w in the base version. Use base line numbers from grep(base=true) or omit the range", err)
@@ -292,6 +301,7 @@ func (env Env) buildPreparedRead(rel, content, pathNote string, a rangeArgs, bas
 		return preparedRead{}, err
 	}
 	return preparedRead{
+		wide:    wide,
 		prefix:  prefix,
 		lines:   lines,
 		lo:      lo,
@@ -315,7 +325,6 @@ func (env Env) prepareHeadRead(ctx context.Context, rel, pathNote string, a rang
 	}
 	extra = append(extra, extraNotes...)
 	p, err := env.buildPreparedRead(rel, content, pathNote, a, false, extra)
-	p.wide = env.cap() == agent.ProgramOutputCap
 	if err == nil && origin == "" && !p.outline {
 		p.visible = env.VisibleHead[rel]
 	}
@@ -330,9 +339,20 @@ func (env Env) prepareBaseRead(ctx context.Context, rel, pathNote string, a rang
 	if err != nil {
 		return preparedRead{}, err
 	}
-	p, err := env.buildPreparedRead(rel, content, pathNote, a, true, nil)
-	p.wide = env.cap() == agent.ProgramOutputCap
-	return p, err
+	return env.buildPreparedRead(rel, content, pathNote, a, true, nil)
+}
+
+func (env Env) needsOversizeLineRawFallback(p preparedRead) bool {
+	if env.Outputs == nil || env.PageCap <= 0 || env.rawCap() != agent.ProgramOutputCap || p.outline {
+		return false
+	}
+	pageCap := env.cap()
+	for no := p.lo; no <= p.hi; no++ {
+		if len(p.lines[no-1]) > pageCap {
+			return true
+		}
+	}
+	return false
 }
 
 func (env Env) readFile(ctx context.Context, raw json.RawMessage) (string, error) {
@@ -347,6 +367,10 @@ func (env Env) readFile(ctx context.Context, raw json.RawMessage) (string, error
 	p, err := env.prepareHeadRead(ctx, rel, pathNote, a)
 	if err != nil {
 		return "", err
+	}
+	if env.needsOversizeLineRawFallback(p) {
+		p.wide = true
+		return p.renderSingle(env.rawCap()), nil
 	}
 	return p.renderSingle(env.cap()), nil
 }
@@ -363,6 +387,10 @@ func (env Env) readBaseFile(ctx context.Context, raw json.RawMessage) (string, e
 	p, err := env.prepareBaseRead(ctx, rel, pathNote, a)
 	if err != nil {
 		return "", err
+	}
+	if env.needsOversizeLineRawFallback(p) {
+		p.wide = true
+		return p.renderSingle(env.rawCap()), nil
 	}
 	return p.renderSingle(env.cap()), nil
 }
@@ -392,7 +420,7 @@ func (p preparedRead) renderBudget(limit int) int {
 				return limit
 			}
 		}
-		return size + len(outlineFooter(p.lo, p.hi, total, matched, p.hi, p.hi < total && p.hi-p.lo+1 >= defaultReadLines, false))
+		return size + len(outlineFooter(p.lo, p.hi, total, matched, p.hi, p.limited, false))
 	}
 	size += len(p.footer(p.hi))
 	for no := p.lo; no <= p.hi && size < limit; no++ {

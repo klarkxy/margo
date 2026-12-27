@@ -45,8 +45,15 @@ func TestReuseOnlyChecklistFromInheritedSurveyTask(t *testing.T) {
 	input.Diff.Files = append(input.Diff.Files, &diff.File{Path: "schema.sql", Status: diff.StatusModified, Added: 1})
 	snap = newChecklistSnapshot(t.Context(), input, false, DefaultChecklistByteCap)
 	history = syntheticSurveyHistory(common, surveyTaskForOpts(common, Options{Input: input}, snap), "summary")
-	if got := snap.directionChecklistForHistory(d, input.Diff.Reviewed(), history); !strings.Contains(got, "# Go review checklist") || strings.Contains(got, "SQL and migration review") {
-		t.Fatal("differently scoped rule set must retain the focused checklist")
+	gotMulti := snap.directionChecklistForHistory(d, input.Diff.Reviewed(), history)
+	if !strings.Contains(gotMulti, "# Go review checklist") || strings.Contains(gotMulti, "SQL and migration review") || len(gotMulti) >= len(full) {
+		t.Fatalf("multi-language direction should abbreviate covered Go checklist without repeating body or SQL: %q", gotMulti)
+	}
+	// If Survey truncated/omitted the checklist, the direction must retain its full body.
+	tightSnap := newChecklistSnapshot(t.Context(), input, false, 300)
+	tightHistory := syntheticSurveyHistory(common, surveyTaskForOpts(common, Options{Input: input}, tightSnap), "summary")
+	if got := snap.directionChecklistForHistory(d, input.Diff.Reviewed(), tightHistory); got != full {
+		t.Fatalf("omitted survey checklist must retain full focused checklist: %q", got)
 	}
 }
 

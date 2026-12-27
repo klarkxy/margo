@@ -24,11 +24,12 @@ type slotRequest struct {
 }
 
 type PoolLane struct {
-	owner     *WorkerPool
-	active    int
-	queued    int
-	urgent    bool
-	endpoints []string
+	owner       *WorkerPool
+	active      int
+	queued      int
+	urgent      bool
+	admittedSeq uint64
+	endpoints   []string
 }
 
 type poolLane = PoolLane
@@ -85,6 +86,7 @@ type WorkerPool struct {
 	lanes          map[*PoolLane]struct{}
 	waiters        []*poolWaiter
 	seq            uint64
+	laneSeq        uint64
 
 	priority PriorityQueue
 	starting map[*PoolLane]*time.Timer
@@ -417,7 +419,8 @@ func (p *WorkerPool) admitLocked(urgent bool, endpoints []string, index int) *Po
 	if p.lanes == nil {
 		p.lanes = map[*PoolLane]struct{}{}
 	}
-	lane := &PoolLane{owner: p, endpoints: slices.Clone(endpoints), urgent: urgent}
+	p.laneSeq++
+	lane := &PoolLane{owner: p, endpoints: slices.Clone(endpoints), urgent: urgent, admittedSeq: p.laneSeq}
 	p.lanes[lane] = struct{}{}
 	if urgent {
 		// Consume just this admission. A second release can arrive before
@@ -647,6 +650,10 @@ func (p *WorkerPool) acquire(ctx context.Context, req slotRequest) (slotGrant, e
 		req.lane = &PoolLane{}
 	}
 	p.mu.Lock()
+	if req.lane.admittedSeq == 0 {
+		p.laneSeq++
+		req.lane.admittedSeq = p.laneSeq
+	}
 	w := &poolWaiter{req: req, seq: p.seq, ch: make(chan struct{})}
 	p.seq++
 	p.waiters = append(p.waiters, w)
@@ -791,8 +798,20 @@ func waiterBefore(a, b *poolWaiter) bool {
 	if a.req.priority != b.req.priority {
 		return a.req.priority < b.req.priority
 	}
-	if a.req.lane.active != b.req.lane.active {
-		return a.req.lane.active < b.req.lane.active
+	// Never starve an admitted PR with zero active workers.
+	aIdle, bIdle := a.req.lane.active == 0, b.req.lane.active == 0
+	if aIdle != bIdle {
+		return aIdle
+	}
+	// Among already-active PRs, drain the older/hotter review lane first so
+	// its warm KV cache finishes quickly instead of interleaving equally.
+	if !aIdle && a.req.lane != b.req.lane {
+		if a.req.lane.admittedSeq != b.req.lane.admittedSeq {
+			return a.req.lane.admittedSeq < b.req.lane.admittedSeq
+		}
+		if a.req.lane.active != b.req.lane.active {
+			return a.req.lane.active > b.req.lane.active
+		}
 	}
 	return a.seq < b.seq
 }

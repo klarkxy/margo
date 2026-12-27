@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -720,9 +721,17 @@ func BuildConservativeFilterTaskWithDiff(findings []finding.Finding, evidence *E
 }
 
 func buildConservativeFilterTaskWithCoverage(findings []finding.Finding, evidence *EvidenceVerificationReport, input *source.ReviewInput, common CommonPrompts, language string) (string, *filterDiffCoverage) {
+	return buildConservativeFilterTaskWithHistory(findings, evidence, input, common, language, false, nil)
+}
+
+func buildConservativeFilterTaskWithHistory(findings []finding.Finding, evidence *EvidenceVerificationReport, input *source.ReviewInput, common CommonPrompts, language string, hasHistory bool, historyCoveredDiffs map[string]bool) (string, *filterDiffCoverage) {
 	var b strings.Builder
 	b.WriteString("# Next task: conservative secondary verification filter\n\n")
-	b.WriteString("You are reviewing deduplicated findings (`bug`, `security`, and `investigate`) before publication. Use only the evidence in this message and the visible diff. Tools are disabled. If a fact is missing, keep the finding unless one of the rules below applies.\n\n")
+	if hasHistory {
+		b.WriteString("You are reviewing deduplicated findings (`bug`, `security`, and `investigate`) before publication. Use only the evidence in this message, the visible diff, and the survey context above. Tools are disabled; do not call any tools. If a fact is missing, keep the finding unless one of the rules below applies.\n\n")
+	} else {
+		b.WriteString("You are reviewing deduplicated findings (`bug`, `security`, and `investigate`) before publication. Use only the evidence in this message and the visible diff. Tools are disabled; do not call any tools. If a fact is missing, keep the finding unless one of the rules below applies.\n\n")
+	}
 	b.WriteString("## Asymmetric loss rule\n\n")
 	b.WriteString("Dropping a real bug is far worse than keeping a borderline finding. Your default decision for every finding is KEEP. Remove a finding ONLY when you can prove beyond reasonable doubt that it meets one of the three exhaustive removal grounds below.\n\n")
 	b.WriteString("## Step 1: Protected-subject removal veto (apply BEFORE checking removal)\n\n")
@@ -754,7 +763,7 @@ func buildConservativeFilterTaskWithCoverage(findings []finding.Finding, evidenc
 		if common.DiffBudget > 0 {
 			budget = min(budget, common.DiffBudget)
 		}
-		excerpt, cov = renderCandidateSubjectDiff(findings, input, common.FoldedFiles, budget)
+		excerpt, cov = renderCandidateSubjectDiffWithHistory(findings, input, common.FoldedFiles, historyCoveredDiffs, budget)
 		if excerpt != "" {
 			b.WriteString("## Subject diff for candidate findings (partial excerpt)\n\n")
 			b.WriteString("Use these excerpts together with the visible diff above. Do NOT use `ground_a_absent_from_diff` for any file whose diff is omitted or truncated.\n\n")
@@ -851,6 +860,10 @@ func trimDiffFileToBudget(f *diff.File, targetLines map[int]bool, budget int) (s
 }
 
 func renderCandidateSubjectDiff(findings []finding.Finding, input *source.ReviewInput, folded map[string]bool, budget int) (string, *filterDiffCoverage) {
+	return renderCandidateSubjectDiffWithHistory(findings, input, folded, nil, budget)
+}
+
+func renderCandidateSubjectDiffWithHistory(findings []finding.Finding, input *source.ReviewInput, folded, historyCovered map[string]bool, budget int) (string, *filterDiffCoverage) {
 	cov := &filterDiffCoverage{
 		fullCovered: map[string]bool{},
 		truncated:   map[string]bool{},
@@ -887,10 +900,12 @@ func renderCandidateSubjectDiff(findings []finding.Finding, input *source.Review
 	var selected []*diff.File
 	for _, f := range input.Diff.Reviewed() {
 		if f != nil && wanted[normalizeEvidencePath(f.Path)] {
+			norm := normalizeEvidencePath(f.Path)
 			// When L2 is partially folded the remaining files are already
-			// present verbatim. Keep the excerpt budget for missing hunks.
-			if len(folded) > 0 && !folded[f.Path] {
-				cov.fullCovered[normalizeEvidencePath(f.Path)] = true
+			// present verbatim. Also skip files whose complete diff was
+			// already delivered verbatim in the inherited survey history.
+			if (len(folded) > 0 && !folded[f.Path]) || historyCovered[norm] {
+				cov.fullCovered[norm] = true
 				continue
 			}
 			selected = append(selected, f)
@@ -951,6 +966,62 @@ func isCancelOrTimeoutError(ctx context.Context, err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrReviewTimeout) || ctx.Err() != nil
 }
 
+// historyCoveredDiffFiles finds changed files whose complete numbered diff was
+// already delivered verbatim by read_diff inside an inherited survey history.
+func historyCoveredDiffFiles(history []llm.Message) map[string]bool {
+	if len(history) <= 1 {
+		return nil
+	}
+	callsByID := map[string]*llm.ToolUse{}
+	var covered map[string]bool
+	for _, msg := range history[1:] {
+		for _, p := range msg.Parts {
+			switch p.Kind {
+			case llm.PartToolUse:
+				if p.ToolUse != nil && p.ToolUse.ID != "" && p.ToolUse.Name == "read_diff" {
+					callsByID[p.ToolUse.ID] = p.ToolUse
+				}
+			case llm.PartToolResult:
+				if p.ToolResult == nil || p.ToolResult.IsError {
+					continue
+				}
+				if _, ok := callsByID[p.ToolResult.ToolUseID]; !ok {
+					continue
+				}
+				content := p.ToolResult.Content
+				if strings.Contains(content, "[output truncated]") ||
+					strings.Contains(content, "[compacted]") ||
+					strings.Contains(content, "[read_result id=") ||
+					strings.Contains(content, "[diff truncated") ||
+					strings.Contains(content, "...[truncated to fit context window for final summary]") ||
+					strings.TrimSpace(content) == "[omitted]" {
+					continue
+				}
+				for line := range strings.Lines(content) {
+					trimmed := strings.TrimSpace(line)
+					if !strings.HasPrefix(trimmed, "=== ") || !strings.HasSuffix(trimmed, ") ===") {
+						continue
+					}
+					inner := strings.TrimSuffix(strings.TrimPrefix(trimmed, "=== "), ") ===")
+					if idx := strings.LastIndex(inner, " ("); idx > 0 {
+						meta := inner[idx+2:]
+						if strings.HasPrefix(meta, "excluded:") || !strings.Contains(meta, ", +") {
+							continue
+						}
+						if norm := normalizeEvidencePath(inner[:idx]); norm != "" {
+							if covered == nil {
+								covered = map[string]bool{}
+							}
+							covered[norm] = true
+						}
+					}
+				}
+			}
+		}
+	}
+	return covered
+}
+
 func runConservativeFilter(
 	ctx context.Context,
 	opts Options,
@@ -958,6 +1029,7 @@ func runConservativeFilter(
 	toolset []agent.Tool,
 	findings []finding.Finding,
 	evidence *EvidenceVerificationReport,
+	historyFor func(Endpoint) []llm.Message,
 	artifacts *Artifacts,
 	addUsage func(string, llm.Usage),
 ) ([]finding.Finding, ConservativeFilterReport, *AgentReport, error) {
@@ -997,7 +1069,9 @@ func runConservativeFilter(
 		return failOpen(err)
 	}
 	slotStart := time.Now()
-	slot, err := acquireAgentSlot(ctx, opts, nil, "conservative-filter", priorityFanout, true)
+	// Pin conservative-filter to the warm home endpoint without overflow spill
+	// and with critical priority so this single-turn call hits the hot prefix.
+	slot, err := acquireAgentSlot(ctx, opts, nil, "conservative-filter", priorityCritical, false)
 	obs.RecordQueueWait(time.Since(slotStart))
 	if err != nil {
 		return failOpen(timeoutError(ctx, err, opts.Timeout))
@@ -1018,13 +1092,35 @@ func runConservativeFilter(
 		Finish:          jsonFinish(conservativeFilterSchema(), logger),
 		MaxTurns:        3,
 		ContextWindow:   slot.ContextWindow,
+		ToolOutputCap:   reviewToolOutputCap,
+		TurnOutputCap:   reviewTurnOutputCap,
 		IdleTimeout:     slot.IdleTimeout,
 		Logger:          logger,
 		Observer:        agentObserverInterface(obs),
 	}
-	task, cov := buildConservativeFilterTaskWithCoverage(findings, evidence, opts.Input, common, opts.Language)
+	var history []llm.Message
+	if historyFor != nil {
+		history = historyFor(slot.Endpoint)
+	}
+	var initial []llm.Part
+	var cov *filterDiffCoverage
+	if len(history) > 0 {
+		coveredInHistory := historyCoveredDiffFiles(history)
+		task, hCov := buildConservativeFilterTaskWithHistory(findings, evidence, opts.Input, common, opts.Language, true, coveredInHistory)
+		candInitial := []llm.Part{{Kind: llm.PartText, Text: task}}
+		if cfg.PromptFits(append(slices.Clip(history), llm.Message{Role: "user", Parts: candInitial})) {
+			cfg.History = history
+			initial = candInitial
+			cov = hCov
+		}
+	}
+	if len(initial) == 0 {
+		task, fCov := buildConservativeFilterTaskWithHistory(findings, evidence, opts.Input, common, opts.Language, false, nil)
+		initial = initialParts(common, task)
+		cov = fCov
+	}
 	activeStart := time.Now()
-	res, err := runAgent(ctx, slot.Client, cfg, initialParts(common, task))
+	res, err := runAgent(ctx, slot.Client, cfg, initial)
 	obs.RecordTiming(activeStart, time.Now())
 	report.Stats = res.Stats
 	addUsage("conservative-filter", res.Usage)

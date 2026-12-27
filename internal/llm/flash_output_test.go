@@ -23,3 +23,26 @@ func TestFlashChatOutputFields(t *testing.T) {
 		})
 	}
 }
+
+func TestFlashToolChoiceNoneBreaksCache(t *testing.T) {
+	for _, tc := range []struct {
+		name, protocol, model string
+		want                  bool
+	}{
+		{"chat default group", ProtocolOpenAIChat, "remote-magpie/group/deepseek-v4.1-flash", true},
+		{"empty protocol direct", "", "deepseek-v4.1-flash", true},
+		{"case insensitive", ProtocolOpenAIChat, "group/DeepSeek-V4.1-Flash", true},
+		{"responses protocol", ProtocolOpenAIResponses, "remote-magpie/group/deepseek-v4.1-flash", false},
+		{"anthropic protocol", ProtocolAnthropic, "remote-magpie/group/deepseek-v4.1-flash", false},
+		{"different suffix", ProtocolOpenAIChat, "group/deepseek-v4.1-flash-preview", false},
+		{"trailing segment", ProtocolOpenAIChat, "deepseek-v4.1-flash/other", false},
+		{"other model", ProtocolOpenAIChat, "group/gpt-6.3-astra", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &Client{Provider: Provider{Protocol: tc.protocol}}
+			if got := c.ToolChoiceNoneBreaksCache(tc.model); got != tc.want {
+				t.Errorf("ToolChoiceNoneBreaksCache(%q) on protocol %q = %v, want %v", tc.model, tc.protocol, got, tc.want)
+			}
+		})
+	}
+}

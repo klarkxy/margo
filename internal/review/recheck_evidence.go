@@ -2,6 +2,8 @@ package review
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -111,12 +113,21 @@ type recheckRead struct {
 
 type recheckFileReader struct {
 	agent.Tool
-	outputs *agent.OutputStore
+	outputs              *agent.OutputStore
+	outputLimit          int
+	deferToOnToolResults bool
 
 	mu    sync.Mutex
 	reads []recheckRead
 	head  string
 	pages map[string][]byteSpan
+}
+
+func (r *recheckFileReader) effectiveOutputLimit() int {
+	if r == nil || r.outputLimit <= 0 {
+		return agent.ModelOutputCap
+	}
+	return min(r.outputLimit, agent.ModelOutputCap)
 }
 
 type recheckBatchFileReader struct {
@@ -156,7 +167,7 @@ func (r *recheckFileReader) seedFromResumedTurnCheckpoint(cp *agent.TurnCheckpoi
 	}
 	callsByID := map[string]*llm.ToolUse{}
 	for i, msg := range cp.Messages[cp.BaseHistoryLen:] {
-		for _, part := range msg.Parts {
+		for j, part := range msg.Parts {
 			switch part.Kind {
 			case llm.PartToolUse:
 				if part.ToolUse != nil && (part.ToolUse.Name == "read_file" || part.ToolUse.Name == "read_files" || part.ToolUse.Name == "read_result") {
@@ -179,18 +190,58 @@ func (r *recheckFileReader) seedFromResumedTurnCheckpoint(cp *agent.TurnCheckpoi
 						}
 					}
 				case "read_file", "read_files":
-					var windows []agent.ReadSection
-					if tu.Name == "read_files" {
-						windows = agent.BatchHeadReadWindows(tu.Args, content)
-					} else if p, first, last, ok := agent.HeadReadWindow(tu.Args, content); ok {
-						windows = []agent.ReadSection{{Path: p, Output: content, First: first, Last: last}}
-					}
 					prior := cp.Messages[:cp.BaseHistoryLen+i]
-					windows = append(windows, agent.ResolveHeadReadReceipts(prior, tu, content)...)
-					r.recordWindows(windows)
+					if j > 0 && strings.Contains(content, "[Unchanged in context:") {
+						prior = append(slices.Clone(prior), llm.Message{Role: "user", Parts: msg.Parts[:j]})
+					}
+					r.recordDeliveredReadResult(prior, tu, content)
 				}
 			}
 		}
+	}
+}
+
+func (r *recheckFileReader) recordDeliveredReadResult(prior []llm.Message, tu *llm.ToolUse, content string) {
+	if r == nil || tu == nil {
+		return
+	}
+	var windows []agent.ReadSection
+	switch tu.Name {
+	case "read_files":
+		windows = agent.BatchHeadReadWindows(tu.Args, content)
+	case "read_file":
+		if p, first, last, ok := agent.HeadReadWindow(tu.Args, content); ok {
+			windows = []agent.ReadSection{{Path: p, Output: content, First: first, Last: last}}
+		}
+	default:
+		return
+	}
+	windows = append(windows, agent.ResolveHeadReadReceipts(prior, tu, content)...)
+	r.recordWindows(windows)
+}
+
+// recordToolResults records head read evidence from the post-compaction,
+// post-dedup, post-TurnOutputCap results actually delivered to the agent.
+func (r *recheckFileReader) recordToolResults(prior []llm.Message, calls []*llm.ToolUse, results []llm.Part) {
+	if r == nil || len(calls) == 0 {
+		return
+	}
+	n := min(len(calls), len(results))
+	for i := range n {
+		tu := calls[i]
+		part := results[i]
+		if tu == nil || part.ToolResult == nil || part.ToolResult.IsError {
+			continue
+		}
+		if tu.Name != "read_file" && tu.Name != "read_files" {
+			continue
+		}
+		content := part.ToolResult.Content
+		turnPrior := prior
+		if i > 0 && strings.Contains(content, "[Unchanged in context:") {
+			turnPrior = append(slices.Clone(prior), llm.Message{Role: "user", Parts: results[:i]})
+		}
+		r.recordDeliveredReadResult(turnPrior, tu, content)
 	}
 }
 
@@ -212,7 +263,7 @@ func (r *recheckFileReader) ReadOnly() bool {
 
 func (r *recheckFileReader) Call(ctx context.Context, raw json.RawMessage) (string, error) {
 	output, err := r.Tool.Call(ctx, raw)
-	if err != nil || len(output) > agent.ModelOutputCap || strings.ContainsRune(output, 0) {
+	if r.deferToOnToolResults || err != nil || len(output) > r.effectiveOutputLimit() || strings.ContainsRune(output, 0) {
 		return output, err
 	}
 	if path, first, last, ok := agent.HeadReadWindow(raw, output); ok {
@@ -225,7 +276,7 @@ func (r *recheckFileReader) Call(ctx context.Context, raw json.RawMessage) (stri
 
 func (r *recheckBatchFileReader) Call(ctx context.Context, raw json.RawMessage) (string, error) {
 	output, err := r.Tool.Call(ctx, raw)
-	if err != nil || len(output) > agent.ModelOutputCap || strings.ContainsRune(output, 0) {
+	if r.tracker.deferToOnToolResults || err != nil || len(output) > r.tracker.effectiveOutputLimit() || strings.ContainsRune(output, 0) {
 		return output, err
 	}
 	r.tracker.recordWindows(agent.BatchHeadReadWindows(raw, output))
@@ -326,6 +377,7 @@ func runTargetOnlyRecheck(
 	env := tools.Env{
 		Outputs:        outputs,
 		OutputCap:      agent.ProgramOutputCap,
+		PageCap:        reviewToolOutputCap,
 		FS:             opts.Input.FS,
 		RepoDir:        opts.Input.RepoDir,
 		MainDir:        opts.Input.MainDir,
@@ -342,8 +394,18 @@ func runTargetOnlyRecheck(
 		metrics.RecordFailoverWait(opts.FailoverWait)
 	}
 	opts.metrics = metrics
-	common := BuildCommon(&source.ReviewInput{Mode: opts.Input.Mode, Diff: &diff.Set{}}, opts.Language)
+	common := BuildCommonWithBudget(&source.ReviewInput{
+		Mode:       opts.Input.Mode,
+		Diff:       &diff.Set{},
+		Rules:      opts.Input.Rules,
+		Checklists: opts.Input.Checklists,
+	}, opts.Language, opts.ContextWindow)
 	common.Change = "Recheck only the supplied finding at the current head."
+	if opts.sessionID == "" {
+		h := sha256.New()
+		_, _ = fmt.Fprintf(h, "target-recheck\x00%s\x00%s\x00%s\x00%s", common.System, common.Repository, opts.Input.Head, opts.Input.Prior[0].Finding.ID)
+		opts.sessionID = hex.EncodeToString(h.Sum(nil))[:32]
+	}
 	result := Result{LogDir: artifacts.Dir, UsageByAgent: make(map[string]llm.Usage)}
 	out := runRecheckWithCheckpoint(ctx, opts, common, tools.All(env), artifacts, nil, nil, func(name string, usage llm.Usage) {
 		result.Usage.Add(usage)
@@ -436,16 +498,20 @@ func runRecheckWithCheckpoint(
 	defer func() { liveWorker.Finish(out.err) }()
 	// Acquire launchGate BEFORE WorkerPool slot so waiting workers never hog pool slots.
 	gateStart := time.Now()
-	gateRelease, err := gate.Acquire(ctx)
+	gateLease, err := gate.AcquireDeferred(ctx)
 	obs.RecordQueueWait(time.Since(gateStart))
 	if err != nil {
 		finish(err)
 		return out
 	}
-	defer gateRelease()
+	defer gateLease.release()
 
+	slotPrio := priorityFanout
+	if gateLease.isLeader {
+		slotPrio = priorityCritical
+	}
 	slotStart := time.Now()
-	slot, err = acquireAgentSlot(ctx, opts, cp, "recheck", priorityFanout, true)
+	slot, err = acquireAgentSlot(ctx, opts, cp, "recheck", slotPrio, true)
 	obs.RecordQueueWait(time.Since(slotStart))
 	if err != nil {
 		finish(err)
@@ -454,7 +520,9 @@ func runRecheckWithCheckpoint(
 	defer slot.release()
 	liveWorker.SlotAcquired(slot.Name, slot.spilled)
 	if slot.spilled {
-		gateRelease()
+		gateLease.handoff()
+	} else if gateLease.isLeader {
+		gateLease.arm()
 	}
 	slot.report(&report)
 	effort := opts.stageEffort(slot.Effort, stageRecheck)
@@ -467,6 +535,8 @@ func runRecheckWithCheckpoint(
 	// runAgent validates this slot's selected history and receipts before
 	// seeding the reader with the accepted worker turns.
 	fileReader.head = opts.Input.Head
+	fileReader.outputLimit = reviewToolOutputCap
+	fileReader.deferToOnToolResults = true
 	cfg := agent.RunConfig{
 		Model:           slot.Model,
 		CheckpointModel: slot.Name,
@@ -477,15 +547,18 @@ func runRecheckWithCheckpoint(
 		Finish:          jsonFinish(rechecksSchemaFor(opts.Experiments.ReasoningFirst), logger),
 		RetryFinish:     validateRebuttals,
 		OnReadPage:      fileReader.recordPage,
+		OnToolResults:   fileReader.recordToolResults,
 		MaxTurns:        60,
 		ContextWindow:   slot.ContextWindow,
+		ToolOutputCap:   reviewToolOutputCap,
+		TurnOutputCap:   reviewTurnOutputCap,
 		IdleTimeout:     slot.IdleTimeout,
 		CanFailover:     opts.canFailover,
 		Logger:          logger,
 		Observer:        agentObserverInterface(obs),
 		OnLiveEvent:     wrapLiveEventWithBudget(liveWorker.OnAgentEvent, opts.budgetTracker),
 		History:         history,
-		OnFirstResponse: gateRelease,
+		OnFirstResponse: gateLease.release,
 	}
 	task := recheckTaskWithOptions(prior, opts.Language, opts.Experiments.ReasoningFirst)
 	if opts.TargetOnly {

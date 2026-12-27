@@ -154,6 +154,31 @@ func TestWorkerPoolPrefersLeastBusyReview(t *testing.T) {
 	mustWait(t, busyNext)
 }
 
+func TestWorkerPoolDrainsOlderActiveReviewBeforeInterleaving(t *testing.T) {
+	p := NewWorkerPool(3)
+	ctx := context.Background()
+	older := p.TryReserveLane("m")
+	newer := p.TryReserveLane("m")
+	defer p.ReleaseLane(older)
+	defer p.ReleaseLane(newer)
+
+	// Give both admitted lanes active workers so neither is idle (active == 0).
+	mustGrant(t, acquireAsync(p, ctx, slotRequest{lane: older, home: "m"}))
+	mustGrant(t, acquireAsync(p, ctx, slotRequest{lane: older, home: "m"}))
+	mustGrant(t, acquireAsync(p, ctx, slotRequest{lane: newer, home: "m"}))
+
+	newerWaiter := acquireAsync(p, ctx, slotRequest{lane: newer, priority: priorityFanout, home: "m"})
+	waitQueued(t, p, 1)
+	olderWaiter := acquireAsync(p, ctx, slotRequest{lane: older, priority: priorityFanout, home: "m"})
+	waitQueued(t, p, 2)
+
+	// Releasing a slot should drain the older active lane first rather than
+	// interleaving equally across concurrent active PRs.
+	p.release(older, "m")
+	mustGrant(t, olderWaiter)
+	mustWait(t, newerWaiter)
+}
+
 func TestWorkerPoolOverflowTakesOnlyIdleCapacity(t *testing.T) {
 	p := NewWorkerPool(2)
 	p.SetPolicy(2, nil, func(endpoint string) int { return 1 })

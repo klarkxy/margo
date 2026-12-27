@@ -51,6 +51,7 @@ func TestTargetOnly(t *testing.T) {
 	input := &source.ReviewInput{
 		RepoDir: dir, MainDir: dir, Head: head, Mode: source.ModePR,
 		PR:    &source.PRRef{Body: "unrelated-description"},
+		Rules: []source.RuleFile{{Path: "AGENTS.md", Content: "Shared repo rule."}},
 		Diff:  &diff.Set{Files: []*diff.File{{Path: "unrelated-file.go"}}},
 		Prior: []source.PriorFinding{{Finding: findingForTest("target"), Replies: []source.ThreadReply{{Body: "Check caller guard"}}}},
 	}
@@ -108,8 +109,11 @@ func TestTargetOnly(t *testing.T) {
 				t.Fatalf("unexpected agents or usage: %+v", result)
 			}
 			raw, err := json.Marshal(client.requests[0].Messages)
-			if err != nil || strings.Contains(string(raw), "unrelated-") || !strings.Contains(string(raw), "Check caller guard") || !strings.Contains(string(raw), "original.go:3-7 original call") {
+			if err != nil || strings.Contains(string(raw), "unrelated-") || !strings.Contains(string(raw), "Shared repo rule.") || !strings.Contains(string(raw), "Check caller guard") || !strings.Contains(string(raw), "original.go:3-7 original call") {
 				t.Fatalf("unexpected target context: %s (%v)", raw, err)
+			}
+			if client.requests[0].SessionID == "" {
+				t.Fatal("target-only recheck missing stable SessionID")
 			}
 		}
 		var reasons []string

@@ -107,7 +107,7 @@ func (cp *TurnCheckpoint) ForRetry(maxTurns, maxTokens int) *TurnCheckpoint {
 		if last.Kind != llm.PartText {
 			continue
 		}
-		if last.Text == limitReminderText {
+		if last.Text == limitReminderText || last.Text == legacyLimitReminderText {
 			end = i
 			if len(msg.Parts) > 1 {
 				msg.Parts = msg.Parts[:len(msg.Parts)-1]
@@ -352,7 +352,7 @@ func (cfg RunConfig) CheckpointFits(cp *TurnCheckpoint) bool {
 // PromptFits uses the live fuse's reserve and the current system and tool
 // schemas for both resumed turns and completed survey handoffs.
 func (cfg RunConfig) PromptFits(messages []llm.Message) bool {
-	_, near := checkWindowSafetyFuse(cfg.ContextWindow, 0, cfg.System, toolDefs(cfg.Tools), messages, 0)
+	_, near := checkWindowSafetyFuseWithCap(cfg.ContextWindow, cfg.MaxInputTokens, 0, cfg.System, toolDefs(cfg.Tools), messages, 0)
 	return !near
 }
 

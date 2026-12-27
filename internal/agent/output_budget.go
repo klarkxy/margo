@@ -24,11 +24,12 @@ func defaultOutputLimit(client Streamer, contextWindow int, model string) int {
 
 // A grace turn admitted after exhaustion has its own bounded allowance.
 // An in-flight replay never restarts that allowance.
-func (f *flashRecovery) beginTurn(req *llm.Request, limit, spent int, repairing bool) error {
+func (f *flashRecovery) beginTurn(req *llm.Request, limit, spent int, repairing, toolsDisabled bool) error {
 	f.balance = limit
 	if limit > 0 && spent < limit {
 		f.balance -= spent
 	}
+	f.toolsDisabled = toolsDisabled
 	f.input = 0
 	if repairing {
 		// Older checkpoints have no reported prompt size.

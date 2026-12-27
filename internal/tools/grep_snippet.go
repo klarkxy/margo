@@ -11,7 +11,7 @@ import (
 )
 
 const (
-	maxGrepSnippetBytes = 512
+	maxGrepSnippetBytes = 256
 	grepEllipsis        = "..."
 	grepSnippetNote     = "[note: long matching lines show a centered snippet around the match]\n"
 	grepUnlocatedNote   = "[note: match column could not be determined for one or more long lines; read the file or narrow the pattern]\n"

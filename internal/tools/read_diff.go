@@ -594,6 +594,9 @@ func (env Env) readDiff(ctx context.Context, raw json.RawMessage) (string, error
 	}
 
 	limit := env.cap()
+	if env.Outputs != nil {
+		limit = env.rawCap()
+	}
 	separators := max(0, len(sections)-1)
 	fixedBytes := separators
 	var diffIndices []int
