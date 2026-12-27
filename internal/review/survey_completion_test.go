@@ -521,3 +521,31 @@ func TestSurveyCodeDelimitersWithoutUsage(t *testing.T) {
 		}
 	}
 }
+
+type flashWindowSurveyStream struct{ *wrapUpScript }
+
+func (flashWindowSurveyStream) NeedsBoundedOutput(model string) bool {
+	return (&llm.Client{}).NeedsBoundedOutput(model)
+}
+
+func TestFlashSurveyFitsReducedRepairWindow(t *testing.T) {
+	for _, budget := range []int{0, 30200} {
+		cut := truncatedWrapUpReply()
+		cut[1].Usage = &llm.Usage{CacheRead: 30000, Output: 2}
+		client := flashWindowSurveyStream{&wrapUpScript{sequenceStreamer{responses: [][]llm.Event{cut, terminalEvents("", completeSurvey)}}}}
+		cfg := agent.RunConfig{Model: "remote-magpie/group/deepseek-v4.1-flash", Effort: "low", ContextWindow: 32000, MaxTokens: budget, MaxTurns: 5}
+		res, err := runSurveyWithCompletion(t.Context(), client, cfg, []llm.Part{{Kind: llm.PartText, Text: "Survey."}})
+		if err != nil || res.Text != completeSurvey || len(client.requests) != 2 || res.Stats.FormatRetries != 1 || res.Usage.Total() != 30014 {
+			t.Fatalf("budget=%d calls=%d stats=%+v err=%v", budget, len(client.requests), res.Stats, err)
+		}
+		repair := client.requests[1]
+		room := 32000 - 30000 - agent.EstimateMessagesTokens(repair.Messages[1:]) - 32
+		if budget > 0 {
+			room = min(room, budget-30002)
+		}
+		if repair.ToolChoice != llm.ToolChoiceNone || repair.MaxTokens <= 0 || repair.MaxTokens != room ||
+			!strings.Contains(lastText(repair), surveyCompletionTask) || !strings.Contains(lastText(repair), "Output limit reached") {
+			t.Fatalf("incorrect repair request: max=%d room=%d choice=%q", repair.MaxTokens, room, repair.ToolChoice)
+		}
+	}
+}

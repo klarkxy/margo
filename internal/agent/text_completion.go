@@ -31,8 +31,17 @@ func prepareTextCompletion(client Streamer, cfg *RunConfig, turn, tokens, report
 	win := effectiveSafetyContextWindow(cfg.ContextWindow)
 	input := max(EstimatePromptTokens(req.System, req.Tools, messages),
 		reportedInput+EstimateMessagesTokens(messages[len(req.Messages):]))
-	limit, room := wrapUpMaxTokens(win), win-input-32
-	if limit > room {
+	limit, room := wrapUpMaxTokens(win), win-input-retryWindowMargin
+	if defaultOutputLimit(client, win, req.Model) > 0 {
+		// Flash bounds the actual correction to its remaining room and
+		// balance. Requiring an entire wrap-up reserve would reject a
+		// smaller, valid request before beginTurn can set that limit.
+		limit = min(limit, room)
+		if cfg.MaxTokens > 0 {
+			limit = min(limit, cfg.MaxTokens-tokens)
+		}
+	}
+	if limit <= 0 || limit > room {
 		return StopReasonContextWindow
 	}
 	// Some protocols raise the requested output limit to fit thinking.
