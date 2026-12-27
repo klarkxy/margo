@@ -164,7 +164,7 @@ func (a *App) githubConnect(c *ui.Context) {
 			a.accountAction("web", "")
 		}
 		if ui.Button(c, a.T("gh.import")).Disabled(locked).Clicked() {
-			a.setHints(func(h *fetchHints) { h.githubGH = true })
+			a.frameHints.githubGH = true
 			a.accountAction("discover", "")
 		}
 		if ui.Button(c, a.T("gh.token")).Disabled(locked).Clicked() {
@@ -172,7 +172,7 @@ func (a *App) githubConnect(c *ui.Context) {
 		}
 	})
 	if g.importOpen {
-		a.setHints(func(h *fetchHints) { h.githubGH = true })
+		a.frameHints.githubGH = true
 		if auth.DefaultGHError != "" {
 			muted(c, auth.DefaultGHError).FillWidth()
 		}

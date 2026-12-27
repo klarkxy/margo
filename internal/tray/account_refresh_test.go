@@ -10,6 +10,7 @@ import (
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -300,6 +301,118 @@ func reconnectIdentity(t *testing.T, a *App, f *identityClient) {
 	}
 	f.offline = false
 	refreshIdentity(t, a)
+}
+
+func TestAccountLiveSnapshotInvalidation(t *testing.T) {
+	for _, cause := range []string{"queued-switch", "stale-pulls", "offline"} {
+		t.Run(cause, func(t *testing.T) {
+			a, f := identityFixture(t)
+			f.live = sampleLiveWorkers()
+			a.frameHints.live = true
+			a.publishHints()
+			refreshIdentity(t, a)
+			old := a.snap
+			if !old.LiveLoaded || len(old.Live.Workers) == 0 || !old.MetricsLoaded {
+				t.Fatal("missing initial live or usage sample")
+			}
+			check := func() {
+				t.Helper()
+				for _, s := range []*Snapshot{a.snap, a.last} {
+					if s.LiveLoaded || len(s.Live.Workers)+len(s.Live.PRs) != 0 || !s.PRsStale {
+						t.Fatalf("invalidated work retained live data: loaded=%v, workers=%d", s.LiveLoaded, len(s.Live.Workers))
+					}
+					if !s.MetricsLoaded || !s.metricsAt.Equal(old.metricsAt) {
+						t.Fatal("invalidating pulls discarded or re-dated the usage sample")
+					}
+				}
+			}
+			switch cause {
+			case "queued-switch":
+				// An old frame can already be queued when the switch completes.
+				if _, err := a.Refresh(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				f.useAccount("second")
+				if !a.applyAccount("switch", f.auth, old.accountEpoch) {
+					t.Fatal("switch rejected")
+				}
+				a.drain()
+				check()
+				// The old frame's live hint remains until the next UI frame.
+				refreshIdentity(t, a)
+				if !a.snap.accountPending || a.identity() != "second" {
+					t.Fatal("old inventory accepted after the switch")
+				}
+			case "stale-pulls":
+				f.pullsVersion = "older"
+				refreshIdentity(t, a)
+			case "offline":
+				f.offline = true
+				if _, err := a.Refresh(t.Context()); !errors.Is(err, errOffline) {
+					t.Fatalf("status error: %v", err)
+				}
+				a.drain()
+				if !errors.Is(a.snap.LiveErr, errOffline) {
+					t.Fatal("lost the live disconnect error")
+				}
+			}
+			check()
+			if !old.LiveLoaded || len(old.Live.Workers) == 0 {
+				t.Fatal("mutated a previously published snapshot")
+			}
+		})
+	}
+}
+
+func TestAccountSwitchWithQueuedReview(t *testing.T) {
+	f := &identityClient{fakeClient: sampleClient()}
+	f.live = sampleLiveWorkers()
+	a, tt := newWindow(f.fakeClient)
+	a.openPR("klarkxy/margo", 414)
+	tt.Frame()
+	refreshIdentity(t, a)
+	tt.Frame()
+	running, ok := a.selectedPR()
+	if !ok || !tt.HasText("read_file") || !a.hints.live {
+		t.Fatal("missing original review")
+	}
+	a.askReview(running, "stop")
+	previous := a.prs.dialog
+	if !a.reviewValid(previous) {
+		t.Fatal("stop confirmation was not initially valid")
+	}
+
+	// The new account queued work on the same PR while the old attempt drains.
+	f.useAccount("second")
+	f.status.InventoryVersion, f.inventory.InventoryVersion, f.inventory.Login = "inv-2", "inv-2", "second"
+	p := &f.prs[0]
+	old := *p.Running
+	old.ReviewLogin = "margorita"
+	p.Running = &old
+	p.Current = &engine.RunStatus{State: "candidate"}
+	p.Request = &state.Request{ID: "queued", BatchAccount: "second"}
+	if _, err := a.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if a.reviewValid(previous) || a.canAct() {
+		t.Fatal("old frame allowed cancellation after the new snapshot was queued")
+	}
+	tt.Frame()
+	if tt.HasText("read_file") || a.hints.live || a.prs.dialog.open || !a.snap.accountPending {
+		t.Fatal("previous review survived account transition")
+	}
+	refreshIdentity(t, a)
+	a.openPR("klarkxy/margo", 414)
+	tt.Frame()
+	queued, ok := a.selectedPR()
+	if !ok || queued.Kind != kindQueued || queued.View.Request == nil || queued.View.Request.ID != "queued" ||
+		queued.View.Running != nil || a.hints.live || a.snap.LiveLoaded || tt.HasText("read_file") || !a.canAct() {
+		t.Fatal("queued request was lost or inherited the previous live review")
+	}
+	a.executeReview(previous)
+	if a.isBusy("pr.action") || f.called("cancel "+previous.key) {
+		t.Fatal("old confirmation canceled the replacement request")
+	}
 }
 
 func TestAccountPendingBlocksActionsWithFreshPulls(t *testing.T) {

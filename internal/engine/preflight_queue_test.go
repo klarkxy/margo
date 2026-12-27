@@ -93,14 +93,35 @@ func newPrepareQueue(t *testing.T, repos map[string]int, waitForChecks bool) *pr
 func (q *prepareQueue) waitCooldown(repo, scope string, delay time.Duration) {
 	q.t.Helper()
 	until := q.clock.Now().Add(delay)
-	deadline := time.Now().Add(5 * time.Second)
+	ctx, cancel := context.WithTimeout(q.ctx, 5*time.Second)
+	defer cancel()
 	for {
 		s := q.engine.readStatus(repo, "get_pr")
 		if !s.Allowed && s.Scope == scope && s.Until.Equal(until) {
-			q.barrier()
+			// The gate records a failure before the detail callback is queued.
+			// Keep fake time fixed until the actor has applied each affected
+			// result, including the failure time that anchors retry backoff.
+			var pending []<-chan struct{}
+			if err := q.engine.call(ctx, func() error {
+				for key, pr := range q.engine.prs {
+					if pr.detail != nil && (scope == "shared" || key.FullName() == repo) {
+						pending = append(pending, pr.detail.done)
+					}
+				}
+				return nil
+			}); err != nil {
+				q.t.Fatal(err)
+			}
+			for _, done := range pending {
+				select {
+				case <-done:
+				case <-ctx.Done():
+					q.t.Fatalf("waiting for %s cooldown callbacks for %s: %v", scope, repo, ctx.Err())
+				}
+			}
 			return
 		}
-		if time.Now().After(deadline) {
+		if ctx.Err() != nil {
 			q.t.Fatalf("want %s cooldown until %v, got %+v (%d failures)", scope, until, s, q.failed.Load())
 		}
 		time.Sleep(time.Millisecond)
@@ -188,6 +209,11 @@ func TestGitHubPrepareFailureDefersQueue(t *testing.T) {
 func TestGitHubPrepareCrossRepoPromotionAndRecovery(t *testing.T) {
 	q := newPrepareQueue(t, map[string]int{"a": 1, "b": 1, "c": 1}, false)
 	q.waitCooldown("o/unrelated", "shared", time.Minute)
+	for _, pr := range q.engine.Snapshot().PRs {
+		if a := pr.Last; a == nil || a.Stage != "prepare" || a.ErrorClass != policy.ErrClassGitHubTransient || !a.FinishedAt.Equal(q.clock.Now()) {
+			t.Fatalf("%s: expected initial preflight failure before advancing time, got %+v", pr.Key, a)
+		}
+	}
 	q.advance(time.Minute - time.Nanosecond)
 	q.checkStarts(0)
 	if got := q.failed.Load(); got != 3 {

@@ -83,6 +83,8 @@ func (s *Snapshot) forgetInventory() {
 func (s *Snapshot) forgetPulls() {
 	// inbox also synthesizes rows from unpaired drafts.
 	s.PRs, s.Drafts, s.Items, s.PRsStale = nil, nil, nil, true
+	// A live read can finish alongside pulls from a previous account.
+	s.Live, s.LiveLoaded, s.LiveErr = api.LiveSnapshot{}, false, nil
 }
 
 func (s *Snapshot) conflictingAccount() bool {
