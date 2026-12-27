@@ -132,8 +132,8 @@ func TestReadFileOutlineEdgeCases(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(bigOut, "Use start_line=2001 to continue.") {
-		t.Fatalf("missing continuation hint for >2000-line outline:\n%s", bigOut)
+	if !strings.Contains(bigOut, "Use start_line=351 to continue.") {
+		t.Fatalf("missing continuation hint for >350-line outline:\n%s", bigOut)
 	}
 
 	var dense strings.Builder

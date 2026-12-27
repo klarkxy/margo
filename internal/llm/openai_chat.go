@@ -7,6 +7,8 @@ import (
 	"iter"
 	"net/http"
 	"strings"
+
+	"github.com/klarkxy/margo/internal/store"
 )
 
 // NeedsBoundedOutput identifies Chat routes where the gateway's implicit
@@ -16,8 +18,22 @@ func (c *Client) NeedsBoundedOutput(model string) bool {
 	return (c.Provider.Protocol == "" || c.Provider.Protocol == ProtocolOpenAIChat) && isDeepSeekFlash(model)
 }
 
+// ToolChoiceNoneBreaksCache identifies Chat routes where sending
+// tool_choice="none" strips historical reasoning_content or invalidates the
+// KV prefix on the server, so callers should enforce tool-free turns locally.
+func (c *Client) ToolChoiceNoneBreaksCache(model string) bool {
+	return (c.Provider.Protocol == "" || c.Provider.Protocol == ProtocolOpenAIChat) && isDeepSeekFlash(model)
+}
+
 func isDeepSeekFlash(model string) bool {
 	return strings.EqualFold(model[strings.LastIndexByte(model, '/')+1:], "deepseek-v4.1-flash")
+}
+
+func supportsChatCacheKey(p Provider, model string) bool {
+	base := model[strings.LastIndexByte(model, '/')+1:]
+	return strings.HasPrefix(strings.ToLower(base), "grok-") ||
+		isDeepSeekFlash(model) ||
+		p.Name == store.LocalMagpieProviderName
 }
 
 func openAIChatPayload(req Request) map[string]any {
@@ -340,10 +356,10 @@ func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Ev
 	payload := openAIChatPayload(req)
 	session := effectiveSessionID(req)
 	idle := c.idleTimeout(req.IdleTimeout)
-	// Grok supports the routing key on Chat Completions. Other compatible
-	// endpoints can reject unknown fields, so keep their request shape intact.
-	model := req.Model[strings.LastIndexByte(req.Model, '/')+1:]
-	withKey := strings.HasPrefix(strings.ToLower(model), "grok-") && !c.chatCacheKeyRejected.Load()
+	// Grok, DeepSeek Flash, and local Magpie routes support prompt_cache_key
+	// for sticky cache affinity on Chat Completions. Other compatible endpoints
+	// can reject unknown fields, so keep their request shape intact.
+	withKey := supportsChatCacheKey(c.Provider, req.Model) && !c.isFieldRejected(ProtocolOpenAIChat, "prompt_cache_key", req.Model)
 	if withKey {
 		payload["prompt_cache_key"] = session
 	}
@@ -359,7 +375,7 @@ func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Ev
 		resp, err = c.post(ctx, ProtocolOpenAIChat, payload, session, idle)
 		if err == nil {
 			if droppedKey {
-				c.chatCacheKeyRejected.Store(true)
+				c.markFieldRejected(ProtocolOpenAIChat, "prompt_cache_key", req.Model)
 			}
 			if droppedEffort {
 				c.markFieldRejected(ProtocolOpenAIChat, "reasoning_effort", req.Model)
