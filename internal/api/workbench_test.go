@@ -24,8 +24,12 @@ func TestWorkbenchPullStates(t *testing.T) {
 	}{
 		{"failed", policy.ReasonFailed, "failed", "failed"}, {"publish", "", "failed", "publish"}, {"running", "", "running", ""},
 		{"ci", policy.ReasonChecksPending, "ci", ""}, {"candidate", policy.ReasonReady, "queued", ""},
-		{"verify", policy.ReasonVerificationPending, "queued", "verify"}, {"filtered", policy.ReasonRuleSkip, "skipped", "blocked"},
-		{"candidate", policy.ReasonTokenBudgetRepo, "skipped", "blocked"}, {"done", policy.ReasonAlreadyReviewed, "done", ""},
+		{"verify", policy.ReasonVerificationPending, "queued", "verify"}, {"filtered", policy.ReasonRuleSkip, "skipped", ""},
+		{"filtered", policy.ReasonAccessBlocked, "skipped", "blocked"},
+		{"candidate", policy.ReasonTokenBudgetRepo, "queued", "blocked"}, {"done", policy.ReasonAlreadyReviewed, "done", ""},
+		{"candidate", policy.ReasonTokenBudgetGlobal, "queued", "blocked"},
+		{"candidate", policy.ReasonQuotaHour, "queued", "blocked"},
+		{"candidate", policy.ReasonQuotaDay, "queued", "blocked"},
 		{"filtered", policy.ReasonClosed, "closed", ""},
 	} {
 		got := DescribePull(engine.PRView{Key: key, Reason: tc.reason, Current: &engine.RunStatus{State: tc.run}}, nil)
@@ -183,6 +187,24 @@ func TestAlertPriorityAndRecovery(t *testing.T) {
 	}
 	if got := ServiceAlerts(Status{BreakerOpenUntil: &now}, later); len(got) != 0 {
 		t.Fatal(got)
+	}
+}
+
+func TestScanFailureBeforeRepositoryEnumeration(t *testing.T) {
+	for kind, code := range map[string]string{"identity": "poll_identity", "timeout": "poll_timeout", "other": "poll_failed"} {
+		ps := &PollSummary{FailureKind: kind}
+		st := Status{Health: &DaemonHealth{PollSummary: ps}}
+		if list := ServiceAlerts(st, time.Now()); len(list) != 1 || list[0].Code != code {
+			t.Fatalf("failure %q returned %v", kind, list)
+		}
+		ps.RateLimited = true
+		if list := ServiceAlerts(st, time.Now()); len(list) != 1 || list[0].Code != "rate_limited" {
+			t.Fatalf("duplicate alerts for limited scan: %v", list)
+		}
+		*ps = PollSummary{}
+		if list := ServiceAlerts(st, time.Now()); len(list) != 0 {
+			t.Fatalf("failure retained after recovery: %v", list)
+		}
 	}
 }
 

@@ -18,6 +18,7 @@ type prsPage struct {
 	exclusions       map[string]map[string]bool
 	filter           int
 	filterChosen     bool
+	scope            queueScope
 	query, selected  string
 	target           string
 	receipts         map[string]postReceipt

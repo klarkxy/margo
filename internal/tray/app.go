@@ -383,6 +383,9 @@ func (a *App) openPR(repo string, number int) {
 
 // navigate switches the sidebar page. UI thread only.
 func (a *App) navigate(p Page) {
+	if p == PagePRs {
+		a.prs.scope = ""
+	}
 	a.page = string(p)
 	a.mu.Lock()
 	a.hints.page = p

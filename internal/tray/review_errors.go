@@ -1,6 +1,8 @@
 package tray
 
 import (
+	"strings"
+
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/policy"
 )
@@ -11,19 +13,43 @@ func (a *App) failureText(at *engine.AttemptView) string {
 	if at == nil {
 		return ""
 	}
-	k := "failure." + string(at.ErrorClass)
+	k := "failure." + failureKey(at)
 	if _, ok := catalog[k]; ok {
 		return a.T(k)
 	}
 	return firstLine(at.Error)
 }
 
+// Older daemons stored provider quota errors and reasoning-only completions
+// as transient failures. Preserve the original diagnostic in the timeline.
+func failureKey(at *engine.AttemptView) string {
+	if at == nil {
+		return ""
+	}
+	switch at.ErrorClass {
+	case policy.ErrClassProviderTransient, policy.ErrClassProviderRejected, policy.ErrClassIncompleteRetry, policy.ErrClassInternal, "":
+		message := strings.ToLower(at.Error)
+		switch {
+		case strings.Contains(message, "usage_limit_reached"), strings.Contains(message, "insufficient_quota"):
+			return "provider_quota"
+		case strings.Contains(message, "whole output spent on reasoning"):
+			return "reasoning_limit"
+		case strings.Contains(message, "final reply was cut off at the output length limit"):
+			return "output_limit"
+		case strings.Contains(message, "reached turn limit"), strings.Contains(message, "reached the turn limit"):
+			return "turn_limit"
+		}
+	}
+	return string(at.ErrorClass)
+}
+
 func modelFailure(at *engine.AttemptView) bool {
 	if at == nil {
 		return false
 	}
-	switch at.ErrorClass {
-	case policy.ErrClassProviderStreamBreaker, policy.ErrClassProviderRejected, policy.ErrClassProviderQuota, policy.ErrClassProviderTransient:
+	switch failureKey(at) {
+	case string(policy.ErrClassProviderStreamBreaker), string(policy.ErrClassProviderRejected), string(policy.ErrClassProviderQuota),
+		string(policy.ErrClassProviderTransient), "reasoning_limit", "output_limit":
 		return true
 	}
 	return false
@@ -31,6 +57,17 @@ func modelFailure(at *engine.AttemptView) bool {
 
 func init() {
 	register(map[string]msg{
+		"failure.reasoning_limit":         {"模型用完了输出额度，只返回了推理过程。请降低推理强度或换用其他模型。", "The model spent its output limit on reasoning and returned no answer. Try less reasoning or another model.", "出力上限まで推論が続き、回答がありません。推論強度を下げるか、別のモデルを選択してください。"},
+		"failure.output_limit":            {"模型的最终答复被截断，无法读取完整结果。请缩小审查范围或更换模型。", "The model's final answer was cut short. Review a smaller change or choose another model.", "最終回答が途中で切れました。レビュー範囲を絞るか、別のモデルを選択してください。"},
+		"failure.turn_limit":              {"达到审查轮次上限，部分检查未完成。请缩小审查范围。", "The review reached its turn limit with checks unfinished. Try a smaller scope.", "レビューのターン上限に達し、未完了の確認があります。対象を絞ってください。"},
+		"brief.reasoning_limit":           {"推理耗尽输出额度", "No answer after reasoning", "推論で出力上限に到達"},
+		"brief.output_limit":              {"答复被截断", "Answer truncated", "回答が途中で終了"},
+		"brief.turn_limit":                {"达到轮次上限", "Turn limit reached", "ターン上限"},
+		"brief.provider_quota":            {"模型额度已用完", "Provider quota exhausted", "モデルの上限に到達"},
+		"brief.timeout":                   {"审查超时", "Timed out", "タイムアウト"},
+		"brief.provider_transient":        {"模型服务暂不可用", "Provider unavailable", "モデルに接続できません"},
+		"brief.provider_stream_breaker":   {"模型连续断流", "Repeated stream failures", "応答の中断が連続"},
+		"brief.incomplete_retry":          {"部分方向未完成", "Incomplete review", "レビュー未完了"},
 		"failure.pr_unverified":           {"审查时未能核实 PR 状态。", "Could not verify the PR state during review.", "レビュー時に PR の状態を確認できませんでした。"},
 		"failure.provider_transient":      {"模型服务暂时不可用（网络或限流），通常重试即可。", "The model service is temporarily unavailable (network or rate limit). Retrying usually works.", "モデルサービスが一時的に利用できません（ネットワークまたはレート制限）。通常は再試行で解決します。"},
 		"failure.provider_stream_breaker": {"模型流连续返回空响应或中断，已触发熔断以防持续重试，可更换模型或稍后重试。", "The model stream repeatedly returned empty or truncated responses and tripped the breaker. Switch models or retry later.", "モデルストリームで空応答または途中切断が連続したためサーキットブレーカーが作動しました。モデルを切り替えるか、後で再試行してください。"},

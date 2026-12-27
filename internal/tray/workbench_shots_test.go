@@ -4,10 +4,12 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/engine"
+	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -29,6 +31,31 @@ func TestWorkbenchShots(t *testing.T) {
 		{"draft", PagePRs, "en", func(a *App) { a.openPR("klarkxy/dorothy", 7) }},
 		{"manual", PagePRs, "ja", func(a *App) { a.prs.manual.open = true }},
 		{"reviewing", PagePRs, "zh", func(a *App) { a.openPR("klarkxy/margo", 414) }},
+		{"queue-wait", PagePRs, "zh", func(a *App) {
+			s := *a.snap
+			s.Items = append([]PRItem(nil), s.Items...)
+			for i := range s.Items {
+				item := &s.Items[i]
+				if item.Kind == kindQueued {
+					item.Attention = attnBlocked
+					item.Reason = string(policy.ReasonTokenBudgetRepo)
+					item.View.Current = &engine.RunStatus{State: "candidate", NextAt: time.Now().Add(12 * time.Minute)}
+					a.prs.selected = item.Key
+				}
+			}
+			s.Status.Concurrency, s.Status.Running = 5, 6
+			a.snap = &s
+			a.selectQueue(queueWaiting)
+		}},
+		{"queue-error", PagePRs, "en", func(a *App) {
+			for _, it := range a.snap.Items {
+				if at := it.failureAttempt(); at != nil {
+					at.ErrorClass = policy.ErrClassProviderTransient
+					at.Error = "model API returned HTTP 429: usage_limit_reached"
+				}
+			}
+			a.selectQueue(queueFailed)
+		}},
 		{"retry", PagePRs, "zh", func(a *App) {
 			for _, it := range a.snap.Items {
 				if it.Attention == attnFailed {

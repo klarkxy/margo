@@ -89,6 +89,7 @@ type traySummary struct {
 	paused    bool
 	state     State
 	running   int
+	waiting   int
 	attention int
 	degraded  bool
 	readiness string
@@ -313,6 +314,14 @@ func (a *App) publish(s *Snapshot) {
 	a.requestRedraw()
 }
 
+func pollFailed(st api.Status) bool {
+	if st.Health == nil || st.Health.PollSummary == nil {
+		return false
+	}
+	ps := st.Health.PollSummary
+	return ps.RateLimited || ps.FailureKind != "" || ps.FailedOwners+ps.FailedRepos > 0
+}
+
 func summarize(s *Snapshot) traySummary {
 	sum := traySummary{online: s.Online, paused: s.Status.Paused, running: s.Status.Running}
 	if !s.Online {
@@ -324,11 +333,14 @@ func summarize(s *Snapshot) traySummary {
 		sum.readiness = h.Readiness
 	}
 	for _, it := range s.Items {
+		if queueFor(it) == queueWaiting {
+			sum.waiting++
+		}
 		if it.Attention != attnNone {
 			sum.attention++
 		}
 	}
-	sum.degraded = s.PRsErr != nil || s.DraftErr != nil || s.ConfigErr != nil
+	sum.degraded = s.PRsErr != nil || s.DraftErr != nil || s.ConfigErr != nil || s.PRsStale || pollFailed(s.Status)
 	switch {
 	case sum.readiness == api.DaemonRecoveryFailed:
 		sum.state = StateError
@@ -336,7 +348,7 @@ func summarize(s *Snapshot) traySummary {
 		sum.state = StateOffline
 	case sum.attention > 0:
 		sum.state = StatePending
-	case sum.running > 0:
+	case sum.running > 0 || sum.waiting > 0 || s.Status.Ready > 0:
 		sum.state = StateBusy
 	default:
 		sum.state = StateIdle
@@ -382,7 +394,7 @@ func (a *App) Tooltip() string {
 	if sum.paused {
 		lines[0] += " · " + tr(lang, "service.paused")
 	}
-	lines = append(lines, trf(lang, "tray.counts", sum.running, sum.attention))
+	lines = append(lines, trf(lang, "tray.counts", sum.running, sum.waiting, sum.attention))
 	if sum.readiness == api.DaemonRecoveryFailed {
 		lines = append(lines, tr(lang, "service.recoveryFailed"))
 	}
