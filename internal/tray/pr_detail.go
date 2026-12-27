@@ -17,6 +17,7 @@ import (
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/review"
+	"github.com/klarkxy/margo/internal/sink"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -174,6 +175,13 @@ func (a *App) prDetail(c *ui.Context, it PRItem) {
 			a.showReceipt(c, it)
 			if it.Kind == kindRunning {
 				a.liveReview(c, it, d)
+			} else if last := it.View.Last; last != nil && last.ID != "" && !last.FinishedAt.IsZero() && time.Since(last.FinishedAt) <= 90*time.Second {
+				a.frameHints.live = true
+				if workers := a.attemptWorkers(it.Key, last.ID); len(workers) > 0 {
+					ui.Collapsible(c.Key("recent"), a.T("stream.recent"), d.expanded("recent"), func() {
+						a.directionRows(c, d, nil, workers)
+					}).FillWidth()
+				}
 			}
 			if d.draftID != "" {
 				a.conclusion(c, d, it)
@@ -193,18 +201,11 @@ func (a *App) liveReview(c *ui.Context, it PRItem, d *prDetails) {
 	if a.snap.LiveErr != nil {
 		muted(c, a.T("pr.liveUnavailable")).FillWidth().TextColor(pal(c).Warning)
 	}
-	// Attempt timing and aggregate usage come from Workbench independently.
-	var workers []review.LiveWorker
-	if a.snap.LiveLoaded && a.snap.LiveErr == nil {
-		workers = a.snap.Live.Workers
-	}
+	details := a.attemptWorkers(it.Key, at.ID)
+	plan := a.attemptPlan(it.Key, at.ID)
 	var tokens int64
 	active, waiting := 0, 0
-	var details []review.LiveWorker
-	for _, worker := range workers {
-		if at.ID == "" || worker.AttemptID != at.ID {
-			continue
-		}
+	for _, worker := range details {
 		if worker.State == review.WorkerQueued {
 			waiting++
 		} else if !worker.State.Terminal() {
@@ -213,7 +214,6 @@ func (a *App) liveReview(c *ui.Context, it PRItem, d *prDetails) {
 		if worker.Usage != nil {
 			tokens += int64(worker.Usage.Total())
 		}
-		details = append(details, worker)
 	}
 	// The live service evicts finished workers. Its current list is not
 	// a denominator for progress and its partial usage can shrink.
@@ -221,9 +221,9 @@ func (a *App) liveReview(c *ui.Context, it PRItem, d *prDetails) {
 		tokens = at.Usage.Total()
 	}
 	now := time.Now()
-	ui.Row(c).FillWidth().Gap(sp3).Children(func() {
+	ui.Row(c).FillWidth().Wrap().AlignItems(ui.Center).Gap(sp2).Padding(sp2, sp3).Background(pal(c).Surface).Radius(radius).Children(func() {
 		if len(details) > 0 {
-			ui.Text(c, a.Tf("pr.progress", active, waiting))
+			chip(c, a.Tf("pr.progress", active, waiting), toneInfo)
 		}
 		if !at.StartedAt.IsZero() && !at.StartedAt.After(now) {
 			muted(c, fmtDuration(now.Sub(at.StartedAt)))
@@ -235,34 +235,31 @@ func (a *App) liveReview(c *ui.Context, it PRItem, d *prDetails) {
 	if at.StageAt.After(at.StartedAt) && !at.StageAt.After(now) {
 		muted(c, a.Tf("pr.stageElapsed", fmtDuration(now.Sub(at.StageAt))))
 	}
-	if len(details) > 0 {
-		open := d.opened["workers"]
-		if open == nil {
-			open = d.expanded("workers")
-			*open = true
-		}
-		ui.Collapsible(c, a.T("pr.directions"), open, func() {
-			for _, worker := range details {
-				a.workerRow(c.Key(worker.ID), worker)
-			}
-		}).FillWidth()
+	sectionTitle(c, a.T("pr.directions"), nil)
+	if len(plan)+len(details) == 0 && a.snap.LiveErr == nil {
+		muted(c, a.T("stream.planning")).FillWidth()
 	}
+	a.directionRows(c, d, plan, details)
 }
 
-func (a *App) workerRow(c *ui.Context, w review.LiveWorker) {
+func (a *App) workerRow(c *ui.Context, pr string, w review.LiveWorker) {
 	p := pal(c)
 	status := a.stage(string(w.State))
 	if w.Turn > 0 {
 		status = a.Tf("pr.workerTurn", w.Turn, status)
 	}
-	label := fallback(w.Label, w.Name)
-	ui.Column(c).FillWidth().Gap(sp1).Padding(sp2, 0).BorderWidth(0, 0, 1, 0).BorderColor(p.Divider).Children(func() {
+	label := a.workerLabel(w)
+	ui.Column(c).FillWidth().Gap(sp1).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
-			ui.Text(c, label).Grow(1).SingleLine().Tooltip(label).FontWeight(600)
-			ui.Text(c, status).FontSize(fsSmall).Shrink(0)
+			ui.Text(c, label).Grow(1).MinWidth(0).MaxLines(3).Tooltip(label).FontWeight(600).Selectable()
+			if ui.Button(c, a.T("stream.view")).Shrink(0).Label(a.Tf("stream.openWorker", label)).Disabled(w.ID == "" || !a.snap.Online).Clicked() {
+				a.openWorkerStream(pr, w)
+			}
 		})
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
-			muted(c, w.Model).Grow(1).SingleLine().TruncateMiddle().Tooltip(w.Model)
+			chip(c, status, workerTone(w.State)).Shrink(0)
+			model := fallback(w.Model, w.HomeModel)
+			muted(c, model).Grow(1).MinWidth(0).SingleLine().TruncateMiddle().Tooltip(model)
 			if !w.UpdatedAt.IsZero() {
 				muted(c, a.relTime(w.UpdatedAt)).Shrink(0).Tooltip(a.Tf("pr.updated", fmtClock(w.UpdatedAt)))
 			}
@@ -302,6 +299,20 @@ func (a *App) conclusion(c *ui.Context, d *prDetails, it PRItem) {
 	}
 	if draft.Assessment != nil && draft.Assessment.Summary != "" {
 		renderMD(c, draft.Assessment.Summary)
+	}
+	if len(draft.ReviewDirections) > 0 {
+		ui.Collapsible(c.Key("review-directions"), a.Tf("stream.planned", len(draft.ReviewDirections)), d.expanded("review-directions"), func() {
+			for _, direction := range draft.ReviewDirections {
+				ui.Text(c, direction).FillWidth().Selectable()
+			}
+		}).FillWidth()
+	}
+	if draft.Assessment != nil {
+		if direction := sink.SanitizeAssessmentDirectionText(draft.Assessment.Direction); direction != "" {
+			ui.Collapsible(c.Key("assessment"), a.T("stream.assessment"), d.expanded("assessment"), func() {
+				ui.Text(c, direction).FillWidth().Selectable().LineHeight(1.45)
+			}).FillWidth()
+		}
 	}
 	for _, warning := range draft.Warnings {
 		ui.Text(c, warning).TextColor(pal(c).Warning).FillWidth().Selectable()
@@ -476,7 +487,7 @@ func init() {
 		"pr.logs":            {"打开日志目录", "Open log folder", "ログフォルダーを開く"},
 		"pr.live":            {"实时进度", "Live progress", "進捗"},
 		"pr.progress":        {"执行中 %d，等待中 %d", "%d active, %d waiting", "実行中 %d、待機中 %d"},
-		"pr.directions":      {"当前和最近的任务", "Active and recent tasks", "実行中と最近のタスク"},
+		"pr.directions":      {"审查方向与 Worker", "Directions and workers", "レビュー観点とワーカー"},
 		"pr.stageElapsed":    {"当前阶段已用 %s", "Time in current stage: %s", "現在の段階の経過時間 %s"},
 		"pr.liveUnavailable": {"实时数据暂不可用，任务可能仍在运行。", "Live data unavailable. The review may still be running.", "進捗を取得できません。レビューが続いている可能性があります。"},
 		"pr.liveUsage":       {"实时用量可能只包含当前和最近的任务。", "Live usage may only include active and recent tasks.", "使用量は実行中と最近のタスクに限られる場合があります。"},

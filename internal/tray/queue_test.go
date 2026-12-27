@@ -445,13 +445,13 @@ func TestQueueScanAlertOpensRepositoryList(t *testing.T) {
 	for _, code := range []string{"poll_timeout", "poll_failed", "scan_failed"} {
 		a.snap.Status.Alerts = []api.Alert{{Code: code, Count: 1}}
 		a.setup.force = true
-		a.repos.tab, a.repos.selected, a.repos.query = 1, "old/repo", "old"
+		a.repos.selected, a.repos.query = "old/repo", "old"
 		a.collectAlerts()[0].run()
 		want := repoFilterAll
 		if code == "scan_failed" {
 			want = repoFilterProblem
 		}
-		if a.setupNeeded() || a.page != string(PageRepos) || a.repos.tab != 0 || a.repos.filter != want || a.repos.selected != "" || a.repos.query != "" {
+		if a.setupNeeded() || a.page != string(PageRepos) || a.repos.filter != want || a.repos.selected != "" || a.repos.query != "" {
 			t.Errorf("%s left scan details hidden", code)
 		}
 	}

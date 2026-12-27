@@ -31,7 +31,7 @@ func (a *App) uiLanguage(c *ui.Context) {
 }
 
 func (a *App) canCheckAccount() bool {
-	return a.snap.Online && a.snap.Status.Readiness != api.DaemonRestarting &&
+	return a.snap.Online && !a.snap.Status.Draining() &&
 		!a.isBusy("github.action") && !a.isBusy("invitation") && a.currentAccount(a.snap.accountEpoch)
 }
 
@@ -98,8 +98,8 @@ func (a *App) githubAccounts(c *ui.Context) {
 	g := &a.settings.github
 	available := a.canCheckAccount()
 	locked := !available || a.cfg.dirty() || a.isBusy("config.save") || s.Auth.WebLogin.InProgress()
-	ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Padding(sp2, 0).Children(func() {
-		ui.Text(c, a.T("gh.accounts")).FontWeight(600)
+	ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Padding(sp1, 0).Children(func() {
+		ui.Text(c, a.T("gh.currentIdentity")).FontWeight(600)
 		if login := a.identity(); login != "" {
 			chip(c, "@"+login, toneNeutral)
 		}
@@ -114,7 +114,7 @@ func (a *App) githubAccounts(c *ui.Context) {
 	for _, account := range s.Auth.Accounts {
 		ui.Row(c.Key(account.Login)).FillWidth().Gap(sp2).AlignItems(ui.Center).Padding(sp1, 0).Children(func() {
 			ui.Text(c, "@"+account.Login).SingleLine().Grow(1)
-			muted(c, account.Source)
+			chip(c, account.Source, toneNeutral)
 			if account.Active && s.Auth.IdentityError == "" && strings.EqualFold(account.Login, s.Auth.VerifiedLogin) {
 				chip(c, a.T("gh.current"), toneSuccess)
 			} else if ui.Button(c, a.T("gh.switch")).Disabled(locked).Clicked() {
@@ -128,8 +128,12 @@ func (a *App) githubAccounts(c *ui.Context) {
 			muted(c, account.KeyStoreError).FillWidth()
 		}
 	}
-	if s.Auth.ConfiguredUser != "" && ui.Button(c, a.T("gh.default")).Disabled(locked).Clicked() {
-		g.action, g.login, g.confirm = "switch", "", true
+	if s.Auth.ConfiguredUser != "" {
+		ui.Row(c).FillWidth().Padding(sp1, 0).Children(func() {
+			if ui.Button(c, a.T("gh.default")).Disabled(locked).Clicked() {
+				g.action, g.login, g.confirm = "switch", "", true
+			}
+		})
 	}
 }
 
@@ -228,25 +232,26 @@ func (a *App) accountDialogs(c *ui.Context) {
 
 func init() {
 	register(map[string]msg{
-		"gh.accounts":   {"GitHub 账号", "GitHub accounts", "GitHub アカウント"},
-		"gh.current":    {"当前账号", "Current", "使用中"},
-		"gh.verify":     {"核实身份", "Verify identity", "本人確認"},
-		"gh.verified":   {"已核实 @%s", "Verified @%s", "@%s を確認しました"},
-		"gh.switch":     {"切换", "Switch", "切り替え"},
-		"gh.default":    {"使用默认身份", "Use default identity", "既定のアカウントを使用"},
-		"gh.remove":     {"移除账号", "Remove account", "アカウントを削除"},
-		"gh.browser":    {"浏览器登录", "Browser sign-in", "ブラウザーでログイン"},
-		"gh.import":     {"从 gh 导入", "Import from gh", "gh から取得"},
-		"gh.token":      {"粘贴 Token", "Paste token", "トークンを貼り付け"},
-		"gh.wait":       {"等待 GitHub 浏览器授权", "Waiting for GitHub authorization", "GitHub の認証待ち"},
-		"gh.open":       {"复制验证码并打开 GitHub", "Copy code and open GitHub", "コードをコピーして GitHub を開く"},
-		"gh.ghHint":     {"浏览器登录需要安装 GitHub CLI", "Browser sign-in requires GitHub CLI", "ブラウザーログインには GitHub CLI が必要です"},
-		"gh.noAccounts": {"未发现可导入的 gh 账号", "No gh accounts found", "gh アカウントがありません"},
-		"gh.change":     {"使用 %s 作为审查身份？切换账号将停用自动发布。", "Use %s for reviews? Changing accounts disables automatic posting.", "%s を使用しますか？切り替えると自動公開は停止します。"},
-		"gh.delete":     {"移除 %s 以及保存在本机的对应凭据？", "Remove %s and its saved credentials from this computer?", "%s とその保存済みの認証情報を削除しますか？"},
-		"gh.login":      {"登录", "Sign in", "ログイン"},
-		"gh.tokenHelp":  {"验证通过后，Token 会存入系统凭据库。切换账号将停用自动发布。", "After verification the token goes to the system credential store. Switching accounts disables automatic posting.", "確認後、トークンはシステムの資格情報に保存されます。アカウント変更時に自動公開は停止します。"},
-		"gh.saveFirst":  {"切换账号前请先保存或放弃配置更改", "Save or discard edits before changing accounts", "アカウントを変える前に設定を保存または破棄してください"},
-		"gh.signFailed": {"登录失败，请检查 Token 和凭据库", "Sign-in failed. Check the token and credential store.", "認証情報またはトークンを確認してください"},
+		"gh.accounts":        {"GitHub 账号", "GitHub accounts", "GitHub アカウント"},
+		"gh.currentIdentity": {"当前身份", "Active identity", "現在のアカウント"},
+		"gh.current":         {"当前账号", "Current", "使用中"},
+		"gh.verify":          {"核实身份", "Verify identity", "本人確認"},
+		"gh.verified":        {"已核实 @%s", "Verified @%s", "@%s を確認しました"},
+		"gh.switch":          {"切换", "Switch", "切り替え"},
+		"gh.default":         {"使用默认身份", "Use default identity", "既定のアカウントを使用"},
+		"gh.remove":          {"移除账号", "Remove account", "アカウントを削除"},
+		"gh.browser":         {"浏览器登录", "Browser sign-in", "ブラウザーでログイン"},
+		"gh.import":          {"从 gh 导入", "Import from gh", "gh から取得"},
+		"gh.token":           {"粘贴 Token", "Paste token", "トークンを貼り付け"},
+		"gh.wait":            {"等待 GitHub 浏览器授权", "Waiting for GitHub authorization", "GitHub の認証待ち"},
+		"gh.open":            {"复制验证码并打开 GitHub", "Copy code and open GitHub", "コードをコピーして GitHub を開く"},
+		"gh.ghHint":          {"浏览器登录需要安装 GitHub CLI", "Browser sign-in requires GitHub CLI", "ブラウザーログインには GitHub CLI が必要です"},
+		"gh.noAccounts":      {"未发现可导入的 gh 账号", "No gh accounts found", "gh アカウントがありません"},
+		"gh.change":          {"使用 %s 作为审查身份？切换账号将停用自动发布。", "Use %s for reviews? Changing accounts disables automatic posting.", "%s を使用しますか？切り替えると自動公開は停止します。"},
+		"gh.delete":          {"移除 %s 以及保存在本机的对应凭据？", "Remove %s and its saved credentials from this computer?", "%s とその保存済みの認証情報を削除しますか？"},
+		"gh.login":           {"登录", "Sign in", "ログイン"},
+		"gh.tokenHelp":       {"验证通过后，Token 会存入系统凭据库。切换账号将停用自动发布。", "After verification the token goes to the system credential store. Switching accounts disables automatic posting.", "確認後、トークンはシステムの資格情報に保存されます。アカウント変更時に自動公開は停止します。"},
+		"gh.saveFirst":       {"切换账号前请先保存或放弃配置更改", "Save or discard edits before changing accounts", "アカウントを変える前に設定を保存または破棄してください"},
+		"gh.signFailed":      {"登录失败，请检查 Token 和凭据库", "Sign-in failed. Check the token and credential store.", "認証情報またはトークンを確認してください"},
 	})
 }

@@ -45,7 +45,10 @@ func (e *Error) ConfigPath() string { return e.configPath }
 type Status struct {
 	TargetedActions  bool          `json:"targeted_actions,omitempty"`
 	HandoffID        string        `json:"handoff_id,omitempty"`
+	CanStop          bool          `json:"can_stop,omitempty"`
 	Workbench        bool          `json:"workbench,omitempty"`
+	Assistant        bool          `json:"assistant,omitempty"`
+	AssistantRunning bool          `json:"assistant_running,omitempty"`
 	Alerts           []Alert       `json:"alerts,omitempty"`
 	InventoryVersion string        `json:"inventory_version,omitempty"`
 	SnapshotVersion  uint64        `json:"snapshot_version,omitempty"`
@@ -80,6 +83,7 @@ const (
 	DaemonStarting       = "starting"
 	DaemonReady          = "ready"
 	DaemonRestarting     = "restarting"
+	DaemonStopping       = "stopping"
 	DaemonRecoveryFailed = "recovery_failed"
 )
 
@@ -241,6 +245,10 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 		return json.Unmarshal(data, out)
 	}
 	return nil
+}
+
+func (s Status) Draining() bool {
+	return s.Readiness == DaemonRestarting || s.Readiness == DaemonStopping
 }
 
 func (c *Client) Status(ctx context.Context) (Status, error) {

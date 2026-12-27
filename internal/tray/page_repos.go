@@ -34,6 +34,7 @@ type reposPage struct {
 	inviteRepo                string
 	editorRev                 string
 	rule                      ruleEditor
+	reviewOpen, limitsOpen    bool
 }
 
 type repositoryRow struct {
@@ -53,6 +54,9 @@ func (a *App) reposView(c *ui.Context) {
 		ui.Tabs(c, &p.tab, a.T("nav.repos"), a.T("repo.rules")).Label(a.T("nav.repos"))
 		ui.Spacer(c)
 		if p.tab == 0 {
+			if p.selected == "" && a.snap.Status.Assistant && ui.Button(c, a.T("repo.askAssistant")).Disabled(!a.snap.Online).Clicked() {
+				a.openAssistant(a.T("asst.prefillRepos"))
+			}
 			if ui.PrimaryButton(c, a.T("repo.add")).Clicked() {
 				p.name = ""
 				p.adding = true
@@ -80,13 +84,13 @@ func (a *App) reposView(c *ui.Context) {
 	} else {
 		w, _ := c.Size()
 		if w < 1010 {
-			a.repoEditor(c)
+			a.repoDetail(c)
 		} else {
 			if p.split == 0 {
-				p.split = 380
+				p.split = 370
 			}
-			p.split = max(265, min(p.split, w-navWidth(c)-500))
-			ui.Split(c, &p.split, func() { a.repoTable(c, true) }, func() { a.repoEditor(c) }).SplitReset(380).Grow(1).FillWidth()
+			p.split = max(280, min(p.split, w-navWidth(c)-490))
+			ui.Split(c, &p.split, func() { a.repoTable(c, true) }, func() { a.repoDetail(c) }).SplitReset(370).Grow(1).FillWidth()
 		}
 	}
 	a.repoModals(c)
@@ -103,11 +107,14 @@ func (a *App) repoToolbar(c *ui.Context) {
 			names = a.T("common.none")
 		}
 		label := a.Tf("repo.discovery", names)
-		ui.Text(c, label).Grow(1).SingleLine().Tooltip(label)
-		if inv.LastFullCoverageAt != nil && w >= 1050 {
+		muted(c, label).Grow(1).SingleLine().Tooltip(label)
+		if len(cfg.Routes) > 0 {
+			muted(c, a.Tf("repo.ruleCount", len(cfg.Routes))).SingleLine()
+		}
+		if inv.LastFullCoverageAt != nil && w >= 1100 {
 			muted(c, a.Tf("repo.last", fmtClock(*inv.LastFullCoverageAt))).SingleLine()
 		}
-		if ui.Button(c, a.T("common.edit")).Clicked() {
+		if ui.Button(c, a.T("repo.scope")).Clicked() {
 			p.owners = slices.Clone(cfg.Watch.Owners)
 			p.forks = cfg.Watch.IncludeForks
 			p.discovery = true
@@ -155,10 +162,22 @@ func (a *App) repoRows() ([]repositoryRow, [4]int) {
 	q := strings.ToLower(strings.TrimSpace(p.query))
 	for _, r := range all {
 		key := store.RepoKey(r.Name)
-		facts := watch.RepoFacts{Listed: slices.Contains(r.Sources, "owner"), Disabled: slices.Contains(r.Flags, "disabled"), Archived: slices.Contains(r.Flags, "archived"), Fork: slices.Contains(r.Flags, "fork"), Invitation: slices.Contains(r.Sources, "invitation"), Blocked: r.ScopeReason == "retained_blocked", PreviouslyInScope: r.InScope}
+		facts := watch.RepoFacts{
+			Listed:            slices.Contains(r.Sources, "owner"),
+			Disabled:          slices.Contains(r.Flags, "disabled"),
+			Archived:          slices.Contains(r.Flags, "archived"),
+			Fork:              slices.Contains(r.Flags, "fork"),
+			Invitation:        slices.Contains(r.Sources, "invitation"),
+			Blocked:           r.ScopeReason == "retained_blocked",
+			PreviouslyInScope: r.InScope,
+		}
 		scope := resolver.Resolve(r.Name, facts)
 		row := repositoryRow{WatchRepo: r, watched: scope.InScope, tokens: a.snap.Status.Watch.RepoDayTokens[key]}
-		row.problem = r.Stale || r.ErrorCode != nil || r.AutoHoldReason != "" || r.Scan == "blocked" || r.Scan == "failed" || r.Scan == "rate_limited" || r.ReadPulls == "no_access" || r.WriteReview == "no_access" || r.ReadPulls == "pending_invitation" || r.WriteReview == "pending_invitation" || slices.Contains(r.Sources, "invitation") || len(configs[key]) > 1 || !store.ValidRepoName(key)
+		row.problem = r.Stale || r.ErrorCode != nil || r.AutoHoldReason != "" ||
+			r.Scan == "blocked" || r.Scan == "failed" || r.Scan == "rate_limited" ||
+			r.ReadPulls == "no_access" || r.WriteReview == "no_access" ||
+			r.ReadPulls == "pending_invitation" || r.WriteReview == "pending_invitation" ||
+			slices.Contains(r.Sources, "invitation") || len(configs[key]) > 1 || !store.ValidRepoName(key)
 		if ids := configs[key]; len(ids) == 1 {
 			local := cfg.Repos[ids[0]]
 			row.overrides = a.overrideLabels(local)
@@ -278,45 +297,54 @@ func (a *App) repoTable(c *ui.Context, compact bool) {
 		if t.list.Selected == nil {
 			t.selected = -1
 		}
+		if p.selected != "" {
+			t.selected = slices.IndexFunc(rows, func(r repositoryRow) bool {
+				return strings.EqualFold(r.Name, p.selected)
+			})
+		} else {
+			t.selected = -1
+		}
 		t.list.Selected = &t.selected
 		t.list.Label = func(i int) string { return rows[i].Name }
 		t.list.Sort = &t.order
 		t.list.Key = func(i int) any { return store.RepoKey(rows[i].Name) }
 		t.list.RowHeight = 36
-		tab := ui.Table(c.Key(compact), &t.list, cols, len(rows), func(i, j int) {
-			r := rows[i]
-			val := "—"
-			switch j {
-			case 0:
-				val = r.Name
-			case 1:
-				tone := toneNeutral
-				if r.watched {
-					tone = toneSuccess
+		selectionPanel(c).Children(func() {
+			tab := ui.Table(c.Key(compact), &t.list, cols, len(rows), func(i, j int) {
+				r := rows[i]
+				val := "—"
+				switch j {
+				case 0:
+					val = r.Name
+				case 1:
+					tone := toneNeutral
+					if r.watched {
+						tone = toneSuccess
+					}
+					if r.problem {
+						tone = toneWarning
+					}
+					ui.Row(c).Gap(sp2).AlignItems(ui.Center).Children(func() { dot(c, tone); ui.Text(c, r.status).SingleLine() })
+					return
+				case 2:
+					if r.OpenCount != nil {
+						val = fmt.Sprint(*r.OpenCount)
+					}
+				case 3:
+					if r.tokens > 0 {
+						val = fmtTokens(r.tokens)
+					}
+				case 4:
+					if r.overrides != "" {
+						val = r.overrides
+					}
 				}
-				if r.problem {
-					tone = toneWarning
-				}
-				ui.Row(c).Gap(sp2).AlignItems(ui.Center).Children(func() { dot(c, tone); ui.Text(c, r.status).SingleLine() })
-				return
-			case 2:
-				if r.OpenCount != nil {
-					val = fmt.Sprint(*r.OpenCount)
-				}
-			case 3:
-				if r.tokens > 0 {
-					val = fmtTokens(r.tokens)
-				}
-			case 4:
-				if r.overrides != "" {
-					val = r.overrides
-				}
+				ui.Text(c, val).SingleLine().TruncateMiddle().Tooltip(val)
+			}).FillWidth().Grow(1)
+			if (tab.Changed() || tab.Submitted()) && t.selected >= 0 && t.selected < len(rows) {
+				p.selected = rows[t.selected].Name
 			}
-			ui.Text(c, val).SingleLine().TruncateMiddle().Tooltip(val)
-		}).FillWidth().Grow(1)
-		if (tab.Changed() || tab.Submitted()) && t.selected >= 0 && t.selected < len(rows) {
-			p.selected = rows[t.selected].Name
-		}
+		})
 		if len(rows) == 0 {
 			msg := a.T("repo.empty")
 			if !a.snap.InventoryLoaded || a.snap.Inventory.State == "loading" {
@@ -386,7 +414,7 @@ func (a *App) repoModals(c *ui.Context) {
 	a.formDialog(c.Key("discover"), a.T("repo.auto"), &p.discovery, func() {
 		a.tokensField(c, "repo.owners", &p.owners, nil)
 		ui.Checkbox(c, &p.forks, a.T("repo.forks")).Disabled(!a.snap.Status.Workbench)
-		if ui.Button(c, a.T("repo.authorRules")).Clicked() {
+		if ui.Button(c, a.T("repo.authorRules")).Disabled(slices.ContainsFunc(p.owners, func(owner string) bool { return !store.ValidOwner(owner) })).Clicked() {
 			cfg.Watch.Owners = slices.Clone(p.owners)
 			cfg.Watch.IncludeForks = p.forks
 			p.discovery = false
@@ -424,30 +452,33 @@ func (a *App) repoModals(c *ui.Context) {
 
 func init() {
 	register(map[string]msg{
-		"repo.rules":       {"规则与人员", "Rules and people", "ルールとユーザー"},
-		"repo.auto":        {"自动发现", "Discovery", "自動検出"},
-		"repo.discovery":   {"自动发现   %s", "Discovery   %s", "自動検出   %s"},
-		"repo.last":        {"上次扫描 %s", "Scanned %s", "スキャン %s"},
-		"repo.scan":        {"立即扫描", "Scan now", "今すぐスキャン"},
-		"repo.scanning":    {"已请求扫描", "Scan requested", "スキャンを依頼しました"},
-		"repo.add":         {"添加仓库", "Add repository", "リポジトリを追加"},
-		"repo.status":      {"状态", "Status", "状態"},
-		"repo.watched":     {"监控中", "Watching", "監視中"},
-		"repo.pending":     {"待应用", "Pending", "適用待ち"},
-		"repo.excluded":    {"已排除", "Excluded", "除外"},
-		"repo.problem":     {"异常", "Issues", "問題あり"},
-		"repo.all":         {"全部", "All", "すべて"},
-		"repo.search":      {"搜索仓库", "Search repositories", "リポジトリ検索"},
-		"repo.open":        {"开放 PR", "Open PRs", "未完了 PR"},
-		"repo.tokens":      {"今日 Token", "Tokens today", "本日 Token"},
-		"repo.overrides":   {"覆盖项", "Overrides", "上書き項目"},
-		"repo.empty":       {"当前筛选下没有仓库", "No repositories match", "一致するリポジトリなし"},
-		"repo.invalid":     {"请填写 owner/repo 格式的仓库名", "Enter a repository as owner/repo", "owner/repo の形式で入力"},
-		"repo.owners":      {"用户或组织", "Users or organizations", "ユーザーまたは組織"},
-		"repo.forks":       {"自动监控发现的 Fork 仓库", "Include forks in discovery", "フォークを監視対象に含める"},
-		"repo.authorRules": {"在规则中设置作者筛选", "Set author filters in rules", "ルールで作成者を絞り込む"},
-		"repo.badOwner":    {"无效的账号或组织名 %s", "Invalid account or organization %s", "無効なアカウントまたは組織 %s"},
-		"repo.accept":      {"接受邀请", "Accept invitation", "招待を承諾"},
-		"repo.ask":         {"以 @%s 接受 %s 的 GitHub 仓库邀请？", "Accept the invitation for @%s to join %s on GitHub?", "@%s として %s への GitHub 招待を承諾しますか？"},
+		"repo.discovery":    {"自动发现   %s", "Discovery   %s", "自動検出   %s"},
+		"repo.scope":        {"设置范围", "Edit scope", "監視範囲を設定"},
+		"repo.ruleCount":    {"%d 条规则", "%d rules", "ルール %d 件"},
+		"repo.last":         {"上次扫描 %s", "Scanned %s", "スキャン %s"},
+		"repo.scan":         {"立即扫描", "Scan now", "今すぐスキャン"},
+		"repo.scanning":     {"已请求扫描", "Scan requested", "スキャンを依頼しました"},
+		"repo.askAssistant": {"询问助手", "Ask Assistant", "アシスタントに相談"},
+		"repo.status":       {"状态", "Status", "状態"},
+		"repo.watched":      {"监控中", "Watching", "監視中"},
+		"repo.pending":      {"待应用", "Pending", "適用待ち"},
+		"repo.excluded":     {"已排除", "Excluded", "除外"},
+		"repo.problem":      {"异常", "Issues", "問題あり"},
+		"repo.all":          {"全部", "All", "すべて"},
+		"repo.search":       {"搜索仓库", "Search repositories", "リポジトリ検索"},
+		"repo.open":         {"开放 PR", "Open PRs", "未完了 PR"},
+		"repo.tokens":       {"今日 Token", "Tokens today", "本日 Token"},
+		"repo.overrides":    {"覆盖项", "Overrides", "上書き項目"},
+		"repo.empty":        {"当前筛选下没有仓库", "No repositories match", "一致するリポジトリなし"},
+		"repo.accept":       {"接受邀请", "Accept invitation", "招待を承諾"},
+		"repo.ask":          {"以 @%s 接受 %s 的 GitHub 仓库邀请？", "Accept the invitation for @%s to join %s on GitHub?", "@%s として %s への GitHub 招待を承諾しますか？"},
+		"repo.rules":        {"规则与人员", "Rules and people", "ルールとユーザー"},
+		"repo.auto":         {"自动发现", "Discovery", "自動検出"},
+		"repo.add":          {"添加仓库", "Add repository", "リポジトリを追加"},
+		"repo.invalid":      {"请填写 owner/repo 格式的仓库名", "Enter a repository as owner/repo", "owner/repo の形式で入力"},
+		"repo.owners":       {"用户或组织", "Users or organizations", "ユーザーまたは組織"},
+		"repo.forks":        {"自动监控发现的 Fork 仓库", "Include forks in discovery", "フォークを監視対象に含める"},
+		"repo.authorRules":  {"在规则中设置作者筛选", "Set author filters in rules", "ルールで作成者を絞り込む"},
+		"repo.badOwner":     {"无效的账号或组织名 %s", "Invalid account or organization %s", "無効なアカウントまたは組織 %s"},
 	})
 }

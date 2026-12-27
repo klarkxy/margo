@@ -48,6 +48,20 @@ func TestRootHelpCommandMap(t *testing.T) {
 	}
 }
 
+func TestGUILaunchesOnlySiblingTray(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "path with spaces")
+	cmd := trayCommand(filepath.Join(dir, "margo"))
+	if filepath.Dir(cmd.Path) != dir || strings.TrimSuffix(filepath.Base(cmd.Path), ".exe") != "margo-tray" ||
+		len(cmd.Args) != 2 || cmd.Args[1] != "--show" {
+		t.Fatalf("wrong tray launch: %q", cmd.Args)
+	}
+	var code int
+	captureOutput(t, func() { code = run([]string{"gui", "serve"}) })
+	if code != 2 {
+		t.Fatal("gui must not dispatch service arguments")
+	}
+}
+
 func TestVersionIsLocalEvenWithUnreadableConfig(t *testing.T) {
 	dir := t.TempDir()
 	t.Cleanup(store.SetConfigDirForTest(dir))

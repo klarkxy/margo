@@ -86,13 +86,14 @@ func TestNotificationsSkipFirstObservation(t *testing.T) {
 func TestShellRendersEveryPage(t *testing.T) {
 	a := newTestApp(sampleClient())
 	tt := ui.NewTester(a.View, 1180, 760)
-	for _, p := range []Page{PagePRs, PageRepos, PageUsage, PageSettings} {
+	for _, p := range []Page{PagePRs, PageAssistant, PageHistory, PageRepos, PageUsage, PageSettings} {
 		a.post(func() { a.navigate(p) })
 		tt.Frame()
 		if !tt.HasText(a.T("nav.prs")) {
 			t.Fatalf("%s: sidebar missing: %q", p, tt.Texts())
 		}
 	}
+	a.stopAssistantStream()
 }
 
 func TestOfflineShowsStartAction(t *testing.T) {
@@ -118,7 +119,7 @@ func TestShots(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, dark := range []bool{false, true} {
-		for _, p := range []Page{PagePRs, PageRepos, PageUsage, PageSettings} {
+		for _, p := range []Page{PagePRs, PageAssistant, PageRepos, PageUsage, PageSettings} {
 			a := newTestApp(sampleClient())
 			a.page = string(p)
 			a.OpenURL = func(string) error { return nil }
@@ -132,6 +133,7 @@ func TestShots(t *testing.T) {
 			for range 5 {
 				tt.Frame()
 			}
+			a.stopAssistantStream()
 			name := strings.TrimPrefix(string(p), "/")
 			if dark {
 				name += "-dark"
@@ -145,6 +147,7 @@ func TestShots(t *testing.T) {
 			for range 5 {
 				tt.Frame()
 			}
+			a.stopAssistantStream()
 			if dark {
 				name += "-dark"
 			}

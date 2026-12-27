@@ -10,6 +10,7 @@ import (
 )
 
 type settingsPage struct {
+	section                                      int
 	jump, search                                 string
 	statusOpen, alertsExpanded, advanced, labels bool
 	github                                       accountForm
@@ -25,80 +26,98 @@ type settingsField struct {
 }
 
 func (a *App) settingsView(c *ui.Context) {
-	s := &a.settings
+	state := &a.settings
 	if !a.cfg.loaded {
-		msg := a.T("common.loading")
+		message := a.T("common.loading")
 		if a.snap.ConfigErr != nil {
-			msg = firstLine(errText(a.snap.ConfigErr))
+			message = firstLine(errText(a.snap.ConfigErr))
 		}
-		emptyState(c, a.T("nav.settings"), msg)
+		emptyState(c, a.T("nav.settings"), message)
 		return
 	}
-	if s.jump != "" {
-		s.search = ""
-	}
-	pageHeader(c, a.T("nav.settings"), func() {
-		ui.SearchField(c, &s.search).Width(272).Placeholder(a.T("set.search")).Label(a.T("set.search"))
-	})
-	sections := a.sections(c)
-	q := strings.ToLower(strings.TrimSpace(s.search))
-	matches := func(keys string) bool {
-		if q == "" {
-			return true
+	groups := a.sections(c)
+	labels := make([]string, len(groups))
+	for index, group := range groups {
+		labels[index] = a.T("set." + group.id)
+		if group.id == state.jump {
+			state.section, state.search = index, ""
 		}
-		for _, k := range strings.Fields(keys) {
-			if strings.Contains(strings.ToLower(a.T(k)), q) || strings.Contains(strings.ToLower(k), q) {
+	}
+	state.jump = ""
+	pageHeader(c, a.T("nav.settings"), func() {
+		ui.SearchField(c, &state.search).Width(228).Placeholder(a.T("set.search")).Label(a.T("set.search"))
+		if a.snap.Status.Assistant && ui.Button(c, a.T("set.openAssistant")).Disabled(!a.snap.Online).Clicked() {
+			prefill := ""
+			if groups[state.section].id == "limits" {
+				prefill = a.T("asst.prefillLimits")
+			}
+			a.openAssistant(prefill)
+		}
+	})
+	query := strings.ToLower(strings.TrimSpace(state.search))
+	if query == "" {
+		ui.Row(c).FillWidth().Padding(0, sp5, sp3, sp5).Children(func() {
+			ui.Tabs(c, &state.section, labels...).Label(a.T("nav.settings"))
+		})
+	}
+	selected := groups[state.section].id
+	if query != "" {
+		selected = "search"
+	}
+	matches := func(keys string) bool {
+		for _, key := range strings.Fields(keys) {
+			if strings.Contains(strings.ToLower(a.T(key)), query) || strings.Contains(strings.ToLower(key), query) {
 				return true
 			}
 		}
 		return false
 	}
-	visible := make([]settingsSection, 0, len(sections))
-	for _, group := range sections {
-		showAll := matches("set." + group.id)
-		fields := []settingsField{}
-		for _, f := range group.fields {
-			if showAll || matches(f.keys) {
-				fields = append(fields, f)
+	ui.Scroll(c.Key("settings-" + selected)).Grow(1).FillWidth().Children(func() {
+		ui.Column(c).FillWidth().Gap(sp4).Padding(0, sp5, sp5, sp5).Children(func() {
+			found := false
+			for index, group := range groups {
+				if query == "" && index != state.section {
+					continue
+				}
+				all := matches("set." + group.id)
+				var fields []settingsField
+				for _, field := range group.fields {
+					if all || matches(field.keys) {
+						fields = append(fields, field)
+					}
+				}
+				if len(fields) == 0 {
+					continue
+				}
+				found = true
+				a.settingsCard(c, group.id, labels[index], a.T("set."+group.id+"Desc"), func() {
+					for _, field := range fields {
+						ui.Column(c.Key(group.id + field.keys)).FillWidth().Children(field.view)
+					}
+				})
 			}
-		}
-		if len(fields) > 0 {
-			visible = append(visible, settingsSection{group.id, fields})
-		}
-	}
-	if len(visible) == 0 {
-		emptyState(c, a.T("set.noResults"), "")
-		return
-	}
-	w, _ := c.Size()
-	ui.Row(c).FillWidth().Grow(1).AlignItems(ui.Stretch).Children(func() {
-		if w >= 940 {
-			ui.Column(c).Width(165).Padding(sp3, sp3, sp4, sp5).Gap(sp1).Children(func() {
-				for _, group := range visible {
-					if ui.Button(c.Key("jump-"+group.id), a.T("set."+group.id)).FillWidth().Clicked() {
-						s.jump = group.id
-					}
-				}
-			})
-		}
-		ui.Scroll(c.Key("settings-body")).Grow(1).FillHeight().Children(func() {
-			ui.Column(c).FillWidth().Padding(0, sp5, sp5, sp5).Children(func() {
-				for _, group := range visible {
-					heading := ui.Row(c.Key("heading-"+group.id)).FillWidth().Padding(sp4, 0, sp2, 0).BorderWidth(0, 0, 1, 0).BorderColor(pal(c).Divider).Margin(0, 0, sp1, 0)
-					heading.Children(func() { ui.Text(c, a.T("set."+group.id)).FontSize(fsSection).Bold() })
-					if group.id == s.jump {
-						heading.ScrollIntoView(ui.ScrollIntoViewOptions{Block: ui.ScrollStart})
-						s.jump = ""
-					}
-					for _, field := range group.fields {
-						ui.Column(c.Key("field-" + field.keys)).FillWidth().Children(field.view)
-					}
-				}
-			})
+			if !found {
+				emptyState(c, a.T("set.noResults"), a.T("set.searchHint"))
+			}
 		})
 	})
 	a.accountDialogs(c)
 	a.modelDialogs(c)
+}
+
+func (a *App) settingsCard(c *ui.Context, id, title, desc string, body func()) {
+	p := pal(c)
+	box := ui.Column(c.Key("section-"+id)).FillWidth().Gap(sp1).Padding(sp4, sp4).Radius(8).
+		Background(p.Bg).BorderWidth(1).BorderColor(p.Divider)
+	box.Children(func() {
+		ui.Column(c).FillWidth().Gap(sp1).Padding(0, 0, sp2, 0).BorderWidth(0, 0, 1, 0).BorderColor(p.Divider).Children(func() {
+			ui.Text(c, title).FontSize(fsSection).Bold().TextColor(p.Text)
+			if desc != "" {
+				muted(c, desc).FillWidth()
+			}
+		})
+		body()
+	})
 }
 
 func (a *App) sections(c *ui.Context) []settingsSection {
@@ -113,8 +132,13 @@ func (a *App) sections(c *ui.Context) []settingsSection {
 		return settingsField{key, func() { optInt(c, a, key, a.T(key), "", "", v, def) }}
 	}
 	return []settingsSection{
+		{"models", []settingsField{
+			{"set.defaultModel", func() { a.modelField(c, "settings.model", a.T("set.defaultModel"), &cfg.Model, "") }},
+			{"model.providers model.key model.url model.protocol model.test model.magpie", func() { a.providersView(c) }},
+			{"model.pools model.strategy model.overflow", func() { a.poolsView(c) }},
+			{"model.individual model.concurrency", func() { a.individualView(c) }},
+		}},
 		{"review", []settingsField{
-			{"set.defaultModel", func() { a.modelField(c, "settings.model", a.T("set.defaultModel"), &cfg.Model, "provider/model") }},
 			{"field.effort", func() { effortField(c, a, &cfg.Effort, "") }},
 			{"field.intensity", func() { intensityField(c, a, &cfg.Intensity, "light") }},
 			{"field.plan", func() { planField(c, a, &cfg.Plan, "survey") }},
@@ -152,13 +176,8 @@ func (a *App) sections(c *ui.Context) []settingsSection {
 				a.limitBar(c, u.DayTokens, u.DayTokenLimit, true)
 			}},
 		}},
-		{"models", []settingsField{
-			{"model.providers model.key model.url model.protocol model.test model.magpie", func() { a.providersView(c) }},
-			{"model.pools model.strategy model.overflow", func() { a.poolsView(c) }},
-			{"model.individual model.concurrency", func() { a.individualView(c) }},
-		}},
 		{"github", []settingsField{
-			{"gh.accounts gh.browser gh.import gh.token", func() { a.githubAccounts(c); a.githubConnect(c) }},
+			{"gh.accounts gh.browser gh.import gh.token gh.verify", func() { a.githubAccounts(c); a.githubConnect(c) }},
 			{"field.auto", func() { a.autoPostField(c) }},
 			{"field.threshold", func() { severityField(c, a, &cfg.InlineMinSeverity, store.DefaultInlineMinSeverity) }},
 			{"set.labels set.approved set.changes set.decision set.reReview set.reviewer", func() {
@@ -211,7 +230,7 @@ func (a *App) sections(c *ui.Context) []settingsSection {
 			}},
 		}},
 		{"about", []settingsField{
-			{"service.version set.configPath set.logs set.copy", func() { a.about(c) }},
+			{"service.version set.configPath set.logs set.copy set.setup", func() { a.about(c) }},
 		}},
 	}
 }
@@ -271,7 +290,7 @@ func (a *App) about(c *ui.Context) {
 	for _, issue := range s.Config.Issues {
 		ui.Text(c, issue.Field+"  "+issue.Message).TextColor(pal(c).Warning).Selectable().FillWidth()
 	}
-	ui.Row(c).FillWidth().Gap(sp2).Margin(sp3, 0, 0, 0).Children(func() {
+	ui.Row(c).FillWidth().Gap(sp2).Margin(sp2, 0, 0, 0).Children(func() {
 		if ui.Button(c, a.T("set.logs")).Disabled(s.Config.LogDir == "" || a.OpenPath == nil).Clicked() {
 			a.toastErr(a.OpenPath(s.Config.LogDir))
 		}
@@ -289,50 +308,59 @@ func (a *App) about(c *ui.Context) {
 
 func init() {
 	register(map[string]msg{
-		"set.search":       {"搜索设置", "Search settings", "設定を検索"},
-		"set.noResults":    {"没有匹配的设置", "No matching settings", "該当する設定なし"},
-		"set.review":       {"审查", "Review", "レビュー"},
-		"set.schedule":     {"调度", "Scheduling", "スケジュール"},
-		"set.limits":       {"额度", "Limits", "上限"},
-		"set.models":       {"模型", "Models", "モデル"},
-		"set.github":       {"GitHub 与发布", "GitHub and posting", "GitHub と公開"},
-		"set.general":      {"通用", "General", "一般"},
-		"set.about":        {"关于", "About", "情報"},
-		"set.defaultModel": {"默认模型", "Default model", "既定のモデル"},
-		"set.filter":       {"保守过滤", "Conservative filtering", "保守的なフィルター"},
-		"set.interval":     {"轮询间隔", "Poll interval", "ポーリング間隔"},
-		"set.debounce":     {"推送后等待", "Delay after push", "プッシュ後の待機"},
-		"set.concurrent":   {"并行审查上限", "Concurrent reviews", "同時レビュー上限"},
-		"set.workers":      {"Worker 并发", "Worker concurrency", "ワーカー数"},
-		"set.automatic":    {"自动", "Automatic", "自動"},
-		"set.retries":      {"自动重试次数", "Automatic retries", "自動再試行回数"},
-		"set.zeroRetries":  {"填 0 关闭重试，留空恢复默认值", "Enter 0 to disable retries or clear for the default", "0 で無効、空欄で既定値"},
-		"set.ci":           {"启动前等待 CI", "Wait for CI", "CI を待機"},
-		"set.jobTimeout":   {"后台任务总时限", "Background time limit", "ジョブ制限時間"},
-		"set.follow":       {"跟进审查", "Follow-up reviews", "フォローアップ"},
-		"set.priority":     {"进程优先级", "Process priority", "プロセス優先度"},
-		"set.labels":       {"标签同步", "Label sync", "ラベル同期"},
-		"set.approved":     {"已通过", "Approved", "承認済み"},
-		"set.changes":      {"需要修改", "Changes requested", "変更要求"},
-		"set.decision":     {"待决策", "Decision needed", "要判断"},
-		"set.reReview":     {"重新审查", "Re-review", "再レビュー"},
-		"set.reviewer":     {"审查人", "Reviewer", "レビュアー"},
-		"set.uiLang":       {"界面语言", "Display language", "表示言語"},
-		"set.theme":        {"主题", "Theme", "テーマ"},
-		"set.system":       {"跟随系统", "System", "システム"},
-		"set.light":        {"浅色", "Light", "ライト"},
-		"set.dark":         {"深色", "Dark", "ダーク"},
-		"set.notify":       {"桌面通知", "Notifications", "デスクトップ通知"},
-		"set.advanced":     {"高级", "Advanced", "詳細設定"},
-		"set.keep":         {"日志保留天数", "Log retention (days)", "ログ保持日数"},
-		"set.debug":        {"调试日志", "Debug logs", "デバッグログ"},
-		"set.debugRuns":    {"调试记录上限", "Debug run limit", "デバッグ記録の上限"},
-		"set.backend":      {"文件系统后端", "File system", "ファイルシステム"},
-		"set.autoHelp":     {"开启需确认后保存。关闭会立即停止所有仓库及规则的自动发布。", "Enabling needs confirmation on save. Turning off stops all repository and rule auto-posting immediately.", "有効化は保存時に確認します。無効化は全ルールとリポジトリに即時適用します。"},
-		"set.stopAuto":     {"立即全部停用", "Stop all now", "今すぐ全停止"},
-		"set.configPath":   {"配置文件", "Configuration file", "設定ファイル"},
-		"set.logs":         {"打开日志目录", "Open logs", "ログを開く"},
-		"set.copy":         {"复制诊断信息", "Copy diagnostics", "診断情報をコピー"},
-		"set.setup":        {"启动引导", "Setup", "初期設定"},
+		"set.searchHint":    {"试试模型、并发或语言，也可以清空搜索。", "Try model, concurrency or language, or clear the search.", "モデル、同時実行、言語を検索するか、検索を解除してください。"},
+		"set.reviewDesc":    {"这些是默认审查参数。仓库、人员或规则可以覆盖它们。", "These defaults can be overridden by repository, author and rule settings.", "既定値はリポジトリ、作成者、ルールの設定で上書きできます。"},
+		"set.scheduleDesc":  {"控制何时开始审查、同时运行多少任务，以及失败后如何重试。", "Choose when reviews start, how many run at once and when to retry.", "レビューの開始条件、同時実行数、再試行を設定します。"},
+		"set.limitsDesc":    {"进度条显示服务当前用量。修改上限后，保存才会生效。", "Bars show current usage against saved limits. Save to apply new limits.", "バーには保存済み上限に対する使用量を表示します。新しい上限は保存後に反映されます。"},
+		"set.generalDesc":   {"语言、主题和通知只影响本机，修改后立即生效。", "Language, theme and notifications apply immediately on this device.", "言語、テーマ、通知はこの端末にすぐ反映されます。"},
+		"set.aboutDesc":     {"检查服务版本、查看日志或重新打开初始设置。", "Check the service version, open logs or run setup again.", "サービスのバージョン確認、ログの表示、初期設定の再開ができます。"},
+		"set.search":        {"搜索设置", "Search settings", "設定を検索"},
+		"set.noResults":     {"没有匹配的设置", "No matching settings", "該当する設定なし"},
+		"set.review":        {"审查", "Review", "レビュー"},
+		"set.schedule":      {"调度", "Scheduling", "スケジュール"},
+		"set.limits":        {"额度", "Limits", "上限"},
+		"set.models":        {"模型", "Models", "モデル"},
+		"set.github":        {"GitHub 与发布", "GitHub", "GitHub"},
+		"set.general":       {"外观", "General", "一般"},
+		"set.about":         {"关于", "About", "情報"},
+		"set.defaultModel":  {"默认模型", "Default model", "既定のモデル"},
+		"set.filter":        {"保守过滤", "Conservative filtering", "保守的なフィルター"},
+		"set.interval":      {"轮询间隔", "Poll interval", "ポーリング間隔"},
+		"set.debounce":      {"推送后等待", "Delay after push", "プッシュ後の待機"},
+		"set.concurrent":    {"并行审查上限", "Concurrent reviews", "同時レビュー上限"},
+		"set.workers":       {"Worker 并发", "Worker concurrency", "ワーカー数"},
+		"set.automatic":     {"自动", "Automatic", "自動"},
+		"set.retries":       {"自动重试次数", "Automatic retries", "自動再試行回数"},
+		"set.zeroRetries":   {"填 0 关闭重试，留空恢复默认值", "Enter 0 to disable retries or clear for the default", "0 で無効、空欄で既定値"},
+		"set.ci":            {"启动前等待 CI", "Wait for CI", "CI を待機"},
+		"set.jobTimeout":    {"后台任务总时限", "Background time limit", "ジョブ制限時間"},
+		"set.follow":        {"跟进审查", "Follow-up reviews", "フォローアップ"},
+		"set.priority":      {"进程优先级", "Process priority", "プロセス優先度"},
+		"set.labels":        {"标签同步", "Label sync", "ラベル同期"},
+		"set.approved":      {"已通过", "Approved", "承認済み"},
+		"set.changes":       {"需要修改", "Changes requested", "変更要求"},
+		"set.decision":      {"待决策", "Decision needed", "要判断"},
+		"set.reReview":      {"重新审查", "Re-review", "再レビュー"},
+		"set.reviewer":      {"审查人", "Reviewer", "レビュアー"},
+		"set.uiLang":        {"界面语言", "Display language", "表示言語"},
+		"set.theme":         {"主题", "Theme", "テーマ"},
+		"set.system":        {"跟随系统", "System", "システム"},
+		"set.light":         {"浅色", "Light", "ライト"},
+		"set.dark":          {"深色", "Dark", "ダーク"},
+		"set.notify":        {"桌面通知", "Notifications", "デスクトップ通知"},
+		"set.advanced":      {"高级", "Advanced", "詳細設定"},
+		"set.keep":          {"日志保留天数", "Log retention (days)", "ログ保持日数"},
+		"set.debug":         {"调试日志", "Debug logs", "デバッグログ"},
+		"set.debugRuns":     {"调试记录上限", "Debug run limit", "デバッグ記録の上限"},
+		"set.backend":       {"文件系统后端", "File system", "ファイルシステム"},
+		"set.autoHelp":      {"开启需确认后保存。关闭会立即停止所有仓库及规则的自动发布。", "Enabling needs confirmation on save. Turning off stops all repository and rule auto-posting immediately.", "有効化は保存時に確認します。無効化は全ルールとリポジトリに即時適用します。"},
+		"set.stopAuto":      {"立即全部停用", "Stop all now", "今すぐ全停止"},
+		"set.configPath":    {"配置文件", "Configuration file", "設定ファイル"},
+		"set.logs":          {"打开日志目录", "Open logs", "ログを開く"},
+		"set.copy":          {"复制诊断信息", "Copy diagnostics", "診断情報をコピー"},
+		"set.setup":         {"启动引导", "Setup", "初期設定"},
+		"set.modelsDesc":    {"接入模型供应商并选择默认模型或模型池。API 密钥直接保存在系统凭据库中。", "Connect model providers and choose a default model or pool. API keys are stored in the OS credential store.", "モデルプロバイダーを接続し、既定のモデルまたはプールを選択します。API キーはシステムの資格情報に保存されます。"},
+		"set.githubDesc":    {"用于读取 PR 和发布审查意见的 GitHub 身份。", "GitHub identity used to read PRs and publish reviews.", "PR の読み取りやレビュー公開に使用する GitHub アカウントです。"},
+		"set.openAssistant": {"打开 Margo 助手", "Open Margo Assistant", "Margo アシスタントを開く"},
 	})
 }

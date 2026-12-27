@@ -12,6 +12,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/engine"
+	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -72,6 +73,14 @@ func (a *App) reviewAgain(it PRItem) {
 	}
 	a.prs.manual = m
 }
+func pastedPR(text string) (string, int, bool) {
+	owner, repo, number, err := gh.ParseRef(strings.TrimSpace(text))
+	if err != nil || !store.ValidRepoName(owner+"/"+repo) {
+		return "", 0, false
+	}
+	return owner + "/" + repo, number, true
+}
+
 func (a *App) manualDialog(c *ui.Context) {
 	m := &a.prs.manual
 	ui.Modal(c.Key("manual"), &m.open, func() {
@@ -83,18 +92,32 @@ func (a *App) manualDialog(c *ui.Context) {
 					names = append(names, r.Name)
 				}
 			}
+			var repo string
+			var num int
+			var pasted bool
+			var numberErr error
 			ui.Row(c).FillWidth().Gap(sp2).AlignItems(ui.Center).Disabled(m.retryID != "").Children(func() {
-				ui.Combobox(c, &m.repo, names).Grow(1).Placeholder("owner/repo").Label(a.T("nav.repos"))
-				ui.Text(c, "#")
-				ui.TextInput(c, &m.number).Width(100).Placeholder("123").Label(a.T("pr.number"))
+				ui.Combobox(c, &m.repo, names).Grow(1).Placeholder(a.T("pr.paste")).Label(a.T("nav.repos"))
+				if m.retryID == "" {
+					repo, num, pasted = pastedPR(m.repo)
+				}
+				if !pasted {
+					ui.Text(c, "#")
+					ui.TextInput(c, &m.number).Width(100).Placeholder("123").Label(a.T("pr.number"))
+					repo = strings.TrimSpace(m.repo)
+					num, numberErr = strconv.Atoi(strings.TrimSpace(m.number))
+				}
 			})
+			if pasted {
+				chip(c, prRef(repo, num), toneInfo).AlignSelf(ui.Start)
+			} else if m.retryID == "" {
+				muted(c, a.T("pr.pasteHint")).FillWidth()
+			}
 			fieldRow(c, a.T("pr.model"), "", func() { a.modelPicker(c, "manual.model", &m.params.Model, a.cfg.base.Model) })
 			effortField(c, a, &m.params.Effort, a.cfg.base.Effort)
 			ui.Checkbox(c, &m.params.Full, a.T("pr.full"))
 			ui.Checkbox(c, &m.params.Fresh, a.T("pr.fresh"))
-			repo := strings.TrimSpace(m.repo)
-			num, err := strconv.Atoi(strings.TrimSpace(m.number))
-			ok := store.ValidRepoName(repo) && err == nil && num > 0 && a.canAct()
+			ok := store.ValidRepoName(repo) && numberErr == nil && num > 0 && a.canAct()
 			if m.retryID != "" {
 				if !a.retryCurrent(*m, repo, num) {
 					ui.Text(c, a.T("pr.changed")).TextColor(pal(c).Danger)

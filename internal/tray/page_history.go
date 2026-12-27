@@ -83,28 +83,21 @@ func (a *App) historyView(c *ui.Context) {
 					p.list.Choose(i)
 					p.list.ScrollIntoView(i)
 				}
-				ui.List(c.Key("history-runs"), &p.list, len(rows), func(j int) {
-					at := rows[j]
-					palette := pal(c)
-					secondary := palette.Muted
-					if j == p.index {
-						secondary = palette.AccentText
-					}
-					ui.Column(c).FillWidth().Height(62).Gap(sp1).Padding(sp2, sp3).Children(func() {
-						ui.Row(c).FillWidth().Gap(sp2).AlignItems(ui.Center).Children(func() {
-							ui.Text(c, at.PR).SingleLine().TruncateMiddle().Grow(1).FontWeight(600).Tooltip(at.PR)
-							muted(c, fmtClock(at.StartedAt)).SingleLine().Shrink(0).TextColor(secondary)
+				selectionPanel(c).Children(func() {
+					ui.List(c.Key("history-runs"), &p.list, len(rows), func(j int) {
+						at := rows[j]
+						listRow(c, j == p.index, 66).Children(func() {
+							ui.Row(c).FillWidth().Gap(sp2).AlignItems(ui.Center).Children(func() {
+								ui.Text(c, at.PR).SingleLine().TruncateMiddle().Grow(1).FontWeight(600).Tooltip(at.PR)
+								muted(c, fmtClock(at.StartedAt)).SingleLine().Shrink(0)
+							})
+							ui.Row(c).FillWidth().Gap(sp2).AlignItems(ui.Center).Children(func() {
+								chip(c, a.outcomeLabel(at), historyTone(at)).Shrink(0)
+								muted(c, at.Model).Grow(1).SingleLine().TruncateMiddle().Tooltip(at.Model)
+							})
 						})
-						ui.Row(c).FillWidth().Gap(sp2).AlignItems(ui.Center).Children(func() {
-							fg, _ := palette.tone(historyTone(at))
-							if j == p.index {
-								fg = palette.AccentText
-							}
-							ui.Text(c, a.outcomeLabel(at)).TextColor(fg).FontSize(fsSmall).Shrink(0).SingleLine()
-							muted(c, at.Model).Grow(1).SingleLine().TruncateMiddle().TextColor(secondary).Tooltip(at.Model)
-						})
-					})
-				}).FillWidth().Grow(1)
+					}).FillWidth().Grow(1)
+				})
 				if p.index >= 0 && p.index < len(rows) {
 					p.selected = rows[p.index].ID
 				}
@@ -153,26 +146,28 @@ func (a *App) historyDetail(c *ui.Context, at *engine.AttemptView) {
 					muted(c, fmtDuration(at.FinishedAt.Sub(at.StartedAt)))
 				}
 			})
-			if !at.StartedAt.IsZero() {
-				kv(c, a.T("history.start"), at.StartedAt.Local().Format(time.DateTime))
-			}
-			if at.Head != "" {
-				kv(c, a.T("history.commit"), shortHead(at.Head))
-			}
-			if at.Stage != "" {
-				kv(c, a.T("history.stage"), a.stage(at.Stage))
-			}
-			if at.Model != "" {
-				ui.Text(c, at.Model).FillWidth().Selectable()
-			}
-			if at.Usage != nil {
-				kv(c, a.T("history.tokens"), fmtTokens(at.Usage.Total()))
-				in := int64(at.Usage.CacheRead) + int64(at.Usage.UncachedInput) + int64(at.Usage.CacheWrite)
-				if in > 0 {
-					kv(c, a.T("history.hit"), fmt.Sprintf("%.1f%%", 100*float64(at.Usage.CacheRead)/float64(in)))
+			card(c).Children(func() {
+				if !at.StartedAt.IsZero() {
+					kv(c, a.T("history.start"), at.StartedAt.Local().Format(time.DateTime))
 				}
-			}
-			muted(c, at.ID).Selectable().FillWidth()
+				if at.Head != "" {
+					kv(c, a.T("history.commit"), shortHead(at.Head))
+				}
+				if at.Stage != "" {
+					kv(c, a.T("history.stage"), a.stage(at.Stage))
+				}
+				if at.Model != "" {
+					kv(c, a.T("history.model"), at.Model)
+				}
+				if at.Usage != nil {
+					kv(c, a.T("history.tokens"), fmtTokens(at.Usage.Total()))
+					in := int64(at.Usage.CacheRead) + int64(at.Usage.UncachedInput) + int64(at.Usage.CacheWrite)
+					if in > 0 {
+						kv(c, a.T("history.hit"), fmt.Sprintf("%.1f%%", 100*float64(at.Usage.CacheRead)/float64(in)))
+					}
+				}
+				muted(c, at.ID).Selectable().FillWidth()
+			})
 			if at.Error != "" || at.ErrorClass != "" {
 				if msg := a.failureText(at); msg != "" && msg != firstLine(at.Error) {
 					ui.Text(c, msg).FillWidth().Selectable()
@@ -187,16 +182,18 @@ func (a *App) historyDetail(c *ui.Context, at *engine.AttemptView) {
 					ui.Text(c, pub.Error).FillWidth().Selectable().TextColor(pal(c).Danger)
 				}
 			}
-			if a.OpenPath != nil && filepath.IsAbs(at.LogDir) {
-				if ui.Button(c, a.T("pr.logs")).Clicked() {
-					a.toastErr(a.OpenPath(at.LogDir))
+			ui.Row(c).FillWidth().Wrap().Gap(sp2).Children(func() {
+				if a.OpenPath != nil && filepath.IsAbs(at.LogDir) {
+					if ui.Button(c, a.T("pr.logs")).Clicked() {
+						a.toastErr(a.OpenPath(at.LogDir))
+					}
 				}
-			}
-			if key, err := state.ParsePRKey(at.PR); err == nil {
-				if ui.Button(c, a.T("history.openPR")).Clicked() {
-					a.openPR(key.FullName(), key.Number)
+				if key, err := state.ParsePRKey(at.PR); err == nil {
+					if ui.Button(c, a.T("history.openPR")).Clicked() {
+						a.openPR(key.FullName(), key.Number)
+					}
 				}
-			}
+			})
 		})
 	})
 }
@@ -215,6 +212,7 @@ func init() {
 		"history.start":       {"开始时间", "Started", "開始"},
 		"history.commit":      {"提交", "Commit", "コミット"},
 		"history.stage":       {"阶段", "Stage", "段階"},
+		"history.model":       {"审查模型", "Review model", "レビューモデル"},
 		"history.hit":         {"输入缓存命中率", "Input cache hits", "入力キャッシュ命中率"},
 		"history.tokens":      {"Token 用量", "Tokens", "トークン使用量"},
 		"stage.batch_retry":   {"批量重试", "Batch retry", "一括再試行"},

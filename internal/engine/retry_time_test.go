@@ -174,12 +174,12 @@ func TestShortenedAttemptSettlesAtActualTimeLimit(t *testing.T) {
 			h.start()
 			defer h.stop()
 			h.releasePoll()
-			h.advance(2 * time.Millisecond)
+			h.advance(time.Millisecond)
 			for i, spent := range []time.Duration{6 * time.Minute, 5*time.Minute + 50*time.Second} {
 				a := h.awaitStarted()
 				h.advance(spent)
 				h.finishAndWait(a.ID, ExecResult{Err: &llm.HTTPError{StatusCode: 503}})
-				h.advance(policy.Backoff(i+1) + time.Second)
+				h.advance(policy.Backoff(i + 1))
 			}
 			a := h.awaitStarted()
 			if a.Retry != 2 || a.JobTimeout != 10*time.Second {
@@ -195,7 +195,7 @@ func TestShortenedAttemptSettlesAtActualTimeLimit(t *testing.T) {
 				if v.Outcome != state.OutcomeFailed || v.ErrorClass != policy.ErrClassIncompleteRetry || v.DraftID != "" {
 					t.Fatalf("premature fallback: %+v", v)
 				}
-				h.advance(policy.Backoff(3) + time.Second)
+				h.advance(policy.Backoff(3))
 				next := h.awaitStarted()
 				if next.Retry != 3 || next.JobTimeout != 2*time.Second {
 					t.Fatalf("lost remaining retry: %+v", next)

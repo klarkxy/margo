@@ -10,6 +10,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/assistant"
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/store"
@@ -34,6 +35,8 @@ func TestWorkbenchShots(t *testing.T) {
 		{"history-small", PageHistory, "zh", showSampleHistory},
 		{"manual", PagePRs, "ja", func(a *App) { a.prs.manual.open = true }},
 		{"reviewing", PagePRs, "zh", func(a *App) { a.openPR("klarkxy/margo", 414) }},
+		{"directions-small", PagePRs, "zh", showSampleDirections},
+		{"worker-stream-small", PagePRs, "zh", showSampleWorkerStream},
 		{"queue-wait", PagePRs, "zh", func(a *App) {
 			s := *a.snap
 			s.Items = append([]PRItem(nil), s.Items...)
@@ -143,14 +146,21 @@ func TestWorkbenchShots(t *testing.T) {
 			a.prs.batch = batchView{id: "sample", open: true, others: []string{"other"},
 				progress: engine.BatchProgress{BatchID: "sample", Account: a.identity(), Stopped: true, Items: items}}
 		}},
+		{"assistant-empty", PageAssistant, "zh", func(a *App) {}},
+		{"assistant-chat-small", PageAssistant, "zh", populateSampleAssistantChat},
+		{"repo-detail", PageRepos, "zh", func(a *App) { a.repos.selected = "Fei-Craft/DS-Bot" }},
+		{"repo-expanded", PageRepos, "en", func(a *App) { a.repos.selected, a.repos.reviewOpen = "Fei-Craft/DS-Bot", true }},
 		{"rules", PageRepos, "zh", func(a *App) { a.repos.tab = 1 }},
 		{"edit-rule", PageRepos, "en", func(a *App) { a.repos.tab = 1; a.editRule(0) }},
-		{"editor", PageRepos, "zh", func(a *App) { a.repos.selected = "Fei-Craft/DS-Bot" }},
-		{"discover", PageRepos, "en", func(a *App) {
-			a.repos.editorRev = a.cfg.revision
+		{"discover", PageRepos, "ja", func(a *App) {
+			a.repos.editorRev, a.repos.discovery = a.cfg.revision, true
 			a.repos.owners = []string{"klarkxy"}
-			a.repos.discovery = true
 		}},
+		{"settings-review", PageSettings, "zh", func(a *App) { a.settings.jump = "review" }},
+		{"settings-limits", PageSettings, "ja", func(a *App) { a.settings.jump = "limits" }},
+		{"settings-schedule", PageSettings, "en", func(a *App) { a.settings.jump = "schedule" }},
+		{"settings-general", PageSettings, "zh", func(a *App) { a.settings.jump = "general" }},
+		{"settings-search", PageSettings, "zh", func(a *App) { a.settings.search = a.T("field.tokens") }},
 		{"invite", PageRepos, "zh", func(a *App) {
 			repo := &a.snap.Inventory.Repos[0]
 			repo.Sources = []string{"invitation"}
@@ -183,7 +193,7 @@ func TestWorkbenchShots(t *testing.T) {
 			a.cfg.work = store.DefaultConfig()
 			a.setup.force = true
 		}},
-		{"save", PageSettings, "ja", func(a *App) { a.cfg.work.Effort = "high"; a.settings.jump = "limits" }},
+		{"save", PageSettings, "ja", func(a *App) { a.cfg.work.Model = "deepseek/deepseek-chat"; a.settings.jump = "models" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, dark := range []bool{false, true} {
@@ -199,6 +209,7 @@ func TestWorkbenchShots(t *testing.T) {
 				for range 6 {
 					tt.Frame()
 				}
+				a.stopAssistantStream()
 				if dir != "" {
 					name := tc.name
 					if dark {
@@ -218,8 +229,66 @@ func sampleBatch(a *App) batchView {
 	}}}
 }
 
+func populateSampleAssistantChat(a *App) {
+	now := time.Now().Add(-2 * time.Minute)
+	snap := assistant.Snapshot{
+		SessionID: "asst-sample",
+		Messages: []assistant.Message{
+			{
+				ID:        "m1",
+				Role:      "user",
+				CreatedAt: now,
+				Blocks:    []assistant.Block{{Kind: assistant.BlockText, Text: "把并发改成 2、审查强度设为标准，顺便给 klarkxy/margo 开启自动发布。"}},
+			},
+			{
+				ID:        "m2",
+				Role:      "assistant",
+				CreatedAt: now.Add(5 * time.Second),
+				Model:     "@daily",
+				Blocks: []assistant.Block{
+					{Kind: assistant.BlockTool, Tool: &assistant.ToolBlock{
+						ID:      "t1",
+						Name:    "update_settings",
+						Status:  assistant.ToolStatusDone,
+						Summary: "Updated 2 setting(s)",
+						Changes: []assistant.FieldChange{
+							{Field: "concurrency", Before: "10", After: "2"},
+							{Field: "intensity", Before: "light", After: "medium"},
+						},
+					}},
+					{Kind: assistant.BlockTool, Tool: &assistant.ToolBlock{
+						ID:      "t2",
+						Name:    "manage_repos",
+						Status:  assistant.ToolStatusPendingConfirm,
+						Summary: "Awaiting confirmation for auto-post expansion",
+						Confirm: &assistant.ConfirmInfo{
+							ID:      "cfm-1",
+							Action:  assistant.ConfirmActionConfigAutoPost,
+							Title:   "Confirm automatic publication scope",
+							Summary: "This change enables automatic GitHub posting for klarkxy/margo.",
+							Details: []string{"Publishing as @margorita", "+ klarkxy/margo", "repo:klarkxy/margo: watch=follow -> watch=include, auto_post=true"},
+							Danger:  true,
+						},
+					}},
+					{Kind: assistant.BlockText, Text: "已经将全局 **并发** 调整为 `2`，**审查强度** 设为 `medium`。\n\n为 `klarkxy/margo` 开启自动发布涉及直接向 GitHub 提交评论，请核对上方确认卡片后点击 **确认执行**。"},
+				},
+			},
+		},
+	}
+	a.assistant.loaded = true
+	a.assistant.snap = snap
+	if fc, ok := a.client.(*fakeClient); ok {
+		fc.mu.Lock()
+		fc.assistant = snap
+		fc.mu.Unlock()
+	}
+}
+
 func init() {
 	extraShots["history"] = showSampleHistory
+	extraShots["directions"] = showSampleDirections
+	extraShots["worker-stream"] = showSampleWorkerStream
+	extraShots["assistant-chat"] = func(a *App) { a.page = string(PageAssistant); populateSampleAssistantChat(a) }
 	extraShots["repo-open"] = func(a *App) { a.page = string(PageRepos); a.repos.selected = "Fei-Craft/DS-Bot" }
 	extraShots["pr-draft"] = func(a *App) { a.openPR("klarkxy/dorothy", 7); a.OpenURL = func(string) error { return nil } }
 	extraShots["settings-providers"] = func(a *App) { a.page = string(PageSettings); a.settings.jump = "models" }

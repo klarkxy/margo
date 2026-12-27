@@ -9,6 +9,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/assistant"
 )
 
 func navWidth(c *ui.Context) float32 {
@@ -26,11 +27,17 @@ func navWidth(c *ui.Context) float32 {
 func (a *App) shell(c *ui.Context) {
 	p := pal(c)
 	a.frameHints = fetchHints{}
-	ui.Row(c).Fill().AlignItems(ui.Stretch).Children(func() {
+	ui.Row(c).Fill().Disabled(a.exiting).AlignItems(ui.Stretch).Children(func() {
 		ui.Column(c).Width(navWidth(c)).Shrink(0).FillHeight().Background(p.Sidebar).
 			BorderWidth(0, 1, 0, 0).BorderColor(p.Divider).Children(func() {
 			a.brand(c)
-			a.navigation(c)
+			navTheme := *c.Theme()
+			_, height := c.Size()
+			if height < 640 {
+				navTheme.Spacing = 3
+			}
+			navTheme.Accent, navTheme.InactiveAccent, navTheme.AccentText = p.AccentInk, p.AccentInk, p.Bg
+			ui.Themed(c, &navTheme).Background(ui.Transparent).FillWidth().Grow(1).Children(func() { a.navigation(c) })
 			a.serviceBlock(c)
 		})
 		ui.Column(c).Grow(1).FillHeight().Children(func() {
@@ -41,6 +48,8 @@ func (a *App) shell(c *ui.Context) {
 					return
 				}
 				switch Page(a.page) {
+				case PageAssistant:
+					a.assistantView(c)
 				case PageHistory:
 					a.historyView(c)
 				case PageRepos:
@@ -56,6 +65,8 @@ func (a *App) shell(c *ui.Context) {
 			a.saveBar(c)
 		})
 	})
+	a.ensureAssistantStream()
+	a.workerStreamDialog(c)
 	a.publishHints()
 }
 
@@ -72,7 +83,9 @@ func (a *App) brand(c *ui.Context) {
 func (a *App) navigation(c *ui.Context) {
 	queue := a.snap.queueStats()
 	page := a.page
-	if page == string(PagePRs) && a.prs.scope != "" {
+	if a.setupNeeded() {
+		page = ""
+	} else if page == string(PagePRs) && a.prs.scope != "" {
 		page = string(a.prs.scope)
 	}
 	nav := ui.Sidebar(c, &page, func() {
@@ -80,7 +93,12 @@ func (a *App) navigation(c *ui.Context) {
 			if queue.counts == nil {
 				ui.Badge(c, "—")
 			} else if queue.attention > 0 {
-				ui.Badge(c, fmt.Sprint(queue.attention))
+				chip(c, fmt.Sprint(queue.attention), toneAccent).Tooltip(a.T("pr.attention"))
+			}
+		})
+		ui.SidebarItem(c, string(PageAssistant), assistantIcon, a.T("nav.assistant")).Children(func() {
+			if a.assistantHasPendingConfirm() {
+				chip(c, "!", toneWarning).Tooltip(a.T("asst.pendingConfirm"))
 			}
 		})
 		ui.SidebarItem(c, string(PageHistory), historyIcon, a.T("nav.history"))
@@ -112,6 +130,8 @@ func (a *App) serviceBlock(c *ui.Context) {
 	case !s.Online && starting:
 		t, label = toneInfo, a.T("service.starting")
 	case !s.Online:
+	case s.Status.Readiness == api.DaemonStopping:
+		t, label = toneInfo, a.T("tray.exiting")
 	case s.Status.Readiness == api.DaemonRecoveryFailed:
 		t, label = toneDanger, a.T("queue.unhealthy")
 	case s.Status.Readiness == api.DaemonStarting:
@@ -123,11 +143,14 @@ func (a *App) serviceBlock(c *ui.Context) {
 	default:
 		t, label = toneSuccess, a.T("service.online")
 	}
-	block := ui.Column(c).FillWidth().Gap(sp2).Padding(sp3, sp4, sp4, sp4).BorderWidth(1, 0, 0, 0).BorderColor(p.Divider)
+	block := ui.Column(c).FillWidth().Gap(sp1).Padding(sp3, sp3).BorderWidth(1, 0, 0, 0).BorderColor(p.Divider)
 	block.Children(func() {
 		row := ui.Row(c).FillWidth().Gap(sp2).AlignItems(ui.Center).Cursor(ui.CursorPointer).Children(func() {
 			dot(c, t)
 			ui.Text(c, label).FontSize(fsBody).FontWeight(600).TextColor(p.Text).Grow(1)
+			if s.Online {
+				infoTip(c, a.T("service.details"))
+			}
 		})
 		if row.Clicked() && s.Online {
 			a.settings.statusOpen = !a.settings.statusOpen
@@ -150,7 +173,7 @@ func (a *App) serviceBlock(c *ui.Context) {
 			if s.Status.Paused {
 				key = "service.resume"
 			}
-			if ui.Button(c, a.T(key)).Disabled(a.isBusy("service.pause")).FillWidth().Clicked() {
+			if ui.Button(c, a.T(key)).Tooltip(a.T("service.pauseHint")).Disabled(a.isBusy("service.pause") || s.Status.Draining()).FillWidth().Margin(sp1, 0, 0, 0).Clicked() {
 				paused := s.Status.Paused
 				a.do("service.pause", func(ctx context.Context) error {
 					if paused {
@@ -182,6 +205,11 @@ func (a *App) serviceDetails(c *ui.Context) {
 		kv(c, a.T("service.dayStarts"), limitText(a, int64(st.Watch.Day), int64(st.Watch.DayLimit), false))
 		kv(c, a.T("service.dayTokens"), limitText(a, st.Watch.DayTokens, st.Watch.DayTokenLimit, true))
 		kv(c, a.T("service.version"), st.Version)
+		muted(c, a.T("service.pauseHint")).FillWidth()
+		if ui.Button(c, a.T("service.limits")).FillWidth().Clicked() {
+			a.settings.statusOpen = false
+			a.jumpLimits()
+		}
 	})
 }
 
@@ -265,6 +293,9 @@ func workbenchAlerts(st api.Status) []api.Alert {
 
 func (a *App) collectAlerts() []alert {
 	s := a.snap
+	if a.exiting || s.Online && s.Status.Readiness == api.DaemonStopping {
+		return []alert{{tone: toneInfo, text: a.T("tray.exiting")}}
+	}
 	var out []alert
 	if !s.Online {
 		starting, failed := a.serviceStartState()
@@ -386,7 +417,8 @@ func (a *App) leaveSetup() {
 func (a *App) jumpRepos(filter int) {
 	a.leaveSetup()
 	a.navigate(PageRepos)
-	a.repos.tab, a.repos.filter = 0, filter
+	a.repos.tab = 0
+	a.repos.filter = filter
 	a.repos.selected, a.repos.query = "", ""
 }
 
@@ -397,6 +429,17 @@ func (a *App) jumpSettings(id string) {
 }
 func (a *App) jumpLimits() {
 	a.jumpSettings("limits")
+}
+
+func (a *App) assistantHasPendingConfirm() bool {
+	for _, msg := range a.assistant.snap.Messages {
+		for _, blk := range msg.Blocks {
+			if blk.Tool != nil && blk.Tool.Status == assistant.ToolStatusPendingConfirm {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func init() {

@@ -151,7 +151,7 @@ func (a *App) Refresh(ctx context.Context) ([]Event, error) {
 	statusCtx, cancelStatus := context.WithTimeout(ctx, refreshTimeout)
 	status, err := a.client.Status(statusCtx)
 	cancelStatus()
-	if err != nil || status.Readiness == api.DaemonRestarting {
+	if err != nil || status.Draining() {
 		next.Online = err == nil
 		next.Err = err
 		if err == nil {
@@ -167,7 +167,7 @@ func (a *App) Refresh(ctx context.Context) ([]Event, error) {
 	}
 	// A fast handoff can replace the daemon between two successful polls.
 	replaced := status.HandoffID != prev.Status.HandoffID
-	if prev.Online && (replaced || prev.Status.Readiness == api.DaemonRestarting) {
+	if prev.Online && (replaced || prev.Status.Draining()) {
 		prev = &Snapshot{generation: prev.generation, accountEpoch: prev.accountEpoch, authSequence: prev.authSequence, accountPending: true}
 		next = *prev
 		next.FetchedAt = now
@@ -415,7 +415,7 @@ func (a *App) publish(s *Snapshot) []Event {
 		}
 		a.recoverModelList()
 		if previous.accountEpoch != next.accountEpoch {
-			if !next.Online || next.Status.Readiness == api.DaemonRestarting || previous.generation != next.generation {
+			if !next.Online || next.Status.Draining() || previous.generation != next.generation {
 				a.rememberBatchIDs()
 			}
 			a.resetAccountUI(next.login())

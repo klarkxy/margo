@@ -33,6 +33,49 @@ func StartService(exe string) error {
 	return cmd.Process.Release()
 }
 
+type ServiceProcess struct {
+	pid  int
+	done chan struct{}
+}
+
+func StartTrayService(exe string) (*ServiceProcess, error) {
+	cmd, err := startServiceProcess(exe)
+	if err != nil {
+		return nil, err
+	}
+	child := &ServiceProcess{pid: cmd.Process.Pid, done: make(chan struct{})}
+	go func() {
+		_ = cmd.Wait()
+		close(child.done)
+	}()
+	return child, nil
+}
+
+func (child *ServiceProcess) Running() bool {
+	if child == nil {
+		return false
+	}
+	select {
+	case <-child.done:
+		return false
+	default:
+		return true
+	}
+}
+
+func (child *ServiceProcess) Owns(client *Client) bool {
+	return client != nil && child.Running() && child.pid == client.pid
+}
+
+func (child *ServiceProcess) Wait(ctx context.Context) error {
+	select {
+	case <-child.done:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("waiting for service process to exit: %w", ctx.Err())
+	}
+}
+
 func startServiceProcess(exe string, args ...string) (*exec.Cmd, error) {
 	if isTestBinary(exe) {
 		return nil, fmt.Errorf("refusing to start the service from test binary %q", exe)

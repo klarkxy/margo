@@ -47,16 +47,23 @@ func (a *App) providersView(c *ui.Context) {
 	if a.snap.ProvidersErr != nil {
 		muted(c, firstLine(errText(a.snap.ProvidersErr))).FillWidth()
 	}
+	shown := false
 	for j, p := range cfg.Providers {
 		a.providerRow(c, p, j)
+		shown = true
 	}
 	if len(cfg.Providers) == 0 {
 		for _, p := range a.snap.Providers {
 			if p.Name == store.LocalMagpieProviderName {
 				a.providerRow(c, store.ProviderConfig{Name: p.Name, BaseURL: p.BaseURL, Protocol: p.Protocol}, -1)
+				shown = true
 			}
 		}
 	}
+	if !shown {
+		muted(c, a.T("model.emptyProviders"))
+	}
+	ui.Divider(c).FillWidth().Margin(sp1, 0)
 	fieldRow(c, a.T("model.magpie"), a.T("model.magpieHint"), func() {
 		ui.Switch(c, &cfg.AllowLocalMagpie).Label(a.T("model.magpie"))
 	})
@@ -369,34 +376,35 @@ func (a *App) providerDialogs(c *ui.Context) {
 
 func init() {
 	register(map[string]msg{
-		"model.providers":   {"供应商", "Providers", "プロバイダー"},
-		"model.name":        {"名称", "Name", "名前"},
-		"model.new":         {"添加供应商", "Add provider", "プロバイダーを追加"},
-		"model.url":         {"服务地址", "Base URL", "ベース URL"},
-		"model.protocol":    {"协议", "Protocol", "プロトコル"},
-		"model.env":         {"密钥环境变量名", "API key variable", "キーの環境変数名"},
-		"model.key":         {"密钥", "API key", "API キー"},
-		"model.noKey":       {"未配置密钥", "No API key", "キー未設定"},
-		"model.saveFirst":   {"待保存", "Unsaved", "未保存"},
-		"model.nextKey":     {"保存配置后，可以在供应商旁设置系统密钥、获取模型或测试连接。", "Save the configuration to set a key, fetch models or test the provider.", "設定を保存するとキーの設定やモデルの取得、接続のテストができます。"},
-		"model.magpie":      {"允许本机 Magpie", "Allow local Magpie", "ローカル Magpie を許可"},
-		"model.magpieHint":  {"允许服务使用已验证的本机 Magpie 网关", "Allow the service to use a verified local Magpie gateway", "確認済みのローカル Magpie を使用します"},
-		"model.keyHint":     {"密钥立即写入系统凭据库，不写入配置文件。", "Keys are saved immediately in the system credential store.", "キーはシステムの資格情報に直接保存されます。"},
-		"model.keyError":    {"密钥操作失败，请检查系统凭据库", "Check the system credential store and try again", "資格情報を確認して再試行してください"},
-		"model.removeKey":   {"移除已存密钥", "Remove saved key", "保存済みキーを削除"},
-		"model.askKey":      {"立即移除 %s 的系统凭据？", "Remove the saved key for %s now?", "%s の保存済みキーを削除しますか？"},
-		"model.changeUrl":   {"保存后，此供应商的现有密钥将用于新地址，请核对目标。", "This provider’s saved key will be used at the new URL. Verify the destination.", "保存後は新しい URL に現在のキーを使用します。送信先を確認してください。"},
-		"model.badProvider": {"请检查名称是否重复以及服务地址是否有效", "Check provider name and URL", "名前と URL を確認してください"},
-		"model.remove":      {"保存配置时将移除 %s 及其系统密钥。", "Saving will remove %s and its stored key.", "設定の保存時に %s と保存済みキーを削除します。"},
-		"model.test":        {"测试连接", "Test provider", "接続テスト"},
-		"model.fetch":       {"获取模型", "Fetch models", "モデルを取得"},
-		"model.count":       {"%d 个模型", "%d models", "モデル %d 件"},
-		"model.cost":        {"测试会向供应商发送请求，可能产生费用。", "Testing sends requests to this provider and may incur charges.", "テストはプロバイダーにリクエストを送信します。料金が発生する場合があります。"},
-		"model.run":         {"开始测试", "Run test", "テスト開始"},
-		"model.choose":      {"设为默认模型", "Use as default", "既定に設定"},
-		"model.testFailed":  {"未找到可用的协议", "No usable protocol", "利用可能なプロトコルなし"},
-		"model.system":      {"系统指令", "System", "システム"},
-		"model.tools":       {"工具调用", "Tools", "ツール"},
-		"model.cache":       {"缓存", "Cache", "キャッシュ"},
+		"model.providers":      {"供应商", "Providers", "プロバイダー"},
+		"model.emptyProviders": {"尚未配置供应商，请先添加一个网关或开启本机 Magpie。", "No providers configured yet. Add a provider or enable local Magpie.", "プロバイダーが未設定です。プロバイダーを追加するかローカル Magpie を有効にしてください。"},
+		"model.name":           {"名称", "Name", "名前"},
+		"model.new":            {"添加供应商", "Add provider", "プロバイダーを追加"},
+		"model.url":            {"服务地址", "Base URL", "ベース URL"},
+		"model.protocol":       {"协议", "Protocol", "プロトコル"},
+		"model.env":            {"密钥环境变量名", "API key variable", "キーの環境変数名"},
+		"model.key":            {"密钥", "API key", "API キー"},
+		"model.noKey":          {"未配置密钥", "No API key", "キー未設定"},
+		"model.saveFirst":      {"待保存", "Unsaved", "未保存"},
+		"model.nextKey":        {"保存配置后，可以在供应商旁设置系统密钥、获取模型或测试连接。", "Save the configuration to set a key, fetch models or test the provider.", "設定を保存するとキーの設定やモデルの取得、接続のテストができます。"},
+		"model.magpie":         {"允许本机 Magpie", "Allow local Magpie", "ローカル Magpie を許可"},
+		"model.magpieHint":     {"允许服务使用已验证的本机 Magpie 网关", "Allow the service to use a verified local Magpie gateway", "確認済みのローカル Magpie を使用します"},
+		"model.keyHint":        {"密钥立即写入系统凭据库，不写入配置文件。", "Keys are saved immediately in the system credential store.", "キーはシステムの資格情報に直接保存されます。"},
+		"model.keyError":       {"密钥操作失败，请检查系统凭据库", "Check the system credential store and try again", "資格情報を確認して再試行してください"},
+		"model.removeKey":      {"移除已存密钥", "Remove saved key", "保存済みキーを削除"},
+		"model.askKey":         {"立即移除 %s 的系统凭据？", "Remove the saved key for %s now?", "%s の保存済みキーを削除しますか？"},
+		"model.changeUrl":      {"保存后，此供应商的现有密钥将用于新地址，请核对目标。", "This provider’s saved key will be used at the new URL. Verify the destination.", "保存後は新しい URL に現在のキーを使用します。送信先を確認してください。"},
+		"model.badProvider":    {"请检查名称是否重复以及服务地址是否有效", "Check provider name and URL", "名前と URL を確認してください"},
+		"model.remove":         {"保存配置时将移除 %s 及其系统密钥。", "Saving will remove %s and its stored key.", "設定の保存時に %s と保存済みキーを削除します。"},
+		"model.test":           {"测试连接", "Test provider", "接続テスト"},
+		"model.fetch":          {"获取模型", "Fetch models", "モデルを取得"},
+		"model.count":          {"%d 个模型", "%d models", "モデル %d 件"},
+		"model.cost":           {"测试会向供应商发送请求，可能产生费用。", "Testing sends requests to this provider and may incur charges.", "テストはプロバイダーにリクエストを送信します。料金が発生する場合があります。"},
+		"model.run":            {"开始测试", "Run test", "テスト開始"},
+		"model.choose":         {"设为默认模型", "Use as default", "既定に設定"},
+		"model.testFailed":     {"未找到可用的协议", "No usable protocol", "利用可能なプロトコルなし"},
+		"model.system":         {"系统指令", "System", "システム"},
+		"model.tools":          {"工具调用", "Tools", "ツール"},
+		"model.cache":          {"缓存", "Cache", "キャッシュ"},
 	})
 }

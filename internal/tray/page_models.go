@@ -21,6 +21,19 @@ type modelsState struct {
 	single                     store.ModelSettings
 }
 
+func moveItem[T any](rows []T, from, to int) {
+	if from < 0 || to < 0 || from >= len(rows) || to >= len(rows) || from == to {
+		return
+	}
+	item := rows[from]
+	if from < to {
+		copy(rows[from:to], rows[from+1:to+1])
+	} else {
+		copy(rows[to+1:from+1], rows[to:from])
+	}
+	rows[to] = item
+}
+
 func (a *App) modelOptions(pools bool) []string {
 	cfg := a.cfg.work
 	var opts []string
@@ -70,7 +83,7 @@ func modelRef(provider, model string) string {
 
 func (a *App) modelPicker(c *ui.Context, key string, value *string, inherited string) {
 	opts := a.modelOptions(true)
-	hint := a.T("common.default")
+	hint := a.T("model.choosePlaceholder")
 	if inherited != "" {
 		hint = a.Tf("common.inherit", inherited)
 	}
@@ -266,21 +279,22 @@ func (a *App) modelDialogs(c *ui.Context) {
 
 func init() {
 	register(map[string]msg{
-		"model.pools":        {"模型池", "Model pools", "モデルプール"},
-		"model.newPool":      {"添加模型池", "Add pool", "プール追加"},
-		"model.inUse":        {"请先替换使用此模型池的配置", "Replace references to this pool first", "先にこのプールの参照を解除してください"},
-		"model.emptyPools":   {"尚未配置模型池", "No model pools", "プールなし"},
-		"model.poolName":     {"模型池名称", "Pool name", "プール名"},
-		"model.strategy":     {"选择策略", "Strategy", "選択方式"},
-		"model.failover":     {"顺序回退", "Failover", "順次切り替え"},
-		"model.round_robin":  {"轮询", "Round robin", "ラウンドロビン"},
-		"model.overflow":     {"允许溢出", "Allow overflow", "オーバーフローを許可"},
-		"model.overflowHint": {"当前模型并发已满时，允许调度到池中其他模型", "Use another member when the current model is at capacity", "現在のモデルが上限に達したら他のモデルを使用"},
-		"model.members":      {"模型顺序", "Model order", "モデル順"},
-		"model.invalid":      {"名称重复或模型池配置无效", "Duplicate name or invalid pool settings", "名前の重複または設定エラー"},
-		"model.individual":   {"单模型设置", "Per-model settings", "モデル別設定"},
-		"model.emptySingle":  {"所有模型使用默认配置", "All models use defaults", "全モデルで既定値を使用"},
-		"model.max":          {"并发 %d", "Concurrency %d", "同時実行 %d"},
-		"model.concurrency":  {"最大并发", "Max concurrency", "最大同時実行数"},
+		"model.choosePlaceholder": {"选择或输入 provider/model 或 @模型池", "Choose provider/model or @pool", "provider/model または @プールを選択"},
+		"model.pools":             {"模型池", "Model pools", "モデルプール"},
+		"model.newPool":           {"添加模型池", "Add pool", "プール追加"},
+		"model.inUse":             {"请先替换使用此模型池的配置", "Replace references to this pool first", "先にこのプールの参照を解除してください"},
+		"model.emptyPools":        {"尚未配置模型池", "No model pools", "プールなし"},
+		"model.poolName":          {"模型池名称", "Pool name", "プール名"},
+		"model.strategy":          {"选择策略", "Strategy", "選択方式"},
+		"model.failover":          {"顺序回退", "Failover", "順次切り替え"},
+		"model.round_robin":       {"轮询", "Round robin", "ラウンドロビン"},
+		"model.overflow":          {"允许溢出", "Allow overflow", "オーバーフローを許可"},
+		"model.overflowHint":      {"当前模型并发已满时，允许调度到池中其他模型", "Use another member when the current model is at capacity", "現在のモデルが上限に達したら他のモデルを使用"},
+		"model.members":           {"模型顺序", "Model order", "モデル順"},
+		"model.invalid":           {"名称重复或模型池配置无效", "Duplicate name or invalid pool settings", "名前の重複または設定エラー"},
+		"model.individual":        {"单模型设置", "Per-model settings", "モデル別設定"},
+		"model.emptySingle":       {"所有模型使用默认配置", "All models use defaults", "全モデルで既定値を使用"},
+		"model.max":               {"并发 %d", "Concurrency %d", "同時実行 %d"},
+		"model.concurrency":       {"最大并发", "Max concurrency", "最大同時実行数"},
 	})
 }

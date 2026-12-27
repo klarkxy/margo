@@ -41,6 +41,7 @@ type LiveStreamEntry struct {
 	ArgsSummary string    `json:"args_summary,omitempty"`
 	DurationMs  int64     `json:"duration_ms,omitempty"`
 	IsError     bool      `json:"is_error,omitempty"`
+	Usage       llm.Usage `json:"usage,omitzero"`
 }
 
 type LiveStreamPacket struct {
@@ -229,6 +230,7 @@ func (r *liveWorkerRecord) discardTurnStreamTailLocked(turn int) {
 type LiveTracker struct {
 	mu      sync.Mutex
 	workers map[string]*liveWorkerRecord
+	plans   map[string][]LiveDirection
 	now     func() time.Time
 	seq     uint64
 }
@@ -236,6 +238,7 @@ type LiveTracker struct {
 func NewLiveTracker() *LiveTracker {
 	return &LiveTracker{
 		workers: map[string]*liveWorkerRecord{},
+		plans:   map[string][]LiveDirection{},
 		now:     time.Now,
 	}
 }
@@ -443,12 +446,16 @@ func (h *LiveWorkerHandle) OnAgentEvent(ev agent.LiveEvent) {
 		if ev.Kind == agent.LiveEventFailedUsage {
 			break
 		}
-		rec.addEntryLocked(LiveStreamEntry{
+		entry := LiveStreamEntry{
 			At:   now,
 			Kind: "turn_done",
 			Turn: ev.Turn,
 			Text: ev.StopReason,
-		})
+		}
+		if ev.Usage != nil {
+			entry.Usage = *ev.Usage
+		}
+		rec.addEntryLocked(entry)
 	}
 	if metaChanged && len(rec.subs) > 0 {
 		snap := rec.snapshotLocked()

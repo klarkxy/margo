@@ -43,19 +43,6 @@ func (a *App) editPerson(i int) {
 	}
 }
 
-func moveItem[T any](rows []T, from, to int) {
-	if from < 0 || to < 0 || from >= len(rows) || to >= len(rows) || from == to {
-		return
-	}
-	item := rows[from]
-	if from < to {
-		copy(rows[from:to], rows[from+1:to+1])
-	} else {
-		copy(rows[to+1:from+1], rows[to:from])
-	}
-	rows[to] = item
-}
-
 func (a *App) ruleAction(action string) string {
 	if action == "" {
 		return a.T("rule.pass")

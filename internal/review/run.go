@@ -730,6 +730,8 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 				}
 				_ = manifestBuilder.SealDirections()
 				activeDirections = directions
+				clearDirections := opts.Live.trackDirections(opts.AttemptID, directions)
+				defer clearDirections()
 				reviewers, reviewerFailures, reviewerAgents, err = runDirectionReviewersWithCheckpoint(
 					ctx, opts, common, directions, historyFor, toolset, artifacts, cp, !plannerFallback, gate, addUsage, progress, startRecheck,
 				)
@@ -1619,6 +1621,7 @@ func runDirectionReviewersWithCheckpoint(
 				outcomes[i].candidates = saved.Candidates
 				outcomes[i].stats = saved.Report.Stats
 				outcomes[i].reused = true
+				opts.Live.finishDirection(opts.AttemptID, &outcomes[i])
 				reports[i] = saved.Report
 				liveIdxByDir[i] = -1
 				continue
@@ -1651,6 +1654,7 @@ func runDirectionReviewersWithCheckpoint(
 	var progressMu sync.Mutex
 	done := len(directions) - liveCount
 	finished := func(outcome *reviewerOutcome) {
+		opts.Live.finishDirection(opts.AttemptID, outcome)
 		if !outcome.complete() {
 			return
 		}

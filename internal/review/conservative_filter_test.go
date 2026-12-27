@@ -702,8 +702,11 @@ func TestConservativeFilterZeroLLMNoopWhenEligibleCountZeroAndLowEffortWhenActiv
 				return terminalEvents("", "survey summary")
 			}
 		}}
+		live := NewLiveTracker()
 		res, err := Run(t.Context(), Options{
 			Input:       twoLineInput,
+			Live:        live,
+			AttemptID:   "filter-test",
 			Plan:        "survey",
 			Client:      stream,
 			Model:       "fake",
@@ -715,6 +718,13 @@ func TestConservativeFilterZeroLLMNoopWhenEligibleCountZeroAndLowEffortWhenActiv
 		}
 		if !filterCalled {
 			t.Fatal("expected conservative filter to evaluate investigate-only findings")
+		}
+		for _, name := range []string{"survey", "planner", "reviewer-d1", "conservative-filter"} {
+			worker, replay, _, unsubscribe, found := live.Subscribe("filter-test:" + name)
+			if !found || worker.State != WorkerDone || len(replay) < 4 {
+				t.Fatalf("missing %s output: %+v, %d events", name, worker, len(replay))
+			}
+			unsubscribe()
 		}
 		if len(res.Findings) != 1 || res.Findings[0].ID != keepID {
 			t.Fatalf("expected only repo-grounded investigate kept, got %+v", res.Findings)

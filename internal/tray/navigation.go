@@ -8,11 +8,12 @@ func navigationIcon(path string) *ui.SVG {
 }
 
 var (
-	historyIcon  = navigationIcon(`<path d="M3 5v5h5M3.7 9a9 9 0 1 1 .2 6M12 7v5l3 2"/>`)
-	pullIcon     = navigationIcon(`<circle cx="5" cy="5" r="2.5"/><circle cx="5" cy="19" r="2.5"/><circle cx="19" cy="19" r="2.5"/><path d="M5 7.5v9M19 16.5V10a5 5 0 0 0-5-5h-3m3-3-3 3 3 3"/>`)
-	repoIcon     = navigationIcon(`<path d="M4 18V5a2 2 0 0 1 2-2h14v18H6a2 2 0 0 1 0-4h14M9 3v8l3-2 3 2V3"/>`)
-	usageIcon    = navigationIcon(`<path d="M3 4v16h18M7 15v-4m5 4V5m5 10V8"/>`)
-	settingsIcon = navigationIcon(`<path d="M3 6h3m5 0h10M3 12h11m5 0h2M3 18h5m5 0h8"/><circle cx="8.5" cy="6" r="2.4"/><circle cx="16.5" cy="12" r="2.4"/><circle cx="10.5" cy="18" r="2.4"/>`)
+	historyIcon   = navigationIcon(`<path d="M3 5v5h5M3.7 9a9 9 0 1 1 .2 6M12 7v5l3 2"/>`)
+	assistantIcon = navigationIcon(`<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>`)
+	pullIcon      = navigationIcon(`<circle cx="5" cy="5" r="2.5"/><circle cx="5" cy="19" r="2.5"/><circle cx="19" cy="19" r="2.5"/><path d="M5 7.5v9M19 16.5V10a5 5 0 0 0-5-5h-3m3-3-3 3 3 3"/>`)
+	repoIcon      = navigationIcon(`<path d="M4 18V5a2 2 0 0 1 2-2h14v18H6a2 2 0 0 1 0-4h14M9 3v8l3-2 3 2V3"/>`)
+	usageIcon     = navigationIcon(`<path d="M3 4v16h18M7 15v-4m5 4V5m5 10V8"/>`)
+	settingsIcon  = navigationIcon(`<path d="M3 6h3m5 0h10M3 12h11m5 0h2M3 18h5m5 0h8"/><circle cx="8.5" cy="6" r="2.4"/><circle cx="16.5" cy="12" r="2.4"/><circle cx="10.5" cy="18" r="2.4"/>`)
 )
 
 func (a *App) MenuStatus() (string, string) {

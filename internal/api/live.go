@@ -17,17 +17,18 @@ import (
 )
 
 type LivePR struct {
-	PR             string    `json:"pr"`
-	Title          string    `json:"title,omitempty"`
-	AttemptID      string    `json:"attempt_id"`
-	Stage          string    `json:"stage,omitempty"`
-	Model          string    `json:"model,omitempty"`
-	Trigger        string    `json:"trigger,omitempty"`
-	StartedAt      time.Time `json:"started_at"`
-	StageAt        time.Time `json:"stage_at,omitempty,omitzero"`
-	ActiveWorkers  int       `json:"active_workers"`
-	WaitingWorkers int       `json:"waiting_workers"`
-	TotalWorkers   int       `json:"total_workers"`
+	PR             string                 `json:"pr"`
+	Title          string                 `json:"title,omitempty"`
+	AttemptID      string                 `json:"attempt_id"`
+	Stage          string                 `json:"stage,omitempty"`
+	Model          string                 `json:"model,omitempty"`
+	Trigger        string                 `json:"trigger,omitempty"`
+	StartedAt      time.Time              `json:"started_at"`
+	StageAt        time.Time              `json:"stage_at,omitempty,omitzero"`
+	ActiveWorkers  int                    `json:"active_workers"`
+	WaitingWorkers int                    `json:"waiting_workers"`
+	TotalWorkers   int                    `json:"total_workers"`
+	Directions     []review.LiveDirection `json:"directions,omitempty"`
 }
 
 type LiveSnapshot struct {
@@ -85,14 +86,15 @@ func (h *Handler) registerLive() {
 			}
 			a := pv.Running
 			item := LivePR{
-				PR:        pv.Key.String(),
-				Title:     pv.Title,
-				AttemptID: a.ID,
-				Stage:     a.Stage,
-				Model:     a.Model,
-				Trigger:   string(a.Trigger),
-				StartedAt: a.StartedAt,
-				StageAt:   a.StageAt,
+				PR:         pv.Key.String(),
+				Title:      pv.Title,
+				AttemptID:  a.ID,
+				Stage:      a.Stage,
+				Model:      a.Model,
+				Trigger:    string(a.Trigger),
+				StartedAt:  a.StartedAt,
+				StageAt:    a.StageAt,
+				Directions: h.live.Directions(a.ID),
 			}
 			if c := countsByAttempt[a.ID]; c != nil {
 				item.ActiveWorkers = c.active

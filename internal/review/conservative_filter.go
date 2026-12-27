@@ -1046,11 +1046,13 @@ func runConservativeFilter(
 	}
 
 	report := AgentReport{Name: "conservative-filter", Kind: "filter"}
+	liveWorker := opts.Live.StartWorker(opts.AttemptID, opts.PR, report.Name, report.Kind, "", opts.checkpointEndpoint())
 	obs := opts.metrics.AgentObserver(AgentMeta{
 		Name: "conservative-filter",
 		Kind: "filter",
 	})
 	failOpen := func(err error) ([]finding.Finding, ConservativeFilterReport, *AgentReport, error) {
+		liveWorker.Finish(err)
 		report.fail(err)
 		var retErr error
 		if isCancelOrTimeoutError(ctx, err) {
@@ -1077,6 +1079,7 @@ func runConservativeFilter(
 		return failOpen(timeoutError(ctx, err, opts.Timeout))
 	}
 	defer slot.release()
+	liveWorker.SlotAcquired(slot.Name, slot.spilled)
 	slot.report(&report)
 	filterEffort := opts.filterEffort(slot)
 	obs.SetModel(slotMetricsModel(slot), filterEffort, slot.spilled)
@@ -1097,6 +1100,7 @@ func runConservativeFilter(
 		IdleTimeout:     slot.IdleTimeout,
 		Logger:          logger,
 		Observer:        agentObserverInterface(obs),
+		OnLiveEvent:     liveWorker.OnAgentEvent,
 	}
 	var history []llm.Message
 	if historyFor != nil {
@@ -1133,5 +1137,6 @@ func runConservativeFilter(
 	}
 	filtered, filterReport := applyConservativeFilterDecisionWithContext(findings, decision, opts.Input, evidence, common.FullDiff, cov)
 	report.Findings = len(filtered)
+	liveWorker.Finish(nil)
 	return filtered, filterReport, &report, nil
 }

@@ -556,8 +556,16 @@ func (e *Engine) BeginHandoff(ctx context.Context) error {
 // BeginHandoffIf consumes a live successor's offer on the actor, after all
 // checks pass and immediately before closing admission.
 func (e *Engine) BeginHandoffIf(ctx context.Context, accept func() error) error {
+	return e.beginDrain(ctx, true, accept)
+}
+
+func (e *Engine) BeginStop(ctx context.Context) error {
+	return e.beginDrain(ctx, false, nil)
+}
+
+func (e *Engine) beginDrain(ctx context.Context, restart bool, accept func() error) error {
 	return e.call(ctx, func() error {
-		if e.recoveryFailed {
+		if restart && e.recoveryFailed {
 			return errors.New("cannot hand off after engine recovery failed")
 		}
 		if e.inFlightPubs != 0 || e.reconciling || len(e.replies.writing) != 0 || e.replies.cancel != nil {
