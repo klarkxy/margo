@@ -176,8 +176,7 @@ func (e *HTTPError) Error() string {
 	return fmt.Sprintf("model API returned HTTP %d: %s", e.StatusCode, body)
 }
 
-// IsQuotaExhausted reports whether this error represents an account/billing
-// quota exhaustion. Require an explicit billing signal on both 402 and 429.
+// IsQuotaExhausted requires an explicit billing or usage allowance signal.
 // A request-specific paid feature or a short rate limit is not enough.
 func (e *HTTPError) IsQuotaExhausted() bool {
 	if e == nil || (e.StatusCode != 402 && e.StatusCode != 429) {
@@ -186,10 +185,16 @@ func (e *HTTPError) IsQuotaExhausted() bool {
 	return e.quotaExhausted || !e.quotaChecked && isQuotaExhaustedBody(e.Body)
 }
 
-func isQuotaExhaustedCode(code string) bool {
-	switch strings.ToLower(strings.TrimSpace(code)) {
-	case "insufficient_quota", "billing_hard_limit_reached", "credits_exhausted", "insufficient_balance":
-		return true
+func quotaCode(typ, code, body string) bool {
+	for _, token := range []string{typ, code} {
+		switch strings.ToLower(strings.TrimSpace(token)) {
+		case "insufficient_quota", "billing_hard_limit_reached", "credits_exhausted", "insufficient_balance":
+			return true
+		case "usage_limit_reached":
+			if !shortUsageRate.MatchString(body) {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -202,22 +207,28 @@ func isQuotaExhaustedBody(body string) bool {
 	if strings.HasPrefix(trimmed, "{") {
 		var top map[string]any
 		if json.Unmarshal([]byte(trimmed), &top) == nil {
+			hasQuotaCode := func(fields map[string]any) bool {
+				return quotaCode(stringField(fields, "type"), codeField(fields, "code"), trimmed)
+			}
 			if respObj, ok := top["response"].(map[string]any); ok {
 				if nested, ok := respObj["error"].(map[string]any); ok {
-					if isQuotaExhaustedCode(stringField(nested, "type")) || isQuotaExhaustedCode(codeField(nested, "code")) {
+					if hasQuotaCode(nested) {
 						return true
 					}
 				}
 			}
 			if nested, ok := top["error"].(map[string]any); ok {
-				if isQuotaExhaustedCode(stringField(nested, "type")) || isQuotaExhaustedCode(codeField(nested, "code")) {
+				if hasQuotaCode(nested) {
 					return true
 				}
 			}
-			if isQuotaExhaustedCode(stringField(top, "type")) || isQuotaExhaustedCode(codeField(top, "code")) {
+			if hasQuotaCode(top) {
 				return true
 			}
 		}
+	}
+	if allowanceSummary(trimmed) && !shortUsageRate.MatchString(trimmed) {
+		return true
 	}
 	lower := strings.ToLower(trimmed)
 	for _, phrase := range []string{
@@ -234,8 +245,8 @@ func isQuotaExhaustedBody(body string) bool {
 			return true
 		}
 	}
-	if strings.Contains(lower, "exceeded your current quota") {
-		for _, rateHint := range []string{"per minute", "per_minute", "perminute", "requests per", "tokens per", "retry in "} {
+	if strings.Contains(lower, "exceeded your current quota") && !shortUsageRate.MatchString(lower) {
+		for _, rateHint := range []string{"requests per", "tokens per", "retry in "} {
 			if strings.Contains(lower, rateHint) {
 				return false
 			}
