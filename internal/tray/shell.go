@@ -23,7 +23,7 @@ func navWidth(c *ui.Context) float32 {
 // shell lays out the sidebar, the global notices and the current page.
 func (a *App) shell(c *ui.Context) {
 	p := pal(c)
-	a.setHints(func(h *fetchHints) { h.live = false; h.perf = false; h.githubGH = false })
+	a.frameHints = fetchHints{}
 	ui.Row(c).Fill().AlignItems(ui.Stretch).Children(func() {
 		ui.Column(c).Width(navWidth(c)).Shrink(0).FillHeight().Background(p.Sidebar).
 			BorderWidth(0, 1, 0, 0).BorderColor(p.Divider).Children(func() {
@@ -39,6 +39,8 @@ func (a *App) shell(c *ui.Context) {
 					return
 				}
 				switch Page(a.page) {
+				case PageHistory:
+					a.historyView(c)
 				case PageRepos:
 					a.reposView(c)
 				case PageUsage:
@@ -52,7 +54,7 @@ func (a *App) shell(c *ui.Context) {
 			a.saveBar(c)
 		})
 	})
-	a.setHints(func(h *fetchHints) { h.page = Page(a.page) })
+	a.publishHints()
 }
 
 func (a *App) brand(c *ui.Context) {
@@ -79,6 +81,7 @@ func (a *App) navigation(c *ui.Context) {
 				ui.Badge(c, fmt.Sprint(attention))
 			}
 		})
+		ui.SidebarItem(c, string(PageHistory), historyIcon, a.T("nav.history"))
 		ui.SidebarItem(c, string(PageRepos), repoIcon, a.T("nav.repos"))
 		ui.SidebarItem(c, string(PageUsage), usageIcon, a.T("nav.usage"))
 		ui.SidebarItem(c, string(PageSettings), settingsIcon, a.T("nav.settings"))

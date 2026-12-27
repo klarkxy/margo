@@ -31,6 +31,8 @@ type TurnCheckpoint struct {
 	SearchCheckpointRounds int            `json:"search_checkpoint_rounds,omitempty"`
 	SearchCheckpointFired  bool           `json:"search_checkpoint_fired,omitempty"`
 	DegradedEffortCap      string         `json:"degraded_effort_cap,omitempty"`
+	FlashRecoveryUsed      bool           `json:"flash_recovery_used,omitempty"`
+	RepairPromptTokens     int            `json:"repair_prompt_tokens,omitempty"`
 	StreamDrops            int            `json:"stream_drops,omitempty"`
 }
 
@@ -51,9 +53,9 @@ func (cp *TurnCheckpoint) ValidFor(model string, baseHistoryLen int) bool {
 		return false
 	}
 	if cp.CompletedTurns == 0 {
-		// A billed failure or refusal can precede the first useful turn.
+		// A charged request, a Flash recovery or a refusal can precede the first tool turn.
 		// No tool history, evidence or completed work can be claimed here.
-		if (cp.DisabledToolTurns <= 0 && cp.PriorUsage == (llm.Usage{})) || len(cp.Messages) != baseHistoryLen+1 {
+		if (cp.DisabledToolTurns <= 0 && !cp.FlashRecoveryUsed && cp.PriorUsage == (llm.Usage{})) || len(cp.Messages) != baseHistoryLen+1 {
 			return false
 		}
 		task := cp.Messages[baseHistoryLen]
@@ -86,7 +88,7 @@ func (cp *TurnCheckpoint) ForRetry(maxTurns, maxTokens int) *TurnCheckpoint {
 		return nil
 	}
 	if cp.StopReason == StopReasonNone && !cp.LimitReminderUsed && !cp.LimitReminderActive &&
-		!cp.LimitReminderFired && cp.FormatRetries == 0 {
+		!cp.LimitReminderFired && cp.FormatRetries == 0 && cp.RepairPromptTokens == 0 {
 		return cp
 	}
 
@@ -165,6 +167,7 @@ func (cp *TurnCheckpoint) ForRetry(maxTurns, maxTokens int) *TurnCheckpoint {
 	clean.StopReason = StopReasonNone
 	clean.LimitReminderUsed, clean.LimitReminderActive, clean.LimitReminderFired = false, false, false
 	clean.FormatRetries = 0
+	clean.RepairPromptTokens = 0 // The repair transcript belongs to the old attempt.
 	if !clean.ValidFor("", clean.BaseHistoryLen) {
 		return nil
 	}
@@ -245,6 +248,7 @@ func CloneMessagesWithCacheMarks(messages []llm.Message, marks [][2]int) []llm.M
 // retryProgress keeps policy counters separate from the last clean
 // transcript. Updating the counters never commits a rejected tool pair.
 type retryProgress struct {
+	flash        flashRecovery
 	last         *TurnCheckpoint
 	budgetOutput int
 	publish      func(TurnCheckpoint)
@@ -259,6 +263,7 @@ func (p *retryProgress) save(turn TurnCheckpoint, cause string, expired bool) {
 		return
 	}
 	turn.BudgetOutputTokens = p.budgetOutput
+	turn.FlashRecoveryUsed = p.flash.used
 	if !expired {
 		if p.last != nil {
 			turn.DisabledToolTurns = p.last.DisabledToolTurns
@@ -279,18 +284,19 @@ func (p *retryProgress) updateUsage(cfg RunConfig, initial []llm.Part, usage llm
 		return
 	}
 	if p.last == nil {
-		if len(initial) == 0 || !rejected && usage == (llm.Usage{}) {
+		if len(initial) == 0 || !rejected && !p.flash.used && usage == (llm.Usage{}) {
 			return
 		}
 		prefix := append(slices.Clone(cfg.History), llm.Message{Role: "user", Parts: initial})
 		messages, marks := CheckpointMessages(prefix)
 		p.last = &TurnCheckpoint{Model: cfg.checkpointIdentity(), BaseHistoryLen: len(cfg.History), Messages: messages, CacheMarks: marks}
 	}
-	if !rejected && p.last.PriorUsage == usage && p.last.PriorBudgetOutput() == p.budgetOutput {
+	if !rejected && p.last.PriorUsage == usage && p.last.PriorBudgetOutput() == p.budgetOutput && p.last.FlashRecoveryUsed == p.flash.used {
 		return
 	}
 	turn := *p.last
 	turn.PriorUsage = usage
+	turn.FlashRecoveryUsed = p.flash.used
 	turn.BudgetOutputTokens = p.budgetOutput
 	if rejected {
 		turn.DisabledToolTurns++

@@ -205,7 +205,7 @@ func (calls responseCalls) event(kind EventKind, index int, itemID, callID, name
 	return yield(Event{Kind: kind, ToolCall: &ToolCallDelta{Index: index, ID: itemID, Args: args}}, nil)
 }
 
-// On direct Magpie Astra a different task in the same user message can
+// On Magpie Astra a different task in the same user message can
 // invalidate the entire change prefix. Give the shared repository and change
 // their own message on the wire. History and checkpoints keep the original
 // three parts, including their cache marks, for other endpoints and retries.
@@ -227,7 +227,7 @@ func splitAstraReviewPrefix(messages []Message) []Message {
 func (c *Client) streamOpenAIResponses(ctx context.Context, req Request) iter.Seq2[Event, error] {
 	withReasoning := req.Effort != "" && !c.isFieldRejected(ProtocolOpenAIResponses, "reasoning", req.Model)
 	payloadReq := req
-	if c.directMagpieAstra(req.Model) {
+	if c.magpieAstraCache(req.Model) {
 		payloadReq.Messages = splitAstraReviewPrefix(req.Messages)
 	}
 	if !withReasoning {

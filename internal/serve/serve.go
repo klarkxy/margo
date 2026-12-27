@@ -84,9 +84,7 @@ func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, st
 		} else {
 			startupLogin = login
 			fmt.Fprintf(logw, "GitHub identity: %s\n", login)
-			if cfg.Watch.Who == "" || cfg.Watch.Who == "mine" {
-				fmt.Fprintf(logw, "warning: github.user is %q, so watch.who=mine compares PR authors against the bot account and matches nothing; set watch.who to \"all\" or \"requested\" in config.json\n", cfg.GitHub.User)
-			}
+			logWatchIdentity(logw, cfg, login)
 		}
 	}
 	logf := func(format string, args ...any) {
@@ -219,6 +217,18 @@ func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, st
 	}()
 	fmt.Fprintf(logw, "Margo service listening on %s\n", addr)
 	return eng.Run(ctx)
+}
+
+// An empty legacy watch selector is normal after migration to routes.
+// A named GitHub account can also be the author's own account.
+func logWatchIdentity(w io.Writer, cfg store.Config, login string) {
+	if cfg.Watch.Who == "" && cfg.Watch.Authors == nil {
+		return
+	}
+	rule, ok := store.LegacyWatchRule(cfg.Watch.Who, cfg.Watch.Authors)
+	if ok && len(rule.Who) == 1 && rule.Who[0] == store.RouteWhoMe {
+		fmt.Fprintf(w, "Legacy watch rule matches pull requests authored by %q.\n", login)
+	}
 }
 
 var v2StateEntries = []string{
