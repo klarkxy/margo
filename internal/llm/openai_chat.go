@@ -10,6 +10,17 @@ import (
 	"strings"
 )
 
+// NeedsBoundedOutput identifies Chat routes where the gateway's implicit
+// completion limit can be much larger than a useful review turn. Match the
+// upstream model, including under group prefixes, never the selection alias.
+func (c *Client) NeedsBoundedOutput(model string) bool {
+	return (c.Provider.Protocol == "" || c.Provider.Protocol == ProtocolOpenAIChat) && isDeepSeekFlash(model)
+}
+
+func isDeepSeekFlash(model string) bool {
+	return strings.EqualFold(model[strings.LastIndexByte(model, '/')+1:], "deepseek-v4.1-flash")
+}
+
 func openAIChatPayload(req Request) map[string]any {
 	payload := map[string]any{
 		"model":    req.Model,
@@ -40,7 +51,17 @@ func openAIChatPayload(req Request) map[string]any {
 		payload["reasoning_effort"] = req.Effort
 	}
 	if req.MaxTokens > 0 {
-		payload["max_completion_tokens"] = req.MaxTokens
+		if isDeepSeekFlash(req.Model) {
+			// DeepSeek Chat uses max_tokens for reasoning and visible text.
+			payload["max_tokens"] = req.MaxTokens
+			// A stream replay can clear low effort. Omitting it would
+			// select the upstream high default on a bounded turn.
+			if req.Effort == "" {
+				payload["reasoning_effort"] = "low"
+			}
+		} else {
+			payload["max_completion_tokens"] = req.MaxTokens
+		}
 	}
 	return payload
 }
@@ -327,7 +348,7 @@ func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Ev
 	if withKey {
 		payload["prompt_cache_key"] = session
 	}
-	withEffort := req.Effort != "" && !c.isFieldRejected(ProtocolOpenAIChat, "reasoning_effort", req.Model)
+	withEffort := payload["reasoning_effort"] != nil && !c.isFieldRejected(ProtocolOpenAIChat, "reasoning_effort", req.Model)
 	if !withEffort {
 		delete(payload, "reasoning_effort")
 	}

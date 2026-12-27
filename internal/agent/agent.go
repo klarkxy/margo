@@ -231,6 +231,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 	}
 
 	defs := toolDefs(cfg.Tools)
+	outputLimit := defaultOutputLimit(client, cfg.ContextWindow, cfg.Model)
 	var slowest time.Duration
 	for turn := startTurn; ; turn++ {
 		if turn > cfg.MaxTurns {
@@ -251,17 +252,27 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		if degradedEffortCap != "" {
 			turnEffort = capEffortToLow(turnEffort)
 		}
-		turnMaxTokens := 0
+		turnMaxTokens := outputLimit
 		if limitReminderActive || contextFuseActive || stats.FormatRetries > 0 || (cfg.MaxTurns > 0 && turn == cfg.MaxTurns) {
 			turnToolChoice = llm.ToolChoiceNone
 		}
 		if contextFuseActive {
 			// The output cap still bounds the final response. Preserve any
 			// effort reduction from stream-drop recovery.
-			if !EffortScopedCache(client, cfg.Model) {
+			if outputLimit > 0 {
+				turnEffort = capEffortToLow(turnEffort)
+			} else if !EffortScopedCache(client, cfg.Model) {
 				turnEffort = ""
 			}
 			turnMaxTokens = wrapUpMaxTokens(cfg.ContextWindow)
+		}
+		if outputLimit > 0 && cfg.MaxTokens > 0 {
+			// Even the existing final grace turn cannot request more
+			// output than the configured budget. Earlier turns share it.
+			turnMaxTokens = min(turnMaxTokens, cfg.MaxTokens)
+			if remaining := cfg.MaxTokens - cum.Total(); remaining > 0 {
+				turnMaxTokens = min(turnMaxTokens, remaining)
+			}
 		}
 		req := llm.Request{
 			Model:       cfg.Model,
@@ -397,7 +408,12 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			switch {
 			case truncatedStop(stopReason):
 				finishErr = errors.New("final reply was cut off at the output length limit")
-				if cfg.Finish == nil {
+				if outputLimit > 0 {
+					// Omit only the failed draft and its reasoning. Keep the
+					// role pair, tool evidence and billed usage on resume.
+					messages[len(messages)-1] = llm.TextMessage("assistant", "[Incomplete reply omitted at the output limit.]")
+					feedback = compactReplyFeedback(cfg.Finish != nil, stats.FormatRetries+1)
+				} else if cfg.Finish == nil {
 					feedback = "Your final reply was cut off at the output length limit. Reply again with the complete text, written more briefly so it fits."
 				} else {
 					feedback = "Your final reply was cut off at the output length limit. Reply again with the complete JSON, and keep the text fields short so it fits."
