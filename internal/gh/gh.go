@@ -157,6 +157,7 @@ type ReviewRequest struct {
 }
 
 type ReviewResult struct {
+	User        Identity  `json:"user"`
 	ID          int64     `json:"id"`
 	HTMLURL     string    `json:"html_url"`
 	SubmittedAt time.Time `json:"submitted_at"`
@@ -170,9 +171,7 @@ type PullReview struct {
 	CommitID    string    `json:"commit_id"`
 	State       string    `json:"state"`
 	SubmittedAt time.Time `json:"submitted_at"`
-	User        struct {
-		Login string `json:"login"`
-	} `json:"user"`
+	User        Identity  `json:"user"`
 }
 
 func resolveToken(ctx context.Context) (string, error) {
@@ -618,6 +617,9 @@ func (c *Client) doRawTracked(ctx context.Context, method, path string, payload 
 	}
 	if bound, ok := ctx.Value(writeCredential{}).(string); ok && !read && token != bound {
 		return 0, nil, nil, errors.New("GitHub identity changed before write")
+	}
+	if err := checkPublicationCredential(ctx, token); err != nil {
+		return 0, nil, nil, err
 	}
 	var reader io.Reader
 	if payload != nil {
@@ -1555,8 +1557,34 @@ func (c *Client) BindWrite(ctx context.Context) context.Context {
 	return context.WithValue(ctx, writeCredential{}, c.currentToken())
 }
 
+type publicationCredential struct{}
+
+var ErrPublicationCredentialChanged = errors.New("GitHub identity changed during publication")
+
+func checkPublicationCredential(ctx context.Context, token string) error {
+	if bound, ok := ctx.Value(publicationCredential{}).(string); ok && token != bound {
+		return ErrPublicationCredentialChanged
+	}
+	return nil
+}
+
+// CheckPublicationCredential also detects a refresh during an operation
+// whose individual HTTP failures were collected as warnings.
+func (c *Client) CheckPublicationCredential(ctx context.Context) error {
+	return checkPublicationCredential(ctx, c.currentToken())
+}
+
+// BindPublication keeps verification, recovery reads and all subsequent
+// writes on one credential, including after a concurrent token refresh.
+func (c *Client) BindPublication(ctx context.Context) context.Context {
+	if ctx.Value(publicationCredential{}) != nil {
+		return ctx
+	}
+	return context.WithValue(ctx, publicationCredential{}, c.currentToken())
+}
+
 func (c *Client) BindReply(ctx context.Context) context.Context {
-	return c.BindWrite(ctx)
+	return c.BindPublication(ctx)
 }
 
 func (c *Client) ReplyToComment(ctx context.Context, owner, repo string, number int, commentID int64, body string) (int64, error) {

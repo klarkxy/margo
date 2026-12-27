@@ -324,6 +324,54 @@ func TestBookCancelPublishRetryDrops(t *testing.T) {
 	}
 }
 
+func TestBookReceiptRepairCannotReplaceIntentOrPublisher(t *testing.T) {
+	book := openTestBook(t)
+	d := bookTestDraft()
+	if err := book.SaveDraft(&d); err != nil {
+		t.Fatal(err)
+	}
+	_, token, err := book.ClaimDraft(d.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := book.BeginPublish(d.ID, token, store.PublishIntent{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := book.CancelPublish(d.ID, token, old.ID); err != nil {
+		t.Fatal(err)
+	}
+	current, err := book.BeginPublish(d.ID, token, store.PublishIntent{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := store.PostRecord{PublishID: current.ID, PublisherID: 11, ReviewID: 123}
+	if err := book.FinishPublish(d.ID, token, rec, nil, true); err != nil {
+		t.Fatal(err)
+	}
+	late := rec
+	late.PublishID = old.ID
+	if book.FinishPublish(d.ID, token, late, nil, false) == nil || book.SavePublishEffects(d.ID, token, old.ID, true, nil, nil, true) == nil {
+		t.Fatal("late confirmation settled the replacement intent")
+	}
+	other := rec
+	other.PublisherID = 22
+	other.RootCommentIDs = map[string]int64{"f1": 42}
+	if book.FinishPublish(d.ID, token, other, nil, false) == nil {
+		t.Fatal("repair overwrote the recorded publisher")
+	}
+	rec.PublisherID = 0
+	rec.RootCommentIDs = map[string]int64{"f1": 42}
+	if err := book.FinishPublish(d.ID, token, rec, nil, true); err != nil {
+		t.Fatal(err)
+	}
+	got, err := book.LoadDraft(d.ID)
+	if err != nil || got.Posted == nil || got.Posted.PublisherID != 11 || got.Posted.PublishID != current.ID ||
+		got.PublishIntent == nil || got.PublishIntent.ID != current.ID {
+		t.Fatalf("receipt=%+v pending=%+v err=%v", got.Posted, got.PublishIntent, err)
+	}
+}
+
 func TestBookFinishPublishUpsertTupleSemantics(t *testing.T) {
 	book := openTestBook(t)
 	d := bookTestDraft()

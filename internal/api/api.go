@@ -966,6 +966,7 @@ func NewServer(b Backend) *Handler {
 		}
 		draftID := r.PathValue("id")
 		d := deps(config)
+		ctx := r.Context()
 		if body.ExpectedLogin != "" || body.ExpectedHead != "" || body.ExpectedReview != "" {
 			// Bind the confirmation to this exact client, even if a new default
 			// GitHub account is selected between the preview and the click.
@@ -973,12 +974,13 @@ func NewServer(b Backend) *Handler {
 				writeJSON(w, http.StatusConflict, map[string]string{"error": "incomplete publication identity"})
 				return
 			}
-			if !checkPublicationLogin(w, r.Context(), d.GitHub, body.ExpectedLogin) {
+			var ok bool
+			if ctx, ok = checkPublicationLogin(w, ctx, d.GitHub, body.ExpectedLogin); !ok {
 				return
 			}
 			d.ReviewGuard = reviewGuard(body.ExpectedHead, body.ExpectedReview)
 		}
-		result, err := runner.Post(r.Context(), d, draftID, body.Drop, func(store.Draft, string) bool { return true })
+		result, err := runner.Post(ctx, d, draftID, body.Drop, func(store.Draft, string) bool { return true })
 		if draft, derr := book.LoadDraft(draftID); derr == nil {
 			docChanged(draft)
 		}
@@ -1015,10 +1017,14 @@ func NewServer(b Backend) *Handler {
 		}
 		draftID := r.PathValue("id")
 		d := deps(config)
-		if body.ExpectedLogin != nil && !checkPublicationLogin(w, r.Context(), d.GitHub, *body.ExpectedLogin) {
-			return
+		ctx := r.Context()
+		if body.ExpectedLogin != nil {
+			var ok bool
+			if ctx, ok = checkPublicationLogin(w, ctx, d.GitHub, *body.ExpectedLogin); !ok {
+				return
+			}
 		}
-		result, err := runner.Reconcile(r.Context(), d, draftID, body.IntentID)
+		result, err := runner.Reconcile(ctx, d, draftID, body.IntentID)
 		if draft, derr := book.LoadDraft(draftID); derr == nil {
 			docChanged(draft)
 		}
