@@ -56,11 +56,14 @@ type Snapshot struct {
 	ProvidersLoaded bool
 	providersAt     time.Time
 
-	Metrics       api.Metrics
-	MetricsRange  string
-	MetricsErr    error
-	MetricsLoaded bool
-	metricsAt     time.Time
+	Metrics            api.Metrics
+	MetricsRange       string
+	MetricsErr         error
+	MetricsLoaded      bool
+	metricsAt          time.Time
+	metricsTried       time.Time
+	metricsRequest     string
+	metricsUnsupported bool
 
 	Perf       perf.Snapshot
 	PerfErr    error
@@ -68,6 +71,7 @@ type Snapshot struct {
 
 	Live       api.LiveSnapshot
 	LiveLoaded bool
+	LiveErr    error
 }
 
 // fetchHints tells the poller what the visible page needs.
@@ -136,6 +140,7 @@ func (a *App) Refresh(ctx context.Context) ([]Event, error) {
 	if err != nil {
 		next.Online = false
 		next.Err = err
+		next.Live, next.LiveLoaded, next.LiveErr = api.LiveSnapshot{}, false, err
 		a.publish(&next)
 		return nil, err
 	}
@@ -210,7 +215,7 @@ func (a *App) Refresh(ctx context.Context) ([]Event, error) {
 	if hints.page == PageUsage {
 		metricsAge = metricsMaxAge
 	}
-	if visible && (reload.metrics || !prev.MetricsLoaded || prev.MetricsRange != hints.metricsRange || now.Sub(prev.metricsAt) > metricsAge) {
+	if visible && (reload.metrics || prev.metricsTried.IsZero() || prev.metricsRequest != hints.metricsRange || now.Sub(prev.metricsTried) > metricsAge) {
 		window := hints.metricsRange
 		wg.Go(func() {
 			var m api.Metrics
@@ -220,11 +225,7 @@ func (a *App) Refresh(ctx context.Context) ([]Event, error) {
 			} else {
 				m, err = a.client.MetricsRange(ctx, window)
 			}
-			next.MetricsErr = err
-			next.metricsAt = now
-			if err == nil {
-				next.Metrics, next.MetricsRange, next.MetricsLoaded = m, window, true
-			}
+			next.recordMetrics(window, m, err, time.Now())
 		})
 	}
 	if visible && hints.perf {
@@ -238,10 +239,16 @@ func (a *App) Refresh(ctx context.Context) ([]Event, error) {
 	}
 	if visible && hints.live {
 		wg.Go(func() {
-			if live, err := a.client.Live(ctx); err == nil {
-				next.Live, next.LiveLoaded = live, true
+			live, err := a.client.Live(ctx)
+			next.LiveErr = err
+			if err != nil {
+				next.Live, next.LiveLoaded = api.LiveSnapshot{}, false
+				return
 			}
+			next.Live, next.LiveLoaded = live, true
 		})
+	} else {
+		next.Live, next.LiveLoaded, next.LiveErr = api.LiveSnapshot{}, false, nil
 	}
 	wg.Wait()
 
@@ -261,6 +268,26 @@ func (a *App) Refresh(ctx context.Context) ([]Event, error) {
 	}
 	a.publish(&next)
 	return events, nil
+}
+
+// A failed refresh can leave the last matching sample visible. Keep the
+// request clock separate so a failure neither re-dates it nor floods the API.
+func (s *Snapshot) recordMetrics(window string, m api.Metrics, err error, at time.Time) {
+	s.metricsTried, s.metricsRequest, s.MetricsErr = at, window, err
+	s.metricsUnsupported = false
+	if err != nil {
+		return
+	}
+	// Services predating range support return an unlabelled all-time set.
+	got := m.Range
+	if got == "" {
+		got = api.MetricsRangeAll
+	}
+	if window != "" && window != got {
+		s.metricsUnsupported = true
+		return
+	}
+	s.Metrics, s.MetricsRange, s.MetricsLoaded, s.metricsAt = m, got, true, at
 }
 
 // publish stores the snapshot for the next refresh and hands it to the UI.

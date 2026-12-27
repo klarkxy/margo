@@ -29,6 +29,12 @@ func TestWorkbenchShots(t *testing.T) {
 		{"draft", PagePRs, "en", func(a *App) { a.openPR("klarkxy/dorothy", 7) }},
 		{"manual", PagePRs, "ja", func(a *App) { a.prs.manual.open = true }},
 		{"reviewing", PagePRs, "zh", func(a *App) { a.openPR("klarkxy/margo", 414) }},
+		{"workers", PagePRs, "zh", func(a *App) {
+			a.openPR("klarkxy/margo", 414)
+			s := *a.snap
+			s.Live, s.LiveLoaded = sampleLiveWorkers(), true
+			a.snap = &s
+		}},
 		{"retry", PagePRs, "zh", func(a *App) {
 			for _, it := range a.snap.Items {
 				if it.Attention == attnFailed {

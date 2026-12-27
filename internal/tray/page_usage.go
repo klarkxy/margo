@@ -10,6 +10,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/chart"
 	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/llm"
 )
 
 type usagePage struct {
@@ -26,11 +27,43 @@ type sortedTable struct {
 
 var metricWindows = []string{api.MetricsRangeToday, api.MetricsRange24h, api.MetricsRange7d, api.MetricsRange30d, api.MetricsRangeAll}
 
+func reportedTokens(total int64, reported bool) string {
+	if !reported && total == 0 {
+		return "—"
+	}
+	return fmtTokens(total)
+}
+
+func cachePercent(usage llm.Usage) string {
+	if usage.CacheRead+usage.CacheWrite+usage.UncachedInput == 0 {
+		return "—"
+	}
+	return fmt.Sprintf("%.1f%%", 100*usage.CacheHitRate())
+}
+
+// Preserve the model name in a narrow table. Show the route as well when
+// multiple providers serve the same name, and always keep it in the tooltip.
+func modelLabels(models []api.ModelMetrics) map[string]string {
+	short := make(map[string]string, len(models))
+	count := make(map[string]int, len(models))
+	for _, r := range models {
+		name := r.Model[strings.LastIndexByte(r.Model, '/')+1:]
+		short[r.Model] = name
+		count[name]++
+	}
+	for route, name := range short {
+		if name == "" || count[name] > 1 {
+			short[route] = route
+		}
+	}
+	return short
+}
+
 func (a *App) usageView(c *ui.Context) {
 	p := &a.usage
 	s := a.snap
 	pageHeader(c, a.T("nav.usage"), func() {
-		if !s.metricsAt.IsZero() {
+		if !s.metricsAt.IsZero() && s.MetricsRange == metricWindows[p.rangeIdx] && !s.metricsUnsupported {
 			muted(c, a.Tf("usage.updated", fmtClock(s.metricsAt)))
 		}
 		if ui.Button(c, a.T("common.refresh")).Disabled(!s.Online).Clicked() {
@@ -42,11 +75,17 @@ func (a *App) usageView(c *ui.Context) {
 			a.setHints(func(h *fetchHints) { h.metricsRange = metricWindows[p.rangeIdx] })
 			a.wake()
 		}
-		if s.MetricsErr != nil {
-			banner(c, toneWarning, firstLine(errText(s.MetricsErr)), "")
+		window := metricWindows[p.rangeIdx]
+		if s.metricsRequest == window && s.metricsUnsupported {
+			banner(c, toneWarning, a.T("usage.unsupported"), "")
+			return
 		}
-		if !s.MetricsLoaded || s.MetricsRange != metricWindows[p.rangeIdx] {
-			if s.MetricsErr == nil {
+		failed := s.metricsRequest == window && s.MetricsErr != nil
+		if failed {
+			banner(c, toneWarning, a.Tf("usage.stale", firstLine(errText(s.MetricsErr))), "")
+		}
+		if !s.MetricsLoaded || s.MetricsRange != window {
+			if !failed {
 				emptyState(c, a.T("common.loading"), "")
 			}
 			return
@@ -61,7 +100,9 @@ func (a *App) usageView(c *ui.Context) {
 		}
 		ui.Row(c).FillWidth().Gap(sp4).Padding(sp3, 0, sp2, 0).Children(func() {
 			total := m.Usage.Total()
-			headline("Token", fmtTokens(int64(total)), a.Tf("usage.io", fmtTokens(int64(total-m.Usage.Output)), fmtTokens(int64(m.Usage.Output))))
+			reported := m.UsageJobs > 0 || total > 0
+			headline("Token", reportedTokens(int64(total), reported), a.Tf("usage.io", reportedTokens(int64(total-m.Usage.Output), reported), reportedTokens(int64(m.Usage.Output), reported)))
+			headline(a.T("usage.cache"), cachePercent(m.Usage), a.Tf("usage.read", reportedTokens(int64(m.Usage.CacheRead), reported)))
 			headline(a.T("usage.finished"), fmt.Sprint(m.DoneJobs+m.ErrorJobs), a.Tf("usage.result", m.DoneJobs, m.ErrorJobs))
 			rate := "—"
 			if m.DoneJobs+m.ErrorJobs > 0 {
@@ -78,15 +119,16 @@ func (a *App) usageView(c *ui.Context) {
 			sectionTitle(c, a.T("usage.repos"), nil)
 			rows := make([]usageRow, 0, len(m.ByRepo))
 			for _, r := range m.ByRepo {
-				rows = append(rows, usageRow{r.Repo, r.Runs, int64(r.Usage.Total()), r.AvgDuration})
+				rows = append(rows, usageRow{name: r.Repo, count: r.Runs, errors: r.Errors, reports: r.UsageRuns, usage: r.Usage, duration: r.AvgDuration})
 			}
 			a.usageTable(c.Key("repos"), &p.repos, rows, true)
 		}
 		models := func() {
 			sectionTitle(c, a.T("usage.models"), nil)
 			rows := make([]usageRow, 0, len(m.ByModel))
+			labels := modelLabels(m.ByModel)
 			for _, r := range m.ByModel {
-				rows = append(rows, usageRow{r.Model, r.Runs, int64(r.Usage.Total()), r.AvgDuration})
+				rows = append(rows, usageRow{name: r.Model, label: labels[r.Model], count: r.Runs, errors: r.Errors, reports: r.UsageRuns, usage: r.Usage, duration: r.AvgDuration})
 			}
 			a.usageTable(c.Key("models"), &p.models, rows, false)
 		}
@@ -201,8 +243,11 @@ func (a *App) usagePlot(c *ui.Context, trend []api.MetricBucket) {
 
 type usageRow struct {
 	name     string
+	label    string
 	count    int
-	tokens   int64
+	errors   int
+	reports  int
+	usage    llm.Usage
 	duration float64
 }
 
@@ -217,25 +262,32 @@ func (a *App) usageTable(c *ui.Context, t *sortedTable, rows []usageRow, repos b
 	}
 	cols := []ui.TableColumn{
 		{ID: "name", Title: title, Sortable: true},
-		{ID: "runs", Title: a.T("usage.count"), Width: 62, Align: ui.End, Sortable: true},
-		{ID: "tokens", Title: "Token", Width: 84, Align: ui.End, Sortable: true},
+		{ID: "runs", Title: a.T("usage.count"), Width: 58, Align: ui.End, Sortable: true},
+		{ID: "errors", Title: a.T("usage.errors"), Width: 62, Align: ui.End, Sortable: true},
+		{ID: "tokens", Title: "Token", Width: 76, Align: ui.End, Sortable: true},
 	}
 	if repos {
 		cols = append(cols, ui.TableColumn{ID: "time", Title: a.T("usage.time"), Width: 84, Align: ui.End, Sortable: true})
+	} else {
+		cols = append(cols, ui.TableColumn{ID: "cache", Title: a.T("usage.hit"), Width: 82, Align: ui.End, Sortable: true})
 	}
 	slices.SortStableFunc(rows, func(x, y usageRow) int {
 		var d int
 		switch t.order.Column {
 		case "name":
-			d = strings.Compare(strings.ToLower(x.name), strings.ToLower(y.name))
+			d = strings.Compare(strings.ToLower(fallback(x.label, x.name)), strings.ToLower(fallback(y.label, y.name)))
 		case "runs":
 			d = cmp.Compare(x.count, y.count)
+		case "errors":
+			d = cmp.Compare(x.errors, y.errors)
+		case "cache":
+			d = cmp.Compare(x.usage.CacheHitRate(), y.usage.CacheHitRate())
 		case "time":
 			d = cmp.Compare(x.duration, y.duration)
 		case "tokens":
-			d = cmp.Compare(x.tokens, y.tokens)
+			d = cmp.Compare(x.usage.Total(), y.usage.Total())
 		default:
-			d = cmp.Compare(y.tokens, x.tokens)
+			d = cmp.Compare(y.usage.Total(), x.usage.Total())
 		}
 		if t.order.Descending {
 			return -d
@@ -254,13 +306,22 @@ func (a *App) usageTable(c *ui.Context, t *sortedTable, rows []usageRow, repos b
 		r := rows[i]
 		switch j {
 		case 0:
-			ui.Text(c, r.name).SingleLine().TruncateMiddle().Tooltip(r.name)
+			ui.Text(c, fallback(r.label, r.name)).SingleLine().TruncateMiddle().Tooltip(r.name)
 		case 1:
 			ui.Text(c, fmt.Sprint(r.count))
 		case 2:
-			ui.Text(c, fmtTokens(r.tokens))
+			label := ui.Text(c, fmt.Sprint(r.errors))
+			if r.errors > 0 {
+				label.TextColor(pal(c).Danger)
+			}
 		case 3:
-			ui.Text(c, fmtDuration(time.Duration(r.duration)*time.Second))
+			ui.Text(c, reportedTokens(int64(r.usage.Total()), r.reports > 0)).Tooltip(a.Tf("usage.coverage", r.reports, r.count))
+		case 4:
+			if repos {
+				ui.Text(c, fmtDuration(time.Duration(r.duration)*time.Second))
+			} else {
+				ui.Text(c, cachePercent(r.usage)).Tooltip(a.T("usage.definition"))
+			}
 		}
 	}).FillWidth().Height(float32(min(7, len(rows))*32 + 41))
 	if repos && (tab.Changed() || tab.Submitted()) && t.selected >= 0 && t.selected < len(rows) {
@@ -274,28 +335,36 @@ func (a *App) usageTable(c *ui.Context, t *sortedTable, rows []usageRow, repos b
 
 func init() {
 	register(map[string]msg{
-		"usage.today":     {"今天", "Today", "今日"},
-		"usage.24h":       {"24 小时", "24 hours", "24 時間"},
-		"usage.7d":        {"7 天", "7 days", "7 日"},
-		"usage.30d":       {"30 天", "30 days", "30 日"},
-		"usage.updated":   {"更新于 %s", "Updated %s", "更新 %s"},
-		"usage.range":     {"统计范围", "Time range", "集計期間"},
-		"usage.finished":  {"审查次数", "Reviews", "レビュー数"},
-		"usage.io":        {"输入 %s · 输出 %s", "In %s · Out %s", "入力 %s · 出力 %s"},
-		"usage.result":    {"成功 %d · 失败 %d", "%d passed · %d failed", "成功 %d · 失敗 %d"},
-		"usage.rate":      {"成功率", "Success rate", "成功率"},
-		"usage.avg":       {"平均耗时 %s", "Average %s", "平均 %s"},
-		"usage.repos":     {"按仓库", "By repository", "リポジトリ別"},
-		"usage.models":    {"按模型", "By model", "モデル別"},
-		"usage.missing":   {"%d 次审查缺少用量记录，未计入 Token 总数。", "%d reviews without usage data are excluded from token totals.", "使用量不明の %d 件はトークン合計に含まれません。"},
-		"usage.resources": {"本机资源", "Local resources", "ローカルリソース"},
-		"usage.cpu":       {"系统 CPU", "System CPU", "システム CPU"},
-		"usage.memory":    {"服务内存", "Service memory", "サービスのメモリ"},
-		"usage.disk":      {"数据盘可用空间", "Free disk space", "ディスク空き容量"},
-		"usage.uptime":    {"服务运行时间", "Service uptime", "稼働時間"},
-		"usage.empty":     {"此时段暂无审查", "No reviews in this period", "この期間のレビューなし"},
-		"usage.trend":     {"Token 与审查次数趋势", "Tokens and reviews over time", "トークンとレビュー数の推移"},
-		"usage.count":     {"次数", "Runs", "回数"},
-		"usage.time":      {"平均耗时", "Avg time", "平均時間"},
+		"usage.today":       {"今天", "Today", "今日"},
+		"usage.24h":         {"24 小时", "24 hours", "24 時間"},
+		"usage.7d":          {"7 天", "7 days", "7 日"},
+		"usage.30d":         {"30 天", "30 days", "30 日"},
+		"usage.updated":     {"更新于 %s", "Updated %s", "更新 %s"},
+		"usage.cache":       {"输入缓存命中率", "Input cache hits", "入力キャッシュ命中率"},
+		"usage.read":        {"命中 %s Token", "%s cached tokens", "ヒット %s トークン"},
+		"usage.hit":         {"命中率", "Cache hit", "命中率"},
+		"usage.errors":      {"失败", "Failed", "失敗"},
+		"usage.coverage":    {"%d / %d 次有用量记录", "Usage reported for %d of %d runs", "%d / %d 件で使用量を取得"},
+		"usage.definition":  {"命中输入量占全部已上报输入量的比例，包含冷启动和新增输入。", "Cached input divided by all reported input, including first turns and new content.", "初回と追加入力を含め、報告済みの全入力に対するキャッシュヒットの割合です。"},
+		"usage.unsupported": {"服务未返回所选时段的数据。请选择全部或更新服务。", "The service did not return this time range. Choose All or update the service.", "指定期間のデータが返されませんでした。すべてを選ぶかサービスを更新してください。"},
+		"usage.stale":       {"用量刷新失败。%s", "Usage refresh failed. %s", "使用量の更新に失敗しました。%s"},
+		"usage.range":       {"统计范围", "Time range", "集計期間"},
+		"usage.finished":    {"审查次数", "Reviews", "レビュー数"},
+		"usage.io":          {"输入 %s · 输出 %s", "In %s · Out %s", "入力 %s · 出力 %s"},
+		"usage.result":      {"成功 %d · 失败 %d", "%d passed · %d failed", "成功 %d · 失敗 %d"},
+		"usage.rate":        {"成功率", "Success rate", "成功率"},
+		"usage.avg":         {"平均耗时 %s", "Average %s", "平均 %s"},
+		"usage.repos":       {"按仓库", "By repository", "リポジトリ別"},
+		"usage.models":      {"按模型", "By model", "モデル別"},
+		"usage.missing":     {"%d 次审查缺少用量记录，未计入 Token 总数。", "%d reviews without usage data are excluded from token totals.", "使用量不明の %d 件はトークン合計に含まれません。"},
+		"usage.resources":   {"本机资源", "Local resources", "ローカルリソース"},
+		"usage.cpu":         {"系统 CPU", "System CPU", "システム CPU"},
+		"usage.memory":      {"服务内存", "Service memory", "サービスのメモリ"},
+		"usage.disk":        {"数据盘可用空间", "Free disk space", "ディスク空き容量"},
+		"usage.uptime":      {"服务运行时间", "Service uptime", "稼働時間"},
+		"usage.empty":       {"此时段暂无审查", "No reviews in this period", "この期間のレビューなし"},
+		"usage.trend":       {"Token 与审查次数趋势", "Tokens and reviews over time", "トークンとレビュー数の推移"},
+		"usage.count":       {"次数", "Runs", "回数"},
+		"usage.time":        {"平均耗时", "Avg time", "平均時間"},
 	})
 }
