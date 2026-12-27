@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/margo/internal/engine"
+	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/perf"
@@ -47,6 +48,7 @@ type DirectionRange struct {
 }
 
 type Status struct {
+	HandoffID        string                    `json:"handoff_id,omitempty"`
 	DirectionLimits  map[string]DirectionRange `json:"direction_limits,omitempty"`
 	Workbench        bool                      `json:"workbench,omitempty"`
 	Alerts           []Alert                   `json:"alerts,omitempty"`
@@ -82,6 +84,7 @@ type Status struct {
 const (
 	DaemonStarting       = "starting"
 	DaemonReady          = "ready"
+	DaemonRestarting     = "restarting"
 	DaemonRecoveryFailed = "recovery_failed"
 )
 
@@ -110,6 +113,7 @@ type clientCachedEntry struct {
 }
 
 type Client struct {
+	pid   int
 	base  string
 	token string
 	http  *http.Client
@@ -146,7 +150,7 @@ func discoverIn(ctx context.Context, stateDir string) (*Client, error) {
 	if err := json.Unmarshal(data, &info); err != nil || info.Addr == "" || info.Token == "" {
 		return nil, ErrNotRunning
 	}
-	client := &Client{base: "http://" + info.Addr, token: info.Token, http: &http.Client{}, etags: map[string]clientCachedEntry{}}
+	client := &Client{pid: info.PID, base: "http://" + info.Addr, token: info.Token, http: &http.Client{}, etags: map[string]clientCachedEntry{}}
 	if _, err := client.Status(ctx); err != nil {
 		if isConnectionRefused(err) {
 			return nil, ErrNotRunning
@@ -471,6 +475,18 @@ func (c *Client) draftPreview(ctx context.Context, id string, drop []string) (st
 }
 
 type DraftReview struct {
+	// Local context for historical drafts and publication warnings. Only Body
+	// and Comments form the GitHub preview.
+	Rechecks          []finding.Recheck `json:"rechecks,omitempty"`
+	Incomplete        bool              `json:"incomplete,omitempty"`
+	PendingRechecks   int               `json:"pending_rechecks,omitempty"`
+	PendingRecheckIDs []string          `json:"pending_recheck_ids"`
+	Partial           bool              `json:"partial,omitempty"`
+	PlannedVerdict    string            `json:"planned_verdict,omitempty"`
+	BodyTruncated     bool              `json:"body_truncated,omitempty"`
+	ResolutionReplies int               `json:"resolution_replies,omitempty"`
+
+	Digest   string             `json:"review_digest,omitempty"`
 	Owner    string             `json:"owner"`
 	Repo     string             `json:"repo"`
 	Number   int                `json:"number"`

@@ -49,6 +49,10 @@ type PostRecord struct {
 	InlineMinSeverity string            `json:"inline_min_severity,omitempty"`
 }
 
+// PublishIDLength is the number of hex characters in a new ledger intent ID.
+// Review previews reserve this space for the reconciliation marker.
+const PublishIDLength = 32
+
 type PublishIntent struct {
 	AutoReplies           bool              `json:"auto_replies,omitempty"`
 	ID                    string            `json:"id"`
@@ -118,6 +122,9 @@ type Draft struct {
 	// InlineMinSeverity is the resolved threshold used when rendering this
 	// draft. It is derived per read and is not persisted on the draft itself.
 	InlineMinSeverity string `json:"-"`
+	// PreviouslyPosted identifies findings the publisher will skip because
+	// they already have inline comments. Derived only for draft previews.
+	PreviouslyPosted []string `json:"-"`
 }
 
 func (d Draft) IsIncomplete() bool {
@@ -175,6 +182,18 @@ func (d *Draft) Kind() DraftKind {
 	return DraftKindReview
 }
 
+// ReviewRechecks returns the saved publication decisions when available.
+// A legacy receipt may only have the original draft's rechecks.
+func (d Draft) ReviewRechecks() []finding.Recheck {
+	if d.Posted != nil && len(d.Posted.Rechecks) > 0 {
+		return d.Posted.Rechecks
+	}
+	if d.Posted == nil && d.PublishIntent != nil && d.PublishIntent.Rechecks != nil {
+		return d.PublishIntent.Rechecks
+	}
+	return d.Rechecks
+}
+
 type DraftSummary struct {
 	Kind             DraftKind        `json:"kind,omitempty"`
 	ID               string           `json:"id"`
@@ -196,6 +215,7 @@ type DraftSummary struct {
 	Coverage         *CoverageSummary `json:"coverage,omitempty"`
 	Warnings         []string         `json:"warnings,omitempty"`
 	PostedReviewID   int64            `json:"posted_review_id,omitempty"`
+	PostedPartial    bool             `json:"posted_partial,omitempty"`
 	PostedHTMLURL    string           `json:"posted_html_url,omitempty"`
 	PostedAt         time.Time        `json:"posted_at,omitempty,omitzero"`
 	PublishIntentID  string           `json:"publish_intent_id,omitempty"`
@@ -207,6 +227,11 @@ type DraftSummary struct {
 	PublishReason    string           `json:"publish_reason,omitempty"`
 	PublishError     string           `json:"publish_error,omitempty"`
 	PublishWarnings  []string         `json:"publish_warnings,omitempty"`
+
+	PublishRetryAt      time.Time `json:"publish_retry_at,omitzero"`
+	CanTakeOver         bool      `json:"can_take_over,omitempty"`
+	TakeoverSupported   bool      `json:"takeover_supported,omitempty"`
+	PendingRecheckCount int       `json:"pending_recheck_count,omitempty"`
 }
 
 // NeedsDraftAttention includes unpublished drafts and any unresolved publish receipt.
@@ -233,6 +258,8 @@ func SummarizeDraft(draft Draft, posting bool) DraftSummary {
 		Warnings:      slices.Clone(draft.Warnings),
 		RetryDrops:    draft.RetryDrops,
 		FullReason:    draft.FullReason,
+
+		PendingRecheckCount: len(draft.PendingRechecks),
 	}
 	if draft.Coverage != nil {
 		cov := draft.Coverage.Sanitized()
@@ -254,6 +281,7 @@ func SummarizeDraft(draft Draft, posting bool) DraftSummary {
 	}
 	if draft.Posted != nil {
 		sum.PostedReviewID = draft.Posted.ReviewID
+		sum.PostedPartial = draft.Posted.Partial
 		sum.PostedHTMLURL = draft.Posted.HTMLURL
 		sum.PostedAt = draft.Posted.PostedAt
 	}

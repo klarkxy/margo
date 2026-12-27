@@ -107,6 +107,13 @@ func (h *clientHolder) CommitBatchRetry(ctx context.Context, commit engine.Batch
 	}
 	return c.CommitBatchRetry(ctx, commit)
 }
+func (h *clientHolder) ActiveBatchRetries(ctx context.Context) (engine.BatchIndex, error) {
+	c, e := h.get()
+	if e != nil {
+		return engine.BatchIndex{}, e
+	}
+	return c.ActiveBatchRetries(ctx)
+}
 func (h *clientHolder) BatchRetryProgress(ctx context.Context, id string) (engine.BatchProgress, error) {
 	c, err := h.get()
 	if err != nil {
@@ -156,12 +163,28 @@ func (h *clientHolder) PostDraftAs(ctx context.Context, id string, drop []string
 	}
 	return c.PostDraftAs(ctx, id, drop, login, head)
 }
-func (h *clientHolder) ReconcileDraft(ctx context.Context, id, intentID string) (runner.PostResult, error) {
+func (h *clientHolder) PostDraftConfirmed(ctx context.Context, id string, drop []string, login, head, digest string) (runner.PostResult, error) {
+	c, err := h.get()
+	if err != nil {
+		return runner.PostResult{}, err
+	}
+	return c.PostDraftConfirmed(ctx, id, drop, login, head, digest)
+}
+
+func (h *clientHolder) TakeOverDraft(ctx context.Context, id, head, login string) error {
+	c, err := h.get()
+	if err != nil {
+		return err
+	}
+	return c.TakeOverDraft(ctx, id, head, login)
+}
+
+func (h *clientHolder) ReconcileDraftAs(ctx context.Context, id, intentID, login string) (runner.PostResult, error) {
 	c, e := h.get()
 	if e != nil {
 		return runner.PostResult{}, e
 	}
-	return c.ReconcileDraft(ctx, id, intentID)
+	return c.ReconcileDraftAs(ctx, id, intentID, login)
 }
 func (h *clientHolder) DiscardDraft(ctx context.Context, id string) error {
 	c, e := h.get()

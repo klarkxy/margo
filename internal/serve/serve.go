@@ -12,7 +12,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gofrs/flock"
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/gh"
@@ -29,11 +28,17 @@ import (
 var ErrAlreadyRunning = errors.New("margo serve is already running")
 
 func Run(ctx context.Context, logw io.Writer) error {
+	return RunReplacing(ctx, logw, "")
+}
+
+// RunReplacing starts the actual serving process. A nonempty predecessor
+// selects the exact service instance that agreed to hand over its journal.
+func RunReplacing(ctx context.Context, logw io.Writer, predecessor string) error {
 	scheduler := gh.NewReadScheduler()
 	defer scheduler.Close()
 	stop := context.AfterFunc(ctx, scheduler.Close)
 	defer stop()
-	return run(ctx, logw, func(ctx context.Context, user string) (*gh.Client, error) {
+	return runService(ctx, logw, predecessor, func(ctx context.Context, user string) (*gh.Client, error) {
 		client, err := gh.NewClientFor(ctx, user)
 		if client != nil {
 			client.Scheduler = scheduler
@@ -43,6 +48,10 @@ func Run(ctx context.Context, logw io.Writer) error {
 }
 
 func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, string) (*gh.Client, error), executor engine.Executor) error {
+	return runService(ctx, logw, "", newGitHub, executor)
+}
+
+func runService(ctx context.Context, logw io.Writer, predecessor string, newGitHub func(context.Context, string) (*gh.Client, error), executor engine.Executor) error {
 	stateDir, err := store.StateDir()
 	if err != nil {
 		return err
@@ -50,30 +59,25 @@ func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, st
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		return err
 	}
-	lock := flock.New(filepath.Join(stateDir, "serve.lock"))
-	locked, err := lock.TryLock()
+	lock, err := claimService(ctx, stateDir, predecessor, newGitHub)
 	if err != nil {
 		return err
-	}
-	if !locked {
-		return ErrAlreadyRunning
 	}
 	defer lock.Unlock()
 	logw, closeLog := openServeLog(logw, serveLogPath(stateDir), maxServeLogBytes)
 	defer closeLog()
-	cfg, startupRevision, err := store.LoadConfigRevision()
-	if err != nil {
-		return fmt.Errorf("load startup config: %w", err)
+	cfg, startupRevision := lock.config, lock.revision
+	startupLogin, github := lock.login, lock.github
+	if predecessor == "" {
+		github, err = newGitHub(ctx, cfg.GitHub.User)
 	}
-	var startupLogin string
-	github, err := newGitHub(ctx, cfg.GitHub.User)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		fmt.Fprintf(logw, "warning: GitHub credentials unavailable at startup (%v); sign in from Margo or configure gh\n", err)
 		github = nil
-	} else if strings.TrimSpace(cfg.GitHub.User) != "" {
+	} else if predecessor == "" && strings.TrimSpace(cfg.GitHub.User) != "" {
 		login, err := github.VerifyIdentity(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -84,9 +88,7 @@ func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, st
 		} else {
 			startupLogin = login
 			fmt.Fprintf(logw, "GitHub identity: %s\n", login)
-			if cfg.Watch.Who == "" || cfg.Watch.Who == "mine" {
-				fmt.Fprintf(logw, "warning: github.user is %q, so watch.who=mine compares PR authors against the bot account and matches nothing; set watch.who to \"all\" or \"requested\" in config.json\n", cfg.GitHub.User)
-			}
+			logWatchIdentity(logw, cfg, login)
 		}
 	}
 	logf := func(format string, args ...any) {
@@ -187,6 +189,26 @@ func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, st
 		return err
 	}
 	handler := api.NewServer(api.Backend{
+		BeginHandoff: func(ctx context.Context, req api.HandoffRequest) error {
+			// Called under the local API's exclusive mutation lock.
+			expected := req.Revision
+			onDisk, revision, active, err := configFile.LoadSnapshot()
+			if err != nil {
+				return err
+			}
+			if expected == "" || revision != expected || active != expected ||
+				!strings.EqualFold(onDisk.GitHub.User, getActiveGitHubCfg().User) {
+				return errors.New("configuration changed during restart; check the active account and retry")
+			}
+			activeViewer, err := handoffIdentity(ctx, getGitHub(), eng.Snapshot().Me)
+			if err != nil {
+				return err
+			}
+			if activeViewer.ID != req.Identity.ID || !strings.EqualFold(activeViewer.Login, req.Identity.Login) {
+				return errors.New("replacement GitHub account differs from the running service")
+			}
+			return eng.BeginHandoffIf(ctx, func() error { return acceptHandoff(stateDir, req.Offer) })
+		},
 		Engine: eng, Watcher: w, GitHub: github, NewGitHub: newGitHub,
 		OnGitHubChanged: func(_ context.Context, client *gh.Client, ghCfg store.GitHubConfig) {
 			ghStateMu.Lock()
@@ -219,6 +241,18 @@ func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, st
 	}()
 	fmt.Fprintf(logw, "Margo service listening on %s\n", addr)
 	return eng.Run(ctx)
+}
+
+// An empty legacy watch selector is normal after migration to routes.
+// A named GitHub account can also be the author's own account.
+func logWatchIdentity(w io.Writer, cfg store.Config, login string) {
+	if cfg.Watch.Who == "" && cfg.Watch.Authors == nil {
+		return
+	}
+	rule, ok := store.LegacyWatchRule(cfg.Watch.Who, cfg.Watch.Authors)
+	if ok && len(rule.Who) == 1 && rule.Who[0] == store.RouteWhoMe {
+		fmt.Fprintf(w, "Legacy watch rule matches pull requests authored by %q.\n", login)
+	}
 }
 
 var v2StateEntries = []string{
