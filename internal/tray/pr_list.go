@@ -1,7 +1,6 @@
 package tray
 
 import (
-	"context"
 	"fmt"
 	"slices"
 	"strings"
@@ -13,65 +12,6 @@ import (
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
-
-type historyPage struct {
-	rows    []PRItem
-	before  string
-	done    bool
-	err     error
-	account string
-}
-
-func (a *App) moreHistory() {
-	p := &a.prs.history
-	before, account := p.before, p.account
-	var ats []engine.AttemptView
-	a.query("history", func(ctx context.Context) error {
-		var err error
-		ats, err = a.client.Attempts(ctx, 100, before)
-		return err
-	}, func(err error) {
-		if p.account != account {
-			return
-		}
-		p.err = err
-		if err != nil {
-			return
-		}
-		p.done = len(ats) < 100
-		if len(ats) == 0 {
-			return
-		}
-		last := ats[len(ats)-1].ID
-		if last == before || last == "" {
-			p.done = true
-		}
-		p.before = last
-		seen := map[string]bool{}
-		for _, it := range p.rows {
-			seen[it.Key] = true
-		}
-		for _, at := range ats {
-			key, err := state.ParsePRKey(at.PR)
-			if err != nil || seen[key.String()] {
-				continue
-			}
-			seen[key.String()] = true
-			// History reports an attempt outcome, never infers the GitHub state.
-			v := engine.PRView{Key: key, Last: &at, Head: at.Head, Current: &engine.RunStatus{Latest: &at, State: "filtered"}}
-			switch at.Outcome {
-			case state.OutcomeSucceeded:
-				v.Current.State = "done"
-			case state.OutcomeTimedOut, state.OutcomeFailed:
-				v.Current.State = "failed"
-			}
-			row := classifyPRs([]engine.PRView{v}, nil)[0]
-			row.Historical, row.Attention = true, attnNone
-			row.Title = at.Model + "  " + shortHead(at.Head)
-			p.rows = append(p.rows, row)
-		}
-	})
-}
 
 func shortHead(head string) string { return head[:min(8, len(head))] }
 
@@ -100,7 +40,7 @@ func (a *App) visiblePRs() []PRItem {
 		if p.filter == prFilterActive && it.Kind != kindQueued && it.Kind != kindRunning && it.Kind != kindCI {
 			continue
 		}
-		if q != "" && !strings.Contains(strings.ToLower(it.Key+" "+it.Title+" @"+it.Author), q) {
+		if !matchesPRQuery(it, q) {
 			continue
 		}
 		out = append(out, it)
@@ -145,8 +85,8 @@ func (a *App) prList(c *ui.Context) {
 				}
 			})
 		})
-		if p.filter == prFilterAll && !p.history.done && p.history.err == nil && p.history.before == "" && a.snap.Online && !a.isBusy("history") {
-			a.moreHistory()
+		if p.filter == prFilterAll {
+			a.ensureHistory()
 		}
 		list := a.visiblePRs()
 		if p.filter == prFilterAttention {
@@ -215,13 +155,8 @@ func (a *App) prList(c *ui.Context) {
 		if p.selected != p.target {
 			p.target = ""
 		}
-		if p.filter == prFilterAll && !p.history.done {
-			if p.history.err != nil {
-				muted(c, firstLine(errText(p.history.err))).MaxLines(2)
-			}
-			if ui.Button(c, a.T("pr.history")).Disabled(a.isBusy("history") || !a.snap.Online).FillWidth().Margin(sp2, sp3).Clicked() {
-				a.moreHistory()
-			}
+		if p.filter == prFilterAll {
+			a.historyFooter(c)
 		}
 	})
 }

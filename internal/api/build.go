@@ -17,6 +17,10 @@ var buildVersion = func() string {
 	return versionFromBuildInfo(info)
 }()
 
+// BuildVersion identifies the executable making the call. A running
+// daemon can still report an earlier version after a binary upgrade.
+func BuildVersion() string { return buildVersion }
+
 func versionFromBuildInfo(info *debug.BuildInfo) string {
 	if info == nil {
 		return unknownBuild
