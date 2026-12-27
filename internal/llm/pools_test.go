@@ -3,6 +3,7 @@ package llm
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -192,3 +193,25 @@ func TestParseRetryAfterAndHTTPPost(t *testing.T) {
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestJoinedStreamFailover(t *testing.T) {
+	rejected := &StreamError{Type: "invalid_request_error"}
+	retryable := &StreamError{Type: "server_error"}
+	for _, tc := range []struct {
+		other error
+		want  bool
+	}{
+		{retryable, true},
+		{&StreamError{Type: "context_length_exceeded"}, false},
+		{&HTTPError{StatusCode: 401}, true},
+		{errors.Join(retryable, context.Canceled), false},
+		{errors.Join(retryable, context.DeadlineExceeded), false},
+	} {
+		for _, cause := range []error{errors.Join(rejected, tc.other), errors.Join(tc.other, rejected)} {
+			err := fmt.Errorf("incomplete: %w", errors.Join(errors.New("format"), fmt.Errorf("reviewers: %w", cause)))
+			if got := IsFailoverEligibleError(err); got != tc.want {
+				t.Errorf("failover(%v)=%v, want %v", err, got, tc.want)
+			}
+		}
+	}
+}

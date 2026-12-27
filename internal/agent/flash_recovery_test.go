@@ -228,3 +228,67 @@ func TestFlashRecoverySharesTurnDeadline(t *testing.T) {
 		}
 	})
 }
+
+func TestFlashCheckpointRemembersUnbilledRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cut := &llm.StreamError{Type: "api_error", Summary: reasoningCut}
+		stop := &llm.HTTPError{StatusCode: 503, RetryAfter: time.Hour}
+		first := flashStreamer{&fakeStreamer{responses: [][]llm.Event{nil, nil}, errs: []error{cut, stop}}}
+		var cp TurnCheckpoint
+		cfg := RunConfig{Model: flashModel, Effort: "low", MaxTurns: 8, OnCheckpoint: func(next TurnCheckpoint) { cp = next }}
+		initial := []llm.Part{{Kind: llm.PartText, Text: "review", Cache: true}}
+		res, err := Run(t.Context(), first, cfg, initial)
+		if !errors.Is(err, stop) || len(first.requests) != 2 || !strings.Contains(lastUserText(t, first.requests[1]), "Output limit reached") ||
+			res.Usage != (llm.Usage{}) || cp.CompletedTurns != 0 || !cp.FlashRecoveryUsed || !cp.ValidFor(flashModel, 0) || !reflect.DeepEqual(cp.Messages, first.requests[0].Messages) {
+			t.Fatalf("interrupted recovery: calls=%d cp=%+v err=%v", len(first.requests), cp, err)
+		}
+		data, err := json.Marshal(cp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(data, &cfg.Resume); err != nil {
+			t.Fatal(err)
+		}
+		next := flashStreamer{&fakeStreamer{responses: [][]llm.Event{nil, textEvents("ok", "stop")}, errs: []error{cut}}}
+		res, err = Run(t.Context(), next, cfg, initial)
+		if err != nil || res.Text != "ok" || len(next.requests) != 2 || res.Stats.Turns != 1 || res.Usage.Total() != 12 {
+			t.Fatalf("resume: calls=%d stats=%+v err=%v", len(next.requests), res.Stats, err)
+		}
+		for _, req := range next.requests {
+			if !reflect.DeepEqual(req.Messages, first.requests[0].Messages) {
+				t.Fatal("spent recovery prompt was replayed or granted again")
+			}
+		}
+	})
+}
+
+func TestFlashLegacyCorrectionKeepsChargesButDropsRepairPrompt(t *testing.T) {
+	task := llm.TextMessage("user", "review")
+	legacy := TurnCheckpoint{
+		Model: flashModel, CompletedTurns: 1, FormatRetries: 1, FlashRecoveryUsed: true, RepairPromptTokens: 31999,
+		PriorUsage: llm.Usage{UncachedInput: 38, Output: 4},
+		Messages:   []llm.Message{task, llm.TextMessage("assistant", "stale answer"), llm.TextMessage("user", "stale correction")},
+	}
+	clean := legacy.ForRetry(8, 100)
+	if clean == nil || clean.RepairPromptTokens != 0 || clean.FormatRetries != 0 || clean.CompletedTurns != 0 || !clean.FlashRecoveryUsed ||
+		clean.PriorUsage != legacy.PriorUsage || !reflect.DeepEqual(clean.Messages, legacy.Messages[:1]) || legacy.RepairPromptTokens != 31999 {
+		t.Fatalf("invalid recovery from legacy correction: %+v", clean)
+	}
+	// A stale prompt estimate can also occur on an otherwise clean task.
+	orphan := *clean
+	orphan.RepairPromptTokens = 31999
+	if next := orphan.ForRetry(8, 100); next == nil || next.RepairPromptTokens != 0 || !next.FlashRecoveryUsed {
+		t.Fatal("stale estimate survived without its repair")
+	}
+
+	s := flashStreamer{&fakeStreamer{responses: [][]llm.Event{textEvents("cut", "length"), textEvents("ok", "stop")}}}
+	cfg := RunConfig{Model: flashModel, Effort: "low", MaxTurns: 8, MaxTokens: 100, ContextWindow: 32000, Resume: &legacy}
+	res, err := Run(t.Context(), s, cfg, task.Parts)
+	if err != nil || res.Text != "ok" || len(s.requests) != 2 || res.Stats.FormatRetries != 1 || res.Usage.Total() != 24 {
+		t.Fatalf("resume: calls=%d stats=%+v err=%v", len(s.requests), res.Stats, err)
+	}
+	if s.requests[0].MaxTokens != 58 || s.requests[1].MaxTokens != 46 || !reflect.DeepEqual(s.requests[0].Messages, legacy.Messages[:1]) ||
+		strings.Contains(lastUserText(t, s.requests[1]), "Output limit reached") {
+		t.Fatal("legacy correction reset the billed balance, reissued recovery, or leaked a stale prompt")
+	}
+}

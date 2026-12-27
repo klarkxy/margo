@@ -55,3 +55,15 @@ func (c *Client) PullCommentDeleted(ctx context.Context, repo string, id int64) 
 	}
 	return false, err
 }
+
+// PullReviewDeleted checks an ID omitted from an accessible PR's review list.
+// A successful lookup confirms presence only and never authorizes a deletion.
+func (c *Client) PullReviewDeleted(ctx context.Context, owner, repo string, number int, id int64) (bool, error) {
+	path := fmt.Sprintf("/repos/%s/%s/pulls/%d/reviews/%d", url.PathEscape(owner), url.PathEscape(repo), number, id)
+	err := c.do(ctx, http.MethodGet, path, nil, nil)
+	var api *APIError
+	if errors.As(err, &api) && api.Status == http.StatusNotFound && !api.RateLimited {
+		return true, nil
+	}
+	return false, err
+}

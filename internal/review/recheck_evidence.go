@@ -260,7 +260,7 @@ func (r recheckRead) containsLine(number int) bool {
 	}
 	numbered := fmt.Sprintf("%5d  ", number)
 	for line := range strings.Lines(r.output) {
-		if strings.HasPrefix(line, "[dependency fallback:") {
+		if agent.IsDependencySourceNote(line) {
 			return false
 		} else if strings.HasPrefix(line, numbered) {
 			return true
@@ -364,7 +364,7 @@ func runTargetOnlyRecheck(
 	mb := NewManifestBuilder("recheck")
 	_ = mb.SealSelected()
 	if retErr != nil {
-		_ = mb.SetRunFailure(classifyFailure(retErr), retErr.Error())
+		_ = mb.SetRunFailure(recheckFailureClass(retErr, out.report.Stats), retErr.Error())
 	}
 	if manifest, merr := mb.Finalize(result.Duration); merr == nil {
 		summary := manifest.Summary()
@@ -391,7 +391,7 @@ func runRecheckWithCheckpoint(
 	addUsage func(string, llm.Usage),
 	historyFor func(Endpoint) []llm.Message,
 ) recheckOutcome {
-	if savedRechecks, savedReport, ok := cp.recheckState(); ok {
+	if savedRechecks, savedReport, ok := cp.completedRecheck(opts.Input.Prior); ok {
 		return recheckOutcome{rechecks: savedRechecks, report: savedReport}
 	}
 	report := AgentReport{Name: "recheck", Kind: "recheck"}
@@ -401,14 +401,26 @@ func runRecheckWithCheckpoint(
 	})
 	out := recheckOutcome{report: report}
 	prior := opts.Input.Prior
+	var slot agentSlot
+	// A queue timeout or a fresh attempt on another endpoint cannot
+	// invalidate a turn this agent never resumed or replaced.
+	ownsTurn := false
 	finish := func(err error) {
 		err = timeoutError(ctx, err, opts.Timeout)
-		out.err = err
-		for _, item := range prior {
-			f := item.Finding
-			out.rechecks = append(out.rechecks, finding.Recheck{ID: f.ID, Status: finding.RecheckUnclear, ExecutionFailed: err != nil, Kind: f.Kind, Severity: f.Severity, Title: f.Title, Path: f.Path, StartLine: f.StartLine, EndLine: f.EndLine})
+		out.err = slot.wrap(err)
+		if opts.TargetOnly {
+			// A failed target must not update the ledger or produce a reply.
+			out.rechecks = nil
+		} else if len(out.rechecks) == 0 {
+			for _, item := range prior {
+				f := item.Finding
+				out.rechecks = append(out.rechecks, finding.Recheck{ID: f.ID, Status: finding.RecheckUnclear, ExecutionFailed: true, Kind: f.Kind, Severity: f.Severity, Title: f.Title, Path: f.Path, StartLine: f.StartLine, EndLine: f.EndLine})
+			}
 		}
 		if err != nil {
+			if ownsTurn {
+				resetFailedRecheck(cp, err, report.Stats)
+			}
 			report.fail(err)
 			out.failure = &Failure{Agent: "recheck", Error: report.Error}
 		}
@@ -433,7 +445,7 @@ func runRecheckWithCheckpoint(
 	defer gateRelease()
 
 	slotStart := time.Now()
-	slot, err := acquireAgentSlot(ctx, opts, cp, "recheck", priorityFanout, true)
+	slot, err = acquireAgentSlot(ctx, opts, cp, "recheck", priorityFanout, true)
 	obs.RecordQueueWait(time.Since(slotStart))
 	if err != nil {
 		finish(err)
@@ -452,10 +464,10 @@ func runRecheckWithCheckpoint(
 		history = historyFor(slot.Endpoint)
 	}
 	toolset, fileReader := trackRecheckReads(toolset)
-	resume, onCheckpoint := cp.agentHooks("recheck", history, slot.Name)
+	// runAgent validates this slot's selected history and receipts before
+	// seeding the reader with the accepted worker turns.
 	fileReader.head = opts.Input.Head
 	cfg := agent.RunConfig{
-		OnStart:         fileReader.seedFromResumedTurnCheckpoint,
 		Model:           slot.Model,
 		CheckpointModel: slot.Name,
 		Effort:          effort,
@@ -473,8 +485,6 @@ func runRecheckWithCheckpoint(
 		Observer:        agentObserverInterface(obs),
 		OnLiveEvent:     wrapLiveEventWithBudget(liveWorker.OnAgentEvent, opts.budgetTracker),
 		History:         history,
-		Resume:          resume,
-		OnCheckpoint:    onCheckpoint,
 		OnFirstResponse: gateRelease,
 	}
 	task := recheckTaskWithOptions(prior, opts.Language, opts.Experiments.ReasoningFirst)
@@ -485,14 +495,25 @@ func runRecheckWithCheckpoint(
 	if history != nil {
 		initial = []llm.Part{{Kind: llm.PartText, Text: task}}
 	}
+	if err := opts.fitRestoredWorker(&cfg, initial); err != nil {
+		finish(err)
+		return out
+	}
 	activeStart := time.Now()
-	res, err := runAgent(ctx, slot.Client, cfg, initial)
+	res, ownsTurn, err := cp.runAgentWithOwnership(ctx, "recheck", slot.Client, cfg, initial, fileReader.seedFromResumedTurnCheckpoint)
 	obs.RecordTiming(activeStart, time.Now())
 	report.Stats = res.Stats
 	addUsage("recheck", res.Usage)
 	if err != nil {
-		cp.clearExhaustedProgress("recheck", err)
-		finish(slot.wrap(err))
+		finish(err)
+		return out
+	}
+	if ctx.Err() != nil {
+		finish(ctx.Err())
+		return out
+	}
+	if isTruncatedStop(res.Stats) {
+		finish(errTruncatedRecheck)
 		return out
 	}
 	byID := map[string]recheckResponse{}
@@ -501,12 +522,19 @@ func runRecheckWithCheckpoint(
 		finish(err)
 		return out
 	}
-	if opts.TargetOnly && len(rechecks) != 1 {
-		rechecks = nil
-	}
 	for _, raw := range rechecks {
+		if previous, duplicate := byID[raw.ID]; duplicate && previous != raw {
+			// A conflicting ID stays invalid even if a later entry repeats
+			// the original. Identical decisions carry no extra information.
+			byID[raw.ID] = recheckResponse{}
+			continue
+		}
 		byID[raw.ID] = raw
 	}
+	if opts.TargetOnly && len(byID) != 1 {
+		byID = nil
+	}
+	incomplete := false
 	for _, item := range prior {
 		f := item.Finding
 		raw := byID[f.ID]
@@ -537,7 +565,6 @@ func runRecheckWithCheckpoint(
 				changed, err := targetLineChanged(ctx, opts, evidencePath, int(raw.Evidence.Line))
 				if err != nil {
 					finish(fmt.Errorf("target recheck incomplete: compare original published commit: %w", err))
-					out.rechecks = nil
 					return out
 				}
 				if !changed {
@@ -555,7 +582,9 @@ func runRecheckWithCheckpoint(
 			}
 		default:
 			recheck.Status = finding.RecheckUnclear
+			recheck.ExecutionFailed = true
 			recheck.Note = ""
+			incomplete = true
 		}
 		recheck.Kind = f.Kind
 		recheck.Severity = f.Severity
@@ -564,6 +593,10 @@ func runRecheckWithCheckpoint(
 		recheck.StartLine = f.StartLine
 		recheck.EndLine = f.EndLine
 		out.rechecks = append(out.rechecks, recheck)
+	}
+	if incomplete {
+		finish(errIncompleteRecheck)
+		return out
 	}
 	out.report = report
 	cp.recordRecheckDone(out.rechecks, report)

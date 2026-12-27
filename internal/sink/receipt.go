@@ -10,6 +10,25 @@ func PublishMarker(id string) string { return "<!-- margo-publish:" + id + " -->
 
 func PublishPartMarker(id string) string { return "<!-- margo-publish:" + id + ":part -->" }
 
+// ParseReviewVerdict reads only the fixed header of an already verified
+// primary review. Legacy bodies can start directly with the verdict line.
+// Text in findings, translations and quoted comments is never authoritative.
+func ParseReviewVerdict(body, head string) (string, bool) {
+	line, rest, _ := strings.Cut(body, "\n")
+	if strings.TrimSuffix(line, "\r") == "<!-- margo "+headMetadata(head)+" -->" {
+		line, _, _ = strings.Cut(rest, "\n")
+	}
+	verdict, ok := strings.CutPrefix(strings.TrimSuffix(line, "\r"), "Review: ")
+	if !ok {
+		return "", false
+	}
+	switch verdict {
+	case VerdictApproved, VerdictNeedsDecision, VerdictChangesRequested:
+		return verdict, true
+	}
+	return "", false
+}
+
 // MatchResolution returns (0, true) for uncertain delivery. Retrying a POST in
 // that state could duplicate a reply, while picking an ID could claim a copy.
 func MatchResolution(comments []gh.PullComment, root, publisher int64, body, publishID string) (int64, bool) {

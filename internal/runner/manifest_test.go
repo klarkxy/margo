@@ -18,6 +18,7 @@ import (
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/secret"
+	"github.com/klarkxy/margo/internal/sink"
 	"github.com/klarkxy/margo/internal/source"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -141,7 +142,8 @@ func TestPreparePRReviewPersistsDraftCoverageWithoutSensitivePaths(t *testing.T)
 			oldExecuteReview := executeReview
 			executeReview = func(ctx context.Context, cfg store.Config, opts ReviewOptions, input *source.ReviewInput) (review.Result, error) {
 				return review.Result{
-					Model: "fake",
+					Model:      "fake",
+					Assessment: &finding.Assessment{Verdict: finding.AssessmentApproved, Summary: "Planner summary."},
 					Coverage: &store.CoverageSummary{
 						Status:          store.CoveragePartial,
 						Mode:            "groups",
@@ -179,6 +181,11 @@ func TestPreparePRReviewPersistsDraftCoverageWithoutSensitivePaths(t *testing.T)
 			loaded, err := db.LoadDraft(prRes.Draft.ID)
 			if err != nil {
 				t.Fatalf("LoadDraft: %v", err)
+			}
+			for _, a := range []*finding.Assessment{prRes.Review.Assessment, prRes.Draft.Assessment, loaded.Assessment} {
+				if a == nil || a.Verdict != finding.AssessmentNeedsDecision || a.Summary != "Planner summary." {
+					t.Fatalf("approval escaped into PR result or persisted draft: %+v", a)
+				}
 			}
 			if loaded.Coverage == nil || loaded.Coverage.Status != store.CoveragePartial || len(loaded.Coverage.UnreviewedFiles) != 1 || loaded.Coverage.UnreviewedFiles[0] != "a.go" {
 				t.Fatalf("loaded draft coverage = %+v", loaded.Coverage)
@@ -248,6 +255,59 @@ func TestLegacyIncompleteDirectionsBaselineForcesFullReview(t *testing.T) {
 			}
 			if prRes.Draft.FullReason != gotInput.FullReason {
 				t.Fatalf("draft FullReason = %q, want %q", prRes.Draft.FullReason, gotInput.FullReason)
+			}
+		})
+	}
+}
+
+func TestPreparePRReviewPreservesRecheckApproval(t *testing.T) {
+	_, base, head := setupReviewPRRepo(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/o/r/pulls/7":
+			fmt.Fprintf(w, `{"number":7,"state":"open","user":{"login":"alice"},"head":{"sha":%q},"base":{"repo":{"full_name":"o/r"},"sha":%q,"ref":"main"}}`, head, base)
+		case "/repos/o/r/pulls/7/comments":
+			fmt.Fprint(w, "[]")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	original := executeReview
+	defer func() { executeReview = original }()
+	for _, verdict := range []string{finding.AssessmentApproved, finding.AssessmentNeedsDecision, finding.AssessmentChangesRequested} {
+		t.Run(verdict, func(t *testing.T) {
+			executeReview = func(context.Context, store.Config, ReviewOptions, *source.ReviewInput) (review.Result, error) {
+				res := review.Result{
+					Assessment: &finding.Assessment{Verdict: verdict, Summary: "plan"},
+					Rechecks:   []finding.Recheck{{ID: "f1", ExecutionFailed: true, Status: finding.RecheckUnclear}},
+					Coverage: &store.CoverageSummary{Status: store.CoverageFailed, SelectedFiles: 1, CompletedFiles: 1,
+						RunFailure: &store.RunFailure{RecheckOnly: true, Classification: store.FailureFormat}},
+				}
+				res.ApplyCoverageAssessment()
+				return res, nil
+			}
+			db := openBookLedger(t)
+			res, err := reviewPRForTest(t.Context(), Deps{
+				Ledger: db, Config: store.Config{Model: "fake", Repos: []store.RepoConfig{{Name: "o/r"}}},
+				GitHub: &gh.Client{BaseURL: server.URL, HTTP: server.Client()},
+			}, PRRequest{Owner: "o", Repo: "r", Number: 7})
+			if err != nil {
+				t.Fatal(err)
+			}
+			draft, err := db.LoadDraft(res.Draft.ID)
+			if err != nil || draft.Assessment == nil || draft.Assessment.Verdict == finding.AssessmentApproved ||
+				draft.RecheckApprovalWithheld != (verdict == finding.AssessmentApproved) {
+				t.Fatalf("bad draft: %+v err=%v", draft, err)
+			}
+			draft.Rechecks = []finding.Recheck{{ID: "f1", Status: finding.RecheckResolved}}
+			draft.ClearRecheckFailure()
+			if draft.Assessment.Verdict != verdict || draft.Assessment.Summary != "plan" || sink.Verdict(draft, nil) != verdict || draft.RecheckApprovalWithheld {
+				t.Fatalf("repaired assessment=%+v verdict=%s", draft.Assessment, sink.Verdict(draft, nil))
+			}
+			draft.Rechecks = []finding.Recheck{{ID: "f1", Kind: finding.KindBug, Status: finding.RecheckOpen, Severity: finding.SeverityError}}
+			if sink.Verdict(draft, nil) != sink.VerdictChangesRequested {
+				t.Fatal("independent blocker lost after repair")
 			}
 		})
 	}

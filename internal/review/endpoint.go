@@ -19,6 +19,17 @@ func missingModelEndpoint(err error) bool {
 	return errors.As(err, &e) && e.StatusCode == http.StatusNotFound
 }
 
+// A provider may report a non-retryable rejection or wrap a transport
+// deadline. Neither is a valid model answer or a failed format check.
+func providerFailure(err error) bool {
+	return err != nil && (llm.IsFailoverEligibleError(err) || errors.Is(err, llm.ErrMissingAPIKey) ||
+		errors.As(err, new(*llm.StreamError)) || errors.As(err, new(*llm.StreamProtocolError)) ||
+		errors.As(err, new(*llm.MagpieIdentityError)) || errors.As(err, new(*llm.RequestError)) ||
+		errors.As(err, new(*llm.TransportError)) ||
+		errors.As(err, new(*llm.StreamClosedError)) || errors.As(err, new(*llm.StreamIdleError)) ||
+		errors.As(err, new(*llm.StreamBreakerError)) || errors.As(err, new(*llm.HTTPError)))
+}
+
 // A generic review can recover from an unusable plan. It cannot fix an
 // endpoint rejection or a rate limit that survived the stream retry policy.
 func endpointBlocksFallback(err error) bool {
@@ -103,6 +114,18 @@ func hasNestedEndpointOrJoin(e error) bool {
 
 func EndpointFailures(err error, home string) map[string]error {
 	return EndpointFailuresWithLimits(err, home, nil)
+}
+
+// FailoverEndpoints excludes task-only failures from pool member selection.
+// Keep those errors in the original review result for retry policy and attribution.
+func (r Result) FailoverEndpoints(err error) map[string]error {
+	failures := EndpointFailuresWithLimits(err, r.Model, r.EndpointLimits())
+	for name, cause := range failures {
+		if !providerFailure(cause) {
+			delete(failures, name)
+		}
+	}
+	return failures
 }
 
 // EndpointFailuresWithLimits groups all causes before touching a breaker.

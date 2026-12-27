@@ -199,6 +199,13 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 				recoverFailed = true
 				continue
 			}
+			if view.Trigger != triggerRecheck && ev.Outcome == state.OutcomeSucceeded && ev.DraftID != "" {
+				if err := e.finishDraftCheckpoint(key, ev); err != nil {
+					e.logf("recover checkpoint finish %s: %v", ev.ID, err)
+					recoverFailed = true
+					continue
+				}
+			}
 			if err := e.book.AcknowledgeAttemptFinish(key, ev.ID); err != nil {
 				e.logf("acknowledge recovered finish %s: %v", ev.ID, err)
 			}

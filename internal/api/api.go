@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -9,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -46,8 +48,7 @@ type metricsCacheState struct {
 	version      uint64
 	doctorHash   [32]byte
 	doctorExists bool
-	etag         string
-	metrics      Metrics
+	response     metricsResponse
 }
 
 type RepoInfo interface {
@@ -101,9 +102,13 @@ type Handler struct {
 func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
+	_ = encodeJSON(w, value)
+}
+
+func encodeJSON(w io.Writer, value any) error {
 	enc := json.NewEncoder(w)
 	enc.SetEscapeHTML(false)
-	_ = enc.Encode(value)
+	return enc.Encode(value)
 }
 
 func checkETagMatch(w http.ResponseWriter, r *http.Request, etag string) bool {
@@ -139,7 +144,7 @@ type draftResponse struct {
 }
 
 func draftForAPI(draft store.Draft) draftResponse {
-	return draftResponse{Draft: draft, Posting: draft.Posting, PreviouslyPosted: draft.PreviouslyPosted}
+	return draftResponse{Draft: draft.ForReport(), Posting: draft.Posting, PreviouslyPosted: draft.PreviouslyPosted}
 }
 
 // inlineMinSeverityForPreview resolves the live threshold for an open draft.
@@ -159,7 +164,8 @@ func inlineMinSeverityForPreview(draft *store.Draft, cfg func() (store.Config, e
 }
 
 func (d draftResponse) toDraft() store.Draft {
-	draft := d.Draft
+	// Clients may be reading drafts from a service predating this guard.
+	draft := d.Draft.ForReport()
 	draft.Posting = d.Posting
 	draft.PreviouslyPosted = d.PreviouslyPosted
 	return draft
@@ -214,22 +220,28 @@ func readDoctorRaw() ([]byte, bool, store.DoctorState, error) {
 	return raw, true, doc, nil
 }
 
-func cloneMetrics(m Metrics) Metrics {
-	out := m
-	if m.RangeSince != nil {
-		s := *m.RangeSince
-		out.RangeSince = &s
+// Discovery and worker availability can advance the snapshot without
+// changing metrics. Validate the exact bytes served on misses and hits.
+type metricsResponse struct {
+	etag string
+	body []byte
+}
+
+func newMetricsResponse(m Metrics) (metricsResponse, error) {
+	var buf bytes.Buffer
+	if err := encodeJSON(&buf, m); err != nil {
+		return metricsResponse{}, err
 	}
-	if m.RangeUntil != nil {
-		u := *m.RangeUntil
-		out.RangeUntil = &u
+	body := buf.Bytes()
+	return metricsResponse{etag: fmt.Sprintf(`"m-%x"`, sha256.Sum256(body)), body: body}, nil
+}
+
+func (resp metricsResponse) write(w http.ResponseWriter, r *http.Request) {
+	if checkETagMatch(w, r, resp.etag) {
+		return
 	}
-	out.Trend = slices.Clone(m.Trend)
-	out.ByModel = append([]ModelMetrics(nil), m.ByModel...)
-	out.ByRepo = append([]RepoMetrics(nil), m.ByRepo...)
-	out.Recent = append([]RunMetric(nil), m.Recent...)
-	out.Doctor = append([]store.DoctorResult(nil), m.Doctor...)
-	return out
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(resp.body)
 }
 
 type ConfigFile struct {
@@ -1329,13 +1341,9 @@ func NewServer(b Backend) *Handler {
 		if docErr == nil && rangeName == MetricsRangeAll {
 			h.metricsCache.mu.Lock()
 			if h.metricsCache.valid && h.metricsCache.version == snap.Version && h.metricsCache.doctorExists == docExists && h.metricsCache.doctorHash == docHash {
-				etag := h.metricsCache.etag
-				cached := cloneMetrics(h.metricsCache.metrics)
+				resp := h.metricsCache.response
 				h.metricsCache.mu.Unlock()
-				if checkETagMatch(w, r, etag) {
-					return
-				}
-				writeJSON(w, 200, cached)
+				resp.write(w, r)
 				return
 			}
 			h.metricsCache.mu.Unlock()
@@ -1349,20 +1357,22 @@ func NewServer(b Backend) *Handler {
 		}
 		computed := buildMetricsForWindow(attempts, snap, doc.Results, docErr, rangeName, since, until)
 		if docErr == nil && rangeName == MetricsRangeAll && computed.RunningJobs == 0 {
-			etag := fmt.Sprintf(`"m-%d-%x"`, snap.Version, docHash[:8])
+			resp, err := newMetricsResponse(computed)
+			if err != nil {
+				writeError(w, err)
+				return
+			}
 			h.metricsCache.mu.Lock()
 			if !h.metricsCache.valid || snap.Version >= h.metricsCache.version {
 				h.metricsCache.valid = true
 				h.metricsCache.version = snap.Version
 				h.metricsCache.doctorExists = docExists
 				h.metricsCache.doctorHash = docHash
-				h.metricsCache.etag = etag
-				h.metricsCache.metrics = cloneMetrics(computed)
+				h.metricsCache.response = resp
 			}
 			h.metricsCache.mu.Unlock()
-			if checkETagMatch(w, r, etag) {
-				return
-			}
+			resp.write(w, r)
+			return
 		}
 		writeJSON(w, 200, computed)
 	})

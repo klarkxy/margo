@@ -340,7 +340,7 @@ func printLocalReview(result review.Result, meta sink.Metadata, asJSON, asMarkdo
 		if meta.LiveInput {
 			fmt.Println(l.LiveInputNotice())
 		}
-		if assessed := l.AssessmentTerminal(result.Assessment); assessed != "" {
+		if assessed := l.AssessmentTerminal(meta.Coverage.ReportAssessment(meta.Assessment)); assessed != "" {
 			fmt.Print(assessed)
 		}
 		fmt.Print(l.Terminal(result.Findings, verbose, directionsOutsideCoverage(result.IncompleteDirections, meta.Coverage)...))
