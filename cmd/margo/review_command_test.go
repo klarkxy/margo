@@ -440,7 +440,9 @@ func TestRunReviewEmitsPartialJSONOnError(t *testing.T) {
 	setupReviewCommandStubs(t, "")
 	executeLocalReview = func(_ context.Context, _ store.Config, _ runner.ReviewOptions, _ *source.ReviewInput) (review.Result, error) {
 		return review.Result{
-			Model: "fake/model",
+			Model:      "fake/model",
+			Assessment: &finding.Assessment{Verdict: finding.AssessmentApproved, Summary: "Planner summary."},
+			Coverage:   &store.CoverageSummary{Status: store.CoveragePartial, SelectedDirections: 2, CompletedDirections: 1, FailedDirections: 1},
 			Findings: []finding.Finding{{
 				Kind:      finding.KindBug,
 				Severity:  finding.SeverityWarning,
@@ -474,10 +476,51 @@ func TestRunReviewEmitsPartialJSONOnError(t *testing.T) {
 	if len(payload.Findings) != 1 || payload.Findings[0].Title != "Unchecked error return" {
 		t.Fatalf("unexpected findings: %+v", payload.Findings)
 	}
+	if payload.Metadata.Assessment == nil || payload.Metadata.Assessment.Verdict != finding.AssessmentNeedsDecision {
+		t.Fatalf("unexpected partial assessment: %+v", payload.Metadata.Assessment)
+	}
 	if len(payload.Metadata.IncompleteDirections) != 1 || payload.Metadata.IncompleteDirections[0] != "security" {
 		t.Fatalf("unexpected incomplete directions: %v", payload.Metadata.IncompleteDirections)
 	}
 	if len(payload.Metadata.Warnings) == 0 || !strings.Contains(payload.Metadata.Warnings[0], "Partial review results:") {
 		t.Fatalf("unexpected warnings: %v", payload.Metadata.Warnings)
+	}
+}
+
+func TestLocalReviewAssessmentReflectsCoverage(t *testing.T) {
+	for _, status := range []store.CoverageStatus{store.CoverageFailed, store.CoveragePartial} {
+		t.Run(string(status), func(t *testing.T) {
+			res := review.Result{
+				Assessment: &finding.Assessment{Verdict: finding.AssessmentApproved, Summary: "Summary.", Direction: "Design."},
+				Coverage:   &store.CoverageSummary{Status: status, SelectedFiles: 59, FailedFiles: 59, SelectedDirections: 4, FailedDirections: 4},
+				Findings:   []finding.Finding{},
+			}
+			if status == store.CoveragePartial {
+				res.Coverage.CompletedDirections, res.Coverage.FailedDirections = 1, 3
+			}
+			for _, format := range []string{"json", "md", "terminal"} {
+				var code int
+				out, stderr := captureOutput(t, func() {
+					code = finishLocalReview(res, nil, "fake", false, format == "json", format == "md", false, "en")
+				})
+				if code != 0 || strings.Contains(out, "approved") || !strings.Contains(out, "needs-decision") {
+					t.Errorf("%s: exit=%d stdout=%s stderr=%s", format, code, out, stderr)
+				}
+				if format == "json" {
+					var got struct {
+						Findings []finding.Finding
+						Metadata sink.Metadata
+					}
+					if err := json.Unmarshal([]byte(out), &got); err != nil || got.Findings == nil || got.Metadata.Assessment == nil ||
+						got.Metadata.Assessment.Summary != "Summary." || got.Metadata.Assessment.Direction != "Design." ||
+						got.Metadata.Coverage == nil || got.Metadata.Coverage.Status != status {
+						t.Errorf("JSON contract: %s, err=%v", out, err)
+					}
+				}
+			}
+			if res.Assessment.Verdict != finding.AssessmentApproved {
+				t.Fatal("mutated the caller's assessment")
+			}
+		})
 	}
 }

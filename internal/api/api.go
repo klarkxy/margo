@@ -144,7 +144,7 @@ type draftResponse struct {
 }
 
 func draftForAPI(draft store.Draft) draftResponse {
-	return draftResponse{Draft: draft, Posting: draft.Posting, PreviouslyPosted: draft.PreviouslyPosted}
+	return draftResponse{Draft: draft.ForReport(), Posting: draft.Posting, PreviouslyPosted: draft.PreviouslyPosted}
 }
 
 // inlineMinSeverityForPreview resolves the live threshold for an open draft.
@@ -164,7 +164,8 @@ func inlineMinSeverityForPreview(draft *store.Draft, cfg func() (store.Config, e
 }
 
 func (d draftResponse) toDraft() store.Draft {
-	draft := d.Draft
+	// Clients may be reading drafts from a service predating this guard.
+	draft := d.Draft.ForReport()
 	draft.Posting = d.Posting
 	draft.PreviouslyPosted = d.PreviouslyPosted
 	return draft

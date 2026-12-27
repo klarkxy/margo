@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"iter"
 	"net/http"
 	"strings"
@@ -459,7 +458,7 @@ func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Ev
 				yield(Event{}, failure(msg.Data))
 				return false
 			}
-			yield(Event{}, fmt.Errorf("decode openai chat stream event: %w", err))
+			yield(Event{}, streamProtocolErrorf("decode openai chat stream event: %w", err))
 			return false
 		}
 		// Even a failed request can carry a final usage record. Report it
@@ -536,7 +535,7 @@ func (s *chatToolStream) delta(index int, id, name, args string, yield func(Even
 		s.order = append(s.order, c)
 	}
 	if id != "" && c.start.ID != "" && id != c.start.ID || name != "" && c.start.Name != "" && name != c.start.Name {
-		yield(Event{}, errors.New("openai chat: conflicting tool call identity"))
+		yield(Event{}, streamProtocolErrorf("openai chat: conflicting tool call identity"))
 		return false
 	}
 	if !c.started {
@@ -564,7 +563,7 @@ func (s *chatToolStream) flush(finish bool, yield func(Event, error) bool) bool 
 			if !finish {
 				break
 			}
-			yield(Event{}, errors.New("openai chat: incomplete tool call identity"))
+			yield(Event{}, streamProtocolErrorf("openai chat: incomplete tool call identity"))
 			return false
 		}
 		if !yield(Event{Kind: EventToolCallStart, ToolCall: &c.start}, nil) {
