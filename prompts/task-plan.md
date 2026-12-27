@@ -10,7 +10,7 @@ Change scale: {{CHANGE_SCALE}}.
 
 Name a falsifiable risk and the condition that would expose it. Give each reviewer at most 3 focused questions on that risk. Combine checks along the same failure path, separate unrelated risks, and avoid duplicate work. Leave line-level judgments to the reviewers. Use a tool only for a missing fact necessary to divide the work or confirm an architectural boundary. Reviewers cannot see your tool results. You have up to 3 model turns for this task.
 
-For a file-specific direction, add an optional `files` array with exact paths from the diff. List the files assigned to that reviewer. Mention supporting files in the questions. Omit `files` for cross-cutting work.
+For a file-specific direction, add an optional `files` array with exact paths from the diff. List the files assigned to that reviewer, keeping file ownership disjoint across directions wherever possible so sibling reviewers do not redundantly read the same non-surveyed files. Mention supporting files in the questions. Omit `files` for cross-cutting work.
 
 Keep internal review coordination strictly inside `directions`. `assessment.summary` and `assessment.direction` are published verbatim to the pull request author and maintainers as final review commentary—write them as standalone, user-facing prose and never refer to downstream reviewers, subsequent review stages, follow-up checks, or internal handoffs.
 

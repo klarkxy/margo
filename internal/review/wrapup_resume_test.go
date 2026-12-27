@@ -302,7 +302,7 @@ func TestHeavySurveyHardCeilingPreservesWrapUpPrefix(t *testing.T) {
 	checkWrapUpPrefix(t, s.requests[0], s.requests...)
 	for i, req := range s.requests {
 		want := 0
-		if i >= 30 {
+		if i >= surveySoftTurnCap {
 			want = 1
 		}
 		if hintCount(req, surveyTurnMessage) != want || (req.ToolChoice == llm.ToolChoiceNone) != (i >= 58) {
@@ -422,7 +422,7 @@ func TestPlannerRestartsAfterLastTurnRefusal(t *testing.T) {
 	run := func(s agent.Streamer) (AgentReport, error) {
 		opts.Client = s
 		cp := newCheckpointCoordinator(store, key, opts.Model, false)
-		_, _, report, _, err := runPlanner(t.Context(), opts, CommonPrompts{}, survey, opts.Input.Diff.Reviewed(), nil, nil, cp, func(string, llm.Usage) {})
+		_, _, report, _, _, err := runPlanner(t.Context(), opts, CommonPrompts{}, survey, opts.Input.Diff.Reviewed(), nil, nil, cp, func(string, llm.Usage) {})
 		return report, err
 	}
 	// The first tool turn already sets StopReasonTurns. A provider

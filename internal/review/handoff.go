@@ -13,12 +13,41 @@ import (
 )
 
 const (
-	handoffSlimSurveyTokens   = 90_000
-	handoffSlimFanoutTokens   = 250_000
-	handoffTargetMaxTokens    = 90_000
-	handoffMinPlannerHitRate  = 0.50
-	handoffMaxPlannerDuration = 90 * time.Second
+	handoffSlimSurveyTokens       = 90_000
+	handoffLargeWindowThreshold   = 300_000
+	handoffLargeWindowSurveyCap   = 400_000
+	handoffLargeWindowTargetMax   = 250_000
+	handoffSlimFanoutTokens       = 250_000
+	handoffTargetMaxTokens        = 90_000
+	handoffMinPlannerHitRate      = 0.50
+	handoffWarmPlannerHitRate     = 0.80
+	handoffMaxPlannerDuration     = 90 * time.Second
+	handoffWarmPlannerMaxDuration = 3 * time.Minute
+	handoffMaxNonReasoningExtra   = 32_768
 )
+
+// handoffSurveyTokenCap scales the per-worker verbatim survey ceiling for
+// large-context models (>300k, such as 1M-window models) up to 400k (<=45% of
+// window), while retaining the 90k cap for <=300k windows.
+func handoffSurveyTokenCap(contextWindow int) int {
+	if contextWindow > handoffLargeWindowThreshold {
+		return max(handoffSlimSurveyTokens, min(handoffLargeWindowSurveyCap, contextWindow*45/100))
+	}
+	return handoffSlimSurveyTokens
+}
+
+func handoffTargetTokensFor(contextWindow int) int {
+	target := handoffTargetMaxTokens
+	if contextWindow > handoffLargeWindowThreshold {
+		target = handoffLargeWindowTargetMax
+	}
+	if contextWindow > 0 {
+		if capWin := int(float64(contextWindow) * 0.45); capWin < target {
+			target = capWin
+		}
+	}
+	return target
+}
 
 // isPlannerCacheWarm estimates whether the home endpoint's KV cache is still
 // hot after Planner finishes. When upstream omits usage (e.g. unit-test mocks),
@@ -27,10 +56,14 @@ func isPlannerCacheWarm(usage llm.Usage, duration time.Duration, plannerFallback
 	if plannerFallback {
 		return false
 	}
-	if duration > handoffMaxPlannerDuration {
+	prompt := usage.UncachedInput + usage.CacheRead + usage.CacheWrite
+	maxDur := handoffMaxPlannerDuration
+	if prompt > 0 && usage.CacheHitRate() >= handoffWarmPlannerHitRate {
+		maxDur = handoffWarmPlannerMaxDuration
+	}
+	if duration > maxDur {
 		return false
 	}
-	prompt := usage.UncachedInput + usage.CacheRead + usage.CacheWrite
 	if prompt <= 0 {
 		return true
 	}
@@ -54,7 +87,7 @@ func shouldSlimSurveyHistory(opts Options, survey agent.Result, ep Endpoint, wor
 		return true
 	}
 	estTokens := agent.EstimateMessagesTokens(survey.Messages)
-	if estTokens > handoffSlimSurveyTokens {
+	if estTokens > handoffSurveyTokenCap(ep.ContextWindow) {
 		return true
 	}
 	if workerCount > 1 && estTokens*workerCount > handoffSlimFanoutTokens {
@@ -75,31 +108,57 @@ type plannerCache struct {
 }
 
 func (opts Options) surveyCache(warm bool, stats agent.Stats, usage llm.Usage) plannerCache {
-	if !agent.EffortScopedCache(opts.Client, opts.Model) {
-		return plannerCache{warm: warm}
-	}
-	// A replay can change the effort, hence the prefix partition. The
-	// response then says nothing about the original reviewers' cache.
-	if stats.StreamDrops > 0 {
+	// On effort-scoped caches, a stream-drop replay can change the effort,
+	// hence the prefix partition. The response then says nothing about the
+	// original reviewers' cache.
+	if stats.StreamDrops > 0 && agent.EffortScopedCache(opts.Client, opts.Model) {
 		return plannerCache{}
 	}
 	p := plannerCache{warm: warm}
-	if warm && stats.Turns == 1 && usage.CacheHitRate() >= 0.8 {
+	if warm && stats.Turns == 1 && stats.StreamDrops == 0 && usage.CacheHitRate() >= handoffWarmPlannerHitRate {
 		p.verifiedInput = usage.CacheRead + usage.UncachedInput + usage.CacheWrite
 	}
 	return p
 }
 
-// Avoid rewriting a large warm prefix for negligible savings. Count the
-// removable part of the transcript only, so a large diff never authorizes
-// replaying an equally large amount of uncited tool output.
+func estimateNonReasoningMessageTokens(m llm.Message) int {
+	tokens := 4
+	for _, p := range m.Parts {
+		switch p.Kind {
+		case llm.PartText:
+			tokens += agent.EstimateTextTokens(p.Text)
+		case llm.PartToolUse:
+			if p.ToolUse != nil {
+				tokens += 8 + agent.EstimateTextTokens(p.ToolUse.ID) + agent.EstimateTextTokens(p.ToolUse.Name) + agent.EstimateTextTokens(string(p.ToolUse.Args))
+			}
+		case llm.PartToolResult:
+			if p.ToolResult != nil {
+				tokens += 8 + agent.EstimateTextTokens(p.ToolResult.ToolUseID) + agent.EstimateTextTokens(p.ToolResult.Content)
+			}
+		}
+	}
+	return tokens
+}
+
+func estimateNonReasoningMessagesTokens(msgs []llm.Message) int {
+	total := 0
+	for _, m := range msgs {
+		total += estimateNonReasoningMessageTokens(m)
+	}
+	return total
+}
+
+// Avoid rewriting a large warm prefix for negligible savings. Count only
+// non-reasoning tokens in the removable part of the transcript so normal
+// cached reasoning never triggers slimming, while huge uncited tool dumps
+// still compact.
 func worthKeepingSurvey(raw, compact []llm.Message) bool {
 	if len(raw) < 2 || len(compact) < 2 {
 		return false
 	}
-	short := agent.EstimateMessagesTokens(compact[1:])
-	extra := agent.EstimateMessagesTokens(raw[1:]) - short
-	return extra <= min(2_048, short/4)
+	short := estimateNonReasoningMessagesTokens(compact[1:])
+	extra := max(0, estimateNonReasoningMessagesTokens(raw[1:])-short)
+	return extra <= min(handoffMaxNonReasoningExtra, short)
 }
 
 // The agent treats its inherited history as frozen. Share it across workers
@@ -131,10 +190,16 @@ func directionHistory(opts Options, common CommonPrompts, survey agent.Result, w
 		compact[key] = history
 		return history
 	}
-	// Only relax the aggregate fan-out threshold. Keep the per-worker
-	// window and transcript limits, including the observed input size.
-	if planner.warm && planner.verifiedInput > 0 && agent.EffortScopedCache(home.Client, home.Model) {
-		fits := planner.verifiedInput <= min(handoffSlimSurveyTokens, home.ContextWindow*45/100)
+	// Only relax the aggregate fan-out threshold when single-turn Planner
+	// measured a warm prefix hit. Keep all per-worker window and transcript
+	// limits, including the observed input size.
+	if planner.warm && planner.verifiedInput > 0 {
+		capTokens := handoffSurveyTokenCap(home.ContextWindow)
+		limit := capTokens
+		if home.ContextWindow > 0 {
+			limit = min(capTokens, home.ContextWindow*45/100)
+		}
+		fits := planner.verifiedInput <= limit
 		if !fits || shouldSlimSurveyHistory(opts, survey, home, 1, true) {
 			verbatim = false
 		} else if planner.restoredFull != nil {
@@ -172,12 +237,7 @@ func slimSurveyHistory(common CommonPrompts, surveyTaskText string, survey agent
 	summary := strings.TrimSpace(survey.Text)
 	reads := extractSurveyCitedReads(survey.Messages, summary)
 
-	targetTokens := handoffTargetMaxTokens
-	if contextWindow > 0 {
-		if capWin := int(float64(contextWindow) * 0.45); capWin < targetTokens {
-			targetTokens = capWin
-		}
-	}
+	targetTokens := handoffTargetTokensFor(contextWindow)
 	budget := targetTokens - agent.EstimateMessageTokens(msg0) - agent.EstimateTextTokens(summary) - 64
 
 	assistantText := summary
@@ -263,24 +323,26 @@ func selectCitedExcerpts(reads []surveySourceRead, budget int) ([]citedExcerpt, 
 
 // Keep complete, consecutive tool turns that the planner has already read
 // on this endpoint. Replace only excerpts already carried by those turns.
-// The selected evidence and the total context budget stay unchanged. Limit
-// incidental content (reasoning, searches, framing) to 1/4 of cited text.
+// Total tokens stay within the spare context budget; incidental non-reasoning
+// overhead (searches, framing) is bounded relative to cited text so normal
+// cached reasoning never disqualifies warm turns.
 func cachedSurveyPrefix(messages []llm.Message, cited []citedExcerpt, spare int) (end, covered int) {
 	if len(cited) == 0 || len(messages) < 4 || messages[0].Role != "user" {
 		return 0, 0
 	}
-	raw, replaced, j := 0, 0, 0
+	raw, rawNoReas, replaced, j := 0, 0, 0, 0
 	for i := 1; i+2 < len(messages) && j < len(cited); i += 2 {
 		calls, results := messages[i], messages[i+1]
 		if !completeSurveyTurn(calls, results) {
 			break
 		}
 		raw += agent.EstimateMessageTokens(calls) + agent.EstimateMessageTokens(results)
+		rawNoReas += estimateNonReasoningMessageTokens(calls) + estimateNonReasoningMessageTokens(results)
 		for j < len(cited) && cited[j].message <= i+1 {
 			replaced += cited[j].tokens
 			j++
 		}
-		if j > covered && raw-replaced <= min(spare, replaced/4) {
+		if j > covered && raw-replaced <= spare && rawNoReas-replaced <= max(replaced/2, 2_048) {
 			end, covered = i+2, j
 		}
 	}

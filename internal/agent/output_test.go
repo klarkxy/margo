@@ -142,3 +142,83 @@ func TestFoldedDiffAcrossCompactedGap(t *testing.T) {
 		}
 	}
 }
+
+func TestOutputStoreDeterministicIDs(t *testing.T) {
+	call := &llm.ToolUse{Name: "read_file", Args: json.RawMessage(`{"path":"big.go"}`)}
+	text := "big.go (lines 1-2 of 2)\n    1  " + strings.Repeat("x", 1000) + "\n"
+	s1 := &OutputStore{Dir: t.TempDir(), Head: "abc123"}
+	defer s1.Close()
+	s2 := &OutputStore{Dir: t.TempDir(), Head: "abc123"}
+	defer s2.Close()
+
+	id1 := s1.save(t.Context(), call, text)
+	id2 := s2.save(t.Context(), call, text)
+	if id1 == "" || id1 != id2 || !validResultID(id1) || len(id1) != 32 {
+		t.Fatalf("expected identical 32-char base32 IDs, got %q vs %q", id1, id2)
+	}
+	cpDir := t.TempDir()
+	cpStore := ResumeOutputs(cpDir, strings.Repeat("a", 64), "abc123", nil)
+	cid1 := cpStore.save(t.Context(), call, text)
+	cid2 := cpStore.save(t.Context(), call, text)
+	if cid1 != id1 || cid2 != id1 {
+		t.Fatalf("checkpointed store IDs diverged: %q, %q vs %q", cid1, cid2, id1)
+	}
+	cpStore.Close()
+	if entries, err := os.ReadDir(cpDir); err != nil || len(entries) != 0 {
+		t.Fatalf("leftover files after Close: %v, err=%v", entries, err)
+	}
+}
+
+func TestOutputStoreConcurrentDeterministicSaveAndUnavailableResume(t *testing.T) {
+	call := &llm.ToolUse{Name: "read_file", Args: json.RawMessage(`{"path":"big.go"}`)}
+	text := "big.go (lines 1-2 of 2)\n    1  " + strings.Repeat("y", 40000) + "\n"
+	cpDir := t.TempDir()
+	key := strings.Repeat("b", 64)
+
+	const workers = 16
+	ids := make([]string, workers)
+	done := make(chan int, workers)
+	shared := ResumeOutputs(cpDir, key, "head1", nil)
+	for i := range workers {
+		go func(idx int) {
+			store := shared
+			if idx%2 == 1 {
+				store = ResumeOutputs(cpDir, key, "head1", nil)
+			}
+			ids[idx] = store.save(t.Context(), call, text)
+			done <- idx
+		}(i)
+	}
+	for range workers {
+		<-done
+	}
+	want := ids[0]
+	if want == "" || !validResultID(want) {
+		t.Fatalf("invalid saved id %q", want)
+	}
+	for i, got := range ids {
+		if got != want {
+			t.Fatalf("worker %d got id %q, want %q", i, got, want)
+		}
+	}
+
+	// Resume with Unavailable=true (name=="") then re-save identical payload -> must become readable.
+	sources := shared.Sources()
+	src := sources[want]
+	src.Unavailable = true
+	sources[want] = src
+	resumed := ResumeOutputs(cpDir, key, "head1", sources)
+	if _, err := resumed.Call(t.Context(), json.RawMessage(fmt.Sprintf(`{"id":%q}`, want))); err == nil {
+		t.Fatal("expected unavailable resumed payload to error before re-save")
+	}
+	if reID := resumed.save(t.Context(), call, text); reID != want {
+		t.Fatalf("re-save returned %q, want %q", reID, want)
+	}
+	if page, err := resumed.Call(t.Context(), json.RawMessage(fmt.Sprintf(`{"id":%q}`, want))); err != nil || !strings.Contains(page, "big.go") {
+		t.Fatalf("re-saved payload not readable: err=%v len=%d", err, len(page))
+	}
+	resumed.Close()
+	if entries, err := os.ReadDir(cpDir); err != nil || len(entries) != 0 {
+		t.Fatalf("leftover files after Close: %v, err=%v", entries, err)
+	}
+}

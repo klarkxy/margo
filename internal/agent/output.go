@@ -2,7 +2,8 @@ package agent
 
 import (
 	"context"
-	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base32"
 	"encoding/json"
 	"errors"
 	"io"
@@ -28,6 +29,7 @@ type OutputStore struct {
 	Dir        string
 	Head       string
 	checkpoint string
+	saveMu     sync.Mutex
 	files      sync.Map // opaque ID -> savedResult
 }
 
@@ -52,31 +54,92 @@ func (s *OutputStore) CloseKeeping(retained map[string]ResultSource) {
 	})
 }
 
+func deterministicResultID(head string, call *llm.ToolUse, text string) string {
+	h := sha256.New()
+	_, _ = io.WriteString(h, head)
+	_, _ = h.Write([]byte{0})
+	if call != nil {
+		_, _ = io.WriteString(h, call.Name)
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write(call.Args)
+	}
+	_, _ = h.Write([]byte{0})
+	_, _ = io.WriteString(h, text)
+	return base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(h.Sum(nil)[:20])
+}
+
 func (s *OutputStore) save(ctx context.Context, call *llm.ToolUse, text string) string {
 	if s.Dir == "" || ctx.Err() != nil {
 		return ""
 	}
 	windows := sourceWindows(call, text)
-	id := rand.Text()
-	var f *os.File
-	var err error
+	id := deterministicResultID(s.Head, call, text)
+	if existing, ok := s.files.Load(id); ok {
+		if saved := existing.(savedResult); saved.name != "" {
+			return id
+		}
+	}
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+	if ctx.Err() != nil {
+		return ""
+	}
+	if existing, ok := s.files.Load(id); ok {
+		if saved := existing.(savedResult); saved.name != "" {
+			return id
+		}
+	}
 	if s.checkpoint == "" {
-		f, err = os.CreateTemp(s.Dir, "result-*")
-	} else {
-		if err = os.MkdirAll(s.Dir, 0700); err != nil {
+		f, err := os.CreateTemp(s.Dir, "result-*")
+		if err != nil {
 			return ""
 		}
-		f, err = os.OpenFile(s.resultPath(id), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+		targetPath := f.Name()
+		_, err = f.WriteString(text)
+		if closeErr := f.Close(); err != nil || closeErr != nil || ctx.Err() != nil {
+			os.Remove(targetPath)
+			return ""
+		}
+		s.files.Store(id, savedResult{name: targetPath, head: s.Head, windows: windows})
+		return id
 	}
+	if err := os.MkdirAll(s.Dir, 0700); err != nil {
+		return ""
+	}
+	targetPath := s.resultPath(id)
+	if info, err := os.Lstat(targetPath); err == nil && info.Mode().IsRegular() && info.Size() == int64(len(text)) {
+		s.files.Store(id, savedResult{name: targetPath, head: s.Head, windows: windows})
+		return id
+	}
+	tmp, err := os.CreateTemp(s.Dir, s.checkpoint+".tmp-*")
 	if err != nil {
 		return ""
 	}
-	_, err = f.WriteString(text)
-	if closeErr := f.Close(); err != nil || closeErr != nil || ctx.Err() != nil {
-		os.Remove(f.Name())
+	tmpPath := tmp.Name()
+	_, err = tmp.WriteString(text)
+	if closeErr := tmp.Close(); err != nil || closeErr != nil || ctx.Err() != nil {
+		os.Remove(tmpPath)
 		return ""
 	}
-	s.files.Store(id, savedResult{name: f.Name(), head: s.Head, windows: windows})
+	if err := os.Chmod(tmpPath, 0600); err != nil {
+		_ = err
+	}
+	if linkErr := os.Link(tmpPath, targetPath); linkErr == nil {
+		os.Remove(tmpPath)
+	} else if errors.Is(linkErr, os.ErrExist) {
+		os.Remove(tmpPath)
+		info, statErr := os.Lstat(targetPath)
+		if statErr != nil || !info.Mode().IsRegular() || info.Size() != int64(len(text)) {
+			return ""
+		}
+	} else if renameErr := os.Rename(tmpPath, targetPath); renameErr != nil {
+		os.Remove(tmpPath)
+		info, statErr := os.Lstat(targetPath)
+		if statErr != nil || !info.Mode().IsRegular() || info.Size() != int64(len(text)) {
+			return ""
+		}
+	}
+	s.files.Store(id, savedResult{name: targetPath, head: s.Head, windows: windows})
 	return id
 }
 
@@ -158,6 +221,10 @@ func (cfg RunConfig) outputLimit() int {
 }
 
 func modelOutput(ctx context.Context, cfg RunConfig, call *llm.ToolUse, out string) llm.Part {
+	return modelOutputWithLimit(ctx, cfg, call, out, cfg.outputLimit())
+}
+
+func modelOutputWithLimit(ctx context.Context, cfg RunConfig, call *llm.ToolUse, out string, limit int) llm.Part {
 	if len(out) > maxToolResult {
 		return toolResultPart(*call, "tool result exceeds 16 MiB; request a smaller range", true)
 	}
@@ -174,7 +241,9 @@ func modelOutput(ctx context.Context, cfg RunConfig, call *llm.ToolUse, out stri
 	if len(out) > ProgramOutputCap {
 		out = compactText(out, ProgramOutputCap)
 	}
-	limit := cfg.outputLimit()
+	if limit <= 0 {
+		limit = cfg.outputLimit()
+	}
 	if len(out) <= limit {
 		return toolResultPart(*call, out, false)
 	}

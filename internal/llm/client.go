@@ -10,11 +10,11 @@ import (
 	"iter"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/klarkxy/margo/internal/store"
@@ -41,31 +41,74 @@ type Client struct {
 	UserAgent   string
 	IdleTimeout time.Duration
 
-	chatCacheKeyRejected atomic.Bool
-	rejectedFields       sync.Map
+	rejectedFields sync.Map
 }
 
 type rejectedFieldKey struct {
+	baseURL  string
 	protocol string
 	field    string
 	model    string
 }
 
-func (c *Client) isFieldRejected(protocol, field, model string) bool {
-	_, ok := c.rejectedFields.Load(rejectedFieldKey{
+var (
+	rejectedFieldsMu    sync.RWMutex
+	rejectedFieldsCache = map[rejectedFieldKey]struct{}{}
+)
+
+func ResetRejectedFieldsForTest() {
+	rejectedFieldsMu.Lock()
+	clear(rejectedFieldsCache)
+	rejectedFieldsMu.Unlock()
+}
+
+func rejectedFieldBaseURL(raw string) string {
+	base := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if base == "" {
+		return ""
+	}
+	if u, err := url.Parse(base); err == nil && u.Scheme != "" && u.Host != "" {
+		u.Scheme = strings.ToLower(u.Scheme)
+		u.Host = strings.ToLower(u.Host)
+		u.Path = strings.TrimSuffix(strings.TrimRight(u.Path, "/"), "/v1")
+		u.RawPath = ""
+		return u.String()
+	}
+	return strings.TrimSuffix(base, "/v1")
+}
+
+func rejectedFieldCacheKey(baseURL, protocol, field, model string) rejectedFieldKey {
+	return rejectedFieldKey{
+		baseURL:  rejectedFieldBaseURL(baseURL),
 		protocol: protocol,
 		field:    field,
 		model:    strings.ToLower(strings.TrimSpace(model)),
-	})
+	}
+}
+
+func (c *Client) isFieldRejected(protocol, field, model string) bool {
+	key := rejectedFieldCacheKey(c.Provider.BaseURL, protocol, field, model)
+	if _, ok := c.rejectedFields.Load(key); ok {
+		return true
+	}
+	if key.baseURL == "" {
+		return false
+	}
+	rejectedFieldsMu.RLock()
+	_, ok := rejectedFieldsCache[key]
+	rejectedFieldsMu.RUnlock()
 	return ok
 }
 
 func (c *Client) markFieldRejected(protocol, field, model string) {
-	c.rejectedFields.Store(rejectedFieldKey{
-		protocol: protocol,
-		field:    field,
-		model:    strings.ToLower(strings.TrimSpace(model)),
-	}, struct{}{})
+	key := rejectedFieldCacheKey(c.Provider.BaseURL, protocol, field, model)
+	c.rejectedFields.Store(key, struct{}{})
+	if key.baseURL == "" {
+		return
+	}
+	rejectedFieldsMu.Lock()
+	rejectedFieldsCache[key] = struct{}{}
+	rejectedFieldsMu.Unlock()
 }
 
 var defaultHTTPTransport = newSharedTransport()
@@ -190,6 +233,7 @@ func (c *Client) newRequest(ctx context.Context, protocol string, payload any, s
 	}
 	if sessionID != "" {
 		req.Header.Set("session_id", sessionID)
+		req.Header.Set("X-Session-Id", sessionID)
 	}
 	if protocol == ProtocolAnthropic {
 		req.Header.Set("anthropic-version", "2023-06-01")

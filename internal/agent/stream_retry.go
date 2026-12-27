@@ -185,6 +185,10 @@ func retryStream(ctx context.Context, client Streamer, req llm.Request, opts str
 			idle = 2 * time.Minute
 		}
 		slow := attempt >= 1 && failedTime >= idle
+		pendingRecovery := false
+		if flash, ok := client.(*flashRecovery); ok {
+			pendingRecovery = flash.pending
+		}
 		if isEmptyOrTruncatedStreamDrop(ctx, err, reply.usage) {
 			drops++
 			if opts.totalDrops != nil {
@@ -203,8 +207,9 @@ func retryStream(ctx context.Context, client Streamer, req llm.Request, opts str
 				"error":             llm.SanitizeErrorText(err.Error()),
 			})
 			// An early stop after repeated slow drops must also prevent
-			// replaying the entire job on the same endpoint.
-			if drops >= maxConsecutiveDrops || slow && drops >= 2 {
+			// replaying the entire job on the same endpoint, while still
+			// letting Flash execute its one-shot compact recovery hint.
+			if drops >= maxConsecutiveDrops || (slow && drops >= 2 && !pendingRecovery) {
 				return streamReply{}, failedUsage, &llm.StreamBreakerError{Drops: drops, Cause: last}
 			}
 			if nextEffort != req.Effort {
@@ -216,7 +221,7 @@ func retryStream(ctx context.Context, client Streamer, req llm.Request, opts str
 		} else {
 			drops = 0
 		}
-		if attempt == 3 || slow || attempt >= 1 && err == emptyStream && opts.canFailover != nil && opts.canFailover() {
+		if attempt == 3 || (slow && !pendingRecovery) || attempt >= 1 && err == emptyStream && opts.canFailover != nil && opts.canFailover() {
 			break
 		}
 		delay, ok := retryDelayFor(err, attempt+1)

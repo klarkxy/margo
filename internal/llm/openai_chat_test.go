@@ -346,10 +346,11 @@ func TestUsageTotalExcludesReasoning(t *testing.T) {
 }
 
 func TestStickySessionIDHeaderWithoutChatPromptCacheKey(t *testing.T) {
-	var gotHeader string
+	var gotHeader, gotXHeader string
 	var gotBody map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotHeader = r.Header.Get("session_id")
+		gotXHeader = r.Header.Get("X-Session-Id")
 		_ = json.NewDecoder(r.Body).Decode(&gotBody)
 		w.Header().Set("Content-Type", "text/event-stream")
 		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
@@ -365,6 +366,9 @@ func TestStickySessionIDHeaderWithoutChatPromptCacheKey(t *testing.T) {
 	}
 	if gotHeader != "sticky-group-1" {
 		t.Fatalf("session_id header = %q, want sticky-group-1", gotHeader)
+	}
+	if gotXHeader != "sticky-group-1" {
+		t.Fatalf("X-Session-Id header = %q, want sticky-group-1", gotXHeader)
 	}
 	if _, ok := gotBody["prompt_cache_key"]; ok {
 		t.Fatalf("openai-chat must not send prompt_cache_key, got %#v", gotBody["prompt_cache_key"])
@@ -393,6 +397,9 @@ func TestGrokChatCacheRouting(t *testing.T) {
 				if got := r.Header.Get("session_id"); got != "review-id" {
 					t.Errorf("session header = %q", got)
 				}
+				if got := r.Header.Get("X-Session-Id"); got != "review-id" {
+					t.Errorf("X-Session-Id header = %q", got)
+				}
 				if tc.status == 0 || n == 1 {
 					if got := body["prompt_cache_key"]; got != "review-id" {
 						t.Errorf("cache key = %v", got)
@@ -420,6 +427,80 @@ func TestGrokChatCacheRouting(t *testing.T) {
 			}
 			if calls.Load() != want {
 				t.Fatalf("requests = %d, want %d", calls.Load(), want)
+			}
+		})
+	}
+}
+
+func TestFlashAndMagpieChatCacheRouting(t *testing.T) {
+	ResetRejectedFieldsForTest()
+	t.Cleanup(ResetRejectedFieldsForTest)
+
+	for _, tc := range []struct {
+		name, provider, model, sibling string
+		status                         int
+		body                           string
+	}{
+		{"flash accepted", "external", "remote-magpie/group/deepseek-v4.1-flash", "deepseek-v4.1-flash", 0, ""},
+		{"magpie generic accepted", "magpie", "vendor/custom-chat-model", "vendor/other-model", 0, ""},
+		{"flash 400 rejected persists across clients", "external", "group/deepseek-v4.1-flash", "grok-4.6", 400, `{"error":{"message":"unknown parameter prompt_cache_key"}}`},
+		{"magpie 422 rejected isolated per model", "magpie", "vendor/strict-model", "remote-magpie/group/deepseek-v4.1-flash", 422, `{"error":{"param":"prompt_cache_key","message":"unsupported field"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := calls.Add(1)
+				var body map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Error(err)
+				}
+				if got := r.Header.Get("session_id"); got != "review-session-42" {
+					t.Errorf("request %d session_id = %q", n, got)
+				}
+				if got := r.Header.Get("X-Session-Id"); got != "review-session-42" {
+					t.Errorf("request %d X-Session-Id = %q", n, got)
+				}
+				model, _ := body["model"].(string)
+				if tc.status == 0 || model != tc.model || n == 1 {
+					if got := body["prompt_cache_key"]; got != "review-session-42" {
+						t.Errorf("request %d (%s) prompt_cache_key = %v, want review-session-42", n, model, got)
+					}
+				} else if _, ok := body["prompt_cache_key"]; ok {
+					t.Errorf("request %d (%s) resent rejected prompt_cache_key", n, model)
+				}
+				if tc.status != 0 && model == tc.model && n == 1 {
+					w.WriteHeader(tc.status)
+					fmt.Fprint(w, tc.body)
+					return
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, "data: [DONE]\n\n")
+			}))
+			defer srv.Close()
+
+			newClient := func(baseURL string) *Client {
+				return &Client{
+					Provider:   Provider{Name: tc.provider, Protocol: ProtocolOpenAIChat, BaseURL: baseURL},
+					HTTPClient: srv.Client(),
+				}
+			}
+			req := Request{Model: tc.model, SessionID: "review-session-42", Messages: []Message{TextMessage("user", "shared")}}
+			collectEvents(t, newClient(srv.URL), req)
+			// Second Client instance (as produced by ClientForModel, including /v1 suffix)
+			// must reuse the process-level rejection entry without paying another 400.
+			collectEvents(t, newClient(srv.URL+"/v1"), req)
+
+			// Sibling model on the same endpoint must not be poisoned by the rejection.
+			siblingReq := req
+			siblingReq.Model = tc.sibling
+			collectEvents(t, newClient(srv.URL), siblingReq)
+
+			want := int32(3)
+			if tc.status != 0 {
+				want = 4
+			}
+			if got := calls.Load(); got != want {
+				t.Fatalf("requests = %d, want %d", got, want)
 			}
 		})
 	}

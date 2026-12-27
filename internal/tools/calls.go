@@ -16,13 +16,14 @@ import (
 )
 
 const (
-	defaultMaxResults      = 100
+	defaultMaxResults      = 40
 	hardMaxResults         = 500
 	defaultContext         = 0
-	adaptiveGrepContext    = 2
-	adaptiveGrepMaxMatches = 20
+	adaptiveGrepContext    = 1
+	adaptiveGrepMaxMatches = 12
 	hardMaxContext         = 10
-	defaultReadLines       = 2000
+	defaultReadLines       = 350
+	wideDefaultReadLines   = 2000
 	maxLineChars           = 2000
 	binaryMatchPrefix      = "Binary file "
 	binaryMatchSuffix      = " matches"
