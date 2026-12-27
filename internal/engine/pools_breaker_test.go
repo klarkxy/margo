@@ -17,6 +17,7 @@ import (
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/review"
+	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/secret"
 	"github.com/klarkxy/margo/internal/source"
 	"github.com/klarkxy/margo/internal/state"
@@ -361,7 +362,7 @@ func TestDistinctUnnamedAndNamedModelBreakers(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	e.recordEndpointAuth(store.CanonicalModelEndpoint(h.cfg, qualified), true)
+	e.recordEndpointAuth(e.breakerKey(qualified), true)
 	if e.IsEndpointHealthy(escaped) {
 		t.Fatal("unrelated success reset authentication")
 	}
@@ -383,7 +384,7 @@ func TestDispatchKeysSurviveProviderReload(t *testing.T) {
 	h.start()
 	defer h.stop()
 	h.releasePoll()
-	key := store.CanonicalModelEndpoint(h.cfg, "model")
+	key := e.breakerKey("model")
 	if err := e.call(h.ctx, func() error {
 		h.cfg.Providers = []store.ProviderConfig{{Name: "p2", BaseURL: "https://new.invalid"}}
 		e.reloadConfig()
@@ -407,6 +408,109 @@ func TestDispatchKeysSurviveProviderReload(t *testing.T) {
 	e.recordEndpointAuth(key, true)
 	if e.IsEndpointHealthy("model") {
 		t.Fatal("old success reset new provider")
+	}
+}
+
+func TestSameProviderNewAddressIsolatesRunningAttempt(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Model = "model"
+	h.cfg.Providers = []store.ProviderConfig{{Name: "p", BaseURL: "https://old.invalid/v1"}, {Name: "q", BaseURL: "https://other.invalid"}}
+	h.cfg.Pools = map[string]store.PoolConfig{"daily": {Models: []string{"model", "q/peer"}}}
+	h.cfg.Watch.Debounce = "1ms"
+	h.watcher.results = []watch.Result{pullResult("o/r", "o", "r", openPull(1, "me", "same"))}
+	h.start()
+	defer h.stop()
+	h.releasePoll()
+	h.advance(2 * time.Millisecond)
+	a := h.awaitStarted()
+	e := h.engine
+	old := e.breakerKey("model")
+	rx := &RunnerExecutor{}
+	rx.bindEngine(e)
+	dispatched := runner.Deps{Config: e.Snapshot().config}
+	rx.bindEndpoints(&dispatched)
+	e.recordEndpointAuth(old, false)
+	if e.IsEndpointHealthy("p/model") {
+		t.Fatal("old alias did not share the rejection")
+	}
+	if err := e.call(h.ctx, func() error {
+		h.cfg.Providers[0].BaseURL = "https://new.invalid/v1"
+		e.reloadConfig()
+		e.publishSnapshot("")
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if dispatched.IsEndpointHealthy("model") || !e.IsEndpointHealthy("p/model") || !e.IsEndpointHealthy("model") {
+		t.Error("old cooldown carried into new address")
+	}
+	e.recordEndpointAuth(old, false)
+	e.RecordEndpointFailure("p/model", &llm.HTTPError{StatusCode: 401})
+	h.barrier()
+	e.recordEndpointAuth(old, true)
+	if e.IsEndpointHealthy("model") {
+		t.Error("old success cleared new rejection")
+	}
+	h.advance(policy.DefaultAuthCooldown + time.Second)
+	dispatched.OnFailover("p/model", &llm.HTTPError{StatusCode: 429})
+	h.barrier()
+	if !e.IsEndpointHealthy("model") {
+		t.Error("late old failure affected new address")
+	}
+	e.recordEndpointAuth(e.breakerKey("p/model"), true)
+	e.RecordEndpointFailure("p/model", &llm.HTTPError{StatusCode: 401})
+	h.barrier()
+	if err := e.call(h.ctx, func() error {
+		now := h.clock.Now()
+		if until := e.breakerOpenUntilForSelection("model", now); !until.Equal(now.Add(policy.DefaultAuthCooldown)) {
+			t.Errorf("scheduler cooldown: %v", until)
+		}
+		e.cfg.Model = "@daily"
+		if endpoints := e.admissionEndpointsForPR(nil); len(endpoints) != 1 || endpoints[0] != "q/peer" {
+			t.Errorf("incorrect worker names or admission: %q", endpoints)
+		}
+		e.cfg.Model = "model"
+		if until := e.breakerOpenUntilForSelection("@daily", now); !until.IsZero() {
+			t.Error("healthy peer was blocked")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.advance(policy.DefaultAuthCooldown + time.Second)
+	view := h.finishAndWait(a.ID, ExecResult{Model: "model", Err: &llm.HTTPError{StatusCode: 401},
+		endpointLimits: map[string]error{"q/peer": &llm.HTTPError{StatusCode: 429}}})
+	if view.Model != "model" || !e.IsEndpointHealthy("p/model") || e.IsEndpointHealthy("q/peer") {
+		t.Fatalf("terminal result crossed addresses or dropped peer limit: model=%s", view.Model)
+	}
+}
+
+func TestEndpointHookNamesAndURLIdentity(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Providers = []store.ProviderConfig{{Name: "p", BaseURL: "https://host.invalid/one/v1/"}}
+	key := breakerKeyFor(h.cfg, "model")
+	h.cfg.Providers[0].BaseURL = "https://host.invalid/one"
+	if key != breakerKeyFor(h.cfg, "p/model") {
+		t.Fatal("equivalent /v1 addresses have separate cooldowns")
+	}
+	h.cfg.Providers[0].BaseURL = "https://host.invalid/two"
+	if key == breakerKeyFor(h.cfg, "model") {
+		t.Fatal("different API paths shared a cooldown")
+	}
+	var health, failed string
+	x := RunnerExecutor{
+		IsEndpointHealthy: func(name string) bool { health = name; return true },
+		OnFailover:        func(name string, _ error) { failed = name },
+	}
+	x.bindEngine(h.engine)
+	deps := runner.Deps{Config: h.cfg}
+	x.bindEndpoints(&deps)
+	if !deps.IsEndpointHealthy("model") {
+		t.Fatal("custom health hook lost")
+	}
+	deps.OnFailover("model", &llm.HTTPError{StatusCode: 429})
+	if health != "p/model" || failed != health {
+		t.Fatalf("private key escaped to a custom hook: %q %q", health, failed)
 	}
 }
 

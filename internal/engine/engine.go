@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -136,6 +137,7 @@ const (
 
 type runningAttempt struct {
 	endpointConfig  store.Config // Resolve shorthand against the provider selected at dispatch.
+	selection       string
 	stopAfterHold   bool
 	awaitingHandoff bool
 	target          *targetJob
@@ -453,26 +455,10 @@ func New(opts Options) (*Engine, error) {
 	switch rx := opts.Executor.(type) {
 	case *RunnerExecutor:
 		if rx != nil {
-			if rx.Pool == nil {
-				rx.Pool = e.pool
-			}
-			if rx.IsEndpointHealthy == nil {
-				rx.IsEndpointHealthy = e.healthyKey
-			}
-			if rx.OnFailover == nil {
-				rx.OnFailover = e.recordFailureForKey
-			}
+			rx.bindEngine(e)
 		}
 	case RunnerExecutor:
-		if rx.Pool == nil {
-			rx.Pool = e.pool
-		}
-		if rx.IsEndpointHealthy == nil {
-			rx.IsEndpointHealthy = e.healthyKey
-		}
-		if rx.OnFailover == nil {
-			rx.OnFailover = e.recordFailureForKey
-		}
+		rx.bindEngine(e)
 		e.executor = rx
 	}
 	e.publishSnapshot("starting")
@@ -515,10 +501,32 @@ func prKeyOrder(keys []state.PRKey) {
 	})
 }
 
+// Breakers follow the actual provider target. Keep its address private
+// and leave the public model name and worker concurrency bucket unchanged.
+func breakerKeyFor(cfg store.Config, selection string) string {
+	key := store.CanonicalModelEndpoint(cfg, selection)
+	if key == "" || store.IsPoolSyntax(key) {
+		return key
+	}
+	name, _, err := store.ParseModelSelection(key)
+	if err != nil {
+		return key
+	}
+	for _, provider := range cfg.Providers {
+		if provider.Name == name && provider.BaseURL != "" {
+			// Match the URL joining rules for /v1 requests.
+			base := strings.TrimSuffix(strings.TrimRight(provider.BaseURL, "/"), "/v1")
+			target := sha256.Sum256([]byte(base))
+			return key + "\x00" + hex.EncodeToString(target[:])
+		}
+	}
+	return key
+}
+
 // Callbacks can run outside the actor. Read the published configuration
 // for bare names, never the actor's mutable config.
 func (e *Engine) breakerKey(endpoint string) string {
-	return store.CanonicalModelEndpoint(e.Snapshot().config, endpoint)
+	return breakerKeyFor(e.Snapshot().config, endpoint)
 }
 
 func (e *Engine) IsEndpointHealthy(endpoint string) bool {

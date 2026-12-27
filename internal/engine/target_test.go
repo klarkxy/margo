@@ -17,6 +17,7 @@ import (
 	"github.com/klarkxy/margo/internal/followup"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/policy"
+	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -1235,8 +1236,9 @@ func TestReplyLateClosedExpansion(t *testing.T) {
 }
 
 func TestFullReviewWriterDrain(t *testing.T) {
-	for _, mode := range []string{"normal", "cancel", "push"} {
-		t.Run(mode, func(t *testing.T) {
+	for _, scenario := range []string{"normal", "cancel", "push", "partial-cancel", "partial-push", "partial-normal"} {
+		t.Run(scenario, func(t *testing.T) {
+			mode, partial := strings.CutPrefix(scenario, "partial-")
 			entered, release := make(chan struct{}), make(chan struct{})
 			unblock := sync.OnceFunc(func() { close(release) })
 			h, _, actor, scan := setupRecheckInbox(t, sync.OnceFunc(func() { close(entered); <-release }))
@@ -1245,7 +1247,10 @@ func TestFullReviewWriterDrain(t *testing.T) {
 			k := state.NewPRKey("o", "r", 7)
 			scan(0)
 			actor(func() {
-				e.cfg.Watch.AutoPost = mode != "normal"
+				e.cfg.Watch.AutoPost = mode != "normal" || partial
+				if partial {
+					e.settings.JobTimeout = time.Minute
+				}
 				pr := e.prs[k]
 				pr.decision = policy.Decision{Action: policy.ActionRun, Trigger: policy.TriggerWatch, Head: "same"}
 				e.startAttempt(pr, h.clock.Now(), nil)
@@ -1260,7 +1265,14 @@ func TestFullReviewWriterDrain(t *testing.T) {
 			}
 			d := draftFor("o", "r", 7, "same")
 			d.Rechecks = []finding.Recheck{{ID: "f2", Status: finding.RecheckResolved, Note: "before replies"}, {ID: "f1", Status: finding.RecheckOpen}}
-			h.exec.finish(a.ID, ExecResult{Draft: d, Usage: &state.Usage{Output: 19}})
+			result := ExecResult{Draft: d, Usage: &state.Usage{Output: 19}}
+			if partial {
+				h.clock.Advance(a.JobTimeout)
+				d.IncompleteDirections = []string{"2. blocked"}
+				d.Coverage = &store.CoverageSummary{Status: store.CoveragePartial, CompletedDirections: 1, FailedDirections: 1}
+				result.retryIfTime = &review.IncompleteRetryableError{FailedAgents: []string{"reviewer-d2"}, Cause: review.ErrReviewTimeout}
+			}
+			h.exec.finish(a.ID, result)
 			deadline := time.Now().Add(4 * time.Second)
 			for {
 				waiting := false
@@ -1296,6 +1308,12 @@ func TestFullReviewWriterDrain(t *testing.T) {
 			saved, err := e.book.LoadDraft(v.DraftID)
 			if err != nil || saved.HeadSHA != "same" || len(saved.Rechecks) != 1 || saved.Rechecks[0].ID != "f1" || (saved.Status == store.DraftStale) != (mode == "push") {
 				t.Fatalf("draft=%+v err=%v", saved, err)
+			}
+			if partial {
+				reason := map[string]string{"cancel": string(policy.ReasonCanceled), "push": ReasonHeadChanged, "normal": ReasonDraftIncomplete}[mode]
+				if !saved.IsIncomplete() || saved.PublishIntent != nil || v.Publish == nil || v.Publish.Status != "skipped" || v.Publish.Reason != reason {
+					t.Fatalf("partial draft lost or scheduled for publication: %+v", v.Publish)
+				}
 			}
 			actor(func() {
 				if g, r := e.dailyTokenUsage(h.clock.Now(), k.FullName()); g != 19 || r != 19 {

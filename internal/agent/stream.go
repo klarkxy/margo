@@ -204,6 +204,7 @@ func consumeStream(ctx context.Context, client Streamer, req llm.Request, onFirs
 			if ev.StopReason == "stop" && reply.usage == (llm.Usage{}) && !hasAnswer(msg.Parts) {
 				return streamReply{}, emptyStream
 			}
+			llm.ObserveStreamResult(ctx, nil)
 			for _, d := range reasoning {
 				d.block.Text = d.text.String()
 				d.block.Signature = d.signature.String()

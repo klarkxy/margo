@@ -303,7 +303,11 @@ func (c *Client) streamOpenAIResponses(ctx context.Context, req Request) iter.Se
 			return yield(Event{Kind: EventTextDelta, Text: ev.Delta}, nil)
 		case "response.reasoning_text.delta", "response.reasoning_summary_text.delta":
 			r := &ReasoningBlock{Index: ev.OutputIndex, Protocol: ProtocolOpenAIResponses, TextDelta: ev.Delta}
-			return yield(Event{Kind: EventReasoningDelta, Text: ev.Delta, Reasoning: r}, nil)
+			kind := EventReasoningDelta
+			if ev.Type == "response.reasoning_summary_text.delta" {
+				kind = eventReasoningSummaryDelta
+			}
+			return yield(Event{Kind: kind, Text: ev.Delta, Reasoning: r}, nil)
 		case "response.output_item.added", "response.output_item.done":
 			var item struct {
 				ID                string `json:"id"`

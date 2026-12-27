@@ -33,6 +33,38 @@ type RunnerExecutor struct {
 	CanWriteReview    func(owner, repo string) error
 	IsEndpointHealthy func(model string) bool
 	OnFailover        func(failedModel string, err error)
+
+	// Only engine-owned hooks consume private breaker keys. Callers
+	// supplying either hook continue to receive canonical model names.
+	engineHealth, engineFailover bool
+}
+
+func (x *RunnerExecutor) bindEngine(e *Engine) {
+	if x.Pool == nil {
+		x.Pool = e.pool
+	}
+	if x.IsEndpointHealthy == nil {
+		x.IsEndpointHealthy, x.engineHealth = e.healthyKey, true
+	}
+	if x.OnFailover == nil {
+		x.OnFailover, x.engineFailover = e.recordFailureForKey, true
+	}
+}
+
+func (x RunnerExecutor) bindEndpoints(deps *runner.Deps) {
+	cfg := deps.Config
+	key := func(name string, internal bool) string {
+		if internal {
+			return breakerKeyFor(cfg, name)
+		}
+		return store.CanonicalModelEndpoint(cfg, name)
+	}
+	if x.IsEndpointHealthy != nil {
+		deps.IsEndpointHealthy = func(name string) bool { return x.IsEndpointHealthy(key(name, x.engineHealth)) }
+	}
+	if x.OnFailover != nil {
+		deps.OnFailover = func(name string, err error) { x.OnFailover(key(name, x.engineFailover), err) }
+	}
 }
 
 func (x RunnerExecutor) PreflightClient() *gh.Client { return x.githubClient() }
@@ -82,12 +114,7 @@ func (x RunnerExecutor) prepare(ctx context.Context, cfg store.Config, a Attempt
 		Stderr:           &lineWriter{logf: logf, tag: fmt.Sprintf("attempt %s", a.ID)},
 		CanWriteReview:   x.CanWriteReview,
 	}
-	if x.IsEndpointHealthy != nil {
-		deps.IsEndpointHealthy = func(name string) bool { return x.IsEndpointHealthy(store.CanonicalModelEndpoint(cfg, name)) }
-	}
-	if x.OnFailover != nil {
-		deps.OnFailover = func(name string, err error) { x.OnFailover(store.CanonicalModelEndpoint(cfg, name), err) }
-	}
+	x.bindEndpoints(&deps)
 	checks := replyChecks{client: deps.GitHub, attempt: a, closed: map[int64]bool{}, rejected: map[state.RecheckKey]bool{}, excluded: map[int64]bool{}}
 	req := runner.PRRequest{
 		Owner: a.PR.Owner, Repo: a.PR.Repo, Number: a.PR.Number,

@@ -55,12 +55,19 @@ func poolLaneFromContext(ctx context.Context) *PoolLane {
 	return lane
 }
 
-type poolWaiter struct {
-	req      slotRequest
-	seq      uint64
-	ch       chan struct{}
-	granted  bool
+// A reload may resolve the same selection to a different bucket. Keep
+// routing and accounting separate for the lifetime of each grant.
+type slotGrant struct {
 	endpoint string
+	bucket   string
+}
+
+type poolWaiter struct {
+	req     slotRequest
+	seq     uint64
+	ch      chan struct{}
+	granted bool
+	grant   slotGrant
 }
 
 type WorkerPool struct {
@@ -364,9 +371,9 @@ func (p *WorkerPool) AvailableSlots() int {
 	return p.availableSlotsLocked()
 }
 
-func (p *WorkerPool) acquire(ctx context.Context, req slotRequest) (string, error) {
+func (p *WorkerPool) acquire(ctx context.Context, req slotRequest) (slotGrant, error) {
 	if err := ctx.Err(); err != nil {
-		return "", err
+		return slotGrant{}, err
 	}
 	if req.lane == nil {
 		req.lane = &PoolLane{}
@@ -380,15 +387,15 @@ func (p *WorkerPool) acquire(ctx context.Context, req slotRequest) (string, erro
 	select {
 	case <-w.ch:
 		if err := ctx.Err(); err != nil {
-			p.release(req.lane, w.endpoint)
-			return "", err
+			p.releaseBucket(req.lane, w.grant.bucket)
+			return slotGrant{}, err
 		}
-		return w.endpoint, nil
+		return w.grant, nil
 	case <-ctx.Done():
 		p.mu.Lock()
 		released := false
 		if w.granted {
-			p.releaseLocked(req.lane, w.endpoint)
+			p.releaseLocked(req.lane, w.grant.bucket)
 			released = true
 		} else {
 			p.waiters = slices.DeleteFunc(p.waiters, func(c *poolWaiter) bool { return c == w })
@@ -399,13 +406,13 @@ func (p *WorkerPool) acquire(ctx context.Context, req slotRequest) (string, erro
 		if notify && cb != nil {
 			cb()
 		}
-		return "", ctx.Err()
+		return slotGrant{}, ctx.Err()
 	}
 }
 
-func (p *WorkerPool) release(lane *PoolLane, endpoint string) {
+func (p *WorkerPool) releaseBucket(lane *PoolLane, bucket string) {
 	p.mu.Lock()
-	p.releaseLocked(lane, endpoint)
+	p.releaseLocked(lane, bucket)
 	notify := p.availableSlotsLocked() > 0
 	cb := p.onAvailable
 	p.mu.Unlock()
@@ -433,13 +440,12 @@ func (p *WorkerPool) TryAcquire(endpoint string) func() {
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			p.release(nil, endpoint)
+			p.releaseBucket(nil, bucket)
 		})
 	}
 }
 
-func (p *WorkerPool) releaseLocked(lane *PoolLane, endpoint string) {
-	bucket := p.bucketLocked(endpoint)
+func (p *WorkerPool) releaseLocked(lane *PoolLane, bucket string) {
 	if p.inUse[bucket] <= 0 {
 		return
 	}
@@ -469,7 +475,7 @@ func (p *WorkerPool) wakeLocked() {
 		p.total++
 		w.req.lane.active++
 		w.granted = true
-		w.endpoint = endpoint
+		w.grant = slotGrant{endpoint: endpoint, bucket: bucket}
 		close(w.ch)
 	}
 }

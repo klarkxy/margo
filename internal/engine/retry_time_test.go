@@ -64,6 +64,42 @@ func TestManualFailureBackoffAfterClosingAndReopening(t *testing.T) {
 	}
 }
 
+func TestFirstWatchBackoffSelectsEarlierManualFailure(t *testing.T) {
+	h := newHarness(t)
+	key := state.NewPRKey("o", "r", 1)
+	now := h.clock.Now()
+	for _, run := range []struct {
+		id            string
+		start, finish time.Duration
+	}{{"long", -61 * time.Minute, -time.Minute}, {"short", -30 * time.Second, 0}} {
+		for _, ev := range []state.AttemptEvent{
+			{Ev: state.EvStarted, ID: run.id, RequestID: "request-" + run.id, Login: "me", PR: key.String(), Head: "same", Trigger: "manual", At: now.Add(run.start)},
+			{Ev: state.EvFinished, ID: run.id, Outcome: state.OutcomeFailed, ErrorClass: string(policy.ErrClassProviderTransient), At: now.Add(run.finish)},
+		} {
+			if err := h.store.AppendAttempt(ev); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	e, _ := recoverFinishForTest(t, h)
+	e.watcher, e.me = h.watcher, "me"
+	e.settings.JobTimeout, e.settings.Debounce = 90*time.Minute, time.Second
+	e.observeOpenPull(key, openPull(1, "me", "same"), now)
+	pr := e.prs[key]
+	d := policy.Decide(e.input(pr, now.Add(2*time.Second)))
+	if d.Reason != policy.ReasonRetryBackoff || d.FailedAttemptID != "long" || !d.At.Equal(now.Add(9*time.Minute)) || d.Retry != 0 {
+		t.Fatalf("wrong controlling failure: %+v", d)
+	}
+	pr.decision = d
+	if got := e.buildPRView(pr).Current; got.State != "retry" || !got.NextAt.Equal(d.At) || got.LastFailure == nil || got.LastFailure.ID != "long" || got.Attempts != 1 {
+		t.Fatalf("lost first-watch delay: %+v", got)
+	}
+	e.me = "other"
+	if got := e.buildPRView(pr).Current; got.LastFailure != nil || !got.NextAt.IsZero() || got.State != "unknown" {
+		t.Fatalf("foreign backoff: %+v", got)
+	}
+}
+
 func TestShortenedAttemptSettlesAtActualTimeLimit(t *testing.T) {
 	for _, elapsed := range []time.Duration{8 * time.Second, 10 * time.Second} {
 		t.Run(elapsed.String(), func(t *testing.T) {

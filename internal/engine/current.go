@@ -180,9 +180,10 @@ func (e *Engine) runHistory(pr *prState, v *PRView) runHistory {
 	if pr.decision.Trigger == policy.TriggerWatch || v.Running != nil && v.Running.Trigger == policy.TriggerWatch && strings.EqualFold(v.Running.Head, head) {
 		return idx.byRun[runKey{head: head, trigger: policy.TriggerWatch}]
 	}
-	// A failed batch may leave an older watch or manual failure authoritative.
-	// Resolve the exact decision evidence inside the current owner's run index.
-	if id := pr.decision.FailedAttemptID; v.Reason == policy.ReasonFailed && id != "" && idx.byRun[idx.byHead[head]].failure != id {
+	// The controlling failure can predate a newer batch or a shorter
+	// manual request. Resolve it only inside this owner's run index.
+	if id := pr.decision.FailedAttemptID; (v.Reason == policy.ReasonFailed || v.Reason == policy.ReasonRetryBackoff) &&
+		id != "" && idx.byRun[idx.byHead[head]].failure != id {
 		for n := len(pr.summaries) - 1; n >= 0; n-- {
 			a := pr.summaries[n]
 			if a.ID != id {

@@ -208,19 +208,10 @@ func runAgent(ctx context.Context, client agent.Streamer, cfg agent.RunConfig, i
 	if observe == nil {
 		return agent.Run(ctx, client, cfg, initial)
 	}
-	next := cfg.OnLiveEvent
-	cfg.OnLiveEvent = func(ev agent.LiveEvent) {
-		if ev.Kind == agent.LiveEventTurnDone {
-			observe(cfg.CheckpointModel, true)
-		}
-		if next != nil {
-			next(ev)
-		}
-	}
-	// Header rejections are observed immediately. A typed in-stream
-	// rejection or a non-HTTP streamer still needs the fallback below.
+	// The header, SSE decoder and stream consumer can all report one 401.
 	denied := sync.OnceFunc(func() { observe(cfg.CheckpointModel, false) })
-	res, err := agent.Run(llm.WithUnauthorized(ctx, denied), client, cfg, initial)
+	accepted := func() { observe(cfg.CheckpointModel, true) }
+	res, err := agent.Run(llm.WithStreamAuth(ctx, accepted, denied), client, cfg, initial)
 	if isUnauthorized(err) {
 		denied()
 		err = &ReportedAuthError{err}
@@ -1169,20 +1160,20 @@ func acquireWorkerSlot(ctx context.Context, pool *WorkerPool, req slotRequest) (
 	if req.lane == nil {
 		req.lane = &poolLane{}
 	}
-	endpoint, err := pool.acquire(ctx, req)
+	grant, err := pool.acquire(ctx, req)
 	if err != nil {
 		return "", nil, err
 	}
 	budget, _ := ctx.Value(budgetKey{}).(*timeBudget)
 	if budget != nil && !budget.start() {
-		pool.release(req.lane, endpoint)
+		pool.releaseBucket(req.lane, grant.bucket)
 		return "", nil, timeoutError(ctx, context.Canceled, budget.limit(0))
 	}
-	return endpoint, func() {
+	return grant.endpoint, func() {
 		if budget != nil {
 			budget.stop()
 		}
-		pool.release(req.lane, endpoint)
+		pool.releaseBucket(req.lane, grant.bucket)
 	}, nil
 }
 

@@ -3,7 +3,10 @@ package llm
 import (
 	"errors"
 	"io"
+	"math/rand/v2"
 	"net/http"
+	"strconv"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -71,6 +74,11 @@ func TestProgressBeforeToolIdentityAndRedactedReasoning(t *testing.T) {
 }
 
 func TestEndFramesOnlyCountNewContent(t *testing.T) {
+	const summaryDelta = `{"type":"response.reasoning_summary_text.delta","output_index":3,"delta":"first"}`
+	const textDelta = `{"type":"response.reasoning_text.delta","output_index":3,"delta":"first"}`
+	const summaryDone = `{"type":"response.output_item.done","output_index":3,"item":{"type":"reasoning","summary":[{"type":"summary_text","text":"first"}]}}`
+	const textDone = `{"type":"response.output_item.done","output_index":3,"item":{"type":"reasoning","content":[{"type":"reasoning_text","text":"first"}]}}`
+	const bothDone = `{"type":"response.output_item.done","output_index":3,"item":{"type":"reasoning","content":[{"type":"reasoning_text","text":"first"}],"summary":[{"type":"summary_text","text":"first"}]}}`
 	const thought = `{"type":"content_block_start","index":0,"content_block":{"type":"thinking"}}`
 	const tool = `{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc","name":"read","call_id":"call"}}`
 	const args = `{"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc","delta":"{}"}`
@@ -78,6 +86,14 @@ func TestEndFramesOnlyCountNewContent(t *testing.T) {
 		name, protocol, start, delta, end string
 		fresh                             bool
 	}{
+		{"split summary", ProtocolOpenAIResponses, strings.Replace(summaryDelta, "first", "fi", 1), strings.Replace(summaryDelta, "first", "rst", 1), summaryDone, false},
+		{"split reasoning", ProtocolOpenAIResponses, strings.Replace(textDelta, "first", "fi", 1), strings.Replace(textDelta, "first", "rst", 1), textDone, false},
+		{"both channels", ProtocolOpenAIResponses, textDelta, summaryDelta, bothDone, false},
+		{"new encrypted field", ProtocolOpenAIResponses, textDelta, summaryDelta, strings.Replace(bothDone, `"content":`, `"encrypted_content":"new","content":`, 1), true},
+		{"same summary", ProtocolOpenAIResponses, "", summaryDelta, summaryDone, false},
+		{"same reasoning", ProtocolOpenAIResponses, "", textDelta, textDone, false},
+		{"summary distinct from text", ProtocolOpenAIResponses, "", textDelta, summaryDone, true},
+		{"text distinct from summary", ProtocolOpenAIResponses, "", summaryDelta, textDone, true},
 		{"thinking", ProtocolAnthropic, thought, `{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"analysis"}}`, `{"type":"content_block_stop","index":0}`, false},
 		{"signature", ProtocolAnthropic, thought, `{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"part"}}`, `{"type":"content_block_stop","index":0}`, false},
 		{"id only", ProtocolOpenAIResponses, tool, args, `{"type":"response.output_item.done","output_index":0,"item":{"id":"fc","type":"function_call"}}`, false},
@@ -103,6 +119,9 @@ func TestEndFramesOnlyCountNewContent(t *testing.T) {
 					if err != nil {
 						got = err
 						break
+					}
+					if ev.Reasoning != nil && !ev.Reasoning.Complete && (ev.Kind != EventReasoningDelta || ev.Text != ev.Reasoning.TextDelta) {
+						t.Fatal("internal progress tracking changed the public reasoning delta")
 					}
 					if ev.Kind == EventToolCallEnd || ev.Reasoning != nil && ev.Reasoning.Complete {
 						closed = true
@@ -176,6 +195,41 @@ func TestResponsesCompleteReasoningProgress(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestResponsesReplayOfOlderSnapshots(t *testing.T) {
+	seen := make(map[int]reasoningSnapshot)
+	progress := func(index int, value string) bool {
+		return streamProgress(Event{Kind: EventReasoningDelta, Reasoning: &ReasoningBlock{
+			Index: index, Protocol: ProtocolOpenAIResponses, Complete: true,
+			Raw: []byte(`{"type":"reasoning","summary":[{"type":"summary_text","text":"` + value + `"}]}`),
+		}}, seen)
+	}
+	for _, text := range []string{"first", "first next", "other text", "first next step"} {
+		if !progress(0, text) {
+			t.Fatalf("missed new output %q", text)
+		}
+	}
+	for _, text := range []string{"first next", "first", "other text", "first next step", "first", "first next"} {
+		if progress(0, text) {
+			t.Fatalf("old snapshot counted again: %q", text)
+		}
+	}
+	// Replays need not be adjacent, ordered, or limited to two versions.
+	rng := rand.New(rand.NewPCG(13, 37))
+	for _, i := range rng.Perm(64) {
+		if !progress(2, "value "+strconv.Itoa(i)) {
+			t.Fatalf("missed new version %d", i)
+		}
+	}
+	for range 256 {
+		if progress(2, "value "+strconv.Itoa(rng.IntN(64))) {
+			t.Fatal("a random old snapshot renewed the idle window")
+		}
+	}
+	if !progress(1, "first") || !progress(0, "first next step more") {
+		t.Fatal("unrelated reasoning or appended text no longer advanced the deadline")
 	}
 }
 

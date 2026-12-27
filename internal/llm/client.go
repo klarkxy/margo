@@ -207,17 +207,33 @@ func (b *streamBody) Close() error {
 	return b.ReadCloser.Close()
 }
 
-type unauthorizedKey struct{}
+type streamAuthKey struct{}
+type streamAuth struct{ accepted, denied func() }
 
-// WithUnauthorized reports a model's 401 at header receipt or when
-// decoded in a stream, before a slow body or cancellation can hide it.
-func WithUnauthorized(ctx context.Context, notify func()) context.Context {
-	return context.WithValue(ctx, unauthorizedKey{}, notify)
+// WithStreamAuth ties authentication observations to the model response,
+// before logging, usage callbacks or cleanup can reorder them.
+func WithStreamAuth(ctx context.Context, accepted, denied func()) context.Context {
+	return context.WithValue(ctx, streamAuthKey{}, streamAuth{accepted: accepted, denied: denied})
 }
 
 func notifyUnauthorized(ctx context.Context) {
-	if notify, _ := ctx.Value(unauthorizedKey{}).(func()); notify != nil {
-		notify()
+	if auth, ok := ctx.Value(streamAuthKey{}).(streamAuth); ok && auth.denied != nil {
+		auth.denied()
+	}
+}
+
+// ObserveStreamResult also covers streamers that do not use Client.post.
+// A late completion is billed by the caller but cannot signal recovery.
+func ObserveStreamResult(ctx context.Context, err error) {
+	if err != nil {
+		var rejection *HTTPError
+		if errors.As(err, &rejection) && rejection.StatusCode == http.StatusUnauthorized {
+			notifyUnauthorized(ctx)
+		}
+		return
+	}
+	if auth, ok := ctx.Value(streamAuthKey{}).(streamAuth); ok && auth.accepted != nil && ctx.Err() == nil {
+		auth.accepted()
 	}
 }
 

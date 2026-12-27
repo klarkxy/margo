@@ -111,6 +111,7 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 	}
 	ra := &runningAttempt{
 		endpointConfig: e.cfg,
+		selection:      e.targetSelectionForPR(pr),
 		target:         target,
 		lane:           lane,
 		version:        e.pullVersion(pr.key),
@@ -132,7 +133,7 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 	cfg := e.cfg
 	execCtx := review.WithPoolLane(e.readContext(attemptCtx), lane)
 	execCtx = review.WithEndpointAuth(execCtx, func(name string, success bool) {
-		e.recordEndpointAuth(store.CanonicalModelEndpoint(cfg, name), success)
+		e.recordEndpointAuth(breakerKeyFor(cfg, name), success)
 	})
 	if target != nil {
 		go e.executeTarget(execCtx, cfg, attempt, target)
@@ -192,9 +193,10 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	}
 	ra := pr.running
 	now := e.clock.Now()
-	// A shortened job can still finish early. Keep its local fallback only
-	// if it reached its deadline at the timestamp written to the journal.
-	if result.retryIfTime != nil && result.Err == nil {
+	// Decide whether the shortened job reached its deadline exactly once.
+	// While waiting for the inbox writer, a cancellation or push can still
+	// suppress publication of the completed draft.
+	if !ra.awaitingHandoff && result.retryIfTime != nil && result.Err == nil {
 		spent := ra.attempt.JobTimeout > 0 && now.Sub(ra.startedAt) >= ra.attempt.JobTimeout
 		if (!spent && !errors.Is(ra.causeCtx.Err(), context.DeadlineExceeded)) || ra.cause != "" || result.Draft == nil {
 			result.Err = result.retryIfTime
@@ -266,7 +268,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		head = result.Pull.HeadSHA
 	}
 	userCanceled := ra.cause == causeUserCanceled
-	stale := ra.awaitingHandoff && pr.obs != nil && (pr.obs.State == "closed" || (pr.obs.HeadSHA != "" && !strings.EqualFold(pr.obs.HeadSHA, result.Draft.HeadSHA)))
+	stale := ra.awaitingHandoff && result.Draft != nil && pr.obs != nil && (pr.obs.State == "closed" || (pr.obs.HeadSHA != "" && !strings.EqualFold(pr.obs.HeadSHA, result.Draft.HeadSHA)))
 	suppressPost := ra.awaitingHandoff && (stale || ra.cause == causeUserCanceled || ra.cause == causeSuperseded || ra.cause == causeStopped)
 	var finishLogin string
 	if view.login == "" && e.me != "" && e.currentOwner(pr, view) {
@@ -352,11 +354,11 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		}
 	}
 
-	endpoint := strings.TrimSpace(result.Model)
-	if endpoint == "" {
-		endpoint = e.targetSelectionForPR(pr)
+	selection := strings.TrimSpace(result.Model)
+	if selection == "" {
+		selection = ra.selection
 	}
-	endpoint = store.CanonicalModelEndpoint(ra.endpointConfig, endpoint)
+	endpoint := breakerKeyFor(ra.endpointConfig, selection)
 	prevBreaker := e.breakers.OpenUntil(endpoint, now)
 	breakerChanged := false
 	var failures map[string]error
@@ -364,7 +366,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	case state.OutcomeSucceeded:
 		failures = result.endpointLimits
 	case state.OutcomeFailed, state.OutcomeTimedOut:
-		failures = review.EndpointFailuresWithLimits(result.Err, endpoint, result.endpointLimits)
+		failures = review.EndpointFailuresWithLimits(result.Err, selection, result.endpointLimits)
 		if len(failures) == 0 {
 			e.breakers.RecordError(endpoint, result.Err, errClass, now)
 		}
@@ -374,7 +376,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	if len(failures) > 0 {
 		grouped := make(map[string]error, len(failures))
 		for name, cause := range failures {
-			key := store.CanonicalModelEndpoint(ra.endpointConfig, name)
+			key := breakerKeyFor(ra.endpointConfig, name)
 			grouped[key] = errors.Join(grouped[key], cause)
 		}
 		failures = grouped

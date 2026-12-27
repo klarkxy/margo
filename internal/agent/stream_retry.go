@@ -152,6 +152,9 @@ func retryStream(ctx context.Context, client Streamer, req llm.Request, opts str
 		// Account for its usage but never append a late answer to history.
 		if err == nil {
 			err = ctx.Err()
+		} else {
+			// A failed-usage observer can cancel the turn and mask a 401.
+			llm.ObserveStreamResult(ctx, err)
 		}
 		if err == nil {
 			if steppedDownToLow && opts.degradedEffortCap != nil && *opts.degradedEffortCap == "" {
