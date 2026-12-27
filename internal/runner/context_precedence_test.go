@@ -19,6 +19,7 @@ func TestRunnerContextWindowPrecedenceColdCache(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		providerName   string
+		officialID     string
 		modelSel       string
 		modelsConfig   map[string]store.ModelSettings
 		modelsResponse string
@@ -29,6 +30,7 @@ func TestRunnerContextWindowPrecedenceColdCache(t *testing.T) {
 		{
 			name:           "valid remote provider info beats snapshot on cold cache",
 			providerName:   "openai",
+			officialID:     "openai",
 			modelSel:       "openai/gpt-4.1",
 			modelsResponse: `{"data":[{"id":"gpt-4.1","context_window":64000}]}`,
 			modelsStatus:   http.StatusOK,
@@ -38,6 +40,7 @@ func TestRunnerContextWindowPrecedenceColdCache(t *testing.T) {
 		{
 			name:           "snapshot fills missing remote context window",
 			providerName:   "openai",
+			officialID:     "openai",
 			modelSel:       "openai/gpt-4.1",
 			modelsResponse: `{"data":[{"id":"gpt-4.1"}]}`,
 			modelsStatus:   http.StatusOK,
@@ -47,6 +50,7 @@ func TestRunnerContextWindowPrecedenceColdCache(t *testing.T) {
 		{
 			name:           "snapshot fills context window when remote catalog fails",
 			providerName:   "openai",
+			officialID:     "openai",
 			modelSel:       "openai/gpt-4.1",
 			modelsResponse: `upstream error`,
 			modelsStatus:   http.StatusServiceUnavailable,
@@ -56,6 +60,7 @@ func TestRunnerContextWindowPrecedenceColdCache(t *testing.T) {
 		{
 			name:         "explicit user config beats provider and snapshot without remote lookup",
 			providerName: "openai",
+			officialID:   "openai",
 			modelSel:     "openai/gpt-4.1",
 			modelsConfig: map[string]store.ModelSettings{
 				"openai/gpt-4.1": {ContextWindow: 256000},
@@ -66,8 +71,19 @@ func TestRunnerContextWindowPrecedenceColdCache(t *testing.T) {
 			wantModelCalls: 0,
 		},
 		{
+			name:           "custom gateway named openai does not match official snapshot",
+			providerName:   "openai",
+			officialID:     "",
+			modelSel:       "openai/gpt-4.1",
+			modelsResponse: `{"data":[{"id":"gpt-4.1"}]}`,
+			modelsStatus:   http.StatusOK,
+			wantWindow:     0,
+			wantModelCalls: 1,
+		},
+		{
 			name:           "unknown model on custom provider keeps zero default",
 			providerName:   "gateway",
+			officialID:     "",
 			modelSel:       "gateway/gpt-4.1",
 			modelsResponse: `{"data":[{"id":"gpt-4.1"}]}`,
 			modelsStatus:   http.StatusOK,
@@ -94,6 +110,9 @@ func TestRunnerContextWindowPrecedenceColdCache(t *testing.T) {
 				http.NotFound(w, r)
 			}))
 			defer srv.Close()
+			if tc.officialID != "" {
+				llm.SetOfficialProviderHostForTest(t, srv.URL, tc.officialID)
+			}
 
 			cfg := store.Config{
 				Providers: []store.ProviderConfig{{

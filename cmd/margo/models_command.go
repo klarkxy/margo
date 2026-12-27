@@ -80,7 +80,7 @@ func listToolModelsFiltered(ctx context.Context, cfg store.Config, providerFilte
 			continue
 		}
 		for _, m := range res.models {
-			if m.ToolCall != nil && !*m.ToolCall {
+			if m.ProviderRejectsTools() {
 				continue
 			}
 			if multi || res.provider.Name == "" || strings.Contains(m.ID, "/") {
@@ -196,24 +196,29 @@ func applyConcreteModelSettings(cfg *store.Config, model, protocol string, effor
 	canon := store.CanonicalModelEndpoint(*cfg, model)
 	bare := concreteModelBareKey(*cfg, model, canon)
 	isDoubleSlash := strings.HasPrefix(model, "//")
+	// Do not migrate an escaped //vendor/x key onto bare vendor/x when vendor
+	// is another configured provider, which would move settings across providers.
+	bareCollides := bare != "" && bare != model &&
+		store.ValidateModelSelection(*cfg, bare) == nil &&
+		store.CanonicalModelEndpoint(*cfg, bare) != canon
 
 	// Pick a storage key visible to both LookupModelSettings (selection, bare)
 	// and ModelConcurrency (selection, canon, bare). Avoid moving an existing
 	// bare key to canon (which breaks bare LookupModelSettings) or creating a
 	// canon key that shadows an existing bare key's protocol/effort. For //
-	// selections, store under bare so both LookupModelSettings and runtime
-	// WorkerPool bucket lookups (which receive canon) hit the same entry.
+	// selections, store under bare only when bare does not collide with another
+	// configured provider.
 	var settingsKey string
 	switch {
 	case isDoubleSlash:
-		if bare != "" {
+		if bare != "" && !bareCollides {
 			settingsKey = bare
 		} else {
-			settingsKey = canon
+			settingsKey = model
 		}
 	case func() bool { _, ok := cfg.Models[model]; return ok }():
 		settingsKey = model
-	case bare != "" && func() bool { _, ok := cfg.Models[bare]; return ok }():
+	case bare != "" && !bareCollides && func() bool { _, ok := cfg.Models[bare]; return ok }():
 		settingsKey = bare
 	case canon != "" && func() bool { _, ok := cfg.Models[canon]; return ok }():
 		// Only reuse canon when the caller already passed canon or a qualified
@@ -231,7 +236,7 @@ func applyConcreteModelSettings(cfg *store.Config, model, protocol string, effor
 	}
 
 	ms := cfg.Models[settingsKey]
-	if isDoubleSlash && settingsKey != model {
+	if isDoubleSlash && !bareCollides && settingsKey != model {
 		if legacy, ok := cfg.Models[model]; ok {
 			if ms.Protocol == "" {
 				ms.Protocol = legacy.Protocol
@@ -270,7 +275,11 @@ func applyConcreteModelSettings(cfg *store.Config, model, protocol string, effor
 	if maxConcurrency != nil {
 		ms.MaxConcurrency = *maxConcurrency
 		if *maxConcurrency == 0 {
-			for _, sibling := range []string{model, canon, bare} {
+			siblings := []string{model, canon}
+			if !bareCollides {
+				siblings = append(siblings, bare)
+			}
+			for _, sibling := range siblings {
 				if sibling == "" || sibling == settingsKey {
 					continue
 				}

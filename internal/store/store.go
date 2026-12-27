@@ -390,6 +390,48 @@ func ModelConcurrency(cfg Config, selection string) int {
 	return 0
 }
 
+// LookupModelLimits resolves explicit per-model context_window and max_output
+// overrides field-by-field across the original selection, canonical endpoint,
+// and safe bare model ID (skipping bare keys that resolve to another configured
+// provider).
+func LookupModelLimits(cfg Config, selection, bareModelID string) (contextWindow, maxOutput int) {
+	if len(cfg.Models) == 0 {
+		return 0, 0
+	}
+	canon := CanonicalModelEndpoint(cfg, selection)
+	keys := make([]string, 0, 3)
+	addKey := func(k string) {
+		if k == "" || slices.Contains(keys, k) {
+			return
+		}
+		keys = append(keys, k)
+	}
+	addKey(selection)
+	addKey(canon)
+	if bareModelID != "" && bareModelID != selection {
+		collides := ValidateModelSelection(cfg, bareModelID) == nil && CanonicalModelEndpoint(cfg, bareModelID) != canon
+		if !collides {
+			addKey(bareModelID)
+		}
+	}
+	for _, key := range keys {
+		ms, ok := cfg.Models[key]
+		if !ok {
+			continue
+		}
+		if contextWindow <= 0 && ms.ContextWindow > 0 {
+			contextWindow = ms.ContextWindow
+		}
+		if maxOutput <= 0 && ms.MaxOutput > 0 {
+			maxOutput = ms.MaxOutput
+		}
+		if contextWindow > 0 && maxOutput > 0 {
+			break
+		}
+	}
+	return contextWindow, maxOutput
+}
+
 func LookupModelSettings(models map[string]ModelSettings, selection, bareModelID string) (ModelSettings, string) {
 	if len(models) == 0 {
 		return ModelSettings{}, ""

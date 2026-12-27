@@ -170,6 +170,16 @@ func TestRunInvalidOrEmptyInputRefusesToOverwriteExistingSnapshot(t *testing.T) 
 		{"negative output limit", `{"openai":{"models":{"m":{"limit":{"context":4096,"output":-1}}}}}`},
 		{"bad capability type", `{"openai":{"models":{"m":{"reasoning":"yes"}}}}`},
 		{"null provider definition", `{"openai":null}`},
+		{"duplicate top-level provider key", `{"openai":{"models":{"m":{"limit":{"context":-1}}}},"openai":{"models":{"m":{"limit":{"context":4096}}}}}`},
+		{"duplicate model key shadowing negative limit", `{"openai":{"models":{"gpt-4.1":{"limit":{"context":-1}},"gpt-4.1":{"limit":{"context":4096}}}}}`},
+		{"duplicate nested limit key", `{"openai":{"models":{"gpt-4.1":{"limit":{"context":-1,"context":4096}}}}}`},
+		{"partial null models on second official provider", `{"openai":{"models":{"gpt-4.1":{"limit":{"context":1047576}}}},"anthropic":{"models":null}}`},
+		{"partial missing models on second official provider", `{"openai":{"models":{"gpt-4.1":{"limit":{"context":1047576}}}},"anthropic":{}}`},
+		{"partial empty models on second official provider", `{"openai":{"models":{"gpt-4.1":{"limit":{"context":1047576}}}},"anthropic":{"models":{}}}`},
+		{"null model entry alongside valid model", `{"openai":{"models":{"gpt-4.1":{"limit":{"context":1047576}},"bad":null}}}`},
+		{"empty model ID alongside valid model", `{"openai":{"models":{"gpt-4.1":{"limit":{"context":1047576}},"":{"limit":{"context":100}}}}}`},
+		{"whitespace-padded duplicate model ID", `{"openai":{"models":{"gpt-4.1":{"limit":{"context":1047576}},"gpt-4.1 ":{"limit":{"context":4096}}}}}`},
+		{"mismatched embedded model id", `{"openai":{"models":{"gpt-4.1":{"id":"other-id","limit":{"context":4096}}}}}`},
 	}
 
 	for _, tc := range badInputs {
@@ -223,7 +233,7 @@ func TestRunHTTPFetchAndErrorRefusal(t *testing.T) {
 	defer okSrv.Close()
 
 	stats, err := run(context.Background(), generateOptions{
-		URL:        okSrv.URL,
+		URL:        okSrv.URL + "/api.json?token=secret#frag",
 		OutPath:    outPath,
 		HTTPClient: okSrv.Client(),
 	})
@@ -232,5 +242,20 @@ func TestRunHTTPFetchAndErrorRefusal(t *testing.T) {
 	}
 	if stats.Providers != 3 || stats.Models != 4 {
 		t.Fatalf("unexpected stats: %+v", stats)
+	}
+	rawOut, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc snapshotDoc
+	if err := json.Unmarshal(rawOut, &doc); err != nil {
+		t.Fatal(err)
+	}
+	wantSource := okSrv.URL + "/api.json"
+	if doc.Source != wantSource {
+		t.Fatalf("custom URL source = %q, want sanitized %q", doc.Source, wantSource)
+	}
+	if strings.Contains(doc.Source, "secret") || strings.Contains(doc.RefreshCommand, "secret") || !strings.Contains(doc.RefreshCommand, wantSource) {
+		t.Fatalf("unexpected custom URL metadata: source=%q refresh=%q", doc.Source, doc.RefreshCommand)
 	}
 }

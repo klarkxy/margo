@@ -834,4 +834,23 @@ func TestModelSettingsContextWindowAndMaxOutputValidation(t *testing.T) {
 			}
 		})
 	}
+
+	// LookupModelLimits resolves default-provider canonical keys and bare keys without crossing providers.
+	aliasCfg := Config{
+		Providers: []ProviderConfig{
+			{Name: "gateway", BaseURL: "https://gateway.example.com/v1"},
+			{Name: "vendor", BaseURL: "https://vendor.example.com/v1"},
+		},
+		Models: map[string]ModelSettings{
+			"gateway/gpt-4.1": {ContextWindow: 96000},
+			"gpt-4.1":         {MaxOutput: 4096},
+			"vendor/x":        {ContextWindow: 32000, MaxOutput: 2048},
+		},
+	}
+	if cw, mo := LookupModelLimits(aliasCfg, "gpt-4.1", "gpt-4.1"); cw != 96000 || mo != 4096 {
+		t.Fatalf("LookupModelLimits(gpt-4.1) = (%d, %d), want (96000, 4096)", cw, mo)
+	}
+	if cw, mo := LookupModelLimits(aliasCfg, "//vendor/x", "vendor/x"); cw != 0 || mo != 0 {
+		t.Fatalf("LookupModelLimits(//vendor/x) crossed into vendor/x: (%d, %d)", cw, mo)
+	}
 }

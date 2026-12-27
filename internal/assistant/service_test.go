@@ -642,3 +642,23 @@ func TestBuildLLMMessagesValidJSONArgs(t *testing.T) {
 		t.Fatalf("len = %d, want 4: %+v", len(out), out)
 	}
 }
+
+func TestManageModelsUpsertPreservesExplicitModelLimits(t *testing.T) {
+	b := newFakeBackend()
+	b.cfg.Models = map[string]store.ModelSettings{
+		"openai/gpt-4.1": {
+			ContextWindow: 64000,
+			MaxOutput:     4096,
+			Effort:        "low",
+		},
+	}
+	svc := NewService(Options{StateDir: t.TempDir(), Backend: b})
+	outcome := svc.toolManageModels(context.Background(), "m1", "t1", json.RawMessage(`{"upsert_model_settings":{"model":"openai/gpt-4.1","effort":"high","max_concurrency":3}}`))
+	if outcome.IsError {
+		t.Fatalf("toolManageModels error: %s", outcome.Summary)
+	}
+	got := b.cfg.Models["openai/gpt-4.1"]
+	if got.ContextWindow != 64000 || got.MaxOutput != 4096 || got.Effort != "high" || got.MaxConcurrency != 3 {
+		t.Fatalf("upsert_model_settings cleared or altered limits: %+v", got)
+	}
+}

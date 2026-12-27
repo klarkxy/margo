@@ -42,7 +42,7 @@ func (a *App) modelOptions(pools bool) []string {
 			continue
 		}
 		for _, m := range list {
-			if m.ToolCall != nil && !*m.ToolCall {
+			if m.ProviderRejectsTools() {
 				continue
 			}
 			opts = append(opts, modelRef(name, m.ID))

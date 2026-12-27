@@ -10,8 +10,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
-
-	"github.com/klarkxy/margo/internal/store"
+	"testing"
 )
 
 //go:generate go run ./cmd/genmodels -out models_dev_snapshot.json
@@ -71,6 +70,9 @@ var (
 
 	snapshotOverrideMu sync.RWMutex
 	snapshotOverride   *ModelsSnapshot
+
+	testOfficialHostsMu sync.RWMutex
+	testOfficialHosts   = map[string]string{}
 )
 
 var officialProviderHosts = map[string]string{
@@ -176,10 +178,40 @@ func setModelsSnapshotForTest(snap *ModelsSnapshot) func() {
 	}
 }
 
+// SetOfficialProviderHostForTest maps a local httptest server's host:port to
+// an official models.dev provider ID during tests without allowing custom
+// BaseURL hosts to match official providers in production.
+func SetOfficialProviderHostForTest(t testing.TB, rawBaseURL, providerID string) {
+	t.Helper()
+	if !testing.Testing() {
+		panic("SetOfficialProviderHostForTest may only be called from tests")
+	}
+	u, err := url.Parse(strings.TrimSpace(rawBaseURL))
+	if err != nil || u.Host == "" {
+		t.Fatalf("invalid test base URL %q: %v", rawBaseURL, err)
+	}
+	key := strings.ToLower(u.Host)
+	pid := strings.ToLower(strings.TrimSpace(providerID))
+	testOfficialHostsMu.Lock()
+	prev, hadPrev := testOfficialHosts[key]
+	testOfficialHosts[key] = pid
+	testOfficialHostsMu.Unlock()
+	t.Cleanup(func() {
+		testOfficialHostsMu.Lock()
+		if hadPrev {
+			testOfficialHosts[key] = prev
+		} else {
+			delete(testOfficialHosts, key)
+		}
+		testOfficialHostsMu.Unlock()
+	})
+}
+
 // ResolveOfficialProviderID maps a Margo provider to an official models.dev
-// provider ID using its BaseURL host first, then its exact provider name (or
-// official preset alias) when present in the snapshot. Unknown custom gateways
-// and local proxies such as Magpie return "".
+// provider ID using its BaseURL host. A configured provider with a custom
+// unrecognized BaseURL host returns "" even if its user-chosen Name matches an
+// official provider ID. Only when BaseURL is empty does lookup fall back to the
+// provider Name (or official preset alias) when present in the snapshot.
 func ResolveOfficialProviderID(provider Provider) string {
 	return activeModelsSnapshot().resolveProviderID(provider)
 }
@@ -189,15 +221,34 @@ func (s *ModelsSnapshot) resolveProviderID(provider Provider) string {
 		return ""
 	}
 	if raw := strings.TrimSpace(provider.BaseURL); raw != "" {
-		if u, err := url.Parse(raw); err == nil {
-			host := strings.ToLower(strings.TrimSpace(u.Hostname()))
-			if pid, ok := officialProviderHosts[host]; ok {
+		u, err := url.Parse(raw)
+		if err != nil {
+			return ""
+		}
+		if testing.Testing() && u.Host != "" {
+			testOfficialHostsMu.RLock()
+			pid, ok := testOfficialHosts[strings.ToLower(u.Host)]
+			testOfficialHostsMu.RUnlock()
+			if ok {
+				if mapped, alias := officialProviderNameAliases[pid]; alias {
+					pid = mapped
+				}
 				if _, exists := s.Providers[pid]; exists {
 					return pid
 				}
 				return ""
 			}
 		}
+		host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+		if pid, ok := officialProviderHosts[host]; ok {
+			if _, exists := s.Providers[pid]; exists {
+				return pid
+			}
+			return ""
+		}
+		// Never guess an official provider identity from a user-chosen name
+		// when BaseURL points to an unrecognized custom gateway or local proxy.
+		return ""
 	}
 	name := strings.ToLower(strings.TrimSpace(provider.Name))
 	if name == "" {
@@ -281,20 +332,21 @@ func mergeModelMetadata(base, fallback ModelMetadata) ModelMetadata {
 	return out
 }
 
-func applyUserModelSettings(meta ModelMetadata, settings store.ModelSettings) (ModelMetadata, bool) {
+func applyExplicitModelLimits(meta ModelMetadata, contextWindow, maxOutput int) (ModelMetadata, bool) {
 	out := meta.clone()
 	explicitContext := false
-	if settings.ContextWindow > 0 {
-		out.ContextWindow = settings.ContextWindow
+	if contextWindow > 0 {
+		out.ContextWindow = contextWindow
 		explicitContext = true
 	}
-	if settings.MaxOutput > 0 {
-		out.MaxOutput = settings.MaxOutput
+	if maxOutput > 0 {
+		out.MaxOutput = maxOutput
 	}
 	return out, explicitContext
 }
 
 func enrichProviderModelWithSnapshot(provider Provider, m ProviderModel) ProviderModel {
+	hadProviderToolCall := m.ToolCall != nil
 	base := ModelMetadata{
 		ContextWindow:    m.ContextWindow,
 		MaxOutput:        m.MaxOutput,
@@ -311,6 +363,11 @@ func enrichProviderModelWithSnapshot(provider Provider, m ProviderModel) Provide
 	m.MaxOutput = base.MaxOutput
 	m.Reasoning = base.Reasoning
 	m.ToolCall = base.ToolCall
+	if hadProviderToolCall {
+		m.ToolCallSource = MetadataSourceProvider
+	} else if m.ToolCall != nil {
+		m.ToolCallSource = MetadataSourceSnapshot
+	}
 	m.StructuredOutput = base.StructuredOutput
 	return m
 }

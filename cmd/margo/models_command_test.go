@@ -335,6 +335,77 @@ func TestModelsModelFlagUpdatesConcreteSettingsWithoutChangingDefault(t *testing
 	}
 }
 
+func TestDoubleSlashSettingsDoNotCollideWithConfiguredProvider(t *testing.T) {
+	store.IsolateUserDirsForTest(t)
+	cfg := store.Config{
+		Providers: []store.ProviderConfig{
+			{Name: "gateway", BaseURL: "https://gateway.example.com/v1"},
+			{Name: "vendor", BaseURL: "https://vendor.example.com/v1"},
+		},
+		Models: map[string]store.ModelSettings{
+			"//vendor/x": {ContextWindow: 64000, MaxOutput: 4096},
+			"vendor/x":   {Effort: "high", MaxConcurrency: 5},
+		},
+	}
+	if err := store.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if code := runModels([]string{"--model", "//vendor/x", "--max-concurrency", "2"}); code != 0 {
+		t.Fatalf("update //vendor/x exit %d", code)
+	}
+	loaded, err := store.LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := loaded.Models["//vendor/x"]; got.ContextWindow != 64000 || got.MaxOutput != 4096 || got.MaxConcurrency != 2 {
+		t.Fatalf("//vendor/x settings lost or moved: %+v", loaded.Models)
+	}
+	if got := loaded.Models["vendor/x"]; got.Effort != "high" || got.MaxConcurrency != 5 || got.ContextWindow != 0 || got.MaxOutput != 0 {
+		t.Fatalf("vendor/x polluted by //vendor/x edit: %+v", loaded.Models)
+	}
+	// Clearing //vendor/x max-concurrency must not clear vendor/x max-concurrency.
+	if code := runModels([]string{"--model", "//vendor/x", "--max-concurrency", "0"}); code != 0 {
+		t.Fatalf("clear //vendor/x max-concurrency exit %d", code)
+	}
+	loaded, err = store.LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := loaded.Models["vendor/x"]; got.MaxConcurrency != 5 {
+		t.Fatalf("vendor/x max_concurrency cleared unexpectedly: %+v", loaded.Models)
+	}
+}
+
+func TestListToolModelsDoesNotHideSnapshotOnlyToolCallFalse(t *testing.T) {
+	llm.ResetRemoteModelsCacheForTest()
+	t.Cleanup(llm.ResetRemoteModelsCacheForTest)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"data":[{"id":"qwen-long"},{"id":"explicit-disabled","tool_call":false}]}`)
+	}))
+	defer srv.Close()
+	llm.SetOfficialProviderHostForTest(t, srv.URL, "alibaba-cn")
+
+	cfg := store.Config{
+		Providers: []store.ProviderConfig{{
+			Name:     "alibaba-cn",
+			Protocol: store.ProtocolOpenAIChat,
+			BaseURL:  srv.URL + "/v1",
+		}},
+	}
+	models, err := listToolModelsFiltered(context.Background(), cfg, "", "")
+	if err != nil {
+		t.Fatalf("listToolModelsFiltered: %v", err)
+	}
+	if len(models) != 1 || models[0].ID != "qwen-long" {
+		t.Fatalf("snapshot tool_call=false must not hide provider-listed model; got %+v", models)
+	}
+	if models[0].ToolCall == nil || *models[0].ToolCall || models[0].ToolCallSource != llm.MetadataSourceSnapshot {
+		t.Fatalf("expected snapshot metadata preserved on qwen-long: %+v", models[0])
+	}
+}
+
 func initRepoWithRemote(t *testing.T, remote string) string {
 	t.Helper()
 	dir := t.TempDir()

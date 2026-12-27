@@ -155,15 +155,21 @@ func TestSnapshotSameNamedModelAcrossProvidersAndHostResolution(t *testing.T) {
 		t.Fatalf("anthropic shared-model = (%+v, %v)", anth, ok)
 	}
 
-	// Margo "gemini" preset alias resolves to official "google" provider and preserves missing fields as unknown.
-	partial, ok := LookupModelSnapshot(Provider{Name: "gemini", BaseURL: "http://127.0.0.1:9999/v1"}, "partial-model")
+	// Margo "gemini" preset alias resolves to official "google" provider when BaseURL is empty
+	// or points to the official Google host, preserving missing fields as unknown.
+	partial, ok := LookupModelSnapshot(Provider{Name: "gemini", BaseURL: "https://generativelanguage.googleapis.com/v1beta/openai"}, "partial-model")
 	if !ok || partial.ContextWindow != 300000 || partial.MaxOutput != 0 || partial.Reasoning != nil || partial.ToolCall != nil || partial.StructuredOutput != nil {
 		t.Fatalf("partial-model missing fields should stay unknown: (%+v, %v)", partial, ok)
 	}
+	if partialByName, ok := LookupModelSnapshot(Provider{Name: "gemini"}, "partial-model"); !ok || partialByName.ContextWindow != 300000 {
+		t.Fatalf("empty BaseURL gemini alias lookup = (%+v, %v)", partialByName, ok)
+	}
 
-	// Spoofed host, custom gateway, and Magpie never match cross-provider snapshot entries.
+	// Spoofed host, custom gateway (even if named "openai"/"gemini"), and Magpie never match snapshot entries.
 	for _, p := range []Provider{
 		{Name: "gateway", BaseURL: "https://gateway.example.com/v1"},
+		{Name: "openai", BaseURL: "https://gateway.example.com/v1"},
+		{Name: "gemini", BaseURL: "http://127.0.0.1:9999/v1"},
 		{Name: "custom", BaseURL: "https://api.openai.com.evil.example/v1"},
 		{Name: store.LocalMagpieProviderName, BaseURL: "http://127.0.0.1:3425/v1"},
 		{Name: "", BaseURL: "https://relay.example.com/v1"},
@@ -215,6 +221,7 @@ func TestMetadataPrecedenceExplicitConfigProviderSnapshotAndDefaults(t *testing.
 		]}`))
 	}))
 	defer server.Close()
+	SetOfficialProviderHostForTest(t, server.URL, "openai")
 
 	t.Setenv("MARGO_TEST_PRECEDENCE_KEY", "test-key")
 	provider := Provider{Name: "openai", Protocol: ProtocolOpenAIChat, BaseURL: server.URL + "/v1", APIKeyEnv: "MARGO_TEST_PRECEDENCE_KEY"}
@@ -339,6 +346,7 @@ func TestSnapshotNeverDerivesEffortOrDefaultRequestMaxTokens(t *testing.T) {
 		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
 	}))
 	defer server.Close()
+	SetOfficialProviderHostForTest(t, server.URL, "openai")
 
 	// openai/gpt-5.4 in the embedded snapshot has reasoning=true and output=128000.
 	cfg := store.Config{
@@ -391,6 +399,7 @@ func TestLookupRemoteContextWindowSnapshotFallbackPreservesCacheAndCancel(t *tes
 		http.Error(w, "unavailable", http.StatusServiceUnavailable)
 	}))
 	defer failSrv.Close()
+	SetOfficialProviderHostForTest(t, failSrv.URL, "openai")
 
 	// Official provider returns 503: negative cache avoids repeated fetches,
 	// while known model falls back to snapshot and unknown model returns 0.
@@ -421,6 +430,7 @@ func TestLookupRemoteContextWindowSnapshotFallbackPreservesCacheAndCancel(t *tes
 		_, _ = w.Write([]byte(`{"data":[{"id":"gpt-4.1","context_length":96000},{"id":"gpt-4o"}]}`))
 	}))
 	defer okSrv.Close()
+	SetOfficialProviderHostForTest(t, okSrv.URL, "openai")
 
 	pOK := Provider{Name: "openai", Protocol: ProtocolOpenAIChat, BaseURL: okSrv.URL + "/v1", APIKey: "k"}
 	if got := LookupRemoteContextWindow(context.Background(), pOK, "gpt-4.1"); got != 96000 {
@@ -467,5 +477,137 @@ func TestMagpieExplicitConfigOverrideWinsWithoutSnapshotCrossTalk(t *testing.T) 
 	}
 	if strings.Contains(strings.Join(resOverride.Warnings, ";"), "unknown") {
 		t.Fatalf("unexpected warnings: %v", resOverride.Warnings)
+	}
+}
+
+func TestProviderCatalogToleratesNonStandardFieldsMergesDuplicatesAndPreservesAvailability(t *testing.T) {
+	ResetRemoteModelsCacheForTest()
+	t.Cleanup(ResetRemoteModelsCacheForTest)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[
+			{"id":"gpt-4.1"},
+			{"id":"gpt-4.1","context_window":64000,"max_output":"unknown","reasoning":{"enabled":true}},
+			{"id":"gpt-image-2"},
+			{"id":"explicit-no-tools","tool_call":false,"structured_output":{"type":"json_schema"},"limit":"128k"}
+		]}`))
+	}))
+	defer srv.Close()
+	SetOfficialProviderHostForTest(t, srv.URL, "openai")
+
+	p := Provider{Name: "openai", Protocol: ProtocolOpenAIChat, BaseURL: srv.URL + "/v1", APIKey: "k"}
+
+	// Cold duplicate lookup must scan past the windowless first entry and keep provider's 64000 over snapshot's 1047576.
+	if got := LookupRemoteContextWindow(context.Background(), p, "gpt-4.1"); got != 64000 {
+		t.Fatalf("LookupRemoteContextWindow duplicate entry = %d, want 64000", got)
+	}
+
+	models, err := ListProviderModels(context.Background(), p, false)
+	if err != nil {
+		t.Fatalf("ListProviderModels with non-standard optional fields failed: %v", err)
+	}
+	byID := map[string]ProviderModel{}
+	for _, m := range models {
+		byID[m.ID] = m
+	}
+
+	// Snapshot tool_call=false on gpt-image-2 is preserved as metadata with ToolCallSource=snapshot,
+	// so ProviderRejectsTools() stays false and CLI/tray never hide a provider-listed model.
+	img, ok := byID["gpt-image-2"]
+	if !ok {
+		t.Fatalf("gpt-image-2 missing from listed models: %+v", models)
+	}
+	if img.ToolCall == nil || *img.ToolCall || img.ToolCallSource != MetadataSourceSnapshot {
+		t.Fatalf("gpt-image-2 metadata = %+v, want tool_call=false source=snapshot", img)
+	}
+	if img.ProviderRejectsTools() {
+		t.Fatal("snapshot tool_call=false must not make ProviderRejectsTools return true")
+	}
+
+	// Explicit provider tool_call=false still rejects tools.
+	noTools, ok := byID["explicit-no-tools"]
+	if !ok || !noTools.ProviderRejectsTools() {
+		t.Fatalf("explicit provider tool_call=false should reject tools: %+v", noTools)
+	}
+}
+
+func TestClientForModelUsesFinalProtocolCacheAndAliasLimits(t *testing.T) {
+	ResetRemoteModelsCacheForTest()
+	t.Cleanup(ResetRemoteModelsCacheForTest)
+	store.IsolateUserDirsForTest(t)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Header.Get("x-api-key") != "" {
+			_, _ = w.Write([]byte(`{"data":[{"id":"gpt-4.1","context_window":64000,"tool_call":false}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":[{"id":"gpt-4.1","context_window":200000,"tool_call":true}]}`))
+	}))
+	defer srv.Close()
+	SetOfficialProviderHostForTest(t, srv.URL, "openai")
+
+	t.Setenv("MARGO_TEST_PROTO_CACHE_KEY", "test-key")
+	chatProv := Provider{Name: "openai", Protocol: ProtocolOpenAIChat, BaseURL: srv.URL + "/v1", APIKeyEnv: "MARGO_TEST_PROTO_CACHE_KEY"}
+	anthProv := Provider{Name: "openai", Protocol: ProtocolAnthropic, BaseURL: srv.URL + "/v1", APIKeyEnv: "MARGO_TEST_PROTO_CACHE_KEY"}
+
+	if _, err := ListProviderModels(context.Background(), chatProv, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ListProviderModels(context.Background(), anthProv, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Per-model protocol override to anthropic must read the anthropic cache (64000, tool_call=false),
+	// not the provider default openai-chat cache (200000, tool_call=true).
+	cfg := store.Config{
+		Providers: []store.ProviderConfig{{
+			Name:      "openai",
+			Protocol:  ProtocolOpenAIChat,
+			BaseURL:   srv.URL + "/v1",
+			APIKeyEnv: "MARGO_TEST_PROTO_CACHE_KEY",
+		}},
+		Models: map[string]store.ModelSettings{
+			"openai/gpt-4.1": {Protocol: ProtocolAnthropic},
+		},
+	}
+	res, err := ClientForModel(context.Background(), cfg, "openai/gpt-4.1")
+	if err != nil {
+		t.Fatalf("ClientForModel protocol override: %v", err)
+	}
+	if res.Protocol != ProtocolAnthropic || res.ContextWindow != 64000 || res.ToolCall == nil || *res.ToolCall {
+		t.Fatalf("expected anthropic cached metadata (64000, tool_call=false), got protocol=%q window=%d tool=%v", res.Protocol, res.ContextWindow, res.ToolCall)
+	}
+
+	// Default-provider bare selection ("gpt-4.1") inherits explicit limits from canonical "openai/gpt-4.1".
+	cfgAlias := store.Config{
+		Providers: cfg.Providers,
+		Models: map[string]store.ModelSettings{
+			"openai/gpt-4.1": {ContextWindow: 96000, MaxOutput: 4096},
+		},
+	}
+	resBare, err := ClientForModel(context.Background(), cfgAlias, "gpt-4.1")
+	if err != nil {
+		t.Fatalf("ClientForModel bare alias: %v", err)
+	}
+	if resBare.ContextWindow != 96000 || resBare.MaxOutput != 4096 || resBare.ContextWindowSource != MetadataSourceConfig {
+		t.Fatalf("bare alias did not resolve canonical explicit limits: window=%d maxOut=%d source=%q", resBare.ContextWindow, resBare.MaxOutput, resBare.ContextWindowSource)
+	}
+
+	// Qualified entry setting only effort does not shadow bare entry's context_window/max_output.
+	cfgSplit := store.Config{
+		Providers: cfg.Providers,
+		Models: map[string]store.ModelSettings{
+			"openai/gpt-4.1": {Effort: "high"},
+			"gpt-4.1":        {ContextWindow: 88000, MaxOutput: 2048},
+		},
+	}
+	resSplit, err := ClientForModel(context.Background(), cfgSplit, "openai/gpt-4.1")
+	if err != nil {
+		t.Fatalf("ClientForModel split limits: %v", err)
+	}
+	if resSplit.ContextWindow != 88000 || resSplit.MaxOutput != 2048 || resSplit.ContextWindowSource != MetadataSourceConfig {
+		t.Fatalf("qualified effort entry shadowed bare limits: window=%d maxOut=%d source=%q", resSplit.ContextWindow, resSplit.MaxOutput, resSplit.ContextWindowSource)
 	}
 }
