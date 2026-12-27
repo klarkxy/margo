@@ -354,7 +354,7 @@ func TestRecheckTurnCheckpointPreservesDeduplicatedReadEvidence(t *testing.T) {
 
 	// Run 1: survey + planner + direction reviewer succeed; recheck Turn 1 calls read_file("caller.go"), Turn 2 fails 503.
 	failRecheck := true
-	directionCalls := 0
+	directionCalls, readCalls := 0, 0
 	streamer := &routeErrStreamer{handler: func(req llm.Request) ([]llm.Event, error) {
 		last := req.Messages[len(req.Messages)-1]
 		isRecheck := false
@@ -378,6 +378,7 @@ func TestRecheckTurnCheckpointPreservesDeduplicatedReadEvidence(t *testing.T) {
 			}
 		}
 		if last.Parts[0].Kind != llm.PartToolResult {
+			readCalls++
 			return []llm.Event{
 				{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{Index: 0, ID: "rc-1", Name: "read_file"}},
 				{Kind: llm.EventToolCallArgsDelta, ToolCall: &llm.ToolCallDelta{Index: 0, Args: string(readArgs)}},
@@ -404,7 +405,18 @@ func TestRecheckTurnCheckpointPreservesDeduplicatedReadEvidence(t *testing.T) {
 		t.Fatal("expected run 1 to fail on recheck turn 2")
 	}
 
-	// Run 2: survey, planner, and direction reviewer are reused from L1 checkpoints; recheck resumes at Turn 2 and validates caller.go:1 evidence!
+	// A fallback can finish streaming but omit a decision. It must neither
+	// inherit the original endpoint's read nor discard it during validation.
+	backup := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("", `{"rechecks":[]}`)}}
+	_, err = Run(ctx, Options{
+		Input: input, Client: backup, Model: "m2", EndpointModel: "p2/m2",
+		Plan: "groups", Checkpoints: cpStore, RetryIncomplete: true,
+	})
+	if !errors.Is(err, errIncompleteRecheck) || len(backup.requests) != 1 || !strings.Contains(lastText(backup.requests[0]), "rechecker") {
+		t.Fatalf("fallback did not start a fresh recheck: calls=%d err=%v", len(backup.requests), err)
+	}
+
+	// The original endpoint must still resume at turn 2 and validate caller.go:1.
 	failRecheck = false
 	res2, err := Run(ctx, Options{
 		Input:           input,
@@ -418,8 +430,8 @@ func TestRecheckTurnCheckpointPreservesDeduplicatedReadEvidence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("run 2 failed: %v", err)
 	}
-	if directionCalls != 1 {
-		t.Fatalf("direction reviewer called %d times, want 1 (reused from checkpoint on run 2)", directionCalls)
+	if directionCalls != 1 || readCalls != 1 {
+		t.Fatalf("repeated completed work: reviewer calls=%d read_file calls=%d, want one each", directionCalls, readCalls)
 	}
 	if len(res2.Rechecks) != 1 || res2.Rechecks[0].Status != finding.RecheckRebutted {
 		t.Fatalf("expected rebutted status preserved across turn checkpoint resume, got %+v", res2.Rechecks)

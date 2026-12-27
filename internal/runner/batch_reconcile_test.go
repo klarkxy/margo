@@ -514,8 +514,8 @@ func TestPostMultiBatchReconcileReadsCommentsAcrossAllReviewIDsAndPersistsQuaran
 		t.Fatalf("expected pending intent when ListReviewComments fails, got %v", err)
 	}
 	loaded, err := db.LoadDraft(draft.ID)
-	if err != nil || loaded.Posted == nil || len(loaded.Posted.ReviewIDs) != 2 {
-		t.Fatalf("expected PostRecord with 2 ReviewIDs, got %#v, %v", loaded.Posted, err)
+	if err != nil || loaded.Posted == nil || !loaded.Posted.ReviewIDsComplete || !slices.Equal(loaded.Posted.ReviewIDs, []int64{100, 101}) {
+		t.Fatalf("expected complete receipt with both ReviewIDs, got %#v, %v", loaded.Posted, err)
 	}
 	if len(loaded.Posted.Quarantined) != 1 || loaded.Posted.Quarantined[0] != "f055" {
 		t.Fatalf("expected persisted Quarantined=[f055], got %v", loaded.Posted.Quarantined)
@@ -525,8 +525,9 @@ func TestPostMultiBatchReconcileReadsCommentsAcrossAllReviewIDsAndPersistsQuaran
 		t.Fatal("quarantined finding f055 still treated as inline")
 	}
 
-	// Reconcile now reads comments across both review IDs and skips quarantined f055.
+	// A complete receipt can repair both batches without the review list.
 	ts.mu.Lock()
+	ts.failListReviews = true
 	ts.failListComments = false
 	ts.mu.Unlock()
 
