@@ -1,12 +1,147 @@
 package tray
 
 import (
+	"context"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/engine"
+	"github.com/klarkxy/margo/internal/store"
 )
+
+func TestDeliveryWithoutDetails(t *testing.T) {
+	f := deliveryFixture("deferred")
+	f.drafts[0].PublishReason = engine.ReasonRecheckPending
+	f.drafts[0].PublishRetryAt = time.Time{}
+	a, _ := deliveryWindow(t, f, 1180, 760, false)
+	it, _ := a.selectedPR()
+	var d *prDetails
+	if d.readyToPost(it) {
+		t.Fatal("missing details allowed publication")
+	}
+	a.excludeFinding(d, "c1", true)
+	tt := ui.NewTester(func(c *ui.Context) {
+		a.publicationStatus(c, it, d)
+		a.findingChoice(c, it, d, f.full[it.Draft.ID].Findings[0])
+	}, 800, 560)
+	tt.Frame()
+	if !tt.HasText(a.T("delivery.reason.recheck_pending")+"\n"+a.T("delivery.resume")) ||
+		!tt.HasText(a.T("pr.takeover")) || tt.HasText(a.T("delivery.edit")) || tt.HasText(a.T("pr.include")) || len(a.prs.exclusions) > 0 {
+		t.Fatalf("missing details lost the hold or allowed editing: %v", tt.Texts())
+	}
+}
+
+type delayedTakeoverClient struct {
+	*deliveryClient
+	started, release chan struct{}
+	load             chan struct{}
+}
+
+func (f *delayedTakeoverClient) DraftPreview(ctx context.Context, id string, drops []string) (store.Draft, string, error) {
+	if f.load != nil {
+		select {
+		case <-f.load:
+		case <-ctx.Done():
+			return store.Draft{}, "", ctx.Err()
+		}
+	}
+	return f.deliveryClient.DraftPreview(ctx, id, drops)
+}
+
+func (f *delayedTakeoverClient) TakeOverDraft(ctx context.Context, id, head, login string) error {
+	err := f.deliveryClient.TakeOverDraft(ctx, id, head, login)
+	close(f.started)
+	select {
+	case <-f.release:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestDeliveryTakeoverAfterRefresh(t *testing.T) {
+	for _, mode := range []string{"other-edit", "same-edit", "loading", "other-account", "other-draft"} {
+		t.Run(mode, func(t *testing.T) {
+			f := &delayedTakeoverClient{deliveryClient: deliveryFixture("deferred"), started: make(chan struct{}), release: make(chan struct{})}
+			a, tt := deliveryWindow(t, f, 1180, 980, false)
+			f.load = make(chan struct{})
+			finishLoad := sync.OnceFunc(func() { close(f.load) })
+			defer finishLoad()
+			release := sync.OnceFunc(func() { close(f.release) })
+			defer release()
+			old := a.prs.detail
+			click(t, tt, a.T("severity.critical")+"   1")
+			tt.Advance(time.Second)
+			click(t, tt, a.T("pr.include"))
+			click(t, tt, a.T("delivery.confirm.takeover"))
+			select {
+			case <-f.started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("takeover did not start")
+			}
+
+			// The poll can observe the withdrawal before the action returns.
+			f.mu.Lock()
+			draft := f.full[old.draftID]
+			if mode == "other-draft" {
+				draft.ID = "replacement-draft"
+				f.drafts[0].ID = draft.ID
+			}
+			draft.RetryDrops = []string{"w1"}
+			f.full[draft.ID] = draft
+			f.drafts[0].RetryDrops = draft.RetryDrops
+			if mode == "other-account" {
+				f.auth.VerifiedLogin = "another"
+			}
+			f.mu.Unlock()
+			a.requestReload(func(r *reloadFlags) { r.auth = true })
+			if _, err := a.Refresh(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			tt.Frame()
+			if a.prs.detail == nil || a.prs.detail == old {
+				t.Fatal("refresh did not replace details")
+			}
+			current := a.prs.detail
+			want := []string{"c1", "w1"}
+			if mode != "loading" {
+				finishLoad()
+				framesUntil(t, tt, func() bool { return !current.fetching })
+				a.excludeFinding(current, "e1", true)
+				want = []string{"c1", "e1", "w1"}
+				if mode == "same-edit" {
+					a.excludeFinding(current, "c1", false)
+					want = []string{"e1", "w1"}
+				}
+				if mode == "other-account" && a.identity() == old.account || mode == "other-draft" && current.draftID == old.draftID {
+					t.Fatal("takeover target did not change")
+				}
+				if mode == "other-account" || mode == "other-draft" {
+					want = []string{"e1", "w1"}
+				}
+			}
+			release()
+			settle(t, a, func() bool { return !a.isBusy("pr.action") })
+			if a.prs.detail != current || len(old.drops()) != 0 {
+				t.Errorf("late takeover invalidated fresh details or edited the old selection")
+			}
+			finishLoad()
+			framesUntil(t, tt, func() bool { return a.prs.detail != nil && !a.prs.detail.fetching })
+			if got := a.prs.detail.drops(); !slices.Equal(got, want) {
+				t.Fatalf("current selection = %v, want %v", got, want)
+			}
+			a.prs.detail = nil
+			framesUntil(t, tt, func() bool { return a.prs.detail != nil && !a.prs.detail.fetching })
+			if got := a.prs.detail.drops(); !slices.Equal(got, want) || f.called("post "+old.draftID) {
+				t.Fatalf("selection after reload = %v, want %v without publishing", got, want)
+			}
+		})
+	}
+}
 
 func TestDeliveryPreviousCommentCannotWithdrawAutoPost(t *testing.T) {
 	f := deliveryFixture("previous")

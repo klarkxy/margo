@@ -154,7 +154,7 @@ func deliveryFixture(mode string) *deliveryClient {
 	return f
 }
 
-func deliveryWindow(t *testing.T, f *deliveryClient, w, h int, dark bool) (*App, *ui.Tester) {
+func deliveryWindow(t *testing.T, f Client, w, h int, dark bool) (*App, *ui.Tester) {
 	t.Helper()
 	a := NewApp(f)
 	a.SetWindowVisible(true)

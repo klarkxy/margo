@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"path/filepath"
 	"slices"
@@ -79,21 +80,25 @@ func (a *App) loadDraft(d *prDetails) {
 		d.draftErr = err
 		if err == nil {
 			d.draft = draft
-			d.dropped = a.prs.exclusions[d.draftID]
-			if d.dropped == nil {
-				d.dropped = map[string]bool{}
-				for _, k := range draft.RetryDrops {
-					d.dropped[k] = true
-				}
+			edits := a.prs.exclusions[id]
+			d.dropped = map[string]bool{}
+			for _, k := range draft.RetryDrops {
+				d.dropped[k] = true
 			}
+			maps.Copy(d.dropped, edits)
 			for key := range d.dropped {
-				if !slices.ContainsFunc(draft.Findings, func(f finding.Finding) bool {
-					return f.ID == key && postableFinding(f) && !slices.Contains(draft.PreviouslyPosted, key)
-				}) {
+				if !d.selectableFinding(key) {
 					delete(d.dropped, key)
+					delete(edits, key)
 				}
 			}
 		}
+	})
+}
+
+func (d *prDetails) selectableFinding(id string) bool {
+	return !slices.Contains(d.draft.PreviouslyPosted, id) && slices.ContainsFunc(d.draft.Findings, func(f finding.Finding) bool {
+		return f.ID == id && postableFinding(f)
 	})
 }
 

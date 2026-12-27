@@ -316,6 +316,8 @@ func (a *App) executeReview(q reviewDialog) {
 		a.toast(a.T("pr.changed"))
 		return
 	}
+	original := a.prs.detail
+	previous, hadEdit := a.prs.exclusions[q.id][q.findingID]
 	var result runner.PostResult
 	changed := errors.New(a.T("pr.changed"))
 	a.do("pr.action", func(ctx context.Context) error {
@@ -365,8 +367,13 @@ func (a *App) executeReview(q reviewDialog) {
 		if err == nil && a.identity() == q.identity {
 			switch q.action {
 			case "takeover":
-				if q.findingID != "" && q.detail != nil {
-					a.excludeFinding(q.detail, q.findingID, q.exclude)
+				// A poll may already have replaced the deferred draft. Apply
+				// only the requested change, without undoing a newer choice.
+				d := a.prs.detail
+				current, edited := a.prs.exclusions[q.id][q.findingID]
+				if q.detail != nil && q.findingID != "" && d != nil && d.key == q.key && d.head == q.head &&
+					d.draftID == q.id && d.account == q.identity && edited == hadEdit && current == previous {
+					a.excludeFinding(d, q.findingID, q.exclude)
 				}
 			case "publish", "discard", "reconcile":
 				delete(a.prs.exclusions, q.id)
@@ -380,7 +387,7 @@ func (a *App) executeReview(q reviewDialog) {
 				a.prs.receipts[q.key] = postReceipt{id: q.id, identity: q.identity, head: q.draftHead, result: result, err: err}
 			}
 		}
-		if a.prs.detail != nil && a.prs.detail.key == q.key {
+		if d := a.prs.detail; d != nil && d.key == q.key && (q.action != "takeover" || d == original) {
 			a.prs.detail = nil
 		}
 	})

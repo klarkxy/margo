@@ -17,7 +17,7 @@ import (
 
 func (d *prDetails) readyToPost(it PRItem) bool {
 	s := it.Draft
-	return s != nil && s.Status == store.DraftOpen && s.PendingRecheckCount == 0 &&
+	return d != nil && s != nil && s.Status == store.DraftOpen && s.PendingRecheckCount == 0 &&
 		!s.Posting && !s.HasPublishIntent && !it.View.Publishing && it.View.Head != "" &&
 		!d.fetching && d.draftErr == nil && d.draft.ID == s.ID && d.draft.Status == store.DraftOpen &&
 		!d.draft.Posting && d.draft.PublishIntent == nil && d.draft.Posted == nil && len(d.draft.PendingRechecks) == 0 &&
@@ -29,11 +29,26 @@ func postableFinding(f finding.Finding) bool {
 }
 
 func (a *App) excludeFinding(d *prDetails, id string, exclude bool) {
+	if d == nil || d != a.prs.detail || d.draftID == "" || id == "" {
+		return
+	}
+	if d.dropped != nil && !d.selectableFinding(id) {
+		return
+	}
 	if a.prs.exclusions == nil {
 		a.prs.exclusions = map[string]map[string]bool{}
 	}
-	d.dropped[id] = exclude
-	a.prs.exclusions[d.draftID] = d.dropped
+	// Persist only explicit choices. A refreshed draft supplies its own retry
+	// defaults, even when the takeover returns before the draft has loaded.
+	edits := a.prs.exclusions[d.draftID]
+	if edits == nil {
+		edits = map[string]bool{}
+		a.prs.exclusions[d.draftID] = edits
+	}
+	edits[id] = exclude
+	if d.dropped != nil {
+		d.dropped[id] = exclude
+	}
 }
 
 func (a *App) findingChoice(c *ui.Context, it PRItem, d *prDetails, f finding.Finding) {
@@ -41,7 +56,7 @@ func (a *App) findingChoice(c *ui.Context, it PRItem, d *prDetails, f finding.Fi
 		chip(c, a.T("delivery.local"), toneNeutral).AlignSelf(ui.Start)
 		return
 	}
-	if f.ID == "" {
+	if d == nil || f.ID == "" {
 		return
 	}
 	if slices.Contains(d.draft.PreviouslyPosted, f.ID) && d.draft.Status == store.DraftOpen && d.draft.PublishIntent == nil {
@@ -164,15 +179,15 @@ func (a *App) publicationStatus(c *ui.Context, it PRItem, d *prDetails) {
 	case s.Status != store.DraftOpen:
 		return
 	case pub.Status == engine.PublicationDeferred:
-		if pub.Reason == engine.ReasonRecheckPending && s.PendingRecheckCount == 0 &&
-			d.draft.ID == s.ID && len(d.draft.PendingRechecks) == 0 {
+		rechecksDone := s.PendingRecheckCount == 0 && d != nil && d.draft.ID == s.ID && len(d.draft.PendingRechecks) == 0
+		if pub.Reason == engine.ReasonRecheckPending && rechecksDone {
 			pub.Reason = ""
 		}
 		card(c).Children(func() {
 			ui.Text(c, a.T("delivery.deferred")).FontWeight(600).TextColor(pal(c).Warning).FillWidth()
 			ui.Text(c, a.publicationPlan(pub)).FillWidth().Selectable()
 			if s.CanTakeOver {
-				if s.PendingRecheckCount == 0 && len(d.draft.PendingRechecks) == 0 {
+				if rechecksDone {
 					muted(c, a.T("delivery.edit")).FillWidth()
 				}
 				if ui.Button(c, a.T("pr.takeover")).Disabled(!a.canAct() || a.isBusy("pr.action") || a.isBusy("pr.preview")).Clicked() {
