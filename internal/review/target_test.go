@@ -85,6 +85,10 @@ func TestTargetOnly(t *testing.T) {
 			}
 			client.responses = append(client.responses, terminalEvents("submit_rechecks", fmt.Sprintf(`{"rechecks":[{"id":"target","status":%q,"note":%q%s}]}`, tc.status, tc.note, evidence)))
 			result, err := Run(t.Context(), Options{Language: lang, TargetOnly: true, OriginalHead: tc.original, Input: input, Client: client, Model: "fake", Artifacts: &Artifacts{Dir: t.TempDir()}})
+			// Only the terminal reply supplies usage in this fixture.
+			if got, want := result.ZeroUsageTurns, len(client.responses)-1; got != want {
+				t.Fatalf("missing usage count = %d, want %d", got, want)
+			}
 			if tc.want == "incomplete" {
 				if err == nil || len(result.Rechecks) != 0 || result.Usage.Output != 2 {
 					t.Fatalf("missing evidence: err=%v decisions=%+v usage=%+v", err, result.Rechecks, result.Usage)

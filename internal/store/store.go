@@ -656,6 +656,16 @@ func ConfigPath() (string, error) {
 	return filepath.Join(dir, "config.json"), nil
 }
 
+// ReadConfigFile returns the on-disk bytes without parsing or migrating them.
+// Raw consumers keep their own missing-file semantics.
+func ReadConfigFile() ([]byte, error) {
+	path, err := ConfigPath()
+	if err != nil {
+		return nil, err
+	}
+	return readConfigBytes(path)
+}
+
 func DefaultConfig() Config {
 	return Config{Effort: "", Language: "zh", Concurrency: 2, Plan: "survey", Routes: DefaultRoutes()}
 }
@@ -917,6 +927,9 @@ func SaveConfigAtRevision(cfg Config, revision string) (string, error) {
 		return "", ErrConfigConflict
 	}
 	if err != nil {
+		if !errors.Is(err, ErrInvalidConfig) {
+			return "", err
+		}
 		// Structurally invalid files can be repaired with their exact revision.
 		path, pathErr := ConfigPath()
 		if pathErr != nil {
@@ -939,7 +952,11 @@ func SaveConfigAtRevision(cfg Config, revision string) (string, error) {
 }
 
 func readConfigData(path string) ([]byte, string, error) {
-	data, err := os.ReadFile(path)
+	data, err := readConfigBytes(path)
+	return configReadResult(path, data, err)
+}
+
+func configReadResult(path string, data []byte, err error) ([]byte, string, error) {
 	if errors.Is(err, os.ErrNotExist) {
 		if info, statErr := os.Lstat(path); statErr != nil || info.Mode()&os.ModeSymlink == 0 {
 			return nil, MissingConfigRevision, nil
@@ -1034,20 +1051,9 @@ func writeConfigData(path string, data []byte, revision string, typedOverwrite b
 		// Also protect unconditional typed writes from an external edit after validation.
 		revision = current
 	}
-	info, err := os.Lstat(path)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	target, info, err := configDestination(path)
+	if err != nil {
 		return "", err
-	}
-	target := path
-	if info != nil && info.Mode()&os.ModeSymlink != 0 {
-		target, err = filepath.EvalSymlinks(path)
-		if err != nil {
-			return "", err
-		}
-		info, err = os.Stat(target)
-		if err != nil {
-			return "", err
-		}
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(target), "config-*.tmp")
 	if err != nil {
@@ -1075,20 +1081,55 @@ func writeConfigData(path string, data []byte, revision string, typedOverwrite b
 	if err := tmp.Close(); err != nil {
 		return "", err
 	}
-	if revision != "" {
-		_, current, err := readConfigData(path)
-		if err != nil {
-			return "", err
-		}
-		if revision != current {
-			return "", ErrConfigConflict
-		}
+	checkRevision := func() error {
+		return verifyConfigReplacement(path, target, revision)
 	}
-	if err := os.Rename(tmpName, target); err != nil {
+	if err := replaceConfigFile(tmpName, target, checkRevision); err != nil {
 		return "", err
 	}
 	cleanup = false
 	return configRevision(data), nil
+}
+
+// The destination can change during preparation or retry backoff, even to
+// a file with the same content revision. The caller already excludes local
+// readers on Windows, so do not take another lock for the revision read.
+func verifyConfigReplacement(path, target, revision string) error {
+	currentTarget, _, err := configDestination(path)
+	if err != nil {
+		return err
+	}
+	if currentTarget != target {
+		return ErrConfigConflict
+	}
+	if revision == "" {
+		return nil
+	}
+	raw, readErr := os.ReadFile(target)
+	_, current, err := configReadResult(path, raw, readErr)
+	if err != nil {
+		return err
+	}
+	if revision != current {
+		return ErrConfigConflict
+	}
+	return nil
+}
+
+func configDestination(path string) (string, os.FileInfo, error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return path, nil, nil
+	}
+	if err != nil || info.Mode()&os.ModeSymlink == 0 {
+		return path, info, err
+	}
+	target, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", nil, err
+	}
+	info, err = os.Stat(target)
+	return target, info, err
 }
 
 func configReplacementMode(mode os.FileMode, goos string) os.FileMode {

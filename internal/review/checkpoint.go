@@ -684,6 +684,15 @@ func (c *checkpointCoordinator) recordReviewerDone(key, agentName string, candid
 	c.persist(seq)
 }
 
+// A short task can exhaust its turns before the final refusal. Retire
+// both terminal states, but keep a near-limit turn on stream interruption.
+func (c *checkpointCoordinator) clearExhaustedProgress(agentName string, err error) {
+	var disabled *agent.DisabledToolsError
+	if errors.Is(err, agent.ErrTurnLimit) || errors.As(err, &disabled) {
+		c.clearInProgressAgent(agentName)
+	}
+}
+
 func (c *checkpointCoordinator) clearInProgressAgent(agentName string) {
 	if c == nil || agentName == "" {
 		return

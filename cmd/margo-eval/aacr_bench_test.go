@@ -402,6 +402,18 @@ func TestAACRLocalRepoMissingCommitsFallsBackToPatchAndPureGitNormalizesBPrefix(
 		t.Fatalf("b/ prefix was not normalized against git diff: %+v", rep)
 	}
 
+	// Legacy local exports can use Git refs. Pin their commits before entering
+	// the private snapshot, which deliberately has no refs of its own.
+	runGit("tag", "baseline", base)
+	named := pureGitSample
+	named.Base, named.Head = "refs/tags/baseline", "HEAD"
+	namedReport, err := runAACRSample(t.Context(), named, "", "fake", t.TempDir(), review.Options{
+		Client: fixtureModel{text: `{"findings":[]}`}, Model: "fake", Plan: "survey",
+	}, store.LogSettings{})
+	if err != nil || namedReport.Base != base || namedReport.Head != head || namedReport.TotalExpected != 1 {
+		t.Fatalf("local revisions not pinned: base=%q head=%q error=%v", namedReport.Base, namedReport.Head, err)
+	}
+
 	// 2. Local repo missing Base/Head commits with inline Patch must fall back to Patch instead of failing!
 	fallbackSample := AACRSample{
 		ID:        "missing-sha-fallback",
@@ -492,8 +504,16 @@ func TestAACRR2Hardening(t *testing.T) {
 			"+new",
 		}, "\n") + "\n",
 	}
-	if _, _, err := BuildOfflineInputFromAACR(t.Context(), hugeLineSample); err == nil {
-		t.Fatal("expected error when hunk line exceeds synthesis bound")
+	hugeLineSample.LocalRepo, hugeLineSample.Base, hugeLineSample.Head = t.TempDir(), "HEAD^", "HEAD"
+	out := t.TempDir()
+	failed, err := runAACRSample(t.Context(), hugeLineSample, "", "fake", out, review.Options{}, store.LogSettings{})
+	if err == nil || !strings.Contains(err.Error(), "synthesis limit") || failed.Error != err.Error() {
+		t.Fatalf("expected patch synthesis error, got %v", err)
+	}
+	saved, err := loadSuiteOrReport(out)
+	if err != nil || !strings.Contains(failed.SnapshotWarning, "offline snapshot unavailable") ||
+		saved.Cases[0].SnapshotWarning != failed.SnapshotWarning || saved.Cases[0].Error != failed.Error {
+		t.Fatalf("lost the original snapshot or fallback error: %q %v", failed.SnapshotWarning, err)
 	}
 
 	// 4. Renamed file removes OldPath from temp head worktree, and sensitive/lockfile paths are excluded.
