@@ -37,6 +37,13 @@ func runCommand(args []string) int {
 		return runReview(args)
 	}
 	switch args[0] {
+	case "version", "--version":
+		if len(args) != 1 {
+			fmt.Fprintln(os.Stderr, "usage: margo version")
+			return 2
+		}
+		fmt.Fprintln(os.Stdout, "margo", api.BuildVersion())
+		return 0
 	case "review":
 		return runReview(args[1:])
 	case "pr":

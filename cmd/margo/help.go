@@ -16,7 +16,7 @@ var helpGroups = []struct {
 	{helpText{"Run reviews", "发起审查", "レビューを実行"}, "review pr"},
 	{helpText{"Manage attempts and drafts", "管理任务和草稿", "試行と下書きを管理"}, "jobs drafts post discard"},
 	{helpText{"Set up reviews", "配置审查", "レビューを設定"}, "github providers models pools repos config"},
-	{helpText{"Operate and diagnose", "服务运维和诊断", "運用と診断"}, "serve doctor state-import"},
+	{helpText{"Operate and diagnose", "服务运维和诊断", "運用と診断"}, "serve version doctor state-import"},
 }
 
 var helpSubcommands = map[string]string{
@@ -182,7 +182,7 @@ func parseCLIFlags(fs *flag.FlagSet, args []string) error {
 // are also handled here so their overview is distinct from explicit subhelp.
 func overviewHasNoFlags(path string) bool {
 	switch path {
-	case "github", "pools", "providers", "repos", "config", "config path", "serve", "serve status", "providers clear-key", "jobs discard":
+	case "github", "pools", "providers", "repos", "config", "config path", "serve", "serve status", "version", "providers clear-key", "jobs discard":
 		return true
 	}
 	return false
@@ -231,7 +231,9 @@ func dispatchCLIHelp(args []string, w io.Writer) (int, bool) {
 		return 0, false
 	}
 	path := command
-	if strings.HasPrefix(command, "-") { // Implicit review, e.g. margo --json --help.
+	if command == "--version" {
+		path = "version"
+	} else if strings.HasPrefix(command, "-") { // Implicit review, e.g. margo --json --help.
 		path, rest = "review", args
 	}
 	if len(rest) != 0 {
@@ -406,6 +408,10 @@ const attemptExample = "0123456789abcdef01234"
 const draftExample = "0123456789abcdef01234567"
 
 var helpPages = map[string]helpPage{
+	"version": {
+		summary:  helpText{"Show the local CLI build without starting a service.", "显示本机 CLI 版本，无需启动服务。", "サービスを起動せずにローカル CLI のバージョンを表示します。"},
+		examples: []string{"margo --version", "margo serve status"},
+	},
 	"review": {
 		args:     "[options]",
 		summary:  helpText{"Review local changes (the default command).", "审查本地变更（默认命令）。", "ローカルの変更をレビューします（既定のコマンド）。"},
