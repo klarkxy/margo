@@ -107,6 +107,9 @@ func TestReviewDraftKindPrecedence(t *testing.T) {
 	if got := ReviewDraft(v, summaries); got == nil || got.ID != review.ID {
 		t.Fatalf("explicit kinds ignored: %+v", got)
 	}
+	if IsReviewDraft(" \t", "") || IsReviewDraft(" \n", store.DraftKindReview) {
+		t.Fatal("blank IDs must never expose review actions")
+	}
 	if IsReviewDraft("opaque", "future") {
 		t.Fatal("unknown kind exposed as review")
 	}

@@ -12,6 +12,7 @@ import (
 // Only an omitted kind permits the legacy ID fallback. Unknown future kinds
 // must not gain whole-review actions.
 func IsReviewDraft(id string, kind store.DraftKind) bool {
+	id = strings.TrimSpace(id)
 	if id == "" {
 		return false
 	}
@@ -21,7 +22,6 @@ func IsReviewDraft(id string, kind store.DraftKind) bool {
 	// Ordinary IDs start with a repository name, which can itself be "reply"
 	// or "reply-...". Only the exact two positive IDs from state.ReplyID
 	// identify a thread reply on older services.
-	id = strings.TrimSpace(id)
 	prefix, tail, ok := strings.Cut(id, "-")
 	if !ok || !strings.EqualFold(prefix, "reply") {
 		return true
