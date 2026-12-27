@@ -81,6 +81,7 @@ type Page string
 
 const (
 	PagePRs      Page = "/prs"
+	PageHistory  Page = "/history"
 	PageRepos    Page = "/repos"
 	PageUsage    Page = "/usage"
 	PageSettings Page = "/settings"
@@ -133,6 +134,8 @@ type App struct {
 	models   modelsState
 	setup    setupPage
 	cfg      configDraft
+
+	dismissedBatches batchDismissals
 }
 
 // NewApp creates the window state for a service client.
@@ -388,6 +391,9 @@ func (a *App) openPR(repo string, number int) {
 // navigate switches the sidebar page. UI thread only.
 func (a *App) navigate(p Page) {
 	a.invalidateTargets()
+	if p == PagePRs {
+		a.prs.scope = ""
+	}
 	a.page = string(p)
 }
 

@@ -423,6 +423,20 @@ func (h *Handler) registerGitHubAuth(configFile *ConfigFile) {
 		}
 	}
 
+	if h.handoff.begin != nil {
+		// Login completion may outlive both the HTTP request and a canceled
+		// login session. Include the entire credential save and rollback.
+		complete := h.webLogin.OnComplete
+		h.webLogin.OnComplete = func(ctx context.Context, login, token string) error {
+			h.handoff.writes.RLock()
+			defer h.handoff.writes.RUnlock()
+			if h.handoff.accepted.Load() {
+				return errors.New("service is restarting")
+			}
+			return complete(ctx, login, token)
+		}
+	}
+
 	h.mux.HandleFunc("GET /api/github/auth", func(w http.ResponseWriter, r *http.Request) {
 		forceVerify := r.URL.Query().Get("verify") == "1"
 		discoverGH := r.URL.Query().Get("discover_gh") == "1"

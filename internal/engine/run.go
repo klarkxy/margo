@@ -98,8 +98,8 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 		e.indexFinishedAttempt(pr, view)
 		pr.summaries = append(pr.summaries, policy.AttemptSummary{
 			ID: view.ID, Head: view.Head, Trigger: view.Trigger, Retry: view.Retry,
-			RequestID: view.RequestID,
-			Outcome:   view.Outcome, UserCanceled: ev.UserCanceled, ErrorClass: view.ErrorClass,
+			RequestID: view.RequestID, FreshPending: ev.FreshPending,
+			Outcome: view.Outcome, UserCanceled: ev.UserCanceled, ErrorClass: view.ErrorClass,
 			StartedAt: view.StartedAt, FinishedAt: view.FinishedAt,
 		})
 	}
@@ -516,7 +516,38 @@ func (e *Engine) runningAttempts() []*runningAttempt {
 	return out
 }
 
+// BeginHandoff closes admission on the actor before returning. Run stays
+// responsible for draining checkpoint and background writes before the
+// caller can release the service lock.
+func (e *Engine) BeginHandoff(ctx context.Context) error {
+	return e.BeginHandoffIf(ctx, nil)
+}
+
+// BeginHandoffIf consumes a live successor's offer on the actor, after all
+// checks pass and immediately before closing admission.
+func (e *Engine) BeginHandoffIf(ctx context.Context, accept func() error) error {
+	return e.call(ctx, func() error {
+		if e.recoveryFailed {
+			return errors.New("cannot hand off after engine recovery failed")
+		}
+		if e.inFlightPubs != 0 || e.reconciling || len(e.replies.writing) != 0 || e.replies.cancel != nil {
+			return ErrHandoffBusy
+		}
+		if accept != nil {
+			if err := accept(); err != nil {
+				return err
+			}
+		}
+		e.handoff = true
+		e.beginShutdown()
+		return nil
+	})
+}
+
 func (e *Engine) beginShutdown() {
+	if e.shutdown {
+		return
+	}
 	e.shutdown = true
 	e.stopReplies()
 	if e.batchTimer != nil {
@@ -540,7 +571,7 @@ func (e *Engine) beginShutdown() {
 			pr.running.cancel()
 		}
 	}
-	if (e.inFlightPubs > 0 || len(e.runningAttempts()) > 0) && e.shutdownGraceTimer == nil {
+	if !e.handoff && (e.inFlightPubs > 0 || len(e.runningAttempts()) > 0) {
 		e.shutdownGraceTimer = time.AfterFunc(e.shutdownGrace, func() {
 			e.pubCancel()
 			e.send(func() {
@@ -557,6 +588,10 @@ func (e *Engine) waitBackground() {
 		e.pubWG.Wait()
 		close(done)
 	}()
+	if e.handoff {
+		<-done
+		return
+	}
 	capWait := e.shutdownGrace
 	if e.shutdownGraceExpired && capWait > 200*time.Millisecond {
 		capWait = 200 * time.Millisecond

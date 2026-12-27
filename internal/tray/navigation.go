@@ -8,6 +8,7 @@ func navigationIcon(path string) *ui.SVG {
 }
 
 var (
+	historyIcon  = navigationIcon(`<path d="M3 5v5h5M3.7 9a9 9 0 1 1 .2 6M12 7v5l3 2"/>`)
 	pullIcon     = navigationIcon(`<circle cx="5" cy="5" r="2.5"/><circle cx="5" cy="19" r="2.5"/><circle cx="19" cy="19" r="2.5"/><path d="M5 7.5v9M19 16.5V10a5 5 0 0 0-5-5h-3m3-3-3 3 3 3"/>`)
 	repoIcon     = navigationIcon(`<path d="M4 18V5a2 2 0 0 1 2-2h14v18H6a2 2 0 0 1 0-4h14M9 3v8l3-2 3 2V3"/>`)
 	usageIcon    = navigationIcon(`<path d="M3 4v16h18M7 15v-4m5 4V5m5 10V8"/>`)
@@ -23,6 +24,9 @@ func (a *App) MenuStatus() (string, string) {
 		key = "service.offline"
 	} else if s.paused {
 		key = "service.paused"
+	}
+	if !s.online || s.queueUnknown {
+		return tr(lang, key), tr(lang, "tray.inboxUnknown")
 	}
 	return tr(lang, key), trf(lang, "tray.inbox", s.attention)
 }
@@ -41,6 +45,7 @@ func (a *App) OpenInbox() {
 
 func init() {
 	register(map[string]msg{
-		"tray.inbox": {"需处理 %d", "Needs attention %d", "要対応 %d 件"},
+		"tray.inbox":        {"需处理 %d", "Needs attention %d", "要対応 %d 件"},
+		"tray.inboxUnknown": {"需处理（数量未知）", "Needs attention (count unknown)", "要対応（件数不明）"},
 	})
 }

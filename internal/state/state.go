@@ -246,6 +246,7 @@ type AttemptEvent struct {
 	Params       *ReviewParams    `json:"params,omitempty"`
 	Outcome      string           `json:"outcome,omitempty"`
 	UserCanceled bool             `json:"user_canceled,omitempty"`
+	FreshPending bool             `json:"fresh_pending,omitempty"`
 	ErrorClass   string           `json:"error_class,omitempty"`
 	Error        string           `json:"error,omitempty"`
 	Stage        string           `json:"stage,omitempty"`

@@ -89,6 +89,42 @@ func TestRetryRequiresCurrentFailureAndNewService(t *testing.T) {
 	}
 }
 
+func TestTargetAndBatchResetOnSameLoginCredentialSwitch(t *testing.T) {
+	for _, path := range []string{"snapshot", "account action"} {
+		t.Run(path, func(t *testing.T) {
+			f := sampleClient()
+			a := newTestApp(f)
+			a.drain()
+			a.openPR("fei-craft/ds-bot", 4616)
+			it, _ := a.selectedPR()
+			a.reviewAgain(it)
+			if !a.prs.manual.open || a.prs.manual.retryID == "" {
+				t.Fatal("retry confirmation missing")
+			}
+			a.prs.batch = sampleBatch(a)
+			a.prs.batch.open = false
+			a.prs.history.selected = "old"
+			login := a.identity()
+			f.auth = api.GitHubAuthStatus{Mode: "default", Source: "gh", VerifiedLogin: login}
+			if path == "snapshot" {
+				// A hidden window can skip the intermediate unverified frame.
+				next := *a.snap
+				next.Config.ActiveGitHubUser, next.Config.Config.GitHub.User = "", ""
+				next.Auth = f.auth
+				a.publish(&next)
+				a.drain()
+			} else {
+				a.accountAction("check", "")
+				settle(t, a, func() bool { return !a.isBusy("github.action") })
+			}
+			if a.identity() != login || a.prs.manual.open || a.prs.manual.retryID != "" ||
+				a.prs.batch.id != "" || a.prs.history.selected != "" {
+				t.Fatal("credential switch kept a previous retry, batch or history selection")
+			}
+		})
+	}
+}
+
 func TestRetryUsesBothFailureAndLastAttempt(t *testing.T) {
 	f := sampleClient()
 	v := &f.prs[1]

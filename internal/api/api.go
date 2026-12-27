@@ -59,6 +59,7 @@ type RepoInfo interface {
 }
 
 type Backend struct {
+	BeginHandoff    func(context.Context, HandoffRequest) error
 	Engine          *engine.Engine
 	Watcher         RepoInfo
 	GitHub          *gh.Client
@@ -75,6 +76,7 @@ type Backend struct {
 }
 
 type Handler struct {
+	handoff         serviceHandoff
 	mux             *http.ServeMux
 	token           string
 	addr            string
@@ -377,6 +379,15 @@ func NewServer(b Backend) *Handler {
 		live:            b.Live,
 	}
 
+	if b.BeginHandoff != nil {
+		h.handoff.begin = func(ctx context.Context, request HandoffRequest) error {
+			if h.webLogin.Snapshot().InProgress() {
+				return engine.ErrHandoffBusy
+			}
+			return b.BeginHandoff(ctx, request)
+		}
+		h.mux.HandleFunc("POST "+handoffPath, h.handoff.request)
+	}
 	h.registerWatch()
 	h.registerWorkbench()
 	h.registerBatchRetry()
@@ -387,7 +398,7 @@ func NewServer(b Backend) *Handler {
 		language, settings, access := snap.WatchStatus()
 		// CLI edits can predate the next poll. Only display settings come
 		// from the live loader; discovery facts stay on one generation.
-		if b.Config != nil {
+		if b.Config != nil && !h.handoff.accepted.Load() {
 			if live, err := cfg(); err == nil {
 				if current, err := store.ResolveWatch(live); err == nil {
 					language, settings = live.Language, current
@@ -405,6 +416,7 @@ func NewServer(b Backend) *Handler {
 		}
 		now := time.Now()
 		status := Status{
+			HandoffID:        h.handoff.id,
 			Workbench:        true,
 			TargetedActions:  true,
 			InventoryVersion: snap.Watch.InventoryVersion,
@@ -418,6 +430,9 @@ func NewServer(b Backend) *Handler {
 			WatchedRepos:     watchedRepos,
 			Concurrency:      snap.Concurrency,
 			Running:          snap.Running,
+		}
+		if h.handoff.accepted.Load() {
+			status.Readiness = DaemonRestarting
 		}
 		status.DirectionLimits = directionLimits()
 		if h.pool != nil {
@@ -469,7 +484,7 @@ func NewServer(b Backend) *Handler {
 			wh := h.watcher.Health()
 			health := DaemonHealth{
 				LastFullCoverageAt:   snap.Watch.LastFullCoverageAt,
-				Readiness:            snap.Readiness,
+				Readiness:            status.Readiness,
 				DiscoveryPaused:      snap.Paused,
 				LastSuccessfulPollAt: cloneTimePtr(wh.LastSuccessfulPollAt),
 			}
@@ -1373,6 +1388,20 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 401, map[string]string{"error": "unauthorized"})
 		return
 	}
+	if h.handoff.begin != nil && !(r.Method == http.MethodPost && r.URL.Path == handoffPath) {
+		// Even a GET can persist config migrations. Only the live stream
+		// may stay open across the switch; it reads from the tracker alone.
+		read := r.Method == http.MethodGet || r.Method == http.MethodHead
+		_, pattern := h.mux.Handler(r)
+		if pattern != "GET /api/live/workers/{id}/stream" {
+			h.handoff.writes.RLock()
+			defer h.handoff.writes.RUnlock()
+		}
+		if h.handoff.accepted.Load() && !(read && (r.URL.Path == "/api/status" || r.URL.Path == "/api/alerts")) {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "service is restarting", "code": "restarting"})
+			return
+		}
+	}
 	h.mux.ServeHTTP(w, r.WithContext(gh.WithReadClass(r.Context(), gh.ReadInteractive)))
 }
 
@@ -1414,6 +1443,15 @@ func ListenIn(ctx context.Context, handler *Handler, addr, stateDir string) (str
 		return "", nil, err
 	}
 	handler.token = token
+	if handler.handoff.begin != nil {
+		// Public generation identifier, independent of the API credential.
+		id, err := randomToken()
+		if err != nil {
+			_ = listener.Close()
+			return "", nil, err
+		}
+		handler.handoff.id = id[:32]
+	}
 	handler.addr = actual
 	dir := stateDir
 	if dir == "" {

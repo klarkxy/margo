@@ -71,11 +71,11 @@ func (f *fakeClient) DraftReview(ctx context.Context, id string, drop []string) 
 	return api.DraftReview{Owner: d.Owner, Repo: d.Repo, Number: d.Number, HeadSHA: d.HeadSHA, Body: body}, err
 }
 func (f *fakeClient) BatchRetryProgress(_ context.Context, id string) (engine.BatchProgress, error) {
-	return engine.BatchProgress{BatchID: id, Done: true}, nil
+	return engine.BatchProgress{BatchID: id, Account: "margorita", Done: true}, nil
 }
 func (f *fakeClient) StopBatchRetry(_ context.Context, id string) (engine.BatchProgress, error) {
 	f.record("stop " + id)
-	return engine.BatchProgress{BatchID: id, Stopped: true}, nil
+	return engine.BatchProgress{BatchID: id, Account: "margorita", Stopped: true}, nil
 }
 
 func (f *fakeClient) record(call string) {
@@ -159,7 +159,7 @@ func (f *fakeClient) PreviewBatchRetry(context.Context, engine.BatchFilter) (eng
 
 func (f *fakeClient) CommitBatchRetry(_ context.Context, commit engine.BatchCommit) (engine.BatchProgress, error) {
 	f.record("batch commit")
-	return engine.BatchProgress{BatchID: "batch-1"}, nil
+	return engine.BatchProgress{BatchID: commit.BatchID, Account: commit.Account}, nil
 }
 
 func (f *fakeClient) Drafts(context.Context) ([]store.DraftSummary, error) {

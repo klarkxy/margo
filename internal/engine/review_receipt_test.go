@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"testing"
@@ -246,6 +247,64 @@ func TestReviewReceiptReopensQueueAndRejectsUnownedHistory(t *testing.T) {
 	}
 	if _, err = h.engine.RequestReceipt(h.ctx, state.NewPRKey("o", "r", 8), state.ReviewParams{}, ViaCLIRetry, &ReviewTarget{AttemptID: legacy}); !errors.Is(err, ErrReviewChanged) {
 		t.Fatalf("inherited unowned history: %v", err)
+	}
+}
+
+func TestReviewReceiptFreshHandoffKeepsOwner(t *testing.T) {
+	for _, login := range []string{"me", "other"} {
+		t.Run(login, func(t *testing.T) {
+			h := newHarness(t)
+			h.watcher.results = []watch.Result{{Me: "me"}}
+			h.start()
+			defer h.stop()
+			h.releasePoll()
+			key := state.NewPRKey("o", "r", 7)
+			receipt, err := h.engine.RequestReceipt(h.ctx, key, state.ReviewParams{Fresh: true}, "cli", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			first := h.awaitStarted()
+			p, err := h.engine.ReviewRequest(h.ctx, receipt.RequestID)
+			if err != nil || p.Target == nil || p.Target.AttemptID != first.ID || p.Target.Account != "me" {
+				t.Fatalf("missing initial target: %+v %v", p, err)
+			}
+			if err := h.engine.BeginHandoff(h.ctx); err != nil {
+				t.Fatal(err)
+			}
+			h.exec.waitCanceled(t, first.ID)
+			h.exec.finish(first.ID, ExecResult{Err: context.Canceled})
+			h.stop()
+
+			r := reopenHandoff(t, h)
+			r.watcher.results = []watch.Result{{Me: login}}
+			r.start()
+			defer r.stop()
+			if _, err := r.engine.ReviewRequest(r.ctx, receipt.RequestID); !errors.Is(err, ErrReviewIdentityPending) {
+				t.Fatalf("unverified receipt: %v", err)
+			}
+			r.releasePoll()
+			if login != "me" {
+				r.expectNoStart()
+				if _, err := r.engine.ReviewRequest(r.ctx, receipt.RequestID); !errors.Is(err, ErrRequestGone) {
+					t.Fatalf("receipt crossed accounts: %v", err)
+				}
+				return
+			}
+			next := r.awaitStarted()
+			prior, ok := r.engine.Attempt(first.ID)
+			if !ok || prior.RequestID != receipt.RequestID || prior.ErrorClass != policy.ErrClassHandoff ||
+				next.RequestID != receipt.RequestID || next.ID == first.ID || !next.Params.Fresh {
+				t.Fatalf("lost request or fresh handoff: prior=%+v next=%+v", prior, next)
+			}
+			if err := r.engine.CancelTarget(r.ctx, key, *p.Target); !errors.Is(err, ErrReviewChanged) {
+				t.Fatalf("stale target canceled successor: %v", err)
+			}
+			r.finishAndWait(next.ID, ExecResult{})
+			done, err := r.engine.ReviewRequest(r.ctx, receipt.RequestID)
+			if err != nil || done.State != "finished" || done.Account != login || done.Attempt == nil || done.Attempt.ID != next.ID {
+				t.Fatalf("receipt did not follow successor: %+v %v", done, err)
+			}
+		})
 	}
 }
 
