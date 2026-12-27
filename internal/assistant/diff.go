@@ -291,6 +291,12 @@ func summarizeModelSettings(m store.ModelSettings, exists bool) string {
 	if m.Protocol != "" {
 		parts = append(parts, "protocol="+m.Protocol)
 	}
+	if m.ContextWindow > 0 {
+		parts = append(parts, fmt.Sprintf("context=%d", m.ContextWindow))
+	}
+	if m.MaxOutput > 0 {
+		parts = append(parts, fmt.Sprintf("max_output=%d", m.MaxOutput))
+	}
 	if len(parts) == 0 {
 		return "(default)"
 	}

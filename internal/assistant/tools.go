@@ -1017,11 +1017,14 @@ func (s *Service) toolManageModels(ctx context.Context, msgID, toolID string, ra
 		if next.Models == nil {
 			next.Models = map[string]store.ModelSettings{}
 		}
+		existing := next.Models[m]
 		next.Models[m] = store.ModelSettings{
 			MaxConcurrency: in.UpsertModelSettings.MaxConcurrency,
 			Effort:         strings.TrimSpace(in.UpsertModelSettings.Effort),
 			IdleTimeout:    strings.TrimSpace(in.UpsertModelSettings.IdleTimeout),
 			Protocol:       strings.TrimSpace(in.UpsertModelSettings.Protocol),
+			ContextWindow:  existing.ContextWindow,
+			MaxOutput:      existing.MaxOutput,
 		}
 	}
 	if m := strings.TrimSpace(in.RemoveModelSettings); m != "" {

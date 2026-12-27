@@ -167,3 +167,28 @@ func TestLFLineEndings(t *testing.T) {
 		t.Fatalf("walk repo: %v", err)
 	}
 }
+
+func TestDependabotConfig(t *testing.T) {
+	path := filepath.Join(repoRoot(t), ".github", "dependabot.yml")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read .github/dependabot.yml: %v", err)
+	}
+	if bytes.IndexByte(data, '\r') >= 0 {
+		t.Fatal(".github/dependabot.yml contains CR (0x0D); expected LF line endings")
+	}
+	text := string(data)
+	for _, want := range []string{
+		"version: 2",
+		`package-ecosystem: "gomod"`,
+		`directory: "/"`,
+		`interval: "daily"`,
+		"cooldown:",
+		"default-days: 7",
+		`dependency-name: "charm.land/fantasy"`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf(".github/dependabot.yml missing %q:\n%s", want, text)
+		}
+	}
+}
