@@ -22,7 +22,7 @@ type saveProposal struct {
 }
 
 func (a *App) configReady() bool {
-	return a.cfg.loaded && a.snap.Online && a.snap.ConfigErr == nil && a.cfg.remoteRev == "" && !a.isBusy("config.save") && !a.isBusy("github.action") &&
+	return a.cfg.loaded && a.snap.Online && a.snap.ConfigErr == nil && a.cfg.remoteRev == "" && !a.isBusy("provider.cleanup") && !a.isBusy("config.save") && !a.isBusy("github.action") &&
 		a.schemaCompatible()
 }
 
@@ -187,6 +187,7 @@ func (a *App) commitConfig(p saveProposal, stop bool) {
 			return
 		}
 		d.savedAt = time.Now()
+		d.keyCleanup.record(d.base, saved)
 		d.base = cloneConfig(saved.Config)
 		if stop {
 			d.work.DisableAllAutoPost()
@@ -198,7 +199,14 @@ func (a *App) commitConfig(p saveProposal, stop bool) {
 		next := *a.snap
 		next.Config = saved
 		a.snap = &next
-		a.toast(a.T("common.saved"))
+		switch {
+		case len(d.keyCleanup.failed) > 0:
+			a.toast(a.T("cleanup.savedWarning"))
+		case len(d.keyCleanup.check) > 0:
+			a.toast(a.T("cleanup.savedUnknown"))
+		default:
+			a.toast(a.T("common.saved"))
+		}
 		a.requestReload(func(r *reloadFlags) {
 			r.config, r.inventory, r.metrics, r.providers, r.auth = true, true, true, true, true
 		})

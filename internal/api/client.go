@@ -537,6 +537,9 @@ func (c *Client) Resume(ctx context.Context) error {
 }
 
 type ConfigSnapshot struct {
+	// Only returned for saves by services that report provider key cleanup.
+	KeyCleanup *KeyCleanupResult `json:"key_cleanup,omitempty"`
+
 	LogDir           string              `json:"log_dir,omitempty"`
 	Issues           []store.ConfigIssue `json:"issues"`
 	ActiveRevision   string              `json:"active_revision,omitempty"`

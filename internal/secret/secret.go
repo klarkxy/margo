@@ -41,8 +41,9 @@ func (keyringBackend) Delete(service, user string) error {
 }
 
 type memoryBackend struct {
-	mu   sync.RWMutex
-	keys map[string]string
+	mu           sync.RWMutex
+	keys         map[string]string
+	deleteErrors map[string]error
 }
 
 func newMemoryBackend() *memoryBackend {
@@ -72,8 +73,11 @@ func (m *memoryBackend) Set(service, user, key string) error {
 
 func (m *memoryBackend) Delete(service, user string) error {
 	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.deleteErrors[memoryKey(service, user)]; err != nil {
+		return err
+	}
 	delete(m.keys, memoryKey(service, user))
-	m.mu.Unlock()
 	return nil
 }
 
@@ -96,6 +100,25 @@ func UseMemoryForTest(t testing.TB) {
 	currentBackend.Lock()
 	currentBackend.backend = newMemoryBackend()
 	currentBackend.Unlock()
+}
+
+// SetDeleteErrorForTest injects a provider deletion failure into the test
+// memory store only. Passing nil allows an explicit retry to succeed.
+func SetDeleteErrorForTest(t testing.TB, provider string, err error) {
+	t.Helper()
+	if !testing.Testing() {
+		panic("secret.SetDeleteErrorForTest is only available in tests")
+	}
+	m := activeBackend().(*memoryBackend)
+	key := memoryKey(serviceName, userName(provider))
+	m.mu.Lock()
+	if m.deleteErrors == nil {
+		m.deleteErrors = make(map[string]error)
+	}
+	old := m.deleteErrors[key]
+	m.deleteErrors[key] = err
+	m.mu.Unlock()
+	t.Cleanup(func() { m.mu.Lock(); m.deleteErrors[key] = old; m.mu.Unlock() })
 }
 
 func activeBackend() backend {

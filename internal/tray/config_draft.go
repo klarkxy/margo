@@ -18,14 +18,15 @@ import (
 // edits work, and a single bar at the bottom of the window saves or discards
 // all pending edits together.
 type configDraft struct {
-	loaded    bool
-	base      store.Config // as last read or saved
-	work      store.Config // edited copy
-	revision  string
-	remoteRev string // a newer revision seen while edits were pending
-	saveErr   string
-	savedAt   time.Time
-	confirm   *saveProposal
+	loaded     bool
+	base       store.Config // as last read or saved
+	work       store.Config // edited copy
+	revision   string
+	remoteRev  string // a newer revision seen while edits were pending
+	saveErr    string
+	savedAt    time.Time
+	confirm    *saveProposal
+	keyCleanup keyCleanupNotice
 }
 
 func cloneConfig(cfg store.Config) store.Config {
@@ -92,6 +93,7 @@ func (a *App) configErrorText(err error) string {
 
 // saveBar shows pending configuration edits at the bottom of the window.
 func (a *App) saveBar(c *ui.Context) {
+	a.keyCleanupBar(c)
 	d := &a.cfg
 	if !d.dirty() {
 		return

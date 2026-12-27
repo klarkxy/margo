@@ -387,7 +387,7 @@ func init() {
 		"model.askKey":      {"立即移除 %s 的系统凭据？", "Remove the saved key for %s now?", "%s の保存済みキーを削除しますか？"},
 		"model.changeUrl":   {"保存后，此供应商的现有密钥将用于新地址，请核对目标。", "This provider’s saved key will be used at the new URL. Verify the destination.", "保存後は新しい URL に現在のキーを使用します。送信先を確認してください。"},
 		"model.badProvider": {"请检查名称是否重复以及服务地址是否有效", "Check provider name and URL", "名前と URL を確認してください"},
-		"model.remove":      {"保存配置时将移除 %s 及其系统密钥。", "Saving will remove %s and its stored key.", "設定の保存時に %s と保存済みキーを削除します。"},
+		"model.remove":      {"保存配置时将移除 %s。保存成功后，会尝试清理该供应商在系统凭据库中的密钥。", "Saving removes %s. Once saved, Margo will try to delete its key from the OS credential store.", "設定を保存すると %s が削除されます。保存後に OS の資格情報からキーの削除を試みます。"},
 		"model.test":        {"测试连接", "Test provider", "接続テスト"},
 		"model.fetch":       {"获取模型", "Fetch models", "モデルを取得"},
 		"model.count":       {"%d 个模型", "%d models", "モデル %d 件"},
