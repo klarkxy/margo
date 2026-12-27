@@ -28,6 +28,8 @@ type TurnCheckpoint struct {
 	SearchCheckpointRounds int            `json:"search_checkpoint_rounds,omitempty"`
 	SearchCheckpointFired  bool           `json:"search_checkpoint_fired,omitempty"`
 	DegradedEffortCap      string         `json:"degraded_effort_cap,omitempty"`
+	FlashRecoveryUsed      bool           `json:"flash_recovery_used,omitempty"`
+	RepairPromptTokens     int            `json:"repair_prompt_tokens,omitempty"`
 	StreamDrops            int            `json:"stream_drops,omitempty"`
 }
 
