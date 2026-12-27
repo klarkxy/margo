@@ -72,6 +72,13 @@ func DescribePull(v engine.PRView, d *store.DraftSummary) ReviewState {
 		r.State, r.Attention = "draft", "draft"
 	case st == "ci":
 		r.State = "ci"
+	case v.Reason == policy.ReasonAccessBlocked:
+		// currentRun calls this "verify", but the missing access needs
+		// intervention. Keep a waiting request in the queue as well.
+		r.Attention = "blocked"
+		if v.Action == policy.ActionWait || st == "verify" || v.Request != nil {
+			r.State = "queued"
+		}
 	case st == "verify" || v.VerificationPending:
 		r.State, r.Attention = "queued", "verify"
 	case v.Reason == policy.ReasonQuotaHour || v.Reason == policy.ReasonQuotaDay ||
@@ -79,8 +86,6 @@ func DescribePull(v engine.PRView, d *store.DraftSummary) ReviewState {
 		// Budget waits remain eligible for automatic admission when the
 		// window rolls over. Keep them visible in both the queue and inbox.
 		r.State, r.Attention = "queued", "blocked"
-	case v.Reason == policy.ReasonAccessBlocked:
-		r.Attention = "blocked"
 	case v.Reason == policy.ReasonRuleSkip:
 		// The matched rule is the requested outcome. It needs no intervention.
 		r.State = "skipped"

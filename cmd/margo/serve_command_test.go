@@ -84,6 +84,14 @@ func TestServeStatusDaemonHealth(t *testing.T) {
 	}
 }
 
+func TestServeStatusExplainsScanTimeoutBeforeEnumeration(t *testing.T) {
+	serveStatusResponseFixture(t, `{"version":"test","api_version":3,"health":{"poll_summary":{"failure_kind":"timeout"}}}`)
+	var stdout, stderr bytes.Buffer
+	if code := runServeStatus(context.Background(), &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "Poll summary: scan timed out;") {
+		t.Fatalf("status=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+}
+
 func TestServeStatusReportsRunningBuildWithoutOpeningDatabase(t *testing.T) {
 	state := serveStatusFixture(t, "0.1.0", 4)
 	var stdout, stderr bytes.Buffer

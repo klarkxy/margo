@@ -76,6 +76,15 @@ func TestQueueMatchesTrayAndExplainsBudget(t *testing.T) {
 	if got := summarize(s); got.state != StateBusy || got.waiting != 1 || got.attention != 0 {
 		t.Fatalf("queue with available work reported idle: %+v", got)
 	}
+	s.Status.Paused, s.Status.Ready = true, 0
+	s.Items[0].Reason = string(policy.ReasonPaused)
+	if got := summarize(s); got.state != StateIdle || got.waiting != 1 {
+		t.Fatalf("paused discovery alone looks busy: %+v", got)
+	}
+	s.Status.Running = 1
+	if got := summarize(s); got.state != StateBusy {
+		t.Fatalf("paused discovery hid a running job: %+v", got)
+	}
 }
 
 func TestReviewFailureDiagnosticsForOldServiceRecords(t *testing.T) {

@@ -348,7 +348,7 @@ func summarize(s *Snapshot) traySummary {
 		sum.state = StateOffline
 	case sum.attention > 0:
 		sum.state = StatePending
-	case sum.running > 0 || sum.waiting > 0 || s.Status.Ready > 0:
+	case sum.running > 0 || s.Status.Ready > 0 || !sum.paused && sum.waiting > 0:
 		sum.state = StateBusy
 	default:
 		sum.state = StateIdle
