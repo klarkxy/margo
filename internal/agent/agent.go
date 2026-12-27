@@ -8,6 +8,7 @@ import (
 	"iter"
 	"math/rand/v2"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -53,19 +54,27 @@ type RunConfig struct {
 	ToolOutputCap             int
 	SearchCheckpointAfter     int
 	SearchCheckpointText      string
-	WrapUpSignal              <-chan string
+	WrapUpSignal              <-chan WrapUpHint
 	IdleTimeout               time.Duration
 	CanFailover               func() bool // Recheck availability before cutting short a slow retry.
 	MaxConsecutiveStreamDrops int
 	RemainingTime             func() (remaining time.Duration, total time.Duration, ok bool)
 	History                   []llm.Message
 	Resume                    *TurnCheckpoint
+	OnStart                   func(*TurnCheckpoint) // Validated, read-only checkpoint or nil for a fresh start.
 	OnCheckpoint              func(TurnCheckpoint)
 	Logger                    Logger
 	Observer                  Observer
 	OnFirstResponse           func()
 	OnReadPage                func(ReadPage)
 	OnLiveEvent               func(LiveEvent)
+}
+
+// WrapUpHint is a soft request to finish. It never disables tools or
+// marks a valid final answer as truncated.
+type WrapUpHint struct {
+	Cause string
+	Text  string
 }
 
 const (
@@ -102,6 +111,23 @@ func (r StopReason) Description() string {
 	default:
 		return string(r)
 	}
+}
+
+// ErrTurnLimit means no further turn is allowed, even for a final reply.
+var ErrTurnLimit = errors.New("agent reached turn limit without a final reply")
+
+// DisabledToolsError reports repeated tool requests after tools were disabled.
+// A hard wrap-up has a limit to report. Format repair alone does not.
+type DisabledToolsError struct {
+	Reason StopReason
+}
+
+func (e *DisabledToolsError) Error() string {
+	const message = "model repeatedly requested disabled tools"
+	if e.Reason == StopReasonNone {
+		return "final reply unusable: " + message
+	}
+	return message + " during wrap-up (" + e.Reason.Description() + ")"
 }
 
 type Stats struct {
@@ -155,16 +181,25 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 	limitReminderUsed := false
 	limitReminderActive := false
 	contextFuseActive := false
-	peerWrapUpFired := false
+	disabledToolTurns := 0
+	budgetOutput := 0
+	var wrapUpCauses []string
+	var committed *TurnCheckpoint
 	priorSearchRounds := 0
 	priorSearchFired := false
 	startTurn := 1
 
 	degradedEffortCap := ""
 
-	if cfg.Resume.ValidFor(cpModel, baseHistoryLen) {
+	// A previous attempt may have saved its final allowed turn. Never
+	// seed this attempt's history, evidence or budgets from that state.
+	if cfg.Resume.ValidFor(cpModel, baseHistoryLen) && cfg.Resume.CompletedTurns < cfg.MaxTurns {
+		committed = cfg.Resume
 		messages = CloneMessagesWithCacheMarks(cfg.Resume.Messages, cfg.Resume.CacheMarks)
 		priorUsage = cfg.Resume.PriorUsage
+		budgetOutput = cfg.Resume.PriorBudgetOutput()
+		wrapUpCauses = slices.Clone(cfg.Resume.WrapUpCauses)
+		disabledToolTurns = cfg.Resume.DisabledToolTurns
 		stats.Turns = cfg.Resume.CompletedTurns
 		for k, v := range cfg.Resume.ToolCalls {
 			stats.ToolCalls[k] = v
@@ -189,6 +224,9 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		}
 	}
 
+	if cfg.OnStart != nil {
+		cfg.OnStart(committed)
+	}
 	logged := len(messages)
 	frozenEnd := frozenPrefixLen(baseHistoryLen, len(initial), messages)
 	searchCheckpoint := newSearchCheckpointTracker(cfg.SearchCheckpointAfter, cfg.SearchCheckpointText, priorSearchRounds, priorSearchFired)
@@ -227,6 +265,10 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		)
 		cp.SearchCheckpointRounds, cp.SearchCheckpointFired = searchCheckpoint.state()
 		cp.DegradedEffortCap = degradedEffortCap
+		cp.DisabledToolTurns = disabledToolTurns
+		cp.BudgetOutputTokens = budgetOutput
+		cp.WrapUpCauses = slices.Clone(wrapUpCauses)
+		committed = &cp
 		cfg.OnCheckpoint(cp)
 	}
 
@@ -237,7 +279,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			if stats.StopReason == StopReasonNone {
 				stats.StopReason = StopReasonTurns
 			}
-			return Result{Usage: deltaUsage, Messages: messages, Stats: resultStats()}, fmt.Errorf("agent reached turn limit without a final reply")
+			return Result{Usage: deltaUsage, Messages: messages, Stats: resultStats()}, ErrTurnLimit
 		}
 		cum := cumulativeUsage()
 		if cfg.MaxTokens > 0 && cum.Total() >= cfg.MaxTokens && !limitReminderActive {
@@ -304,12 +346,15 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 				fn()
 			}
 		}
+		if cfg.OnCheckpoint != nil || cfg.OnLiveEvent != nil {
+			onFailedUsage = func(u llm.Usage) {
+				budgetOutput += u.BudgetOutputTokens()
+				emitLive(cfg.OnLiveEvent, LiveEvent{Kind: LiveEventFailedUsage, Turn: turn, Usage: &u})
+			}
+		}
 		if cfg.OnLiveEvent != nil || cfg.OnFirstResponse != nil || cfg.Logger != nil {
 			currentTurn := turn
 			if cfg.OnLiveEvent != nil {
-				onFailedUsage = func(u llm.Usage) {
-					cfg.OnLiveEvent(LiveEvent{Kind: LiveEventFailedUsage, Turn: currentTurn, Usage: &u})
-				}
 				onStreamEvent = func(ev llm.Event) {
 					switch ev.Kind {
 					case llm.EventReasoningDelta:
@@ -353,6 +398,15 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			maxConsecutiveDrops: cfg.MaxConsecutiveStreamDrops, degradedEffortCap: &degradedEffortCap,
 		})
 		deltaUsage.Add(retryUsage)
+		// A billed failure advances the budget but never the conversation.
+		// Cancellation during backoff still owes this usage to the last
+		// committed turn. The caller decides whether the turn is reusable.
+		if err != nil && retryUsage != (llm.Usage{}) && committed != nil && cfg.OnCheckpoint != nil {
+			saved := *committed
+			saved.PriorUsage = cumulativeUsage()
+			saved.BudgetOutputTokens = budgetOutput
+			cfg.OnCheckpoint(saved)
+		}
 		if elapsed := time.Since(reqStart); elapsed > slowest {
 			slowest = elapsed
 		}
@@ -371,6 +425,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		fireFirstResp()
 		assistant, usage, stopReason := reply.message, reply.usage, reply.stopReason
 		deltaUsage.Add(usage)
+		budgetOutput += usage.BudgetOutputTokens()
 		lastPromptTokens := usage.UncachedInput + usage.CacheRead + usage.CacheWrite
 		estPromptTokens := 0
 		if cfg.Observer != nil && lastPromptTokens == 0 {
@@ -385,9 +440,6 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			cfg.OnLiveEvent(LiveEvent{Kind: LiveEventTurnDone, Turn: turn, StopReason: stopReason, Usage: &u})
 		}
 		messages = append(messages, assistant)
-		if limitReminderActive {
-			limitReminderActive = false
-		}
 		if len(calls) == 0 {
 			text := strings.TrimSpace(assistantText(assistant))
 			log(cfg.Logger, "final", map[string]any{"turn": turn, "text": text})
@@ -542,12 +594,14 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			} else {
 				injectedCause = "limit_reminder"
 			}
-		} else if !peerWrapUpFired && !limitReminderActive && cfg.WrapUpSignal != nil {
+		} else if !limitReminderActive && cfg.WrapUpSignal != nil {
 			select {
-			case msg, ok := <-cfg.WrapUpSignal:
-				if ok && appendInlineReminder(&messages, frozenEnd, msg) {
-					peerWrapUpFired = true
-					injectedCause = "peer_wrapup"
+			case hint, ok := <-cfg.WrapUpSignal:
+				if ok && !slices.Contains(wrapUpCauses, hint.Cause) && appendInlineReminder(&messages, frozenEnd, hint.Text) {
+					// A queued hint can still lose to a hard stop or a failed turn.
+					// Only record a cause once it is present in this transcript.
+					wrapUpCauses = append(wrapUpCauses, hint.Cause)
+					injectedCause = hint.Cause
 				}
 			default:
 			}
@@ -566,6 +620,16 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 				InjectedCause:         injectedCause,
 				Timestamp:             time.Now(),
 			})
+		}
+		// Keep a hard limit latched until the agent exits. Give a provider
+		// that ignored tool_choice a bounded chance to submit final text.
+		// The rejected calls above still receive paired error results.
+		if turnToolChoice == llm.ToolChoiceNone {
+			disabledToolTurns++
+			if disabledToolTurns > maxFormatRetries {
+				// The final refusal can itself trigger the first hard limit.
+				return Result{Usage: deltaUsage, Messages: messages, Stats: resultStats()}, &DisabledToolsError{Reason: stats.StopReason}
+			}
 		}
 		emitCheckpoint(turn)
 	}
@@ -719,7 +783,10 @@ func executeOneResult(ctx context.Context, cfg RunConfig, call *llm.ToolUse, gro
 	// Some gateways still emit tool calls with tool_choice=none. Keep the
 	// call/result pair intact without performing any more work on their behalf.
 	if cfg.ToolChoice == llm.ToolChoiceNone {
-		return callExecution{part: toolResultPart(*call, "Tools are disabled for this turn. Give your final reply now using the evidence already provided.", true)}
+		return callExecution{
+			part:             toolResultPart(*call, "Tools are disabled for this turn. Give your final reply now using the evidence already provided.", true),
+			exemptFromStreak: true,
+		}
 	}
 	tool := findTool(cfg.Tools, call.Name)
 	if tool == nil {
