@@ -1025,22 +1025,18 @@ type intentReviews struct {
 }
 
 func findIntentReviews(ctx context.Context, client *gh.Client, draft store.Draft) (intentReviews, error) {
+	viewer, err := verifiedReviewViewer(ctx, client)
+	if err != nil {
+		return intentReviews{}, err
+	}
+	return findIntentReviewsAs(ctx, client, draft, viewer)
+}
+
+func findIntentReviewsAs(ctx context.Context, client *gh.Client, draft store.Draft, viewer reviewViewer) (intentReviews, error) {
 	intent := draft.PublishIntent
 	reviews, err := client.ListReviews(ctx, draft.Owner, draft.Repo, draft.Number)
 	if err != nil {
 		return intentReviews{}, err
-	}
-	login, err := client.VerifyIdentity(ctx)
-	checkViewer := false
-	if err != nil {
-		var apiErr *gh.APIError
-		if client.User != "" || !errors.As(err, &apiErr) || apiErr.Status != http.StatusForbidden || apiErr.RateLimited {
-			return intentReviews{}, err
-		}
-		checkViewer = true
-	}
-	if login == "" && !checkViewer {
-		return intentReviews{}, errors.New("could not determine the authenticated GitHub review author")
 	}
 	primaryMarker := publishMarker(intent.ID)
 	partMarker := publishPartMarker(intent.ID)
@@ -1060,16 +1056,13 @@ func findIntentReviews(ctx context.Context, client *gh.Client, draft store.Draft
 			continue
 		}
 		pending := review.ID > 0 && review.State == "PENDING" && review.SubmittedAt.IsZero() && (matchesCommit || pendingWithoutCommit)
-		eligible := intent.Rejected422 || intent.RateLimited || (review.ID > 0 && submitted && matchesCommit) || (pending && (!checkViewer || review.NodeID != ""))
-		authored := strings.EqualFold(review.User.Login, login)
-		if checkViewer {
-			if !eligible && review.NodeID == "" {
-				continue
-			}
-			authored, err = client.ReviewAuthoredByViewer(ctx, review.NodeID)
-			if err != nil {
-				return intentReviews{}, err
-			}
+		eligible := intent.Rejected422 || intent.RateLimited || (review.ID > 0 && submitted && matchesCommit) || (pending && (!viewer.installation || review.NodeID != ""))
+		if viewer.installation && !eligible && review.NodeID == "" {
+			continue
+		}
+		authored, err := viewer.authored(ctx, client, review)
+		if err != nil {
+			return intentReviews{}, err
 		}
 		if !authored {
 			foreignMarker = &review
@@ -1329,7 +1322,7 @@ func validateRecoveryPR(ctx context.Context, d Deps, client *gh.Client, draft st
 
 func reconcileReview(ctx context.Context, d Deps, client *gh.Client, draft, publication store.Draft, drop map[string]bool, commentIDs map[string]int64, expectedInline []gh.ReviewComment, token string) (store.PostRecord, error) {
 	if draft.Posted != nil {
-		return *draft.Posted, nil
+		return verifySavedReview(ctx, client, draft)
 	}
 	intent := draft.PublishIntent
 	found, err := findIntentReviews(ctx, client, draft)
@@ -1345,6 +1338,7 @@ func reconcileReview(ctx context.Context, d Deps, client *gh.Client, draft, publ
 		quarantined := inferredBodyQuarantined(found.primary.Body, expectedInline)
 		return store.PostRecord{
 			ReviewID:          found.primary.ID,
+			PublisherID:       found.primary.User.ID,
 			ReviewIDs:         reviewIDs,
 			Quarantined:       quarantined,
 			HTMLURL:           found.primary.HTMLURL,
@@ -1448,6 +1442,7 @@ func reconcileReview(ctx context.Context, d Deps, client *gh.Client, draft, publ
 		allReviewIDs := append(partIDs, uniqueReviewIDs(pub.Reviews)...)
 		return store.PostRecord{
 			ReviewID:          pub.Primary.ID,
+			PublisherID:       pub.Primary.User.ID,
 			ReviewIDs:         allReviewIDs,
 			Quarantined:       quarantinedFindingIDs(pub.Quarantined),
 			HTMLURL:           pub.Primary.HTMLURL,
@@ -1595,6 +1590,7 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 	if draft.Reply != nil {
 		return postReply(ctx, d, client, draft, token, confirm)
 	}
+	ctx = client.BindPublication(ctx)
 	publication, commentIDs, err := publicationDraft(d.Ledger, draft)
 	if err != nil {
 		return PostResult{}, fmt.Errorf("could not read prior findings: %w", err)
@@ -1627,6 +1623,10 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 			}
 			if errors.Is(err, ErrDraftPR) || errors.Is(err, ErrAutoPostSkipped) {
 				return result, err
+			}
+			if draft.Posted != nil {
+				result.ReviewID, result.HTMLURL = draft.Posted.ReviewID, draft.Posted.HTMLURL
+				result.Warnings = []string{"Review receipt retained. Check the original publishing account and review before retrying reconciliation."}
 			}
 			if draft.PublishIntent.Rejected422 || draft.PublishIntent.RejectedWithoutReview {
 				err = fmt.Errorf("rejected review cleanup is pending: %w", err)
@@ -1797,6 +1797,7 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 			}
 			record = store.PostRecord{
 				ReviewID:          posted.ID,
+				PublisherID:       posted.User.ID,
 				ReviewIDs:         postedReviewIDs,
 				Quarantined:       quarantinedFindingIDs(pub.Quarantined),
 				HTMLURL:           posted.HTMLURL,
@@ -1947,7 +1948,7 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 		if record.ReplyIDs == nil {
 			record.ReplyIDs = make(map[int64]int64)
 		}
-		effectsErr := finishResolutionReplies(effectsCtx, client, draft, record.PublishID, resolutionCommentIDs, record.ReplyIDs, func() error { return saveEffects(false) }, permanentWriteError, warn)
+		effectsErr := finishResolutionReplies(effectsCtx, client, draft, record.PublishID, record.PublisherID, resolutionCommentIDs, record.ReplyIDs, func() error { return saveEffects(false) }, permanentWriteError, warn)
 		if effectsErr == nil {
 			complete := commentsErr == nil && labelsSynced && len(resolutionCommentIDs) == 0
 			effectsErr = saveEffects(complete)
@@ -1967,7 +1968,7 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 	return result, nil
 }
 
-func finishResolutionReplies(ctx context.Context, client *gh.Client, draft store.Draft, publishID string, pending map[string]int64, replies map[int64]int64, save func() error, permanentWriteError func(error) bool, warn func(string, ...any)) error {
+func finishResolutionReplies(ctx context.Context, client *gh.Client, draft store.Draft, publishID string, publisher int64, pending map[string]int64, replies map[int64]int64, save func() error, permanentWriteError func(error) bool, warn func(string, ...any)) error {
 	if len(pending) == 0 {
 		return nil
 	}
@@ -1986,10 +1987,6 @@ func finishResolutionReplies(ctx context.Context, client *gh.Client, draft store
 		if !permanentPublishEffectError(err) && !errors.Is(err, gh.ErrThreadResolutionForbidden) {
 			return nil
 		}
-	}
-	var publisher int64
-	if draft.Posted != nil {
-		publisher = draft.Posted.PublisherID
 	}
 	for _, recheck := range draft.Rechecks {
 		commentID := pending[recheck.ID]

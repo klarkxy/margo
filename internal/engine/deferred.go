@@ -242,15 +242,12 @@ func (e *Engine) retryDeferredPublications(now time.Time) {
 		case err != nil:
 			e.abandonDeferred(pr, id, d, ReasonDraftUnavailable)
 			continue
-		case draft.Posted != nil:
-			// A receipt is final: record it instead of letting a later retry
-			// read the non-open draft as manually handled.
-			e.recordPostedDeferred(pr, id, d.draftID, *draft.Posted)
-			continue
 		case draft.PublishIntent != nil:
-			// A crash-recovery reconciliation or a manual publish owns this
-			// draft. Neither its receipt nor a failed intent may be decided
-			// here.
+			// A receipt can still require authorized follow-up writes.
+			// Only reconciliation can settle the outstanding intent.
+			continue
+		case draft.Posted != nil:
+			e.recordPostedDeferred(pr, id, d.draftID, *draft.Posted)
 			continue
 		case draft.Status != store.DraftOpen:
 			e.abandonDeferred(pr, id, d, ReasonDraftHandled)
