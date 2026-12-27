@@ -30,8 +30,12 @@ func (a *App) uiLanguage(c *ui.Context) {
 	})
 }
 
+func (a *App) canCheckAccount() bool {
+	return a.snap.Online && !a.isBusy("github.action") && !a.isBusy("invitation") && a.currentAccount(a.snap.accountEpoch)
+}
+
 func (a *App) accountAction(action, login string) {
-	if a.isBusy("github.action") || a.isBusy("invitation") || !a.snap.Online || !a.currentAccount(a.snap.accountEpoch) {
+	if !a.canCheckAccount() {
 		return
 	}
 	epoch := a.snap.accountEpoch
@@ -62,6 +66,9 @@ func (a *App) accountAction(action, login string) {
 		return err
 	}, func(err error) {
 		if err != nil {
+			if epoch != a.snap.accountEpoch || !a.currentAccount(epoch) {
+				return
+			}
 			if action == "token" {
 				a.toast(a.T("gh.signFailed"))
 			} else {
@@ -88,14 +95,15 @@ func (a *App) accountAction(action, login string) {
 func (a *App) githubAccounts(c *ui.Context) {
 	s := a.snap
 	g := &a.settings.github
-	locked := a.isBusy("github.action") || a.isBusy("invitation") || a.cfg.dirty() || !s.Online || s.Auth.WebLogin.InProgress()
+	available := a.canCheckAccount()
+	locked := !available || a.cfg.dirty() || a.isBusy("config.save") || s.Auth.WebLogin.InProgress()
 	ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Padding(sp2, 0).Children(func() {
 		ui.Text(c, a.T("gh.accounts")).FontWeight(600)
 		if login := a.identity(); login != "" {
 			chip(c, "@"+login, toneNeutral)
 		}
 		ui.Spacer(c)
-		if ui.Button(c, a.T("gh.verify")).Disabled(!s.Online || a.isBusy("github.action")).Clicked() {
+		if ui.Button(c, a.T("gh.verify")).Disabled(!available).Clicked() {
 			a.accountAction("check", "")
 		}
 	})
@@ -138,7 +146,7 @@ func (a *App) githubConnect(c *ui.Context) {
 					a.toastErr(a.OpenURL("https://github.com/login/device"))
 				}
 			}
-			if ui.Button(c, a.T("common.cancel")).Disabled(a.isBusy("github.action")).Clicked() {
+			if ui.Button(c, a.T("common.cancel")).Disabled(!a.canCheckAccount()).Clicked() {
 				a.accountAction("cancel", w.SessionID)
 			}
 		})
@@ -147,7 +155,7 @@ func (a *App) githubConnect(c *ui.Context) {
 	if w.State == gh.WebLoginFailed && w.Error != "" {
 		ui.Text(c, firstLine(w.Error)).TextColor(pal(c).Danger).FillWidth()
 	}
-	locked := a.cfg.dirty() || a.isBusy("github.action") || a.isBusy("invitation") || !a.snap.Online || a.isBusy("config.save")
+	locked := a.cfg.dirty() || !a.canCheckAccount() || a.isBusy("config.save")
 	if a.cfg.dirty() {
 		muted(c, a.T("gh.saveFirst")).FillWidth()
 	}
@@ -192,7 +200,7 @@ func (a *App) accountDialogs(c *ui.Context) {
 			ui.Text(c, a.T("gh.token")).FontSize(fsSection).Bold()
 			ui.TextInput(c, &g.token).Password().FillWidth().Label("GitHub Token").Placeholder("GitHub Token")
 			muted(c, a.T("gh.tokenHelp")).FillWidth()
-			if a.dialogButtons(c, &g.tokenOpen, a.T("gh.login"), strings.TrimSpace(g.token) != "" && !a.cfg.dirty() && !a.isBusy("github.action"), false) {
+			if a.dialogButtons(c, &g.tokenOpen, a.T("gh.login"), strings.TrimSpace(g.token) != "" && !a.cfg.dirty() && a.canCheckAccount(), false) {
 				a.accountAction("token", "")
 			}
 		})

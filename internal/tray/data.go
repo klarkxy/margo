@@ -24,6 +24,7 @@ const (
 type Snapshot struct {
 	generation     uint64 // advances on reconnect, including between hidden frames
 	accountEpoch   uint64 // invalidates overlapping reads and queued UI work
+	authSequence   uint64 // explicit results supersede older reads even for the same login
 	accountPending bool
 	Online         bool
 	Err            error // why the service is unreachable, when offline
@@ -170,7 +171,7 @@ func (a *App) Refresh(ctx context.Context) ([]Event, error) {
 	// Refresh account evidence across reconnects and discovery changes,
 	// even if a hidden window will coalesce several polls into one frame.
 	newInventory := status.InventoryVersion != "" && status.InventoryVersion != prev.Status.InventoryVersion
-	readAccount := visible || prev.accountPending || prev.Online && newInventory
+	readAccount := visible || !prev.Online || prev.accountPending || newInventory || reload.auth || reload.inventory
 	if readAccount || !prev.ConfigLoaded || reload.config {
 		wg.Go(func() {
 			cfg, err := a.client.Config(ctx)
@@ -186,7 +187,7 @@ func (a *App) Refresh(ctx context.Context) ([]Event, error) {
 			}
 		})
 	}
-	readInventory := readAccount && (reload.inventory || !prev.InventoryLoaded || now.Sub(prev.inventoryAt) > inventoryMaxAge ||
+	readInventory := readAccount && (reload.inventory || prev.accountPending || !prev.InventoryLoaded || now.Sub(prev.inventoryAt) > inventoryMaxAge ||
 		status.InventoryVersion != "" && status.InventoryVersion != prev.Inventory.InventoryVersion)
 	if readInventory {
 		wg.Go(func() {
@@ -199,7 +200,7 @@ func (a *App) Refresh(ctx context.Context) ([]Event, error) {
 		})
 	}
 	readAuth := readAccount && (reload.auth || !prev.AuthLoaded || prev.Auth.WebLogin.InProgress() ||
-		now.Sub(prev.authAt) > authMaxAge || prev.accountPending && newInventory)
+		now.Sub(prev.authAt) > authMaxAge || prev.accountPending || newInventory)
 	if readAuth {
 		wg.Go(func() {
 			auth, err := a.client.GitHubAuth(ctx, false, hints.githubGH)
@@ -268,6 +269,7 @@ func (a *App) Refresh(ctx context.Context) ([]Event, error) {
 		next.Drafts = drafts
 	}
 	next.reconcileAccount(prev, readAuth && next.AuthErr == nil, readInventory, pullsVersion)
+	next.scopeReviews()
 	next.Items = inbox(next.PRs, next.Drafts)
 	return a.publish(&next), nil
 }
@@ -280,11 +282,24 @@ func (a *App) publish(s *Snapshot) []Event {
 			a.mu.Unlock()
 			return nil
 		}
-		if accountChanged(prev, s) || s.accountPending && !prev.accountPending {
+		if s.Online && s.authSequence < prev.authSequence {
+			// Reconciliation ran against an obsolete login response. An
+			// explicit action also requests a fresh poll. Never publish a
+			// contradictory transition or roll back a device code.
+			if accountChanged(prev, s) || s.accountPending != prev.accountPending {
+				a.mu.Unlock()
+				return nil
+			}
+			s = s.withAuth(prev)
+		}
+		changed := accountChanged(prev, s)
+		if changed || s.accountPending && !prev.accountPending {
 			copy := *s
 			copy.accountEpoch++
 			s = &copy
-			a.notify = notifyTracker{}
+			if changed {
+				a.notify = notifyTracker{}
+			}
 		}
 	}
 	a.last = s
@@ -302,8 +317,11 @@ func (a *App) publish(s *Snapshot) []Event {
 		}
 		// A GET started before a completed save must not roll it back.
 		next := s
+		if s.accountEpoch == a.snap.accountEpoch && s.authSequence < a.snap.authSequence {
+			next = s.withAuth(a.snap)
+		}
 		if s.accountEpoch == a.snap.accountEpoch && !a.cfg.savedAt.IsZero() && s.FetchedAt.Before(a.cfg.savedAt) {
-			copy := *s
+			copy := *next
 			copy.Config = a.snap.Config
 			copy.ConfigLoaded = a.snap.ConfigLoaded
 			next = &copy
@@ -316,7 +334,9 @@ func (a *App) publish(s *Snapshot) []Event {
 			a.models.provider.testedModel = ""
 		}
 		a.snap = next
-		a.cfg.sync(next)
+		if a.cfg.pendingSave == nil || a.currentAccount(next.accountEpoch) {
+			a.cfg.sync(next)
+		}
 		a.recoverModelList()
 		if previous.accountEpoch != next.accountEpoch {
 			a.resetAccountUI(next.login())

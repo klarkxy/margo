@@ -380,7 +380,7 @@ func (e *Engine) attemptsByDraftIDsLocked(ids []string) map[string]AttemptView {
 			continue
 		}
 		if view := e.attempts[attemptID]; view != nil {
-			out[draftID] = *view
+			out[draftID] = view.displayAttempt()
 		}
 	}
 	return out

@@ -54,9 +54,10 @@ func (a *App) moreHistory() {
 		for _, it := range p.rows {
 			seen[it.Key] = true
 		}
+		scope := a.snap.reviewScope()
 		for _, at := range ats {
 			key, err := state.ParsePRKey(at.PR)
-			if err != nil || seen[key.String()] {
+			if err != nil || !scope.includes(key.FullName(), attemptLogin(&at)) || seen[key.String()] {
 				continue
 			}
 			seen[key.String()] = true

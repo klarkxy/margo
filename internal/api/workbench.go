@@ -144,6 +144,7 @@ func (c *Client) Workbench(ctx context.Context) ([]WorkbenchPull, string, error)
 // Timeline events are facts available in the journal and current decision,
 // not guessed transitions. Pagination is by attempt, never by event.
 type TimelineEvent struct {
+	ReviewLogin string              `json:"review_login,omitempty"` // For publication events separate from the attempt.
 	Kind        string              `json:"kind"`
 	At          time.Time           `json:"at"`
 	Reason      string              `json:"reason,omitempty"`
@@ -176,7 +177,7 @@ func BuildTimeline(v *engine.PRView, attempts []engine.AttemptView, limit int) T
 			at = a.StartedAt
 		}
 		if p := a.Publish; p != nil && p.Status != "" {
-			t.Events = append(t.Events, TimelineEvent{Kind: "publication", At: at, Publication: p})
+			t.Events = append(t.Events, TimelineEvent{Kind: "publication", At: at, Publication: p, ReviewLogin: a.ReviewLogin})
 		}
 		t.Events = append(t.Events, TimelineEvent{Kind: "attempt", At: at, Attempt: a})
 	}

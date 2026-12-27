@@ -183,16 +183,35 @@ func (a *App) drain() {
 // it runs so the button that started it can be disabled; done runs on the UI
 // thread with the action's error. A successful action also refreshes data.
 func (a *App) do(key string, fn func(ctx context.Context) error, done func(err error)) {
+	switch key {
+	case "pr.action", "invitation", "scan":
+		done = a.accountCallback(done)
+	}
 	a.runAction(key, fn, done, true)
 }
 
 // query loads one panel without starting another poll on every response.
 func (a *App) query(key string, fn func(context.Context) error, done func(error)) {
+	switch key {
+	case "history", "batch", "pr.preview", "config.preview", "rule.preview", "rule.test":
+		done = a.accountCallback(done)
+	}
 	a.runAction(key, fn, done, false)
 }
 
-func (a *App) runAction(key string, fn func(context.Context) error, done func(error), refresh bool) {
+// Reject obsolete reads even when the new connection uses the same login.
+// Completed writes such as config saves and batch receipts reconcile their
+// own results. They must not be discarded just because a preview was stale.
+func (a *App) accountCallback(done func(error)) func(error) {
 	epoch := a.snap.accountEpoch
+	return func(err error) {
+		if done != nil && epoch == a.snap.accountEpoch && a.currentAccount(epoch) {
+			done(err)
+		}
+	}
+}
+
+func (a *App) runAction(key string, fn func(context.Context) error, done func(error), refresh bool) {
 	if key != "" {
 		if a.busy[key] {
 			return
@@ -210,14 +229,6 @@ func (a *App) runAction(key string, fn func(context.Context) error, done func(er
 		a.post(func() {
 			if key != "" {
 				delete(a.busy, key)
-			}
-			// Ignore account-scoped callbacks even across a reconnect to
-			// the same login. Keep unrelated provider work independent.
-			switch key {
-			case "history", "pr.preview", "pr.action", "invitation", "scan", "config.preview", "config.save", "rule.preview", "rule.test":
-				if epoch != a.snap.accountEpoch || !a.currentAccount(epoch) {
-					return
-				}
 			}
 			if done != nil {
 				done(err)

@@ -160,6 +160,7 @@ func (d Draft) FailedPaths() []string {
 }
 
 type DraftSummary struct {
+	ReviewLogin      string           `json:"review_login,omitempty"` // Optional journal attribution supplied by the service.
 	ID               string           `json:"id"`
 	Owner            string           `json:"owner"`
 	Repo             string           `json:"repo"`

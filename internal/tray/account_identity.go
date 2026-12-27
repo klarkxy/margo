@@ -60,12 +60,23 @@ func deniedRead(err error) bool {
 	return errors.As(err, &e) && (e.Status == http.StatusUnauthorized || e.Status == http.StatusForbidden)
 }
 
+func (s *Snapshot) withAuth(newer *Snapshot) *Snapshot {
+	next := *s
+	next.Auth, next.AuthLoaded, next.AuthErr = newer.Auth, newer.AuthLoaded, newer.AuthErr
+	next.authAt, next.authSequence = newer.authAt, newer.authSequence
+	return &next
+}
+
 func (s *Snapshot) forgetAuth() {
 	s.Auth, s.AuthLoaded, s.AuthErr, s.authAt = api.GitHubAuthStatus{}, false, nil, time.Time{}
 }
 
-func (s *Snapshot) forgetInventory() {
+func (s *Snapshot) clearInventoryRead() {
 	s.Inventory, s.InventoryLoaded, s.inventoryAt = api.WatchInventory{}, false, time.Time{}
+}
+
+func (s *Snapshot) forgetInventory() {
+	s.clearInventoryRead()
 	s.Status.RepoAccess, s.Status.WatchedRepos = nil, nil
 }
 
@@ -77,6 +88,13 @@ func (s *Snapshot) forgetPulls() {
 func (s *Snapshot) conflictingAccount() bool {
 	login := s.login()
 	if s.Auth.RestartRequired || s.Config.RestartRequired || s.Auth.IdentityError != "" || s.Auth.Source == "none" {
+		return true
+	}
+	// Config and auth can straddle a return to default credentials,
+	// including a default token resolving to the same verified login.
+	if s.ConfigLoaded && s.ConfigErr == nil && s.AuthLoaded && s.AuthErr == nil &&
+		s.activeUser() == "" && s.Config.Config.GitHub.User == "" &&
+		(s.Auth.ActiveUser != "" || s.Auth.ConfiguredUser != "") {
 		return true
 	}
 	if deniedRead(s.AuthErr) || deniedRead(s.ConfigErr) || deniedRead(s.InventoryErr) || deniedRead(s.PRsErr) || deniedRead(s.DraftErr) {
@@ -106,6 +124,12 @@ func (s *Snapshot) reconcileAccount(prev *Snapshot, readAuth, readInventory bool
 	if configAccountChanged(prev, s) && !readAuth {
 		s.Auth, s.AuthLoaded, s.authAt = api.GitHubAuthStatus{}, false, time.Time{}
 	}
+	newVersion := s.Status.InventoryVersion != "" && s.Status.InventoryVersion != prev.Status.InventoryVersion
+	if missingEndpoint(s.InventoryErr) || (newVersion || prev.accountPending) && s.InventoryErr != nil {
+		// Drop the previous inventory but still check the freshly read
+		// status, which can identify the reviewer even on a legacy daemon.
+		s.clearInventoryRead()
+	}
 	changed := prev.Online && accountChanged(prev, s)
 	if changed && (!readInventory || s.InventoryErr != nil || s.Inventory.Login == "" || s.login() == "") {
 		s.forgetInventory()
@@ -113,7 +137,7 @@ func (s *Snapshot) reconcileAccount(prev *Snapshot, readAuth, readInventory bool
 	// A versioned workbench can report an empty login during discovery.
 	// Do not adopt its unowned permissions across an account boundary.
 	unowned := s.Status.Workbench && s.InventoryLoaded && s.Inventory.InventoryVersion != "" &&
-		s.Inventory.Login == "" && (prev.accountPending || prev.Inventory.Login != "")
+		s.Inventory.Login == "" && (prev.accountPending || prev.Inventory.Login != "" || newVersion)
 	if unowned || s.conflictingAccount() {
 		s.forgetInventory()
 		s.forgetPulls()
@@ -125,7 +149,8 @@ func (s *Snapshot) reconcileAccount(prev *Snapshot, readAuth, readInventory bool
 	}
 	// Unversioned responses remain usable with older services.
 	version := s.Inventory.InventoryVersion
-	if version != "" && s.Status.InventoryVersion != "" && version != s.Status.InventoryVersion {
+	mismatched := version != "" && s.Status.InventoryVersion != "" && version != s.Status.InventoryVersion
+	if mismatched {
 		s.forgetInventory()
 	}
 	if version != "" && pullsVersion != "" && version != pullsVersion {
@@ -134,7 +159,11 @@ func (s *Snapshot) reconcileAccount(prev *Snapshot, readAuth, readInventory bool
 	// A missing route on a legacy service does not invalidate a fresh
 	// workbench response. A failed read cannot establish new ownership.
 	waitingInventory := !s.InventoryLoaded && !missingEndpoint(s.InventoryErr)
-	s.accountPending = changed || prev.accountPending && (s.PRsErr != nil || s.DraftErr != nil || waitingInventory)
+	waitingAuth := s.AuthErr != nil && !missingEndpoint(s.AuthErr)
+	waitingConfig := s.ConfigErr != nil && !missingEndpoint(s.ConfigErr)
+	s.accountPending = changed || mismatched ||
+		(newVersion || prev.accountPending) && (waitingInventory || waitingAuth || waitingConfig) ||
+		prev.accountPending && (s.PRsErr != nil || s.DraftErr != nil || s.PRsStale)
 	if s.accountPending {
 		s.Status.RepoAccess, s.Status.WatchedRepos = nil, nil
 	}
@@ -174,8 +203,12 @@ func (a *App) applyAccount(action string, auth api.GitHubAuthStatus, epoch uint6
 	}
 	s := *a.snap
 	s.Auth, s.AuthLoaded, s.AuthErr, s.authAt = auth, true, nil, time.Now()
-	mutated := action == "switch" || action == "import" || action == "token" || action == "remove"
-	if mutated || !sameLogin(a.snap.login(), s.login()) || auth.IdentityError != "" {
+	s.authSequence++
+	// Removing a saved, inactive credential leaves the active client intact.
+	removedActive := action == "remove" && (!sameLogin(a.snap.Auth.ActiveUser, auth.ActiveUser) ||
+		!sameLogin(a.snap.Auth.ConfiguredUser, auth.ConfiguredUser))
+	mutated := action == "switch" || action == "import" || action == "token" || removedActive
+	if mutated || !sameLogin(a.snap.login(), s.login()) || auth.IdentityError != "" || auth.RestartRequired || auth.Source == "none" {
 		s.Config, s.ConfigLoaded = api.ConfigSnapshot{}, false
 		s.forgetInventory()
 		s.forgetPulls()
@@ -186,6 +219,11 @@ func (a *App) applyAccount(action string, auth api.GitHubAuthStatus, epoch uint6
 		a.notify = notifyTracker{}
 		a.last = &s
 		a.summary = summarize(&s)
+	} else if a.last != nil {
+		// The poller can already have newer workbench data queued.
+		a.last = a.last.withAuth(&s)
+	} else {
+		a.last = &s
 	}
 	a.snap = &s
 	return true

@@ -247,6 +247,7 @@ type AttemptView struct {
 	boundLogin  string              // In-process owner bound once initial discovery verifies the live client.
 	client      *gh.Client          // Live GitHub client when started before identity discovery.
 	token       string              // Active client token snapshot when client was captured.
+	ReviewLogin string              `json:"review_login,omitempty"` // Read-only attribution on API snapshots.
 	ID          string              `json:"id"`
 	PR          string              `json:"pr"`
 	Head        string              `json:"head,omitempty"`
