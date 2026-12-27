@@ -302,6 +302,36 @@ func reconnectIdentity(t *testing.T, a *App, f *identityClient) {
 	refreshIdentity(t, a)
 }
 
+func TestAccountPendingBlocksActionsWithFreshPulls(t *testing.T) {
+	a, f := identityFixture(t)
+	a.openPR("klarkxy/margo", 414)
+	it, _ := a.selectedPR()
+	a.askReview(it, "stop")
+	q := a.prs.dialog
+	a.previewRetry([]string{"att-fail"})
+	settle(t, a, func() bool { return !a.isBusy("batch") })
+	if !a.canAct() || !a.reviewValid(q) || !a.batchValid(a.prs.batch) {
+		t.Fatal("expected valid single and batch actions before the transition")
+	}
+
+	// Isolate the identity gate from the stale flag normally set by forgetPulls.
+	ready := a.snap
+	pending := *ready
+	pending.accountPending = true
+	a.snap = &pending
+	a.executeReview(q)
+	a.retryBatch("commit")
+	settle(t, a, func() bool { return !a.isBusy("pr.action") && !a.isBusy("batch") })
+	if a.canAct() || a.reviewValid(q) || a.batchValid(a.prs.batch) || f.called("cancel "+q.key) || f.called("batch commit") {
+		t.Fatalf("pending account admitted work with fresh pulls: %v", f.calls)
+	}
+
+	a.snap = ready
+	if !a.canAct() || !a.reviewValid(q) || !a.batchValid(a.prs.batch) {
+		t.Fatal("actions stayed blocked after the same account was confirmed")
+	}
+}
+
 func TestAccountBatchPreviewCannotOutliveReconnect(t *testing.T) {
 	a, f := identityFixture(t)
 	c := &delayedIdentityClient{identityClient: f, preview: make(chan struct{}), release: make(chan struct{})}

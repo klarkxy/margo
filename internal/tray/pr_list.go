@@ -308,7 +308,9 @@ func (a *App) schemaCompatible() bool {
 }
 func (a *App) canAct() bool {
 	s := a.snap
-	return s.Online && !a.isBusy("github.action") && a.currentAccount(s.accountEpoch) && a.schemaCompatible() && !s.PRsStale && s.PRsErr == nil && s.DraftErr == nil && (s.Status.Readiness == "" || s.Status.Readiness == api.DaemonReady)
+	return s.Online && !s.accountPending && !a.isBusy("github.action") && a.currentAccount(s.accountEpoch) &&
+		a.schemaCompatible() && !s.PRsStale && s.PRsErr == nil && s.DraftErr == nil &&
+		(s.Status.Readiness == "" || s.Status.Readiness == api.DaemonReady)
 }
 
 func (a *App) identity() string {
