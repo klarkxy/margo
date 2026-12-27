@@ -354,7 +354,7 @@ func TestRecheckTurnCheckpointPreservesDeduplicatedReadEvidence(t *testing.T) {
 
 	// Run 1: survey + planner + direction reviewer succeed; recheck Turn 1 calls read_file("caller.go"), Turn 2 fails 503.
 	failRecheck := true
-	directionCalls := 0
+	directionCalls, readCalls := 0, 0
 	streamer := &routeErrStreamer{handler: func(req llm.Request) ([]llm.Event, error) {
 		last := req.Messages[len(req.Messages)-1]
 		isRecheck := false
@@ -378,6 +378,7 @@ func TestRecheckTurnCheckpointPreservesDeduplicatedReadEvidence(t *testing.T) {
 			}
 		}
 		if last.Parts[0].Kind != llm.PartToolResult {
+			readCalls++
 			return []llm.Event{
 				{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{Index: 0, ID: "rc-1", Name: "read_file"}},
 				{Kind: llm.EventToolCallArgsDelta, ToolCall: &llm.ToolCallDelta{Index: 0, Args: string(readArgs)}},
@@ -404,7 +405,18 @@ func TestRecheckTurnCheckpointPreservesDeduplicatedReadEvidence(t *testing.T) {
 		t.Fatal("expected run 1 to fail on recheck turn 2")
 	}
 
-	// Run 2: survey, planner, and direction reviewer are reused from L1 checkpoints; recheck resumes at Turn 2 and validates caller.go:1 evidence!
+	// A fallback can finish streaming but omit a decision. It must neither
+	// inherit the original endpoint's read nor discard it during validation.
+	backup := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("", `{"rechecks":[]}`)}}
+	_, err = Run(ctx, Options{
+		Input: input, Client: backup, Model: "m2", EndpointModel: "p2/m2",
+		Plan: "groups", Checkpoints: cpStore, RetryIncomplete: true,
+	})
+	if !errors.Is(err, errIncompleteRecheck) || len(backup.requests) != 1 || !strings.Contains(lastText(backup.requests[0]), "rechecker") {
+		t.Fatalf("fallback did not start a fresh recheck: calls=%d err=%v", len(backup.requests), err)
+	}
+
+	// The original endpoint must still resume at turn 2 and validate caller.go:1.
 	failRecheck = false
 	res2, err := Run(ctx, Options{
 		Input:           input,
@@ -418,8 +430,8 @@ func TestRecheckTurnCheckpointPreservesDeduplicatedReadEvidence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("run 2 failed: %v", err)
 	}
-	if directionCalls != 1 {
-		t.Fatalf("direction reviewer called %d times, want 1 (reused from checkpoint on run 2)", directionCalls)
+	if directionCalls != 1 || readCalls != 1 {
+		t.Fatalf("repeated completed work: reviewer calls=%d read_file calls=%d, want one each", directionCalls, readCalls)
 	}
 	if len(res2.Rechecks) != 1 || res2.Rechecks[0].Status != finding.RecheckRebutted {
 		t.Fatalf("expected rebutted status preserved across turn checkpoint resume, got %+v", res2.Rechecks)
@@ -511,7 +523,7 @@ func (s *routeErrStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq
 	}
 }
 
-func TestSingleModelRetryIncompletePreservesPartialDraftOnNonTransient4xx(t *testing.T) {
+func TestSingleModelRetryIncompletePreservesFindingsOnNonTransient4xx(t *testing.T) {
 	cpDir := t.TempDir()
 	cpStore := NewCheckpointStore(cpDir)
 	input := surveyTestInput(t)
@@ -535,7 +547,7 @@ func TestSingleModelRetryIncompletePreservesPartialDraftOnNonTransient4xx(t *tes
 	}}
 
 	// Single model (FailoverIncomplete=false, RetryIncomplete=true): non-transient 400 on d2
-	// must NOT discard d1's completed findings; the partial result is terminal without a failover.
+	// must retain the completed work and report why the review is incomplete.
 	res, err := Run(context.Background(), Options{
 		Input:              input,
 		Client:             streamer,
@@ -546,8 +558,10 @@ func TestSingleModelRetryIncompletePreservesPartialDraftOnNonTransient4xx(t *tes
 		FailoverIncomplete: false,
 		RetryIncomplete:    true,
 	})
-	if err != nil {
-		t.Fatalf("expected partial review without error on single-model 400, got %v", err)
+	var incomplete *IncompleteRetryableError
+	var rejected *llm.HTTPError
+	if !errors.As(err, &incomplete) || !errors.As(err, &rejected) || rejected.StatusCode != 400 {
+		t.Fatalf("expected incomplete review with single-model 400, got %v", err)
 	}
 	if len(res.Findings) != 1 || res.Findings[0].Title != "d1 bug" {
 		t.Fatalf("findings = %+v, want d1 bug preserved", res.Findings)
@@ -555,9 +569,14 @@ func TestSingleModelRetryIncompletePreservesPartialDraftOnNonTransient4xx(t *tes
 	if len(res.IncompleteDirections) != 1 {
 		t.Fatalf("incomplete directions = %v, want 1", res.IncompleteDirections)
 	}
-	entries, _ := os.ReadDir(cpDir)
-	if len(entries) != 0 {
-		t.Fatalf("expected terminal partial review to retire its checkpoint, got %d files", len(entries))
+	entries, globErr := filepath.Glob(filepath.Join(cpDir, "*.json"))
+	if globErr != nil || len(entries) != 1 {
+		t.Fatalf("expected checkpoint retained after partial failure, got %v, err=%v", entries, globErr)
+	}
+	savedKey := strings.TrimSuffix(filepath.Base(entries[0]), ".json")
+	saved, loadErr := cpStore.Load(savedKey)
+	if loadErr != nil || saved == nil || len(saved.CompletedReviewers) != 1 || saved.CompletedReviewers["d:1"].Report.Name != "reviewer-d1" || saved.CompletedReviewers["d:1"].Report.Failed {
+		t.Fatalf("lost completed direction after rejection: %v", loadErr)
 	}
 
 	// Pool mode (FailoverIncomplete=true): the same 400 MUST return IncompleteRetryableError
@@ -575,6 +594,15 @@ func TestSingleModelRetryIncompletePreservesPartialDraftOnNonTransient4xx(t *tes
 	var incErr *IncompleteRetryableError
 	if !errors.As(err, &incErr) {
 		t.Fatalf("expected IncompleteRetryableError when FailoverIncomplete=true, got %v", err)
+	}
+	// Only a completed retry may retire the standalone checkpoint.
+	retry := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("", `{"findings":[]}`)}}
+	res, err = Run(t.Context(), Options{Input: input, Client: retry, Model: "m1", EndpointModel: "p1/m1", Plan: "survey", Checkpoints: cpStore})
+	if err != nil || len(retry.requests) != 1 || len(res.Findings) != 1 || res.Findings[0].Title != "d1 bug" || res.Coverage == nil || res.Coverage.ReusedDirections != 1 {
+		t.Fatalf("failed to reuse successful direction: calls=%d err=%v", len(retry.requests), err)
+	}
+	if saved, err := cpStore.Load(savedKey); err != nil || saved != nil {
+		t.Fatalf("terminal review retained its checkpoint: %+v, %v", saved, err)
 	}
 }
 

@@ -280,6 +280,12 @@ func (e *Engine) retryDeferredPublications(now time.Time) {
 		case draft.Status != store.DraftOpen:
 			e.abandonDeferred(pr, id, d, ReasonDraftHandled)
 			continue
+		case draft.BlocksAutoPost() && !draft.CanWaitForRechecks():
+			// An older journal may have deferred an independent failure.
+			// End only the publication hold, leaving the handoff intact.
+			delete(e.deferred, id)
+			e.recordPublication(pr, id, d.draftID, incompletePublication(d.draftID, len(draft.PendingRechecks) > 0))
+			continue
 		}
 		// An emergency stop or an account switch disables auto-post for
 		// good. Queued drafts must not come back when it is re-enabled.

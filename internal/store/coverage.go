@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"slices"
 	"sort"
+	"strings"
 
+	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/repopath"
 )
 
@@ -67,6 +69,9 @@ type CoverageFailure struct {
 // RunFailure records why the entire review run stopped. Its presence forces the
 // coverage status to failed while keeping completed outcomes intact.
 type RunFailure struct {
+	// RecheckOnly identifies a recheck failure that a bound target can repair.
+	// Older records and unrelated run stops must remain blocking.
+	RecheckOnly    bool         `json:"recheck_only,omitempty"`
 	Classification FailureClass `json:"classification"`
 	Reason         string       `json:"reason,omitempty"`
 }
@@ -116,6 +121,22 @@ func (c *CoverageSummary) IsIncomplete() bool {
 		return false
 	}
 	return c.Status == CoveragePartial || c.Status == CoverageFailed
+}
+
+// ReportAssessment applies the final coverage to a planner's assessment.
+// Copy only when withholding approval so retries can reuse the original plan.
+// Explicit exclusions outside the selected scope do not imply failed coverage.
+func (c *CoverageSummary) ReportAssessment(a *finding.Assessment) *finding.Assessment {
+	return reportAssessment(a, c.IsIncomplete())
+}
+
+func reportAssessment(a *finding.Assessment, incomplete bool) *finding.Assessment {
+	if a == nil || !incomplete || !strings.EqualFold(strings.TrimSpace(a.Verdict), finding.AssessmentApproved) {
+		return a
+	}
+	out := *a
+	out.Verdict = finding.AssessmentNeedsDecision
+	return &out
 }
 
 // HasFailures reports whether the run had failed files, failed directions, or

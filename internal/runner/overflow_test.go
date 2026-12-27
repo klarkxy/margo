@@ -266,3 +266,88 @@ func TestExecuteReviewOverflowMemberFailureContinuesOnHealthyHome(t *testing.T) 
 		t.Fatalf("primaryDirections = %d, want 2 (second retried on healthy home)", primaryDirections.Load())
 	}
 }
+
+func TestOverflowRejectionRetriesIncompleteRecheckOnHealthyHome(t *testing.T) {
+	store.IsolateUserDirsForTest(t)
+	t.Cleanup(store.SetConfigDirForTest(t.TempDir()))
+	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
+	secret.UseMemoryForTest(t)
+	for _, name := range []string{"primary", "backup"} {
+		if err := secret.Set(name, "test-key"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var directions, rechecks, spill atomic.Int32
+	backupStarted := make(chan struct{})
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.NotFound(w, r)
+			return
+		}
+		task := lastUserText(r)
+		switch {
+		case strings.Contains(task, "plan the review"):
+			writeChatContent(w, `{"directions":[{"name":"first","focus":"f","questions":["q"]},{"name":"second","focus":"f","questions":["q"]}]}`)
+		case strings.Contains(task, "review direction"):
+			if directions.Add(1) == 1 {
+				// Release the launch gate but retain the only home slot until
+				// the sibling direction is actually running on overflow.
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, "data: "+`{"choices":[{"delta":{"content":"{\"findings\":[]}"}}]}`+"\n\n")
+				w.(http.Flusher).Flush()
+				select {
+				case <-backupStarted:
+				case <-r.Context().Done():
+					return
+				}
+				fmt.Fprint(w, "data: [DONE]\n\n")
+				return
+			}
+			writeChatContent(w, `{"findings":[]}`)
+		case strings.Contains(task, "rechecker"):
+			if rechecks.Add(1) == 1 {
+				writeChatContent(w, `{"rechecks":[]}`)
+			} else {
+				writeChatContent(w, `{"rechecks":[{"id":"f1","status":"open"}]}`)
+			}
+		default:
+			writeChatContent(w, "survey facts")
+		}
+	}))
+	defer primary.Close()
+	backup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.NotFound(w, r)
+			return
+		}
+		if spill.Add(1) == 1 {
+			close(backupStarted)
+		}
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	}))
+	defer backup.Close()
+	const home, spare = "primary/deepseek-v4.1-flash", "backup/glm-5.3-flash"
+	cfg := store.DefaultConfig()
+	cfg.Providers = []store.ProviderConfig{
+		{Name: "primary", Protocol: store.ProtocolOpenAIChat, BaseURL: primary.URL + "/v1"},
+		{Name: "backup", Protocol: store.ProtocolOpenAIChat, BaseURL: backup.URL + "/v1"},
+	}
+	cfg.Models = map[string]store.ModelSettings{home: {MaxConcurrency: 1}}
+	cfg.Pools = map[string]store.PoolConfig{"daily": {Models: []string{home, spare}, Strategy: store.PoolStrategyFailover, Overflow: true}}
+	input := multiFileSurveyInput(t)
+	input.Prior = []source.PriorFinding{{Finding: postTestFinding()}}
+	var failed []string
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	res, err := ExecuteReview(ctx, cfg, ReviewOptions{
+		Model: "@daily", Plan: "survey", RetriesRemaining: 1,
+		// Run the recheck on home after both reviewer slots are released.
+		RefreshPrior: func(context.Context) ([]source.PriorFinding, error) { return input.Prior, nil },
+		OnFailover:   func(model string, err error) { failed = append(failed, model) },
+	}, input)
+	if err != nil || res.Model != home || len(failed) != 1 || failed[0] != spare || spill.Load() != 1 ||
+		res.Coverage == nil || res.Coverage.ReusedDirections != 1 || res.Coverage.CompletedDirections != 1 ||
+		directions.Load() != 2 || rechecks.Load() != 2 || len(res.Rechecks) != 1 || res.Rechecks[0].ExecutionFailed || res.Rechecks[0].Status != "open" {
+		t.Fatalf("model=%q failed=%v spill=%d home directions=%d rechecks=%d result=%+v err=%v", res.Model, failed, spill.Load(), directions.Load(), rechecks.Load(), res.Rechecks, err)
+	}
+}

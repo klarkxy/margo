@@ -1,6 +1,8 @@
 package llm
 
 import (
+	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -30,6 +32,9 @@ func TestStreamRejectsConflictingToolIdentity(t *testing.T) {
 		{"changed name", ProtocolOpenAIChat, []string{
 			`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"read_file"}}]}}]}`,
 			`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"grep","arguments":"{}"}}]}}]}`, "[DONE]"}},
+		{"mismatched item", ProtocolOpenAIResponses, []string{
+			`{"type":"response.output_item.added","output_index":1,"item":{"id":"a","call_id":"A","type":"function_call","name":"read_file"}}`,
+			`{"type":"response.function_call_arguments.delta","output_index":1,"item_id":"b","delta":"{}"}`}},
 		{"overlap", ProtocolAnthropic, []string{
 			`{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"a","name":"read_file"}}`,
 			`{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{}"}}`,
@@ -37,8 +42,10 @@ func TestStreamRejectsConflictingToolIdentity(t *testing.T) {
 			`{"type":"content_block_stop","index":1}`, `{"type":"message_delta","delta":{"stop_reason":"tool_use"}}`, `{"type":"message_stop"}`}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got, err := probeStream(t, tc.protocol, tc.frames...); err == nil {
-				t.Fatalf("accepted conflicting identity: %v", got.ToolArgs)
+			_, err := probeStream(t, tc.protocol, tc.frames...)
+			var protocol *StreamProtocolError
+			if !errors.As(err, &protocol) || !IsFailoverEligibleError(err) {
+				t.Fatalf("conflicting identity: %T %v", err, err)
 			}
 		})
 	}
@@ -60,5 +67,31 @@ func TestResponsesProbeHonorsSnapshotsAndReusedIndices(t *testing.T) {
 		`{"type":"response.function_call_arguments.delta","output_index":1,"item_id":"b","delta":"{\"x\":2}"}`, end)
 	if err != nil || got.ToolArgs["first"] != "{}" || got.ToolArgs["second"] != `{"x":2}` {
 		t.Errorf("index reuse: %v %v", got.ToolArgs, err)
+	}
+}
+
+func TestMalformedProviderFramesAreTyped(t *testing.T) {
+	for _, protocol := range allProtocols {
+		t.Run(protocol, func(t *testing.T) {
+			_, err := probeStream(t, protocol, "{broken")
+			var malformed *StreamProtocolError
+			var syntax *json.SyntaxError
+			if !errors.As(err, &malformed) || !errors.As(err, &syntax) || !IsFailoverEligibleError(err) || IsTransientError(err) {
+				t.Fatalf("response must preserve the decoder error and allow failover without replay: %T %v", err, err)
+			}
+		})
+	}
+	for _, tc := range []struct{ protocol, frame string }{
+		{ProtocolAnthropic, `{"type":"content_block_delta","delta":{"type":"text_delta","text":42}}`},
+		{ProtocolAnthropic, `{"type":"content_block_start","content_block":{"type":"tool_use","id":42}}`},
+		{ProtocolAnthropic, `{"type":"message_delta","delta":{"stop_reason":42}}`},
+		{ProtocolOpenAIResponses, `{"type":"response.output_item.added","item":{"type":"function_call","name":42}}`},
+	} {
+		_, err := probeStream(t, tc.protocol, tc.frame)
+		var malformed *StreamProtocolError
+		var field *json.UnmarshalTypeError
+		if !errors.As(err, &malformed) || !errors.As(err, &field) {
+			t.Errorf("%s: %T %v", tc.frame, err, err)
+		}
 	}
 }

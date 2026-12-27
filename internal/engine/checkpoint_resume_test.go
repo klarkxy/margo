@@ -27,7 +27,7 @@ import (
 	"github.com/klarkxy/margo/internal/watch"
 )
 
-func TestEngineAutoPostPublishesAfterExhaustedIncompleteDirections(t *testing.T) {
+func TestEngineAutoPostKeepsIncompleteDirectionsLocal(t *testing.T) {
 	h := newHarness(t)
 	h.cfg.Watch.AutoPost = true
 	h.cfg.Watch.Debounce = "1ms"
@@ -56,30 +56,27 @@ func TestEngineAutoPostPublishesAfterExhaustedIncompleteDirections(t *testing.T)
 	h.releasePoll()
 	h.advance(2 * time.Millisecond)
 
-	// After retries are exhausted and dropped directions are recorded only locally,
-	// unattended auto-post publishes PRs #1..#4 without stranding drafts for human confirmation.
+	// Exercise legacy drafts as well as current summaries, then check that only
+	// the complete draft reaches the publisher.
 	a1 := h.awaitStarted()
 	d1 := draftFor("o", "r", 1, "h1")
 	d1.IncompleteDirections = []string{"2. concurrency"}
 	v1 := h.finishAndWait(a1.ID, ExecResult{Model: "m", Draft: d1})
-	if postedID := <-h.publisher.posts; postedID != v1.DraftID {
-		t.Fatalf("PR #1 auto-posted draft = %q, want %q", postedID, v1.DraftID)
-	}
 
 	a2 := h.awaitStarted()
 	d2 := draftFor("o", "r", 2, "h2")
 	d2.Excluded = []store.DraftExcluded{{Path: "pkg/a.go", Reason: diff.ExclusionAgentFailed}}
 	v2 := h.finishAndWait(a2.ID, ExecResult{Model: "m", Draft: d2})
-	if postedID := <-h.publisher.posts; postedID != v2.DraftID {
-		t.Fatalf("PR #2 auto-posted draft = %q, want %q", postedID, v2.DraftID)
-	}
 
 	a3 := h.awaitStarted()
 	d3 := draftFor("o", "r", 3, "h3")
-	d3.Excluded = []store.DraftExcluded{{Path: "pkg/b.go", Reason: diff.ExclusionTimedOut}}
+	d3.Coverage = &store.CoverageSummary{Status: store.CoveragePartial, FailedDirections: 1}
 	v3 := h.finishAndWait(a3.ID, ExecResult{Model: "m", Draft: d3})
-	if postedID := <-h.publisher.posts; postedID != v3.DraftID {
-		t.Fatalf("PR #3 auto-posted draft = %q, want %q", postedID, v3.DraftID)
+	for _, v := range []AttemptView{v1, v2, v3} {
+		saved, err := h.book.LoadDraft(v.DraftID)
+		if err != nil || !saved.BlocksAutoPost() {
+			t.Fatalf("missing incomplete local draft %q: %v", v.DraftID, err)
+		}
 	}
 
 	// PR #4: Complete draft -> auto-post proceeds normally.
@@ -93,6 +90,29 @@ func TestEngineAutoPostPublishesAfterExhaustedIncompleteDirections(t *testing.T)
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("complete draft was not sent to publisher")
+	}
+}
+
+func TestPublisherAndClaimedDraftBlockPartialAutoPost(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Watch.AutoPost = true
+	draft := draftFor("o", "r", 1, "h1")
+	draft.Coverage = &store.CoverageSummary{Status: store.CoveragePartial, FailedFiles: 1}
+	if err := h.book.SaveDraft(draft); err != nil {
+		t.Fatal(err)
+	}
+	pub := RunnerPublisher{Book: h.book, LoadForPost: func() (store.Config, error) { return h.cfg, nil }}
+	if res := pub.AutoPost(t.Context(), draft.ID, nil); res.Status != "skipped" || len(res.Warnings) == 0 {
+		t.Fatalf("partial auto-post = %+v", res)
+	}
+	deps := runner.Deps{Ledger: h.book, SkipDraft: true}
+	if _, err := runner.Post(t.Context(), deps, draft.ID, nil, nil); err != runner.ErrAutoPostSkipped {
+		t.Fatalf("claimed draft was not blocked: %v", err)
+	}
+	// Explicit manual posting still reaches the confirmation checks.
+	deps.SkipDraft = false
+	if _, err := runner.Post(t.Context(), deps, draft.ID, nil, nil); err == nil || !strings.Contains(err.Error(), "confirm callback") {
+		t.Fatalf("manual post did not reach confirmation: %v", err)
 	}
 }
 
@@ -438,6 +458,7 @@ func testRunnerCheckpointResume(t *testing.T, mode checkpointResumeMode) {
 		t.Fatalf("attempt 0 usage = %+v, want %+v", att0.Usage, firstUsage)
 	}
 
+	var saved *review.Checkpoint
 	if handoff {
 		// Reopen every store. Do not submit a second request or advance a retry timer.
 		eng, clock = openEngine()
@@ -446,6 +467,7 @@ func testRunnerCheckpointResume(t *testing.T, mode checkpointResumeMode) {
 		}
 		start(eng)
 	} else {
+		saved = waitForD1Checkpoint(t, checkpointDir)
 		mu.Lock()
 		failD2 = false
 		mu.Unlock()
@@ -504,6 +526,28 @@ func testRunnerCheckpointResume(t *testing.T, mode checkpointResumeMode) {
 	if !paths["pkg/f1.go"] || !paths["pkg/f2.go"] {
 		t.Fatalf("missing restored or resumed finding: %+v", savedDraft.Findings)
 	}
+	if handoff {
+		return
+	}
+
+	// Retry 1 can also be the first actual review after a failed preflight.
+	// In that case the policy still requests a fresh run of all four stages.
+	freshExec := eng.executor.(RunnerExecutor)
+	freshExec.Checkpoints = review.NewCheckpointStore(t.TempDir())
+	if err := freshExec.Checkpoints.Save(saved); err != nil {
+		t.Fatal(err)
+	}
+	fresh := freshExec.Run(t.Context(), cfg, Attempt{
+		PR: key, Head: headSHA, Trigger: policy.TriggerManual, Retry: 1,
+		Params: state.ReviewParams{Fresh: true},
+	}, func(Progress) {})
+	if fresh.Err != nil || fresh.Draft == nil || fresh.Draft.Coverage == nil {
+		t.Fatalf("missing fresh review after preflight: %v", fresh.Err)
+	}
+	if fresh.Usage == nil || fresh.Usage.UncachedInput+fresh.Usage.Output != 185+90 ||
+		fresh.Draft.Coverage.ReusedDirections != 0 || fresh.Draft.Coverage.CompletedDirections != 2 {
+		t.Fatalf("first review after preflight reused old work: usage=%+v coverage=%+v", fresh.Usage, fresh.Draft.Coverage)
+	}
 }
 
 func waitForCheckpointAttempt(t *testing.T, eng *Engine, key state.PRKey, previous string) AttemptView {
@@ -521,7 +565,7 @@ func waitForCheckpointAttempt(t *testing.T, eng *Engine, key state.PRKey, previo
 	return AttemptView{}
 }
 
-func waitForD1Checkpoint(t *testing.T, dir string) {
+func waitForD1Checkpoint(t *testing.T, dir string) *review.Checkpoint {
 	t.Helper()
 	cpStore := review.NewCheckpointStore(dir)
 	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); {
@@ -539,10 +583,11 @@ func waitForD1Checkpoint(t *testing.T, dir string) {
 			}
 			d1 := cp.CompletedReviewers["d:1"]
 			if len(cp.CompletedReviewers) == 1 && len(d1.Candidates) == 1 && d1.Candidates[0].Path == "pkg/f1.go" {
-				return
+				return cp
 			}
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatal("d1 result did not reach the on-disk checkpoint while d2 was blocked")
+	t.Fatal("d1 result did not reach the on-disk checkpoint")
+	return nil
 }

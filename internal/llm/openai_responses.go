@@ -136,7 +136,7 @@ func (calls responseCalls) event(kind EventKind, index int, itemID, callID, name
 		calls[index] = c
 	}
 	reject := func() bool {
-		yield(Event{}, errors.New("openai responses: mismatched function call item"))
+		yield(Event{}, streamProtocolErrorf("openai responses: mismatched function call item"))
 		return false
 	}
 	if itemID != "" && c.closed[itemID] {
@@ -295,7 +295,7 @@ func (c *Client) streamOpenAIResponses(ctx context.Context, req Request) iter.Se
 			Code any `json:"code"`
 		}
 		if err := json.Unmarshal([]byte(msg.Data), &ev); err != nil {
-			yield(Event{}, fmt.Errorf("decode openai responses stream event: %w", err))
+			yield(Event{}, streamProtocolErrorf("decode openai responses stream event: %w", err))
 			return false
 		}
 		switch ev.Type {
@@ -318,7 +318,10 @@ func (c *Client) streamOpenAIResponses(ctx context.Context, req Request) iter.Se
 				EncryptedContent  string `json:"encrypted_content"`
 				EncryptedContents string `json:"encrypted_contents"`
 			}
-			_ = json.Unmarshal(ev.Item, &item)
+			if err := json.Unmarshal(ev.Item, &item); err != nil {
+				yield(Event{}, streamProtocolErrorf("decode openai responses output item: %w", err))
+				return false
+			}
 			if item.Type == "function_call" {
 				kind := EventToolCallStart
 				if ev.Type == "response.output_item.done" {
@@ -362,7 +365,7 @@ func (c *Client) streamOpenAIResponses(ctx context.Context, req Request) iter.Se
 			if ev.Type == "response.completed" || ev.Type == "response.incomplete" {
 				for _, call := range calls {
 					if call.pending.Len() != 0 {
-						yield(Event{}, errors.New("openai responses: function call arguments without a start"))
+						yield(Event{}, streamProtocolErrorf("openai responses: function call arguments without a start"))
 						return false
 					}
 				}

@@ -129,7 +129,8 @@ func (x RunnerExecutor) prepare(ctx context.Context, cfg store.Config, a Attempt
 		Me: a.Me, ReviewersKnown: a.ReviewersKnown, RequestedReviewers: a.RequestedReviewers, HasPostedDraft: a.HasPostedDraft, HasPostedDraftKnown: true,
 		Model: a.Params.Model, Effort: a.Params.Effort, Plan: a.Params.Plan,
 		Timeout: a.Params.Timeout, Full: a.Params.Full,
-		Fresh: a.Params.Fresh && a.Retry == 0, Priority: a.Priority, Intensity: a.Params.Intensity, FSBackend: a.Params.FSBackend,
+		// Policy accounts for preflight retries before the first review.
+		Fresh: a.Params.Fresh, Priority: a.Priority, Intensity: a.Params.Intensity, FSBackend: a.Params.FSBackend,
 	}
 	if err := checks.prepare(ctx, &req, target); err != nil {
 		return ExecResult{Err: err, PRUnverified: true}
@@ -258,12 +259,14 @@ type RunnerPublisher struct {
 	Now                  func() time.Time
 }
 
-func incompleteAutoPostWarning(draftID string) string {
-	return fmt.Sprintf("auto-post skipped: review draft %s is incomplete (one or more agents failed or timed out); inspect or publish manually with: margo post %s", draftID, draftID)
-}
-
-func draftCoverageFailed(d *store.Draft) bool {
-	return d != nil && d.Coverage != nil && d.Coverage.Status == store.CoverageFailed
+func incompletePublication(draftID string, pending bool) state.Publication {
+	warning := fmt.Sprintf("Auto-post skipped because draft %s is incomplete. ", draftID)
+	if pending {
+		warning += "Wait for pending rechecks to finish before publishing manually."
+	} else {
+		warning += fmt.Sprintf("Use margo post %s to preview and confirm a manual publication.", draftID)
+	}
+	return state.Publication{Status: "skipped", Reason: ReasonDraftIncomplete, Warnings: []string{warning}}
 }
 
 func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow func(gh.PR) bool) state.Publication {
@@ -281,8 +284,8 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 			if !cfg.EffectiveAutoPost(draft.Owner+"/"+draft.Repo) && !cfg.HasAnyRouteAutoPostEnabled() {
 				return state.Publication{Status: "skipped", Reason: ReasonAutoPostDisabled}
 			}
-			if draftCoverageFailed(&draft) {
-				return state.Publication{Status: "skipped", Warnings: []string{incompleteAutoPostWarning(draftID)}}
+			if draft.BlocksAutoPost() {
+				return incompletePublication(draftID, len(draft.PendingRechecks) > 0)
 			}
 		}
 	} else if !cfg.Watch.AutoPost {
@@ -312,6 +315,9 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 	}
 	if errors.Is(err, followup.ErrThreadClosed) {
 		return state.Publication{Status: "skipped", Reason: "thread_closed"}
+	}
+	if posted.DraftIncomplete || errors.Is(err, store.ErrRecheckPending) {
+		return incompletePublication(draftID, errors.Is(err, store.ErrRecheckPending))
 	}
 	if errors.Is(err, runner.ErrAutoPostSkipped) {
 		return state.Publication{Status: "skipped", Warnings: []string{"Auto-post skipped: review eligibility could not be confirmed. The draft remains local."}}
