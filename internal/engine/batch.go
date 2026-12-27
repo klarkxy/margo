@@ -259,7 +259,7 @@ func (e *Engine) batchProgress(b *retryBatch) BatchProgress {
 			}
 			if pr != nil {
 				for _, s := range pr.summaries {
-					if s.RequestID == i.RequestID && s.ErrorClass != stoppedHeldClass {
+					if s.Trigger == policy.TriggerBatchRetry && s.RequestID == i.RequestID && s.ErrorClass != stoppedHeldClass && s.ErrorClass != policy.ErrClassHandoff {
 						i.Status, i.Reason = "finished", s.Outcome
 					}
 				}

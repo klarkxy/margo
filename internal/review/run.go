@@ -437,6 +437,9 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	if cp != nil && cp.store != nil {
 		outputs = agent.ResumeOutputs(cp.store.dir, fingerprint, opts.Input.Head, cp.cp.Outputs)
 		cp.outputs = outputs
+		if opts.Fresh {
+			cp.freshSaved = freshCheckpointSaved(ctx)
+		}
 	}
 	defer func() {
 		if cp != nil && cp.store != nil {
