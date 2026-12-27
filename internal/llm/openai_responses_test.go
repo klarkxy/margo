@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,14 +18,19 @@ import (
 )
 
 func TestOpenAIResponsesRequestAndStream(t *testing.T) {
+	var mu sync.Mutex
 	var body map[string]any
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/responses" {
 			t.Errorf("unexpected path %s", r.URL.Path)
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		var reqBody map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
 			t.Error(err)
 		}
+		mu.Lock()
+		body = reqBody
+		mu.Unlock()
 		w.Header().Set("Content-Type", "text/event-stream")
 		writeSSE(w, `{"type":"response.output_item.done","output_index":0,"item":{"id":"rs_1","type":"reasoning","encrypted_content":"encrypted"}}`)
 		writeSSE(w, `{"type":"response.output_item.added","output_index":1,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"read_file"}}`)
@@ -43,20 +49,23 @@ func TestOpenAIResponsesRequestAndStream(t *testing.T) {
 		Tools:    []ToolDef{{Name: "read_file", Description: "read", Schema: json.RawMessage(`{"type":"object"}`)}},
 	}
 	events := collectEvents(t, client, req)
-	if body["store"] != false {
-		t.Fatalf("store was not false: %#v", body)
+	mu.Lock()
+	gotBody := body
+	mu.Unlock()
+	if gotBody["store"] != false {
+		t.Fatalf("store was not false: %#v", gotBody)
 	}
-	include := body["include"].([]any)
+	include := gotBody["include"].([]any)
 	if len(include) != 1 || include[0] != "reasoning.encrypted_content" {
 		t.Fatalf("bad include: %#v", include)
 	}
-	if body["prompt_cache_key"] != PromptCacheKey("system", "repo context") {
-		t.Fatalf("bad prompt cache key: %#v", body["prompt_cache_key"])
+	if gotBody["prompt_cache_key"] != PromptCacheKey("system", "repo context") {
+		t.Fatalf("bad prompt cache key: %#v", gotBody["prompt_cache_key"])
 	}
-	if body["reasoning"].(map[string]any)["effort"] != "medium" {
-		t.Fatalf("missing responses reasoning effort: %#v", body)
+	if gotBody["reasoning"].(map[string]any)["effort"] != "medium" {
+		t.Fatalf("missing responses reasoning effort: %#v", gotBody)
 	}
-	input := body["input"].([]any)
+	input := gotBody["input"].([]any)
 	first := input[0].(map[string]any)
 	content := first["content"].([]any)
 	if len(content) != 3 || content[0].(map[string]any)["type"] != "input_text" {
@@ -99,6 +108,7 @@ func TestOpenAIResponsesReasoningRoundTripEncoding(t *testing.T) {
 		msg := Message{Role: "assistant"}
 		textByMsgID := map[string]int{}
 		textByIdx := map[int]int{}
+		namedTextParts := map[int]struct{}{}
 		tools := map[int]*ToolUse{}
 		reasoning := map[int]*ReasoningBlock{}
 		for _, ev := range collectEvents(t, client, req) {
@@ -135,18 +145,28 @@ func TestOpenAIResponsesReasoningRoundTripEncoding(t *testing.T) {
 						}
 						if target < 0 && ev.HasIndex {
 							if idx, ok := textByIdx[ev.Index]; ok {
-								target = idx
+								if _, named := namedTextParts[idx]; ev.MessageID == "" || !named {
+									target = idx
+								}
 							}
 						}
 						if target < 0 {
 							for i := len(msg.Parts) - 1; i >= 0; i-- {
 								if msg.Parts[i].Kind == PartText {
-									target = i
-									break
+									if _, named := namedTextParts[i]; ev.MessageID == "" || !named {
+										target = i
+										break
+									}
 								}
 							}
 						}
 						if target >= 0 {
+							if ev.MessageID != "" {
+								if _, named := namedTextParts[target]; !named {
+									textByMsgID[ev.MessageID] = target
+									namedTextParts[target] = struct{}{}
+								}
+							}
 							applyMeta(target)
 						}
 					}
@@ -156,6 +176,14 @@ func TestOpenAIResponsesReasoningRoundTripEncoding(t *testing.T) {
 				if ev.MessageID != "" {
 					if idx, ok := textByMsgID[ev.MessageID]; ok {
 						target = idx
+					} else if ev.HasIndex {
+						if idx, ok := textByIdx[ev.Index]; ok {
+							if _, named := namedTextParts[idx]; !named {
+								target = idx
+								textByMsgID[ev.MessageID] = idx
+								namedTextParts[idx] = struct{}{}
+							}
+						}
 					}
 				} else if len(msg.Parts) > 0 && msg.Parts[len(msg.Parts)-1].Kind == PartText {
 					last := &msg.Parts[len(msg.Parts)-1]
@@ -175,6 +203,7 @@ func TestOpenAIResponsesReasoningRoundTripEncoding(t *testing.T) {
 					})
 					if ev.MessageID != "" {
 						textByMsgID[ev.MessageID] = target
+						namedTextParts[target] = struct{}{}
 					}
 					if ev.HasIndex || ev.Index > 0 {
 						textByIdx[ev.Index] = target
@@ -226,13 +255,16 @@ func TestOpenAIResponsesReasoningRoundTripEncoding(t *testing.T) {
 
 	t.Run("output_item.done encrypted_content only without summary and empty text on custom model", func(t *testing.T) {
 		var turn atomic.Int32
+		var mu sync.Mutex
 		var bodies []map[string]any
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var body map[string]any
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 				t.Errorf("decode body: %v", err)
 			}
+			mu.Lock()
 			bodies = append(bodies, body)
+			mu.Unlock()
 			w.Header().Set("Content-Type", "text/event-stream")
 			if turn.Add(1) == 1 {
 				// Reasoning arrives ONLY in output_item.done with no summary and empty message text.
@@ -266,10 +298,13 @@ func TestOpenAIResponsesReasoningRoundTripEncoding(t *testing.T) {
 		}
 		collectTurn(t, c, turn2Req)
 
-		if len(bodies) != 2 {
-			t.Fatalf("captured %d requests, want 2", len(bodies))
+		mu.Lock()
+		gotBodies := append([]map[string]any(nil), bodies...)
+		mu.Unlock()
+		if len(gotBodies) != 2 {
+			t.Fatalf("captured %d requests, want 2", len(gotBodies))
 		}
-		for i, b := range bodies {
+		for i, b := range gotBodies {
 			if b["store"] != false {
 				t.Fatalf("turn %d store = %#v, want false", i+1, b["store"])
 			}
@@ -281,7 +316,7 @@ func TestOpenAIResponsesReasoningRoundTripEncoding(t *testing.T) {
 				t.Fatalf("turn %d include = %#v", i+1, inc)
 			}
 		}
-		input := bodies[1]["input"].([]any)
+		input := gotBodies[1]["input"].([]any)
 		if len(input) != 4 {
 			t.Fatalf("turn 2 input len = %d, want 4 (user, reasoning, function_call, function_call_output): %#v", len(input), input)
 		}
@@ -304,6 +339,7 @@ func TestOpenAIResponsesReasoningRoundTripEncoding(t *testing.T) {
 
 	t.Run("response.completed encrypted_content only without summary restores output_index order", func(t *testing.T) {
 		var turn atomic.Int32
+		var mu sync.Mutex
 		var turn2Body map[string]any
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var body map[string]any
@@ -318,7 +354,9 @@ func TestOpenAIResponsesReasoningRoundTripEncoding(t *testing.T) {
 				writeSSE(w, `{"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[{"id":"rs_comp","type":"reasoning","encrypted_content":"enc_completed_only"},{"id":"fc_1","type":"function_call","call_id":"call_1","name":"read_file","arguments":"{\"path\":\"b.go\"}"}],"usage":{"input_tokens":50,"output_tokens":5}}}`)
 				return
 			}
+			mu.Lock()
 			turn2Body = body
+			mu.Unlock()
 			writeSSE(w, `{"type":"response.output_text.delta","delta":"done"}`)
 			writeSSE(w, `{"type":"response.completed","response":{"status":"completed"}}`)
 		}))
@@ -340,10 +378,13 @@ func TestOpenAIResponsesReasoningRoundTripEncoding(t *testing.T) {
 		}
 		collectTurn(t, c, req)
 
-		if turn2Body["store"] != false {
-			t.Fatalf("turn 2 store = %#v, want false", turn2Body["store"])
+		mu.Lock()
+		gotTurn2 := turn2Body
+		mu.Unlock()
+		if gotTurn2["store"] != false {
+			t.Fatalf("turn 2 store = %#v, want false", gotTurn2["store"])
 		}
-		input := turn2Body["input"].([]any)
+		input := gotTurn2["input"].([]any)
 		if len(input) != 4 {
 			t.Fatalf("turn 2 input = %#v, want 4 items", input)
 		}
@@ -359,13 +400,16 @@ func TestOpenAIResponsesReasoningRoundTripEncoding(t *testing.T) {
 
 	t.Run("response.incomplete late encrypted_content and custom -chat model effort", func(t *testing.T) {
 		var turn atomic.Int32
+		var mu sync.Mutex
 		var bodies []map[string]any
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var body map[string]any
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 				t.Errorf("decode body: %v", err)
 			}
+			mu.Lock()
 			bodies = append(bodies, body)
+			mu.Unlock()
 			w.Header().Set("Content-Type", "text/event-stream")
 			if turn.Add(1) == 1 {
 				writeSSE(w, `{"type":"response.output_text.delta","item_id":"msg_1","delta":"partial"}`)
@@ -388,16 +432,19 @@ func TestOpenAIResponsesReasoningRoundTripEncoding(t *testing.T) {
 		req.Messages = []Message{TextMessage("user", "go"), assistant, TextMessage("user", "continue")}
 		collectTurn(t, c, req)
 
-		if len(bodies) != 2 {
-			t.Fatalf("got %d bodies, want 2", len(bodies))
+		mu.Lock()
+		gotBodies := append([]map[string]any(nil), bodies...)
+		mu.Unlock()
+		if len(gotBodies) != 2 {
+			t.Fatalf("got %d bodies, want 2", len(gotBodies))
 		}
-		if rObj, ok := bodies[0]["reasoning"].(map[string]any); !ok || rObj["effort"] != "low" {
-			t.Fatalf("custom -chat model lost reasoning effort: %#v", bodies[0]["reasoning"])
+		if rObj, ok := gotBodies[0]["reasoning"].(map[string]any); !ok || rObj["effort"] != "low" {
+			t.Fatalf("custom -chat model lost reasoning effort: %#v", gotBodies[0]["reasoning"])
 		}
-		if bodies[1]["store"] != false {
-			t.Fatalf("turn 2 store = %#v, want false", bodies[1]["store"])
+		if gotBodies[1]["store"] != false {
+			t.Fatalf("turn 2 store = %#v, want false", gotBodies[1]["store"])
 		}
-		input := bodies[1]["input"].([]any)
+		input := gotBodies[1]["input"].([]any)
 		reasIdx, msgIdx := -1, -1
 		for i, raw := range input {
 			m := raw.(map[string]any)
@@ -415,6 +462,7 @@ func TestOpenAIResponsesReasoningRoundTripEncoding(t *testing.T) {
 
 	t.Run("restart recovery and phase preservation across output_item.done and response.completed", func(t *testing.T) {
 		var turn atomic.Int32
+		var mu sync.Mutex
 		var turn2Body map[string]any
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var body map[string]any
@@ -431,7 +479,9 @@ func TestOpenAIResponsesReasoningRoundTripEncoding(t *testing.T) {
 				writeSSE(w, `{"type":"response.completed","response":{"status":"completed"}}`)
 				return
 			}
+			mu.Lock()
 			turn2Body = body
+			mu.Unlock()
 			writeSSE(w, `{"type":"response.output_text.delta","delta":"final"}`)
 			writeSSE(w, `{"type":"response.completed","response":{"status":"completed"}}`)
 		}))
@@ -470,10 +520,13 @@ func TestOpenAIResponsesReasoningRoundTripEncoding(t *testing.T) {
 		req.Messages = restored
 		collectTurn(t, cRestarted, req)
 
-		if turn2Body["store"] != false {
-			t.Fatalf("restarted turn 2 store = %#v, want false", turn2Body["store"])
+		mu.Lock()
+		gotTurn2 := turn2Body
+		mu.Unlock()
+		if gotTurn2["store"] != false {
+			t.Fatalf("restarted turn 2 store = %#v, want false", gotTurn2["store"])
 		}
-		input := turn2Body["input"].([]any)
+		input := gotTurn2["input"].([]any)
 		// user, legacy reasoning, restart reasoning, assistant commentary message, function_call, function_call_output
 		if len(input) != 6 {
 			t.Fatalf("restarted turn 2 input len = %d, want 6: %#v", len(input), input)
@@ -490,11 +543,16 @@ func TestOpenAIResponsesReasoningRoundTripEncoding(t *testing.T) {
 	})
 
 	t.Run("drops ephemeral-id-only reasoning and isolates across models and protocols", func(t *testing.T) {
+		var mu sync.Mutex
 		var body map[string]any
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			var reqBody map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
 				t.Errorf("decode body: %v", err)
 			}
+			mu.Lock()
+			body = reqBody
+			mu.Unlock()
 			w.Header().Set("Content-Type", "text/event-stream")
 			writeSSE(w, `{"type":"response.completed","response":{"status":"completed"}}`)
 		}))
@@ -547,10 +605,13 @@ func TestOpenAIResponsesReasoningRoundTripEncoding(t *testing.T) {
 		}
 		collectEvents(t, c, req)
 
-		if body["store"] != false {
-			t.Fatalf("store = %#v, want false", body["store"])
+		mu.Lock()
+		gotBody := body
+		mu.Unlock()
+		if gotBody["store"] != false {
+			t.Fatalf("store = %#v, want false", gotBody["store"])
 		}
-		input := body["input"].([]any)
+		input := gotBody["input"].([]any)
 		// user, assistant("prior reply" without phase), reasoning(rs_o3), assistant("o3 reply" with phase), user("next")
 		if len(input) != 5 {
 			t.Fatalf("input len = %d, want 5: %#v", len(input), input)
@@ -568,13 +629,16 @@ func TestOpenAIResponsesReasoningRoundTripEncoding(t *testing.T) {
 
 	t.Run("L0/L1/L2 HTML chars stay byte-identical between unpatched Turn 1 and patched Turn 2", func(t *testing.T) {
 		var turn atomic.Int32
+		var mu sync.Mutex
 		var rawBodies [][]byte
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			raw, err := io.ReadAll(r.Body)
 			if err != nil {
 				t.Errorf("read body: %v", err)
 			}
+			mu.Lock()
 			rawBodies = append(rawBodies, raw)
+			mu.Unlock()
 			w.Header().Set("Content-Type", "text/event-stream")
 			if turn.Add(1) == 1 {
 				writeSSE(w, `{"type":"response.output_item.added","output_index":0,"item":{"id":"rs_html","type":"reasoning","encrypted_content":"enc_from_added"}}`)
@@ -606,17 +670,20 @@ func TestOpenAIResponsesReasoningRoundTripEncoding(t *testing.T) {
 		req2.Messages = append(req1.Messages, assistant, TextMessage("user", "follow-up"))
 		collectTurn(t, c, req2)
 
-		if len(rawBodies) != 2 {
-			t.Fatalf("captured %d bodies, want 2", len(rawBodies))
+		mu.Lock()
+		gotRawBodies := append([][]byte(nil), rawBodies...)
+		mu.Unlock()
+		if len(gotRawBodies) != 2 {
+			t.Fatalf("captured %d bodies, want 2", len(gotRawBodies))
 		}
-		if bytes.Contains(rawBodies[1], []byte(`\u003c`)) || bytes.Contains(rawBodies[1], []byte(`\u003e`)) || bytes.Contains(rawBodies[1], []byte(`\u0026`)) {
-			t.Fatalf("patched Turn 2 HTML-escaped <, >, or &: %s", rawBodies[1])
+		if bytes.Contains(gotRawBodies[1], []byte(`\u003c`)) || bytes.Contains(gotRawBodies[1], []byte(`\u003e`)) || bytes.Contains(gotRawBodies[1], []byte(`\u0026`)) {
+			t.Fatalf("patched Turn 2 HTML-escaped <, >, or &: %s", gotRawBodies[1])
 		}
 		var top1, top2 map[string]json.RawMessage
-		if err := json.Unmarshal(rawBodies[0], &top1); err != nil {
+		if err := json.Unmarshal(gotRawBodies[0], &top1); err != nil {
 			t.Fatal(err)
 		}
-		if err := json.Unmarshal(rawBodies[1], &top2); err != nil {
+		if err := json.Unmarshal(gotRawBodies[1], &top2); err != nil {
 			t.Fatal(err)
 		}
 		if !bytes.Equal(top1["instructions"], top2["instructions"]) {
@@ -653,13 +720,16 @@ func TestOpenAIResponsesReasoningRoundTripEncoding(t *testing.T) {
 
 	t.Run("cross-model switch drops phase even without reasoning block and keeps adjacent messages distinct", func(t *testing.T) {
 		var turn atomic.Int32
+		var mu sync.Mutex
 		var bodies []map[string]any
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var body map[string]any
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 				t.Errorf("decode body: %v", err)
 			}
+			mu.Lock()
 			bodies = append(bodies, body)
+			mu.Unlock()
 			w.Header().Set("Content-Type", "text/event-stream")
 			if turn.Add(1) == 1 {
 				// Two adjacent messages (indices 0 and 1), no reasoning block, late phase on both.
@@ -681,7 +751,10 @@ func TestOpenAIResponsesReasoningRoundTripEncoding(t *testing.T) {
 		// Different model drops foreign phase even with no reasoning block in the turn.
 		collectTurn(t, c, Request{Model: "o3", Messages: []Message{TextMessage("user", "hi"), assistant, TextMessage("user", "next")}})
 
-		sameIn := bodies[1]["input"].([]any)
+		mu.Lock()
+		gotBodies := append([]map[string]any(nil), bodies...)
+		mu.Unlock()
+		sameIn := gotBodies[1]["input"].([]any)
 		if len(sameIn) != 4 {
 			t.Fatalf("same-model input len = %d, want 4: %#v", len(sameIn), sameIn)
 		}
@@ -691,12 +764,58 @@ func TestOpenAIResponsesReasoningRoundTripEncoding(t *testing.T) {
 		if m1 := sameIn[2].(map[string]any); m1["content"] != "step one" || m1["phase"] != "final_answer" {
 			t.Fatalf("same-model msg_1 = %#v", m1)
 		}
-		otherIn := bodies[2]["input"].([]any)
+		otherIn := gotBodies[2]["input"].([]any)
 		if m0 := otherIn[1].(map[string]any); m0["phase"] != nil {
 			t.Fatalf("cross-model switch leaked phase on reasoning-less turn: %#v", m0)
 		}
 		if m1 := otherIn[2].(map[string]any); m1["phase"] != nil {
 			t.Fatalf("cross-model switch leaked phase on msg_1: %#v", m1)
+		}
+	})
+
+	t.Run("legacy checkpoint without text HasIndex still inserts indexed reasoning before later tools", func(t *testing.T) {
+		req := Request{
+			Model: "gpt-5.4",
+			Messages: []Message{
+				TextMessage("user", "hi"),
+				{Role: "assistant", Parts: []Part{
+					{Kind: PartText, Text: "legacy commentary"},
+					{Kind: PartToolUse, ToolUse: &ToolUse{Index: 2, ID: "call_1", Name: "read_file", Args: json.RawMessage(`{"path":"a.go"}`)}},
+					{Kind: PartReasoning, Reasoning: &ReasoningBlock{
+						Index:            0,
+						Protocol:         ProtocolOpenAIResponses,
+						Model:            "gpt-5.4",
+						EncryptedContent: "enc_late",
+						Raw:              json.RawMessage(`{"id":"rs_late","type":"reasoning","encrypted_content":"enc_late"}`),
+					}},
+				}},
+			},
+		}
+		_, plan := buildResponsesFantasyPrompt(req)
+		// Base items: user(0), assistant text(1), function_call(2). Reasoning(idx=0) must insert at base index 2 (before function_call).
+		if len(plan.inserts) != 1 || plan.inserts[0].atBaseIndex != 2 {
+			t.Fatalf("legacy fallback inserts = %+v, want single insert at base index 2", plan.inserts)
+		}
+	})
+
+	t.Run("reasoning added without output_index adopts late output_index from response.completed", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			writeSSE(w, `{"type":"response.output_item.added","item":{"id":"rs_late_idx","type":"reasoning"}}`)
+			writeSSE(w, `{"type":"response.output_text.delta","output_index":0,"item_id":"msg_0","delta":"first"}`)
+			writeSSE(w, `{"type":"response.completed","response":{"status":"completed","output":[{"id":"msg_0","type":"message","content":[{"type":"output_text","text":"first"}]},{"id":"rs_late_idx","type":"reasoning","encrypted_content":"enc_late_idx"}]}}`)
+		}))
+		defer srv.Close()
+		c := &Client{Provider: Provider{Name: "test", Protocol: ProtocolOpenAIResponses, BaseURL: srv.URL, APIKey: "k"}, HTTPClient: srv.Client()}
+		assistant := collectTurn(t, c, Request{Model: "gpt-5.4", Messages: []Message{TextMessage("user", "hi")}})
+		var found *ReasoningBlock
+		for _, p := range assistant.Parts {
+			if p.Kind == PartReasoning && p.Reasoning != nil {
+				found = p.Reasoning
+			}
+		}
+		if found == nil || found.Index != 1 || found.EncryptedContent != "enc_late_idx" {
+			t.Fatalf("expected reasoning at index 1 with encrypted_content, got %+v", found)
 		}
 	})
 }
@@ -939,9 +1058,11 @@ func TestResponsesOrdersToolFragmentsByItem(t *testing.T) {
 
 	t.Run("reasoning index bounds and malformed response.output fail safely without panic or OOM", func(t *testing.T) {
 		for _, tc := range []struct {
-			name    string
-			frames  []string
-			wantErr bool
+			name          string
+			frames        []string
+			wantErr       bool
+			wantTool      string
+			wantEncrypted string
 		}{
 			{
 				name: "negative summary_index rejected",
@@ -1017,7 +1138,19 @@ func TestResponsesOrdersToolFragmentsByItem(t *testing.T) {
 					`{"type":"response.output_text.delta","output_index":1,"item_id":"msg_ok","delta":"ok"}`,
 					`{"type":"response.completed","response":{"status":"completed","output":[{"id":"fc_early","type":"function_call","call_id":"call_early","name":"read_file","arguments":"{\"x\":1}"}]}}`,
 				},
-				wantErr: false,
+				wantErr:  false,
+				wantTool: `{"x":1}`,
+			},
+			{
+				name: "spoofed empty sync item_id delta does not consume real sync batch",
+				frames: []string{
+					`{"type":"response.output_text.delta","output_index":0,"item_id":"__margo_seq__:1","delta":""}`,
+					`{"type":"response.output_item.done","output_index":0,"item":{"id":"rs_1","type":"reasoning","encrypted_content":"enc_1"}}`,
+					`{"type":"response.output_text.delta","output_index":1,"item_id":"msg_ok","delta":"ok"}`,
+					`{"type":"response.completed","response":{"status":"completed"}}`,
+				},
+				wantErr:       false,
+				wantEncrypted: "enc_1",
 			},
 			{
 				name: "conflicting function_call name on close returns StreamProtocolError",
@@ -1038,6 +1171,21 @@ func TestResponsesOrdersToolFragmentsByItem(t *testing.T) {
 				}))
 				defer server.Close()
 				client := &Client{Provider: Provider{Protocol: ProtocolOpenAIResponses, BaseURL: server.URL}}
+				if tc.wantEncrypted != "" {
+					var gotEnc, gotText string
+					for _, ev := range collectEvents(t, client, Request{Model: "m"}) {
+						if ev.Kind == EventReasoningDelta && ev.Reasoning != nil && ev.Reasoning.EncryptedContent != "" {
+							gotEnc = ev.Reasoning.EncryptedContent
+						}
+						if ev.Kind == EventTextDelta {
+							gotText += ev.Text
+						}
+					}
+					if gotText != "ok" || gotEnc != tc.wantEncrypted {
+						t.Fatalf("got text=%q enc=%q, want ok / %q", gotText, gotEnc, tc.wantEncrypted)
+					}
+					return
+				}
 				got, err := completeOnce(t.Context(), client, Request{Model: "m"})
 				if tc.wantErr {
 					var protoErr *StreamProtocolError
@@ -1048,6 +1196,9 @@ func TestResponsesOrdersToolFragmentsByItem(t *testing.T) {
 				}
 				if err != nil || got.Text != "ok" {
 					t.Fatalf("got %+v, err=%v", got, err)
+				}
+				if tc.wantTool != "" && got.ToolArgs["read_file"] != tc.wantTool {
+					t.Fatalf("got ToolArgs[read_file]=%q, want %q", got.ToolArgs["read_file"], tc.wantTool)
 				}
 			})
 		}
@@ -1406,12 +1557,15 @@ func TestOpenAIResponsesStreamErrorTypedRetryability(t *testing.T) {
 		t.Setenv("OPENAI_API_KEY", "ambient-secret")
 		t.Setenv("OPENAI_ORG_ID", "ambient-org")
 		t.Setenv("OPENAI_PROJECT_ID", "ambient-proj")
+		var mu sync.Mutex
 		var gotPath, gotAuth, gotOrg, gotProj string
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
 			gotPath = r.URL.Path
 			gotAuth = r.Header.Get("Authorization")
 			gotOrg = r.Header.Get("Openai-Organization")
 			gotProj = r.Header.Get("Openai-Project")
+			mu.Unlock()
 			w.Header().Set("Content-Type", "text/event-stream")
 			writeSSE(w, `{"type":"response.completed","response":{"status":"completed"}}`)
 		}))
@@ -1421,11 +1575,14 @@ func TestOpenAIResponsesStreamErrorTypedRetryability(t *testing.T) {
 			HTTPClient: server.Client(),
 		}
 		collectEvents(t, client, Request{Model: "m"})
-		if gotPath != "/gateway/openai/v1/responses" {
-			t.Fatalf("path = %q, want /gateway/openai/v1/responses", gotPath)
+		mu.Lock()
+		path, auth, org, proj := gotPath, gotAuth, gotOrg, gotProj
+		mu.Unlock()
+		if path != "/gateway/openai/v1/responses" {
+			t.Fatalf("path = %q, want /gateway/openai/v1/responses", path)
 		}
-		if gotAuth != "" || gotOrg != "" || gotProj != "" {
-			t.Fatalf("ambient headers leaked: auth=%q org=%q proj=%q", gotAuth, gotOrg, gotProj)
+		if auth != "" || org != "" || proj != "" {
+			t.Fatalf("ambient headers leaked: auth=%q org=%q proj=%q", auth, org, proj)
 		}
 	})
 

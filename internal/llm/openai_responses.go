@@ -188,6 +188,27 @@ func buildResponsesFantasyPrompt(req Request) (fantasy.Prompt, responsesRequestP
 					slices.SortStableFunc(entries, func(a, b replayEntry) int {
 						return cmp.Compare(a.itemIndex, b.itemIndex)
 					})
+				} else {
+					// Fallback for mixed/legacy checkpoints where some PartText entries
+					// lack explicit HasIndex: keep non-reasoning entries in place and
+					// insert each indexed PartReasoning before the first indexed entry
+					// with a strictly larger output_index.
+					ordered := make([]replayEntry, 0, len(entries))
+					for _, e := range entries {
+						if e.part.Kind == PartReasoning && e.hasIndex && e.itemIndex >= 0 {
+							insertAt := len(ordered)
+							for i, existing := range ordered {
+								if existing.hasIndex && existing.itemIndex > e.itemIndex {
+									insertAt = i
+									break
+								}
+							}
+							ordered = slices.Insert(ordered, insertAt, e)
+						} else {
+							ordered = append(ordered, e)
+						}
+					}
+					entries = ordered
 				}
 			}
 
@@ -676,11 +697,12 @@ func normalizeResponsesUsage(usage *responsesWireUsage) Usage {
 }
 
 type responsesReasoningSeen struct {
-	itemID      string
-	outputIndex int
-	encrypted   string
-	raw         []byte
-	emitted     bool
+	itemID         string
+	outputIndex    int
+	hasOutputIndex bool
+	encrypted      string
+	raw            []byte
+	emitted        bool
 }
 
 type responsesMessageSeen struct {
@@ -699,6 +721,12 @@ type responsesTextDeltaSnapshot struct {
 	phase       string
 	outputIndex int
 	hasIndex    bool
+}
+
+type responsesTextPartEntry struct {
+	isSync bool
+	seq    uint64
+	snap   responsesTextDeltaSnapshot
 }
 
 type responsesOutputItemEnvelope struct {
@@ -832,7 +860,7 @@ type responsesSSEBoundary struct {
 	mu                  sync.Mutex
 	nextSeq             uint64
 	batches             map[uint64][]Event
-	textDeltaSnapshots  []responsesTextDeltaSnapshot
+	textPartQueue       []responsesTextPartEntry
 	calls               responseCalls
 	sawAnyToolCall      bool
 	incompleteToolCall  bool
@@ -867,12 +895,11 @@ func (b *responsesSSEBoundary) enqueueLocked(events []Event) uint64 {
 	b.nextSeq++
 	seq := b.nextSeq
 	b.batches[seq] = events
+	b.textPartQueue = append(b.textPartQueue, responsesTextPartEntry{isSync: true, seq: seq})
 	return seq
 }
 
-func (b *responsesSSEBoundary) popBatch(seq uint64) ([]Event, bool) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+func (b *responsesSSEBoundary) popBatchLocked(seq uint64) ([]Event, bool) {
 	batch, ok := b.batches[seq]
 	if !ok {
 		return nil, false
@@ -894,15 +921,25 @@ func (b *responsesSSEBoundary) popBatch(seq uint64) ([]Event, bool) {
 	return out, true
 }
 
-func (b *responsesSSEBoundary) popTextDeltaSnapshot() (responsesTextDeltaSnapshot, bool) {
+func (b *responsesSSEBoundary) popNextTextPart(partID, partDelta string) (syncBatch []Event, isSync bool, snap responsesTextDeltaSnapshot, hasSnap bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if len(b.textDeltaSnapshots) == 0 {
-		return responsesTextDeltaSnapshot{}, false
+	if len(b.textPartQueue) == 0 {
+		return nil, false, responsesTextDeltaSnapshot{}, false
 	}
-	snap := b.textDeltaSnapshots[0]
-	b.textDeltaSnapshots = b.textDeltaSnapshots[1:]
-	return snap, true
+	head := b.textPartQueue[0]
+	if head.isSync {
+		if partDelta == "" && strings.HasPrefix(partID, responsesSyncItemPrefix) {
+			if seq, err := strconv.ParseUint(strings.TrimPrefix(partID, responsesSyncItemPrefix), 10, 64); err == nil && seq == head.seq {
+				b.textPartQueue = b.textPartQueue[1:]
+				batch, _ := b.popBatchLocked(seq)
+				return batch, true, responsesTextDeltaSnapshot{}, false
+			}
+		}
+		return nil, false, responsesTextDeltaSnapshot{}, false
+	}
+	b.textPartQueue = b.textPartQueue[1:]
+	return nil, false, head.snap, true
 }
 
 func (b *responsesSSEBoundary) drainPendingUsage() *Usage {
@@ -1013,6 +1050,11 @@ func (b *responsesSSEBoundary) lookupReasoningLocked(itemID string, outputIndex 
 func (b *responsesSSEBoundary) upsertReasoningLocked(itemID string, outputIndex int, hasOutputIndex bool, raw []byte, emitted bool) (*responsesReasoningSeen, bool) {
 	prev := b.lookupReasoningLocked(itemID, outputIndex, hasOutputIndex)
 	if prev != nil {
+		if hasOutputIndex && !prev.hasOutputIndex {
+			prev.outputIndex = outputIndex
+			prev.hasOutputIndex = true
+			b.reasoningByIndex[outputIndex] = prev
+		}
 		mergedRaw, mergedEnc, modified := mergeReasoningItemRaw(prev.raw, raw)
 		changed := !prev.emitted || modified
 		prev.raw = mergedRaw
@@ -1030,11 +1072,12 @@ func (b *responsesSSEBoundary) upsertReasoningLocked(itemID string, outputIndex 
 	}
 	mergedRaw, enc, _ := mergeReasoningItemRaw(nil, raw)
 	seen := &responsesReasoningSeen{
-		itemID:      itemID,
-		outputIndex: outputIndex,
-		encrypted:   enc,
-		raw:         mergedRaw,
-		emitted:     emitted,
+		itemID:         itemID,
+		outputIndex:    outputIndex,
+		hasOutputIndex: hasOutputIndex,
+		encrypted:      enc,
+		raw:            mergedRaw,
+		emitted:        emitted,
 	}
 	if itemID != "" {
 		b.reasoningByID[itemID] = seen
@@ -1121,14 +1164,16 @@ func (b *responsesSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 		if err := json.Unmarshal(trimmed, &ev); err != nil {
 			if event == "error" {
 				// Never pass unparsed raw error frames through SanitizeErrorTextWithSecrets,
-				// which could echo prompt/source fields into public reports.
-				summary := SanitizeErrorBodyWithSecrets(string(trimmed), b.apiKey)
+				// which could echo prompt/source fields into public reports. Still supply
+				// raw for non-exposed quota/reset classification inside newStreamError.
+				raw := string(trimmed)
+				summary := SanitizeErrorBodyWithSecrets(raw, b.apiKey)
 				if summary == "" {
 					summary = "malformed SSE error frame"
 				}
 				b.mu.Lock()
 				b.terminated = true
-				b.streamErr = newStreamError("openai responses stream error", "", "", summary, b.apiKey, "")
+				b.streamErr = newStreamError("openai responses stream error", "", "", summary, b.apiKey, raw)
 				b.mu.Unlock()
 				if err := emit("error", []byte(`{"type":"error","error":{"message":"margo_sse_error"}}`)); err != nil {
 					return err
@@ -1275,11 +1320,14 @@ func (b *responsesSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 					msg.hasEmittedIdx = true
 				}
 			}
-			b.textDeltaSnapshots = append(b.textDeltaSnapshots, responsesTextDeltaSnapshot{
-				messageID:   ev.ItemID,
-				phase:       msg.phase,
-				outputIndex: msg.outputIndex,
-				hasIndex:    msg.hasOutputIndex,
+			b.textPartQueue = append(b.textPartQueue, responsesTextPartEntry{
+				isSync: false,
+				snap: responsesTextDeltaSnapshot{
+					messageID:   ev.ItemID,
+					phase:       msg.phase,
+					outputIndex: msg.outputIndex,
+					hasIndex:    msg.hasOutputIndex,
+				},
 			})
 			b.mu.Unlock()
 			return emit(event, cleaned)
@@ -1557,7 +1605,7 @@ func (b *responsesSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 				switch item.Type {
 				case "reasoning":
 					resolvedIdx := idx
-					if prev := b.lookupReasoningLocked(item.ID, idx, true); prev != nil {
+					if prev := b.lookupReasoningLocked(item.ID, idx, true); prev != nil && prev.hasOutputIndex {
 						resolvedIdx = prev.outputIndex
 					} else if item.ID != "" {
 						if addedIdx, ok := b.reasoningAddedIndex[item.ID]; ok {
@@ -1790,19 +1838,15 @@ type openAIResponsesConsumer struct {
 func (c *openAIResponsesConsumer) HandlePart(part fantasy.StreamPart, emit func(Event, error) bool) bool {
 	switch part.Type {
 	case fantasy.StreamPartTypeTextDelta:
-		if part.Delta == "" && strings.HasPrefix(part.ID, responsesSyncItemPrefix) {
-			if seq, err := strconv.ParseUint(strings.TrimPrefix(part.ID, responsesSyncItemPrefix), 10, 64); err == nil {
-				if batch, ok := c.boundary.popBatch(seq); ok {
-					for _, ev := range batch {
-						if !emit(ev, nil) {
-							return false
-						}
-					}
-					return true
+		syncBatch, isSync, snap, hasSnap := c.boundary.popNextTextPart(part.ID, part.Delta)
+		if isSync {
+			for _, ev := range syncBatch {
+				if !emit(ev, nil) {
+					return false
 				}
 			}
+			return true
 		}
-		snap, hasSnap := c.boundary.popTextDeltaSnapshot()
 		if part.Delta != "" {
 			ev := Event{
 				Kind:      EventTextDelta,

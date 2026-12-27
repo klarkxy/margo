@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -25,6 +26,7 @@ func writeTestSSE(w http.ResponseWriter, data string) {
 func TestFantasyMultiTurnToolsAndReasoningRoundTrip(t *testing.T) {
 	t.Run("openai chat multi-turn tools with DeepSeek reasoning_content and usage", func(t *testing.T) {
 		var reqCount atomic.Int32
+		var mu sync.Mutex
 		var secondReq map[string]any
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			n := reqCount.Add(1)
@@ -43,7 +45,9 @@ func TestFantasyMultiTurnToolsAndReasoningRoundTrip(t *testing.T) {
 				writeTestSSE(w, `[DONE]`)
 				return
 			}
+			mu.Lock()
 			secondReq = body
+			mu.Unlock()
 			writeTestSSE(w, `{"choices":[{"delta":{"reasoning_content":"ready to answer"}}]}`)
 			writeTestSSE(w, `{"choices":[{"delta":{"content":"final chat answer"},"finish_reason":"stop"}]}`)
 			writeTestSSE(w, `{"usage":{"prompt_tokens":260,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":200},"completion_tokens_details":{"reasoning_tokens":5}}}`)
@@ -92,7 +96,10 @@ func TestFantasyMultiTurnToolsAndReasoningRoundTrip(t *testing.T) {
 		if saved.CompletedTurns != 1 {
 			t.Fatalf("checkpoint completed turns = %d, want 1", saved.CompletedTurns)
 		}
-		msgs := secondReq["messages"].([]any)
+		mu.Lock()
+		gotSecond := secondReq
+		mu.Unlock()
+		msgs := gotSecond["messages"].([]any)
 		assistant := msgs[2].(map[string]any)
 		if assistant["reasoning_content"] != "check both files" {
 			t.Fatalf("turn 2 did not round-trip DeepSeek reasoning_content: %#v", assistant)
@@ -101,6 +108,7 @@ func TestFantasyMultiTurnToolsAndReasoningRoundTrip(t *testing.T) {
 
 	t.Run("anthropic multi-turn tools with thinking signature, redacted_thinking and cache usage", func(t *testing.T) {
 		var reqCount atomic.Int32
+		var mu sync.Mutex
 		var secondReq map[string]any
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			n := reqCount.Add(1)
@@ -124,7 +132,9 @@ func TestFantasyMultiTurnToolsAndReasoningRoundTrip(t *testing.T) {
 				writeTestSSE(w, `{"type":"message_stop"}`)
 				return
 			}
+			mu.Lock()
 			secondReq = body
+			mu.Unlock()
 			writeTestSSE(w, `{"type":"message_start","message":{"id":"msg_2","usage":{"input_tokens":10,"cache_read_input_tokens":220,"cache_creation_input_tokens":5}}}`)
 			writeTestSSE(w, `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`)
 			writeTestSSE(w, `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"final anthropic answer"}}`)
@@ -165,7 +175,10 @@ func TestFantasyMultiTurnToolsAndReasoningRoundTrip(t *testing.T) {
 		if res.Usage != wantUsage {
 			t.Fatalf("usage = %+v, want %+v", res.Usage, wantUsage)
 		}
-		msgs := secondReq["messages"].([]any)
+		mu.Lock()
+		gotSecond := secondReq
+		mu.Unlock()
+		msgs := gotSecond["messages"].([]any)
 		assistantBlocks := msgs[1].(map[string]any)["content"].([]any)
 		if len(assistantBlocks) < 3 {
 			t.Fatalf("turn 2 assistant blocks = %#v, want thinking + redacted_thinking + tool_use", assistantBlocks)
@@ -182,6 +195,7 @@ func TestFantasyMultiTurnToolsAndReasoningRoundTrip(t *testing.T) {
 
 	t.Run("openai responses multi-turn interleaved tools with stateless encrypted_content, phase, restart recovery, and usage", func(t *testing.T) {
 		var reqCount atomic.Int32
+		var mu sync.Mutex
 		var bodies []map[string]any
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			n := reqCount.Add(1)
@@ -189,7 +203,9 @@ func TestFantasyMultiTurnToolsAndReasoningRoundTrip(t *testing.T) {
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 				t.Errorf("decode req %d: %v", n, err)
 			}
+			mu.Lock()
 			bodies = append(bodies, body)
+			mu.Unlock()
 			w.Header().Set("Content-Type", "text/event-stream")
 			if n == 1 {
 				// Reasoning arrives only in response.completed with no summary; commentary phase arrives in output_item.done;
@@ -256,10 +272,13 @@ func TestFantasyMultiTurnToolsAndReasoningRoundTrip(t *testing.T) {
 		if saved.CompletedTurns != 1 {
 			t.Fatalf("checkpoint completed turns = %d, want 1", saved.CompletedTurns)
 		}
-		if len(bodies) != 2 {
-			t.Fatalf("captured %d requests, want 2", len(bodies))
+		mu.Lock()
+		gotBodies := append([]map[string]any(nil), bodies...)
+		mu.Unlock()
+		if len(gotBodies) != 2 {
+			t.Fatalf("captured %d requests, want 2", len(gotBodies))
 		}
-		turn2 := bodies[1]
+		turn2 := gotBodies[1]
 		if turn2["store"] != false {
 			t.Fatalf("turn 2 store = %#v, want false", turn2["store"])
 		}
@@ -292,13 +311,16 @@ func TestFantasyMultiTurnToolsAndReasoningRoundTrip(t *testing.T) {
 		if err := json.Unmarshal(cpBytes, &restored); err != nil {
 			t.Fatalf("unmarshal checkpoint: %v", err)
 		}
+		var resumeMu sync.Mutex
 		var resumeBodies []map[string]any
 		resumeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var body map[string]any
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 				t.Errorf("decode resume req: %v", err)
 			}
+			resumeMu.Lock()
 			resumeBodies = append(resumeBodies, body)
+			resumeMu.Unlock()
 			w.Header().Set("Content-Type", "text/event-stream")
 			writeTestSSE(w, `{"type":"response.output_text.delta","delta":"resumed"}`)
 			writeTestSSE(w, `{"type":"response.completed","response":{"status":"completed"}}`)
@@ -329,11 +351,14 @@ func TestFantasyMultiTurnToolsAndReasoningRoundTrip(t *testing.T) {
 			}
 			return false
 		}
-		if !hasEncrypted(resumeBodies[0]) {
-			t.Fatalf("same-model checkpoint recovery dropped encrypted_content: %#v", resumeBodies[0]["input"])
+		resumeMu.Lock()
+		gotResumeBodies := append([]map[string]any(nil), resumeBodies...)
+		resumeMu.Unlock()
+		if !hasEncrypted(gotResumeBodies[0]) {
+			t.Fatalf("same-model checkpoint recovery dropped encrypted_content: %#v", gotResumeBodies[0]["input"])
 		}
-		if hasEncrypted(resumeBodies[1]) {
-			t.Fatalf("cross-model switch leaked incompatible encrypted_content: %#v", resumeBodies[1]["input"])
+		if hasEncrypted(gotResumeBodies[1]) {
+			t.Fatalf("cross-model switch leaked incompatible encrypted_content: %#v", gotResumeBodies[1]["input"])
 		}
 	})
 }

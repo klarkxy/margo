@@ -112,6 +112,7 @@ func consumeStream(ctx context.Context, client Streamer, req llm.Request, onFirs
 	activeTextPart := -1
 	textByMsgID := make(map[string]int)
 	textByIdx := make(map[int]int)
+	namedTextParts := make(map[int]struct{})
 	tools := make(map[int]*llm.ToolUse)
 	reasoning := make(map[int]*reasoningDelta)
 	for ev, err := range client.Stream(ctx, req) {
@@ -161,18 +162,28 @@ func consumeStream(ctx context.Context, client Streamer, req llm.Request, onFirs
 					}
 					if target < 0 && ev.HasIndex {
 						if idx, ok := textByIdx[ev.Index]; ok {
-							target = idx
+							if _, named := namedTextParts[idx]; ev.MessageID == "" || !named {
+								target = idx
+							}
 						}
 					}
 					if target < 0 {
 						for i := len(msg.Parts) - 1; i >= 0; i-- {
 							if msg.Parts[i].Kind == llm.PartText {
-								target = i
-								break
+								if _, named := namedTextParts[i]; ev.MessageID == "" || !named {
+									target = i
+									break
+								}
 							}
 						}
 					}
 					if target >= 0 {
+						if ev.MessageID != "" {
+							if _, named := namedTextParts[target]; !named {
+								textByMsgID[ev.MessageID] = target
+								namedTextParts[target] = struct{}{}
+							}
+						}
 						applyTextMeta(target)
 					}
 				}
@@ -182,6 +193,14 @@ func consumeStream(ctx context.Context, client Streamer, req llm.Request, onFirs
 			if ev.MessageID != "" {
 				if idx, ok := textByMsgID[ev.MessageID]; ok {
 					target = idx
+				} else if ev.HasIndex {
+					if idx, ok := textByIdx[ev.Index]; ok {
+						if _, named := namedTextParts[idx]; !named {
+							target = idx
+							textByMsgID[ev.MessageID] = idx
+							namedTextParts[idx] = struct{}{}
+						}
+					}
 				}
 			} else if len(msg.Parts) > 0 && msg.Parts[len(msg.Parts)-1].Kind == llm.PartText {
 				last := &msg.Parts[len(msg.Parts)-1]
@@ -203,6 +222,7 @@ func consumeStream(ctx context.Context, client Streamer, req llm.Request, onFirs
 				})
 				if ev.MessageID != "" {
 					textByMsgID[ev.MessageID] = target
+					namedTextParts[target] = struct{}{}
 				}
 				if ev.HasIndex || ev.Index > 0 {
 					textByIdx[ev.Index] = target
