@@ -16,6 +16,38 @@ import (
 	"charm.land/fantasy"
 )
 
+func captureWireRequest(t *testing.T, protocol string, req Request) map[string]any {
+	t.Helper()
+	var body map[string]any
+	doneFrame := "data: [DONE]\n\n"
+	switch protocol {
+	case ProtocolAnthropic:
+		doneFrame = "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n"
+	case ProtocolOpenAIResponses:
+		doneFrame = "data: {\"type\":\"response.completed\",\"response\":{}}\n\n"
+	}
+	c := &Client{
+		Provider: Provider{Name: "test", Protocol: protocol, BaseURL: "https://provider.invalid", APIKey: "test-key"},
+		HTTPClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			defer r.Body.Close()
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode request body: %v", err)
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(doneFrame)),
+			}, nil
+		})},
+		IdleTimeout: time.Second,
+	}
+	collectEvents(t, c, req)
+	if body == nil {
+		t.Fatalf("no request body captured for protocol %q", protocol)
+	}
+	return body
+}
+
 func TestFantasyBaseURLNormalization(t *testing.T) {
 	cases := []struct {
 		name     string

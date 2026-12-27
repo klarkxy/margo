@@ -20,7 +20,7 @@ func TestToolChoiceNonePreservesToolsAcrossProtocols(t *testing.T) {
 	noneReq := baseReq
 	noneReq.ToolChoice = ToolChoiceNone
 
-	c1, c2 := openAIChatPayload(baseReq), openAIChatPayload(noneReq)
+	c1, c2 := captureWireRequest(t, ProtocolOpenAIChat, baseReq), captureWireRequest(t, ProtocolOpenAIChat, noneReq)
 	if !reflect.DeepEqual(c1["tools"], c2["tools"]) {
 		t.Fatalf("openai chat tools changed when ToolChoice=none")
 	}

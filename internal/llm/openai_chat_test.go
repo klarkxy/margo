@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -321,16 +322,24 @@ func TestOpenAIOutputTokenLimits(t *testing.T) {
 		key     string
 		payload func(Request) map[string]any
 	}{
-		{"max_completion_tokens", openAIChatPayload},
+		{"max_completion_tokens", func(req Request) map[string]any { return captureWireRequest(t, ProtocolOpenAIChat, req) }},
 		{"max_output_tokens", openAIResponsesPayload},
 	} {
 		t.Run(tc.key, func(t *testing.T) {
 			const limit = 256
-			if got := tc.payload(Request{MaxTokens: limit})[tc.key]; got != limit {
+			got := tc.payload(Request{Model: "gpt-4o", MaxTokens: limit})[tc.key]
+			var gotInt int
+			switch v := got.(type) {
+			case int:
+				gotInt = v
+			case float64:
+				gotInt = int(v)
+			}
+			if gotInt != limit {
 				t.Errorf("%s = %v, want %d", tc.key, got, limit)
 			}
 			for _, unset := range []int{0, -1} {
-				if got, ok := tc.payload(Request{MaxTokens: unset})[tc.key]; ok {
+				if got, ok := tc.payload(Request{Model: "gpt-4o", MaxTokens: unset})[tc.key]; ok {
 					t.Errorf("%s = %v with MaxTokens %d, want omitted", tc.key, got, unset)
 				}
 			}
@@ -613,7 +622,7 @@ func TestOpenAIChatInlinesTrailingTextIntoLastToolResult(t *testing.T) {
 		},
 	}
 
-	msgs := openAIChatMessages(req)
+	msgs := captureWireRequest(t, ProtocolOpenAIChat, req)["messages"].([]any)
 	// Expected roles: system, user (initial L1+L2), assistant, tool(call-1), tool(call-2+reminders), assistant, tool(call-3+wrapup)
 	wantRoles := []string{"system", "user", "assistant", "tool", "tool", "assistant", "tool"}
 	if len(msgs) != len(wantRoles) {
@@ -668,7 +677,8 @@ func TestOpenAIChatInlinesTrailingTextIntoLastToolResult(t *testing.T) {
 	}
 
 	// Leading + trailing PartText in a mixed message also stays inlined into last tool message.
-	mixedLead := openAIChatMessages(Request{
+	mixedLead := captureWireRequest(t, ProtocolOpenAIChat, Request{
+		Model:  "deepseek-reasoner",
 		System: "sys",
 		Messages: []Message{
 			{
@@ -680,7 +690,7 @@ func TestOpenAIChatInlinesTrailingTextIntoLastToolResult(t *testing.T) {
 				},
 			},
 		},
-	})
+	})["messages"].([]any)
 	if len(mixedLead) != 2 {
 		t.Fatalf("mixedLead count = %d, want 2: %#v", len(mixedLead), mixedLead)
 	}
@@ -855,6 +865,161 @@ func TestOpenAIChatTruncatedMidReasoningAndMidToolCallDetection(t *testing.T) {
 		events := collectEvents(t, c, Request{Model: "m1", Messages: []Message{TextMessage("user", "hi")}})
 		if len(events) == 0 || events[len(events)-1].Kind != EventDone || events[len(events)-1].StopReason != "length" {
 			t.Fatalf("unexpected events: %#v", events)
+		}
+	})
+}
+
+func TestOpenAIChatCustomPrefixZeroRetriesAndConcurrentIsolation(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "ambient-leaked-key")
+	t.Setenv("OPENAI_BASE_URL", "https://ambient.invalid/v1")
+
+	t.Run("custom prefix and /v1 appended once", func(t *testing.T) {
+		for _, tc := range []struct {
+			baseSuffix string
+			wantPath   string
+		}{
+			{"", "/v1/chat/completions"},
+			{"/v1", "/v1/chat/completions"},
+			{"/v1/", "/v1/chat/completions"},
+			{"/custom/api", "/custom/api/v1/chat/completions"},
+			{"/custom/api/v1", "/custom/api/v1/chat/completions"},
+			{"/custom/api/v1/", "/custom/api/v1/chat/completions"},
+		} {
+			var gotPath string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotPath = r.URL.Path
+				w.Header().Set("Content-Type", "text/event-stream")
+				writeSSE(w, `{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}`)
+				writeSSE(w, `[DONE]`)
+			}))
+			c := &Client{Provider: Provider{Protocol: ProtocolOpenAIChat, BaseURL: srv.URL + tc.baseSuffix, APIKey: "k"}, HTTPClient: srv.Client()}
+			collectEvents(t, c, Request{Model: "m", Messages: []Message{TextMessage("user", "hi")}})
+			srv.Close()
+			if gotPath != tc.wantPath {
+				t.Errorf("baseSuffix=%q path=%q, want %q", tc.baseSuffix, gotPath, tc.wantPath)
+			}
+		}
+	})
+
+	t.Run("zero hidden SDK retries on 500 and 429", func(t *testing.T) {
+		for _, status := range []int{http.StatusTooManyRequests, http.StatusInternalServerError} {
+			var hits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				w.Header().Set("Retry-After", "1")
+				w.WriteHeader(status)
+				fmt.Fprint(w, `{"error":{"message":"transient"}}`)
+			}))
+			c := &Client{Provider: Provider{Protocol: ProtocolOpenAIChat, BaseURL: srv.URL, APIKey: "k"}, HTTPClient: srv.Client()}
+			var gotErr error
+			for _, err := range c.Stream(t.Context(), Request{Model: "m", Messages: []Message{TextMessage("user", "hi")}}) {
+				if err != nil {
+					gotErr = err
+				}
+			}
+			srv.Close()
+			var httpErr *HTTPError
+			if !errors.As(gotErr, &httpErr) || httpErr.StatusCode != status {
+				t.Fatalf("status=%d err=%v", status, gotErr)
+			}
+			if hits.Load() != 1 {
+				t.Fatalf("status=%d received %d requests, want 1 (no hidden SDK retries)", status, hits.Load())
+			}
+		}
+	})
+
+	t.Run("concurrent clients isolate URL and credentials", func(t *testing.T) {
+		srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") != "Bearer secret-a" || r.Header.Get("X-Session-Id") != "sess-a" {
+				t.Errorf("srvA wrong headers: auth=%q sess=%q", r.Header.Get("Authorization"), r.Header.Get("X-Session-Id"))
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			writeSSE(w, `{"choices":[{"delta":{"content":"A"},"finish_reason":"stop"}]}`)
+			writeSSE(w, `[DONE]`)
+		}))
+		defer srvA.Close()
+		srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") != "" || r.Header.Get("X-Session-Id") != "sess-b" {
+				t.Errorf("srvB wrong headers: auth=%q sess=%q", r.Header.Get("Authorization"), r.Header.Get("X-Session-Id"))
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			writeSSE(w, `{"choices":[{"delta":{"content":"B"},"finish_reason":"stop"}]}`)
+			writeSSE(w, `[DONE]`)
+		}))
+		defer srvB.Close()
+
+		cA := &Client{Provider: Provider{Name: "a", Protocol: ProtocolOpenAIChat, BaseURL: srvA.URL, APIKey: "secret-a"}, HTTPClient: srvA.Client()}
+		cB := &Client{Provider: Provider{Name: "b", Protocol: ProtocolOpenAIChat, BaseURL: srvB.URL}, HTTPClient: srvB.Client()}
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Go(func() {
+				gotA, err := completeOnce(t.Context(), cA, Request{Model: "m", SessionID: "sess-a", Messages: []Message{TextMessage("user", "hi")}})
+				if err != nil || gotA.Text != "A" {
+					t.Errorf("cA got %+v, %v", gotA, err)
+				}
+			})
+			wg.Go(func() {
+				gotB, err := completeOnce(t.Context(), cB, Request{Model: "m", SessionID: "sess-b", Messages: []Message{TextMessage("user", "hi")}})
+				if err != nil || gotB.Text != "B" {
+					t.Errorf("cB got %+v, %v", gotB, err)
+				}
+			})
+		}
+		wg.Wait()
+	})
+}
+
+func TestOpenAIChatToolExecutionGatingOnAbnormalStreams(t *testing.T) {
+	t.Run("truncated tool call at length executes zero calls", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			writeSSE(w, `{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a"}}]}}]} `)
+			writeSSE(w, `{"choices":[{"finish_reason":"length"}]}`)
+			writeSSE(w, `[DONE]`)
+		}))
+		defer srv.Close()
+		c := &Client{Provider: Provider{Protocol: ProtocolOpenAIChat, BaseURL: srv.URL, APIKey: "k"}, HTTPClient: srv.Client()}
+		var closedErr *StreamClosedError
+		var done bool
+		for ev, err := range c.Stream(t.Context(), Request{Model: "m", Messages: []Message{TextMessage("user", "hi")}}) {
+			if err != nil {
+				if !errors.As(err, &closedErr) || !closedErr.Truncated {
+					t.Fatalf("err = %v, want truncated StreamClosedError", err)
+				}
+				break
+			}
+			if ev.Kind == EventToolCallEnd || ev.Kind == EventDone {
+				done = true
+			}
+		}
+		if done || closedErr == nil {
+			t.Fatalf("truncated tool call completed unexpectedly: done=%v err=%v", done, closedErr)
+		}
+	})
+
+	t.Run("canceled stream yields context.Canceled with zero completed calls", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			writeSSE(w, `{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"read_file","arguments":"{}"}}]}}]}`)
+			cancel()
+			<-r.Context().Done()
+		}))
+		defer srv.Close()
+		c := &Client{Provider: Provider{Protocol: ProtocolOpenAIChat, BaseURL: srv.URL, APIKey: "k"}, HTTPClient: srv.Client()}
+		var gotErr error
+		for ev, err := range c.Stream(ctx, Request{Model: "m", Messages: []Message{TextMessage("user", "hi")}}) {
+			if err != nil {
+				gotErr = err
+				break
+			}
+			if ev.Kind == EventToolCallEnd || ev.Kind == EventDone {
+				t.Fatalf("canceled stream emitted terminal event %v", ev.Kind)
+			}
+		}
+		if !errors.Is(gotErr, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", gotErr)
 		}
 	})
 }
