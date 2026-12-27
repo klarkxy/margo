@@ -10,6 +10,40 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
+func TestProviderRemovalCaseAliasCommitsWithoutDeletingKeys(t *testing.T) {
+	store.IsolateUserDirsForTest(t)
+	secret.UseMemoryForTest(t)
+	t.Setenv("MARGO_UI_LANG", "en")
+	cfg := store.DefaultConfig()
+	cfg.Providers = []store.ProviderConfig{
+		{Name: "Gateway", BaseURL: "https://a.invalid/v1"},
+		{Name: "gateway", BaseURL: "https://b.invalid/v1"},
+	}
+	if err := store.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range cfg.Providers {
+		if err := secret.Set(p.Name, "local-test-key"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var out, stderr bytes.Buffer
+	if code := runProvidersIO([]string{"remove", "Gateway"}, nil, &out, &stderr); code != 0 ||
+		!strings.Contains(out.String(), "provider removed: Gateway") || !strings.Contains(stderr.String(), "was kept") ||
+		strings.Contains(stderr.String(), "could not be deleted") || strings.Contains(out.String()+stderr.String(), "local-test-key") {
+		t.Fatalf("incorrect case warning, exit %d", code)
+	}
+	cfg, err := store.LoadConfig()
+	if err != nil || len(cfg.Providers) != 1 || cfg.Providers[0].Name != "gateway" {
+		t.Fatal("wrong saved providers", err)
+	}
+	for _, name := range []string{"Gateway", "gateway"} {
+		if _, err := secret.Get(name); err != nil {
+			t.Fatalf("key for %s lost: %v", name, err)
+		}
+	}
+}
+
 func TestProviderRemovalCleanupFailureAndKeepKey(t *testing.T) {
 	for _, tc := range []struct {
 		lang, want string
