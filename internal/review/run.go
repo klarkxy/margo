@@ -255,7 +255,7 @@ func (opts Options) checkpointEndpoint() string {
 
 func (opts Options) effectiveScaleBudget() reviewScaleBudget {
 	b := opts.scaleBudget
-	if b.MaxDirections <= 0 || b.SurveyMaxTurns <= 0 || b.DirectionMaxTurns <= 0 {
+	if b.SurveyMaxTurns <= 0 || b.DirectionMaxTurns <= 0 {
 		b = reviewScaleBudgetFor(opts.Input, opts.Intensity)
 	}
 	if opts.SoftOutputTokenBudget > 0 {
@@ -1242,7 +1242,6 @@ func jsonFinish(schema json.RawMessage, logger agent.Logger) func(string) (json.
 
 const (
 	minDirections       = 1
-	maxDirections       = 12
 	sensitivePathReason = diff.ExclusionReason("sensitive path")
 )
 
@@ -1274,21 +1273,17 @@ func directionsFinish(logger agent.Logger) func(string) (json.RawMessage, error)
 }
 
 func directionsFinishFor(reasoningFirst bool, logger agent.Logger) func(string) (json.RawMessage, error) {
-	return directionsFinishForMax(reasoningFirst, maxDirections, logger)
-}
-
-func directionsFinishForMax(reasoningFirst bool, maxDirs int, logger agent.Logger) func(string) (json.RawMessage, error) {
-	return directionsFinishForBudget(reasoningFirst, reviewScaleBudget{MaxDirections: maxDirs}, nil, logger)
+	return directionsFinishForBudget(reasoningFirst, reviewScaleBudget{}, nil, logger)
 }
 
 func directionsFinishForBudget(reasoningFirst bool, budget reviewScaleBudget, reviewed []*diff.File, logger agent.Logger) func(string) (json.RawMessage, error) {
-	base := jsonFinish(directionsSchemaForMax(reasoningFirst, budget.MaxDirections), logger)
+	base := jsonFinish(directionsSchemaFor(reasoningFirst), logger)
 	return func(text string) (json.RawMessage, error) {
 		raw, err := base(text)
 		if err != nil {
 			return raw, err
 		}
-		directions, _, err := decodeDirectionsPlanWithMax(raw, budget.MaxDirections)
+		directions, _, err := decodeDirectionsPlan(raw)
 		if err != nil {
 			return raw, err
 		}
@@ -1303,13 +1298,6 @@ func decodeDirections(raw json.RawMessage) ([]Direction, error) {
 }
 
 func decodeDirectionsPlan(raw json.RawMessage) ([]Direction, *finding.Assessment, error) {
-	return decodeDirectionsPlanWithMax(raw, maxDirections)
-}
-
-func decodeDirectionsPlanWithMax(raw json.RawMessage, maxDirs int) ([]Direction, *finding.Assessment, error) {
-	if maxDirs <= 0 {
-		maxDirs = maxDirections
-	}
 	var payload struct {
 		Directions []Direction         `json:"directions"`
 		Assessment *finding.Assessment `json:"assessment,omitempty"`
@@ -1317,8 +1305,8 @@ func decodeDirectionsPlanWithMax(raw json.RawMessage, maxDirs int) ([]Direction,
 	if err := json.Unmarshal(raw, &payload); err != nil {
 		return nil, nil, err
 	}
-	if len(payload.Directions) < minDirections || len(payload.Directions) > maxDirs {
-		return nil, nil, fmt.Errorf("directions must have between %d and %d entries, got %d", minDirections, maxDirs, len(payload.Directions))
+	if len(payload.Directions) < minDirections {
+		return nil, nil, fmt.Errorf("directions must have at least %d entry, got %d", minDirections, len(payload.Directions))
 	}
 	return payload.Directions, finding.NormalizeAssessment(payload.Assessment), nil
 }
@@ -1489,7 +1477,7 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 		report.fail(err)
 		return nil, nil, report, res.Usage, err
 	}
-	directions, assessment, err = decodeDirectionsPlanWithMax(res.Raw, scaleBudget.MaxDirections)
+	directions, assessment, err = decodeDirectionsPlan(res.Raw)
 	if err == nil {
 		directions, err = checkedDirections(scaleBudget, directions, reviewed)
 	}

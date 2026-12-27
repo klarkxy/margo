@@ -765,20 +765,12 @@ func PlanTask(input *source.ReviewInput, language string) string {
 }
 
 func planTaskWithHints(input *source.ReviewInput, hints, language string) string {
-	return planTaskWithHintsAndMax(input, hints, language, reviewScaleBudgetFor(input, "").MaxDirections)
-}
-
-func planTaskWithHintsAndMax(input *source.ReviewInput, hints, language string, maxDirs int) string {
-	if maxDirs <= 0 {
-		maxDirs = maxDirections
-	}
 	scale, tier := changeScale(input)
 	return collapseBlankLines(render(template("task-plan.md"), map[string]string{
 		"LANGUAGE":                languageName(language),
 		"CHANGE_SCALE":            scale,
-		"DIRECTION_TARGET":        directionTarget(tier, maxDirs),
+		"CHANGE_TIER":             tier,
 		"CHANGE_HINTS":            hints,
-		"MAX_DIRECTIONS":          fmt.Sprint(maxDirs),
 		"ASSESSMENT_INSTRUCTIONS": assessmentInstructions(language),
 	}))
 }

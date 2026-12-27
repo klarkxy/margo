@@ -221,24 +221,18 @@ func TestOlderServiceAndUnknownNotificationTarget(t *testing.T) {
 	}
 }
 
-func TestSettingsDirectionLimitsFollowService(t *testing.T) {
+func TestSettingsOmitsDirectionCapRow(t *testing.T) {
 	f := sampleClient()
-	f.status.DirectionLimits = map[string]api.DirectionRange{"light": {Min: 2, Max: 5}, "heavy": {Min: 4, Max: 9}}
 	a, tt := newWindow(f)
 	a.navigate(PageSettings)
 	tt.Frame()
-	if !tt.HasText("2 – 5") {
-		t.Fatal("missing service default")
+	if !tt.HasText(a.T("field.intensity")) || !tt.HasText(a.T("field.plan")) {
+		t.Fatal("missing review intensity or plan setting")
 	}
-	a.cfg.work.Intensity = "heavy"
-	tt.Frame()
-	if !tt.HasText("4 – 9") || tt.HasText("2 – 5") {
-		t.Fatal("unsaved intensity used the wrong limits")
-	}
-	a.cfg.work.Intensity = "medium"
-	tt.Frame()
-	if !tt.HasText(a.T("set.automatic")) {
-		t.Fatal("no fallback for older service")
+	for _, removed := range []string{"审查方向上限", "Review direction cap", "レビュー項目数の上限"} {
+		if tt.HasText(removed) {
+			t.Fatalf("unexpected direction cap row %q in settings", removed)
+		}
 	}
 }
 
