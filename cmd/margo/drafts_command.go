@@ -44,7 +44,7 @@ func summaryDisplayStatus(d store.DraftSummary) string {
 }
 
 func draftJSONOutput(draft store.Draft) draftCommandJSON {
-	return draftCommandJSON{Draft: draft, DisplayStatus: draftDisplayStatus(draft)}
+	return draftCommandJSON{Draft: draft.ForReport(), DisplayStatus: draftDisplayStatus(draft)}
 }
 
 func runDrafts(args []string) int {

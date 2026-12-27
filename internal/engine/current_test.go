@@ -592,7 +592,7 @@ func TestCurrentRunLegacyUntaggedReplay(t *testing.T) {
 			t.Fatalf("unverified login: %+v", got)
 		}
 		e.me = "me"
-		if got := e.buildPRView(pr).Current; got.State != "failed" || got.Attempts != 0 || got.LastFailure == nil || got.LastFailure.ID != "legacy-fail" || got.Latest == nil || got.Latest.ID != "legacy-fail" {
+		if got := e.buildPRView(pr).Current; got.State != "failed" || got.Attempts != 0 || got.LastFailure == nil || got.LastFailure.ID != "legacy-fail" || got.Latest == nil || got.Latest.ID != "legacy-fail" || got.RetryEligible == nil || *got.RetryEligible {
 			t.Fatalf("legacy terminal failure: %+v", got)
 		}
 	})

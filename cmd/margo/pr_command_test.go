@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -230,5 +232,39 @@ func TestPRResultReportUsesDraftLanguage(t *testing.T) {
 				t.Errorf("locale changed JSON:\n%s\nwant:\n%s", got, englishJSON)
 			}
 		})
+	}
+}
+
+func TestPRAndDraftJSONGuardLegacyAssessment(t *testing.T) {
+	for _, status := range []store.CoverageStatus{store.CoverageFailed, store.CoveragePartial, ""} {
+		d := store.Draft{ID: "d1", Language: "en", Assessment: &finding.Assessment{Verdict: finding.AssessmentApproved, Summary: "Summary."},
+			Coverage: &store.CoverageSummary{Status: status}, Findings: []finding.Finding{}}
+		if status == "" {
+			d.Coverage = nil
+			d.Rechecks = []finding.Recheck{{ID: "failed", ExecutionFailed: true}}
+		}
+		client := fakePRDraftClient{draft: d, preview: sink.DraftPreview(d, nil, nil)}
+		out := captureStdout(t, func() {
+			if code := printPRResult(t.Context(), client, engine.AttemptView{ID: "a1", DraftID: d.ID}, true, false); code != 0 {
+				t.Fatalf("exit=%d", code)
+			}
+		})
+		var result struct {
+			DraftID   string `json:"draft_id"`
+			AttemptID string `json:"attempt_id"`
+			Metadata  sink.Metadata
+		}
+		if err := json.Unmarshal([]byte(out), &result); err != nil || result.DraftID != "d1" || result.AttemptID != "a1" ||
+			result.Metadata.Assessment == nil || result.Metadata.Assessment.Verdict != finding.AssessmentNeedsDecision ||
+			!reflect.DeepEqual(result.Metadata.Coverage, d.Coverage) {
+			t.Errorf("pr --json: %s, err=%v", out, err)
+		}
+		raw, err := json.Marshal(draftJSONOutput(d))
+		if err != nil || !strings.Contains(string(raw), `"verdict":"needs-decision"`) || !strings.Contains(string(raw), `"display_status"`) {
+			t.Errorf("drafts --json: %s, err=%v", raw, err)
+		}
+		if d.Assessment.Verdict != finding.AssessmentApproved || !strings.Contains(client.preview, "Review: needs-decision") {
+			t.Errorf("changed input or inconsistent preview: %+v %s", d.Assessment, client.preview)
+		}
 	}
 }

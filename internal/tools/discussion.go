@@ -345,7 +345,7 @@ func (d *Discussions) reviews(ctx context.Context, number, page int) (reviewPage
 			Side:      c.Side,
 			InReplyTo: c.InReplyToID,
 			Author:    c.Author,
-			Body:      c.Body,
+			Body:      gh.NormalizeText(c.Body),
 			CreatedAt: c.CreatedAt,
 			UpdatedAt: c.UpdatedAt,
 		}
@@ -364,7 +364,7 @@ func (d *Discussions) reviews(ctx context.Context, number, page int) (reviewPage
 			State:     r.State,
 			CommitID:  r.CommitID,
 			Author:    r.Author,
-			Body:      r.Body,
+			Body:      gh.NormalizeText(r.Body),
 			CreatedAt: r.SubmittedAt,
 			UpdatedAt: r.SubmittedAt,
 		})
@@ -445,7 +445,7 @@ func (env Env) readDiscussion(ctx context.Context, raw json.RawMessage) (string,
 		}
 		rows = []discussionRow{{
 			Author:    body.Author,
-			Body:      body.Body,
+			Body:      gh.NormalizeText(body.Body),
 			CreatedAt: body.CreatedAt,
 			UpdatedAt: body.UpdatedAt,
 		}}
@@ -466,7 +466,7 @@ func (env Env) readDiscussion(ctx context.Context, raw json.RawMessage) (string,
 			rows[i] = discussionRow{
 				ID:        c.ID,
 				Author:    c.Author,
-				Body:      c.Body,
+				Body:      gh.NormalizeText(c.Body),
 				CreatedAt: c.CreatedAt,
 				UpdatedAt: c.UpdatedAt,
 			}

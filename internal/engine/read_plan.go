@@ -112,6 +112,18 @@ func (e *Engine) nextAction(pr *prState, d policy.Decision, now time.Time) polic
 	if pr.running != nil || d.Action == policy.ActionIdle || d.Action == policy.ActionWait && !d.NeedChecks && d.At.IsZero() && d.Reason != policy.ReasonVerificationPending {
 		return d
 	}
+	if d.Trigger == policy.TriggerManual && d.Action == policy.ActionRun {
+		// A confirmed retry can outlive a queue wait or a daemon restart.
+		if req := e.book.Request(pr.key); req != nil && req.ID == d.RequestID && req.RetryAccount != "" {
+			if login := e.retryLogin(); login == "" {
+				d.Action, d.Reason, d.At = policy.ActionWait, policy.ReasonIdentityUnknown, time.Time{}
+				return d
+			} else if !strings.EqualFold(req.RetryAccount, login) {
+				d.Action, d.Reason, d.ClearRequest = policy.ActionIdle, policy.ReasonCanceled, true
+				return d
+			}
+		}
+	}
 	if w, ok := e.watcher.(interface{ GitHub() *gh.Client }); ok && w.GitHub() == nil {
 		d.Action, d.Reason, d.At, d.NeedChecks = policy.ActionWait, policy.ReasonIdentityUnknown, time.Time{}, false
 		return d

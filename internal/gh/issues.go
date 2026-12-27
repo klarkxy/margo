@@ -27,6 +27,10 @@ func IssueReadError(err error) string {
 	return "unavailable"
 }
 
+// IssueCatalogTruncated alone says nothing was lost from the closing-link
+// query. The local catalog simply omitted lower-priority references.
+const IssueCatalogTruncated = "issue references truncated to 12"
+
 // DiscoverIssues keeps confirmed links ahead of unconfirmed body references.
 func (c *Client) DiscoverIssues(ctx context.Context, owner, repo string, self int, body string) ([]IssueRef, string) {
 	const query = `query($owner:String!, $name:String!, $number:Int!) {
@@ -100,7 +104,7 @@ func (c *Client) DiscoverIssues(ctx context.Context, owner, repo string, self in
 		}
 		seen[ref.Number] = true
 		if len(out) == 12 {
-			warnings = append(warnings, "issue references truncated to 12")
+			warnings = append(warnings, IssueCatalogTruncated)
 			break
 		}
 		out = append(out, ref)

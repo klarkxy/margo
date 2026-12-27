@@ -2,6 +2,7 @@ package review
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"iter"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/source"
+	"github.com/klarkxy/margo/internal/store"
 )
 
 type routedTestStreamer struct {
@@ -237,4 +239,62 @@ func TestPlanAndDirectionTasksRenderCleanly(t *testing.T) {
 		t.Fatal("PlanTask missing user-facing assessment guard against pipeline handoff prose")
 	}
 	_ = common
+}
+
+func TestCoverageConstrainsAssessmentAndArtifact(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		providerFailure bool
+		status          store.CoverageStatus
+		completed       int
+	}{
+		{"four truncated directions", false, store.CoverageFailed, 0},
+		{"one complete direction", false, store.CoveragePartial, 1},
+		{"three provider errors and a truncated direction", true, store.CoverageFailed, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := makeDiffInput(t, 59, 2)
+			client := &scriptedStreamer{fn: func(_ context.Context, req llm.Request) ([]llm.Event, error) {
+				task := lastText(req)
+				switch {
+				case strings.Contains(task, "survey the change"):
+					return terminalEvents("", "Survey facts."), nil
+				case strings.Contains(task, "plan the review"):
+					return terminalEvents("", strings.Replace(directionsJSON(4), "{", `{"assessment":{"verdict":"approved","summary":"Summary.","direction":"Design."},`, 1)), nil
+				case req.ToolChoice == llm.ToolChoiceNone:
+					return terminalEvents("", `{"findings":[]}`), nil
+				case tc.providerFailure && !strings.Contains(task, "review direction 4"):
+					return nil, &llm.StreamError{Type: "invalid_request_error", Summary: "provider rejected reply"}
+				case tc.completed > 0 && strings.Contains(task, "review direction 1"):
+					return terminalEvents("", `{"findings":[]}`), nil
+				default:
+					return wrapUpRead("read", llm.Usage{UncachedInput: 1900}), nil
+				}
+			}}
+			res, err := Run(t.Context(), Options{Input: input, Client: client, Model: "fake", ContextWindow: 2000, DebugLogs: true})
+			if (err != nil) != tc.providerFailure || res.Coverage == nil || res.Coverage.Status != tc.status ||
+				res.Coverage.ReviewedDirections() != tc.completed || res.Coverage.FailedDirections != 4-tc.completed || res.Coverage.FailedFiles != 59 {
+				t.Fatalf("unexpected outcome: err=%v coverage=%+v", err, res.Coverage)
+			}
+			if tc.providerFailure {
+				var incomplete *IncompleteRetryableError
+				if !errors.As(err, &incomplete) || len(incomplete.FailedAgents) != 3 ||
+					!isTruncatedStop(agentReportByName(t, res, "reviewer-d4").Stats) {
+					t.Fatalf("expected three upstream failures and one truncated reply: %v", err)
+				}
+			}
+			want := finding.Assessment{Verdict: finding.AssessmentNeedsDecision, Summary: "Summary.", Direction: "Design."}
+			if res.Assessment == nil || *res.Assessment != want {
+				t.Errorf("assessment=%+v, want %+v", res.Assessment, want)
+			}
+			raw, err := os.ReadFile(filepath.Join(res.LogDir, "assessment.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var saved finding.Assessment
+			if err := json.Unmarshal(raw, &saved); err != nil || saved != want {
+				t.Errorf("debug assessment=%+v err=%v", saved, err)
+			}
+		})
+	}
 }

@@ -87,12 +87,13 @@ const (
 )
 
 type Part struct {
-	Kind       PartKind        `json:"kind"`
-	Text       string          `json:"text,omitempty"`
-	ToolUse    *ToolUse        `json:"tool_use,omitempty"`
-	ToolResult *ToolResult     `json:"tool_result,omitempty"`
-	Reasoning  *ReasoningBlock `json:"reasoning,omitempty"`
-	Cache      bool            `json:"-"`
+	Kind        PartKind        `json:"kind"`
+	Text        string          `json:"text,omitempty"`
+	ToolUse     *ToolUse        `json:"tool_use,omitempty"`
+	ToolResult  *ToolResult     `json:"tool_result,omitempty"`
+	Reasoning   *ReasoningBlock `json:"reasoning,omitempty"`
+	Cache       bool            `json:"-"`
+	AttemptOnly bool            `json:"-"` // A local reminder, never part of a persisted transcript.
 }
 
 type Message struct {
@@ -270,12 +271,30 @@ func (e *HTTPError) Retryable() bool {
 	return e.StatusCode == 429 || e.StatusCode >= 500
 }
 
+// RequestError is a permanent failure to send a model request, such as
+// a certificate or redirect policy rejection. Preserve the underlying cause.
+type RequestError struct{ Err error }
+
+func (e *RequestError) Error() string { return e.Err.Error() }
+func (e *RequestError) Unwrap() error { return e.Err }
+
 type TransportError struct{ Err error }
 
 func (e *TransportError) Error() string {
 	return "model API request failed: " + e.Err.Error()
 }
 func (e *TransportError) Unwrap() error { return e.Err }
+
+// StreamProtocolError identifies a malformed provider event, before the
+// model's completed reply is available for application-level validation.
+type StreamProtocolError struct{ Err error }
+
+func (e *StreamProtocolError) Error() string { return e.Err.Error() }
+func (e *StreamProtocolError) Unwrap() error { return e.Err }
+
+func streamProtocolErrorf(format string, args ...any) error {
+	return &StreamProtocolError{Err: fmt.Errorf(format, args...)}
+}
 
 type StreamClosedError struct {
 	Err       error

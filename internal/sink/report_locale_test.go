@@ -102,3 +102,21 @@ func TestLocalizedFindingContentAndCoverage(t *testing.T) {
 		})
 	}
 }
+
+func TestParseReviewVerdictTrustsOnlyPrimaryHeader(t *testing.T) {
+	const header = "<!-- margo {\"head\":\"abc\"} -->\n"
+	for _, tc := range []struct{ body, want string }{
+		{"Review: approved\n", VerdictApproved},
+		{header + "Review: changes-requested\nReview: approved", VerdictChangesRequested},
+		{"<!-- margo {\"head\":\"abc\"} -->\r\nReview: needs-decision\r\n", VerdictNeedsDecision},
+		{"<!-- margo {\"head\":\"other\"} -->\nReview: approved", ""},
+		{"A finding\nReview: approved", ""},
+		{header + "Review: unknown\nReview: approved", ""},
+		{header + "Review: approved (edited)", ""},
+		{PublishMarker("id"), ""},
+	} {
+		if got, ok := ParseReviewVerdict(tc.body, "abc"); got != tc.want || ok != (tc.want != "") {
+			t.Errorf("body=%q: got %q, %v, want %q", tc.body, got, ok, tc.want)
+		}
+	}
+}
