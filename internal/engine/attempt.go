@@ -200,7 +200,12 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	var outcome, errText string
 	var errClass policy.ErrorClass
 	var draftID string
-	if result.Err == nil {
+	// A complete review may already have retired its checkpoint before
+	// cancellation reached it. Save it through the normal shutdown path,
+	// which defers publication until the successor verifies the live PR.
+	if e.handoff && ra.cause == causeShutdown && !result.completedReview() {
+		outcome, errClass = state.OutcomeInterrupted, policy.ErrClassHandoff
+	} else if result.Err == nil {
 		switch {
 		case ra.awaitingHandoff:
 			outcome = state.OutcomeSucceeded
@@ -503,6 +508,25 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	} else {
 		e.decideAndDispatch([]state.PRKey{key})
 	}
+}
+
+func (result *ExecResult) completedReview() bool {
+	if result.Err != nil {
+		return false
+	}
+	d := result.Draft
+	if d == nil {
+		return result.SkippedNoOp
+	}
+	if d.IsIncomplete() || d.Coverage.IsIncomplete() {
+		return false
+	}
+	for _, r := range d.Rechecks {
+		if r.ExecutionFailed {
+			return false
+		}
+	}
+	return true
 }
 
 // startAutoPost publishes a completed draft through the publisher. Eligibility

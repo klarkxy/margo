@@ -96,6 +96,7 @@ const (
 	ErrClassRefused               ErrorClass = "refused"
 	ErrClassTooLarge              ErrorClass = "too_large"
 	ErrClassCanceled              ErrorClass = "canceled"
+	ErrClassHandoff               ErrorClass = "handoff"
 	ErrClassInternal              ErrorClass = "internal"
 )
 
@@ -452,7 +453,7 @@ func Decide(in Input) Decision {
 		return d
 	}
 	if req := in.Request; req != nil && req.Via == string(TriggerBatchRetry) {
-		if req.BatchAttemptID == in.LastFinishedID {
+		if req.BatchAttemptID == in.LastFinishedID || resumesBatchHandoff(in, req) {
 			return batchRetry(in, d)
 		}
 		// A completed retry or newer attempt consumes the pinned request.
@@ -692,6 +693,19 @@ func RecheckGate(in Input) (Reason, time.Time) {
 		}
 	})
 	return reason, at
+}
+
+// A batch is one-shot. Only an explicit handoff of this exact request can
+// continue it after a started attempt. A crash still consumes the attempt.
+func resumesBatchHandoff(in Input, req *state.Request) bool {
+	for i := len(in.Attempts) - 1; i >= 0; i-- {
+		a := in.Attempts[i]
+		if a.ID == in.LastFinishedID {
+			return a.Trigger == TriggerBatchRetry && a.RequestID == req.ID && strings.EqualFold(a.Head, req.Head) &&
+				a.Outcome == state.OutcomeInterrupted && a.ErrorClass == ErrClassHandoff
+		}
+	}
+	return false
 }
 
 func batchRetry(in Input, d Decision) Decision {

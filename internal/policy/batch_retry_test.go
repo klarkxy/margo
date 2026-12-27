@@ -75,6 +75,51 @@ func TestBatchRetryTerminal(t *testing.T) {
 	}
 }
 
+func TestHandoffBatchKeepsIdentityAheadOfDueWatch(t *testing.T) {
+	in := baseInput()
+	req := state.Request{ID: "batch-request", Via: string(TriggerBatchRetry), Head: in.Pull.HeadSHA, BatchAccount: in.Me,
+		BatchAttemptID: "failed", Params: state.ReviewParams{Fresh: true, Model: "test", Full: true}}
+	in.Request = &req
+	in.LastFinishedID = "handoff"
+	in.Attempts = []AttemptSummary{
+		{ID: "failed", Head: req.Head, Trigger: TriggerWatch, Outcome: state.OutcomeFailed, ErrorClass: ErrClassProviderTransient, FinishedAt: in.Now.Add(-time.Hour)},
+		{ID: "handoff", Head: req.Head, RequestID: req.ID, Trigger: TriggerBatchRetry, Outcome: state.OutcomeInterrupted, ErrorClass: ErrClassHandoff},
+	}
+	// Fresh belongs to the original attempt, even for old persisted batch
+	// requests that still carry it. A retry cannot wipe an existing checkpoint.
+	want := req.Params
+	want.Fresh = false
+	if d := Decide(in); d.Trigger != TriggerBatchRetry || d.RequestID != req.ID || d.Head != req.Head || d.Params != want || d.Action != ActionRun || d.ClearRequest || !req.Params.Fresh {
+		t.Fatalf("handoff replaced by watch or lost request: %+v", d)
+	}
+	in.Paused = true
+	if d := Decide(in); d.Trigger != TriggerBatchRetry || d.Action != ActionWait || d.ClearRequest || d.Reason != ReasonPaused {
+		t.Fatalf("paused batch discarded: %+v", d)
+	}
+	in.Paused = false
+	for _, tc := range []struct {
+		name   string
+		change func(*Input)
+	}{
+		{"another request", func(i *Input) { i.Attempts[1].RequestID = "old" }},
+		{"another head", func(i *Input) { i.Attempts[1].Head = "old" }},
+		{"another trigger", func(i *Input) { i.Attempts[1].Trigger = TriggerManual }},
+		{"later finish", func(i *Input) { i.LastFinishedID = "later" }},
+		{"ordinary interruption", func(i *Input) { i.Attempts[1].ErrorClass = "" }},
+		{"completed", func(i *Input) { i.Attempts[1].Outcome = state.OutcomeSucceeded }},
+		{"different account", func(i *Input) { i.Me = "another" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			other := in
+			other.Attempts = append([]AttemptSummary(nil), in.Attempts...)
+			tc.change(&other)
+			if d := Decide(other); !d.ClearRequest || d.Trigger == TriggerBatchRetry && d.Action == ActionRun {
+				t.Fatalf("resumed unrelated batch: %+v", d)
+			}
+		})
+	}
+}
+
 func TestBatchFailurePreservesWatchBudget(t *testing.T) {
 	for retry := -1; retry <= MaxRetries; retry++ {
 		in := baseInput()

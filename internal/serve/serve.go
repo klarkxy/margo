@@ -12,7 +12,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gofrs/flock"
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/gh"
@@ -29,11 +28,17 @@ import (
 var ErrAlreadyRunning = errors.New("margo serve is already running")
 
 func Run(ctx context.Context, logw io.Writer) error {
+	return RunReplacing(ctx, logw, "")
+}
+
+// RunReplacing starts the actual serving process. A nonempty predecessor
+// selects the exact service instance that agreed to hand over its journal.
+func RunReplacing(ctx context.Context, logw io.Writer, predecessor string) error {
 	scheduler := gh.NewReadScheduler()
 	defer scheduler.Close()
 	stop := context.AfterFunc(ctx, scheduler.Close)
 	defer stop()
-	return run(ctx, logw, func(ctx context.Context, user string) (*gh.Client, error) {
+	return runService(ctx, logw, predecessor, func(ctx context.Context, user string) (*gh.Client, error) {
 		client, err := gh.NewClientFor(ctx, user)
 		if client != nil {
 			client.Scheduler = scheduler
@@ -43,6 +48,10 @@ func Run(ctx context.Context, logw io.Writer) error {
 }
 
 func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, string) (*gh.Client, error), executor engine.Executor) error {
+	return runService(ctx, logw, "", newGitHub, executor)
+}
+
+func runService(ctx context.Context, logw io.Writer, predecessor string, newGitHub func(context.Context, string) (*gh.Client, error), executor engine.Executor) error {
 	stateDir, err := store.StateDir()
 	if err != nil {
 		return err
@@ -50,21 +59,14 @@ func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, st
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		return err
 	}
-	lock := flock.New(filepath.Join(stateDir, "serve.lock"))
-	locked, err := lock.TryLock()
+	lock, err := claimService(ctx, stateDir, predecessor)
 	if err != nil {
 		return err
-	}
-	if !locked {
-		return ErrAlreadyRunning
 	}
 	defer lock.Unlock()
 	logw, closeLog := openServeLog(logw, serveLogPath(stateDir), maxServeLogBytes)
 	defer closeLog()
-	cfg, startupRevision, err := store.LoadConfigRevision()
-	if err != nil {
-		return fmt.Errorf("load startup config: %w", err)
-	}
+	cfg, startupRevision := lock.config, lock.revision
 	var startupLogin string
 	github, err := newGitHub(ctx, cfg.GitHub.User)
 	if err != nil {
@@ -187,6 +189,18 @@ func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, st
 		return err
 	}
 	handler := api.NewServer(api.Backend{
+		BeginHandoff: func(ctx context.Context, expected string) error {
+			// Called under the local API's exclusive mutation lock.
+			onDisk, revision, active, err := configFile.LoadSnapshot()
+			if err != nil {
+				return err
+			}
+			if expected == "" || revision != expected || active != expected ||
+				!strings.EqualFold(onDisk.GitHub.User, getActiveGitHubCfg().User) {
+				return errors.New("configuration changed during restart; check the active account and retry")
+			}
+			return eng.BeginHandoff(ctx)
+		},
 		Engine: eng, Watcher: w, GitHub: github, NewGitHub: newGitHub,
 		OnGitHubChanged: func(_ context.Context, client *gh.Client, ghCfg store.GitHubConfig) {
 			ghStateMu.Lock()
