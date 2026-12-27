@@ -49,6 +49,16 @@ func TestWorkbenchShots(t *testing.T) {
 			a.snap = &s
 			a.selectQueue(queueWaiting)
 		}},
+		{"queue-draft-timeout", PagePRs, "zh", func(a *App) {
+			s := *a.snap
+			s.DraftErr, s.Drafts, s.Items, s.Status.Running = context.DeadlineExceeded, nil, nil, 0
+			for _, it := range a.snap.Items {
+				if queueFor(it) == queueWaiting {
+					s.Items = append(s.Items, it)
+				}
+			}
+			a.snap = &s
+		}},
 		{"queue-stale", PagePRs, "ja", func(a *App) {
 			a.selectQueue(queueWaiting)
 			s := *a.snap

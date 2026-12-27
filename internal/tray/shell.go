@@ -75,7 +75,9 @@ func (a *App) navigation(c *ui.Context) {
 	}
 	nav := ui.Sidebar(c, &page, func() {
 		ui.SidebarItem(c, string(PagePRs), pullIcon, a.T("nav.prs")).Children(func() {
-			if queue.attention > 0 {
+			if queue.counts == nil {
+				ui.Badge(c, "—")
+			} else if queue.attention > 0 {
 				ui.Badge(c, fmt.Sprint(queue.attention))
 			}
 		})

@@ -45,13 +45,26 @@ func failureKey(at *engine.AttemptView) string {
 	return string(at.ErrorClass)
 }
 
-// Read the outer HTTP status from a saved, lower-case diagnostic. An
-// upstream error mentioned in a 5xx body must not override that status.
+// Sanitization folds errors.Join into one line. In reviewer aggregates,
+// split at the provider's diagnostic prefix so each status owns its body.
+// An upstream HTTP status mentioned inside a 5xx is not a new response.
 func legacyProviderQuota(message string) bool {
-	_, response, ok := strings.Cut(message, "http ")
+	prefix, response, ok := strings.Cut(message, "http ")
 	if !ok {
 		return false
 	}
+	if strings.Contains(prefix, "every reviewer failed:") || strings.Contains(prefix, "incomplete review (") {
+		for part := range strings.SplitSeq(response, " model api returned http ") {
+			if legacyQuotaResponse(part) {
+				return true
+			}
+		}
+		return false
+	}
+	return legacyQuotaResponse(response)
+}
+
+func legacyQuotaResponse(response string) bool {
 	status, body, ok := strings.Cut(response, ":")
 	if !ok {
 		return false
@@ -61,16 +74,11 @@ func legacyProviderQuota(message string) bool {
 		return false
 	}
 	body = strings.TrimSpace(body)
-	// Some older 429s carried only this code. Longer messages may instead
-	// describe short rate limits, so require the normal billing evidence.
-	if code == 429 && body == "usage_limit_reached" {
-		return true
-	}
-	// A truncated message can lose its per-minute qualifier. Only trust
-	// the type/code prefix that precedes the sanitized message in that case.
+	// A truncated usage_limit_reached can lose its per-minute qualifier.
+	// Only an unambiguous billing code can override the saved class here.
 	if strings.HasSuffix(body, "...") {
 		body, _, ok = strings.Cut(body, ":")
-		if !ok || strings.Contains(body, " ") {
+		if !ok || strings.Contains(body, " ") || strings.Contains(body, "usage_limit_reached") {
 			return false
 		}
 	}

@@ -2,10 +2,12 @@ package tray
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/llm"
@@ -105,6 +107,8 @@ func TestReviewFailureDiagnosticsForOldServiceRecords(t *testing.T) {
 		{policy.ErrClassProviderTransient, "model API returned HTTP 503: insufficient_quota", "provider_transient"},
 		{policy.ErrClassProviderRejected, "model API returned HTTP 400: insufficient_quota", "provider_rejected"},
 		{policy.ErrClassProviderTransient, "model API returned HTTP 503: upstream HTTP 429: usage_limit_reached", "provider_transient"},
+		{policy.ErrClassProviderTransient, "model API returned HTTP 503: upstream model API returned HTTP 429: insufficient_quota", "provider_transient"},
+		{policy.ErrClassProviderTransient, "model API returned HTTP 429: usage_limit_reached: quota exceeded...", "provider_transient"},
 		{policy.ErrClassProviderQuota, "redacted", "provider_quota"},
 		{policy.ErrClassProviderTransient, "failed: model API returned HTTP 429: insufficient_quota", "provider_quota"},
 		{policy.ErrClassProviderRejected, "model API returned HTTP 402: credits_exhausted", "provider_quota"},
@@ -128,17 +132,41 @@ func TestReviewFailureDiagnosticsForOldServiceRecords(t *testing.T) {
 	}
 }
 
+func TestQueueJoinedLegacyQuota(t *testing.T) {
+	for _, tc := range []struct {
+		first, second llm.HTTPError
+		want          string
+	}{
+		{llm.HTTPError{StatusCode: 500, Body: "internal server error"}, llm.HTTPError{StatusCode: 429, Body: "insufficient_quota"}, "provider_quota"},
+		{llm.HTTPError{StatusCode: 400}, llm.HTTPError{StatusCode: 402, Body: "credits_exhausted"}, "provider_quota"},
+		{llm.HTTPError{StatusCode: 429, Body: "requests per minute"}, llm.HTTPError{StatusCode: 429, Body: "usage_limit_reached"}, "provider_quota"},
+		{llm.HTTPError{StatusCode: 429, Body: "usage_limit_reached"}, llm.HTTPError{StatusCode: 429, Body: "requests per minute"}, "provider_quota"},
+		{llm.HTTPError{StatusCode: 429, Body: "too many requests"}, llm.HTTPError{StatusCode: 503, Body: "insufficient_quota"}, "provider_transient"},
+		{llm.HTTPError{StatusCode: 503, Body: "upstream HTTP 429: insufficient_quota"}, llm.HTTPError{StatusCode: 429, Body: "usage_limit_reached: tokens per minute"}, "provider_transient"},
+	} {
+		for _, prefix := range []string{"every reviewer failed: ", "incomplete review (d1, d2): "} {
+			message := llm.SanitizeErrorText(prefix + errors.Join(&tc.first, &tc.second).Error())
+			at := &engine.AttemptView{ErrorClass: policy.ErrClassProviderTransient, Error: message}
+			if got := failureKey(at); got != tc.want {
+				t.Errorf("%q: got %s, want %s", message, got, tc.want)
+			}
+		}
+	}
+}
+
 func TestQueueTruncatedRateLimitKeepsServiceClass(t *testing.T) {
 	// The service classified the full response before redaction removed
 	// the per-minute qualifier from the saved diagnostic.
-	body := "rate_limit_error: You exceeded your current quota. " + strings.Repeat("x", 310) + " Requests per minute. Retry in 12s."
-	httpErr := &llm.HTTPError{StatusCode: 429, Body: body}
-	at := &engine.AttemptView{ErrorClass: policy.ClassifyError(httpErr), Error: httpErr.Error()}
-	if at.ErrorClass != policy.ErrClassProviderTransient || strings.Contains(at.Error, "per minute") {
-		t.Fatalf("invalid shortened diagnostic: %s %q", at.ErrorClass, at.Error)
-	}
-	if got := failureKey(at); got != string(at.ErrorClass) {
-		t.Fatalf("truncated rate limit reported as %q", got)
+	for _, code := range []string{"rate_limit_error", "usage_limit_reached", "rate_limit_error/usage_limit_reached"} {
+		body := code + ": You exceeded your current quota. " + strings.Repeat("x", 310) + " Requests per minute. Retry in 12s."
+		httpErr := &llm.HTTPError{StatusCode: 429, Body: body}
+		at := &engine.AttemptView{ErrorClass: policy.ClassifyError(httpErr), Error: llm.SanitizeErrorText(httpErr.Error())}
+		if at.ErrorClass != policy.ErrClassProviderTransient || strings.Contains(at.Error, "per minute") || !strings.HasSuffix(at.Error, "...") {
+			t.Fatalf("invalid shortened diagnostic: %s %q", at.ErrorClass, at.Error)
+		}
+		if got := failureKey(at); got != string(at.ErrorClass) {
+			t.Errorf("truncated %s reported as %q", code, got)
+		}
 	}
 }
 
@@ -184,6 +212,89 @@ func (f *queueRefreshClient) Drafts(ctx context.Context) ([]store.DraftSummary, 
 		return nil, context.DeadlineExceeded
 	}
 	return f.fakeClient.Drafts(ctx)
+}
+
+func TestQueueFirstPartialRefreshKeepsReadableRows(t *testing.T) {
+	for _, mode := range []string{"draft-timeout", "inventory-mismatch", "explicit-filter", "completed"} {
+		t.Run(mode, func(t *testing.T) {
+			f := &queueRefreshClient{fakeClient: sampleClient(), failDrafts: true}
+			failure := f.prs[1]
+			row, want := f.prs[6], prFilterActive
+			if mode == "completed" {
+				row, want = f.prs[4], prFilterAll
+			}
+			if mode == "inventory-mismatch" {
+				f.failDrafts, f.mismatch = false, true
+			}
+			f.prs, f.drafts = []engine.PRView{row}, nil
+			a := NewApp(f)
+			a.SetWindowVisible(true)
+			tt := ui.NewTester(a.View, 1180, 760)
+			refresh := func() {
+				t.Helper()
+				if events, err := a.Refresh(t.Context()); err != nil || len(events) != 0 {
+					t.Fatalf("unexpected refresh or notification: %v %v", err, events)
+				}
+				tt.Frame()
+			}
+			refresh()
+			if !tt.HasText(a.T("pr.stale")) || tt.HasText(a.T("pr.noMatches")) || !tt.HasText(row.Title) ||
+				a.prs.filter != want || a.prs.filterChosen || a.canAct() || a.notify.seeded {
+				t.Fatalf("partial poll hid rows or enabled actions: filter=%d chosen=%v texts=%q", a.prs.filter, a.prs.filterChosen, tt.Texts())
+			}
+			if mode == "explicit-filter" {
+				click(t, tt, a.T("pr.all"))
+			}
+			f.failDrafts, f.mismatch = false, false
+			f.prs = append(f.prs, failure)
+			refresh()
+			want = prFilterAttention
+			if mode == "explicit-filter" {
+				want = prFilterAll
+			}
+			if a.prs.filter != want || !a.prs.filterChosen || !a.canAct() || !a.notify.seeded || tt.HasText(a.T("pr.stale")) {
+				t.Fatalf("wrong recovered filter or freshness: filter=%d chosen=%v", a.prs.filter, a.prs.filterChosen)
+			}
+		})
+	}
+}
+
+func TestQueueUnknownAttentionMenuAndBadge(t *testing.T) {
+	for _, lang := range []string{"zh", "en", "ja"} {
+		t.Run(lang, func(t *testing.T) {
+			f := &queueRefreshClient{fakeClient: sampleClient()}
+			f.status.Language = lang
+			a := NewApp(f)
+			tt := ui.NewTester(a.navigation, 200, 820)
+			check := func(known bool, attention int) {
+				t.Helper()
+				if _, err := a.Refresh(t.Context()); err != nil && !f.offline {
+					t.Fatal(err)
+				}
+				a.drain()
+				tt.Frame()
+				_, inbox := a.MenuStatus()
+				if !known {
+					if inbox != a.T("tray.inboxUnknown") || strings.Count(strings.Join(tt.Texts(), ""), "—") != len(queueScopes)+1 {
+						t.Errorf("unknown attention displayed as zero: menu=%q badges=%q", inbox, tt.Texts())
+					}
+				} else if inbox != a.Tf("tray.inbox", attention) || tt.HasText("—") {
+					t.Errorf("failed to restore current counts: menu=%q badges=%q", inbox, tt.Texts())
+				}
+			}
+			check(true, 2)
+			f.failDrafts = true
+			check(false, 0)
+			f.failDrafts, f.failPulls = false, true
+			check(false, 0)
+			f.failPulls, f.mismatch = false, true
+			check(false, 0)
+			f.mismatch, f.offline = false, true
+			check(false, 0)
+			f.offline, f.drafts, f.prs = false, nil, nil
+			check(true, 0)
+		})
+	}
 }
 
 func TestQueueRefreshRequiresCurrentWorkbench(t *testing.T) {

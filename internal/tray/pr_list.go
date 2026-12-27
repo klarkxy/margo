@@ -334,7 +334,7 @@ func (a *App) identity() string {
 
 func (a *App) chooseDefaultFilter() {
 	p := &a.prs
-	if !p.filterChosen && a.snap.workbenchCurrent() && len(a.snap.Items) > 0 {
+	if !p.filterChosen && len(a.snap.Items) > 0 {
 		p.filter = prFilterAll
 		for _, it := range a.snap.Items {
 			if it.Attention != attnNone {
@@ -345,7 +345,9 @@ func (a *App) chooseDefaultFilter() {
 				p.filter = prFilterActive
 			}
 		}
-		p.filterChosen = true
+		// Show available rows during a partial first poll. Let a complete
+		// snapshot choose again unless the user has picked a filter.
+		p.filterChosen = a.snap.workbenchCurrent()
 	}
 }
 
