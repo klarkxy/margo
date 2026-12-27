@@ -48,6 +48,35 @@ func TestRootHelpCommandMap(t *testing.T) {
 	}
 }
 
+func TestVersionIsLocalEvenWithUnreadableConfig(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(store.SetConfigDirForTest(dir))
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte("invalid"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	old := ensureService
+	t.Cleanup(func() { ensureService = old })
+	ensureService = func(context.Context, string, time.Duration) (*api.Client, error) {
+		t.Fatal("version started a service")
+		return nil, nil
+	}
+	for _, arg := range []string{"version", "--version"} {
+		var code int
+		out, stderr := captureOutput(t, func() { code = run([]string{arg}) })
+		if code != 0 || stderr != "" || out != "margo "+api.BuildVersion()+"\n" {
+			t.Fatalf("%s exit=%d stdout=%q stderr=%q", arg, code, out, stderr)
+		}
+	}
+	if !strings.Contains(captureCLIHelp(t, "version", "--help"), "--version") {
+		t.Fatal("missing version help")
+	}
+	var code int
+	out, _ := captureOutput(t, func() { code = run([]string{"version", "extra"}) })
+	if code != 2 || out != "" {
+		t.Fatal("version accepted an unexpected argument")
+	}
+}
+
 func TestCLIHelpFormsDoNotStartCommands(t *testing.T) {
 	t.Setenv("MARGO_UI_LANG", "en")
 	configDir, cacheDir := t.TempDir(), t.TempDir()
