@@ -27,6 +27,9 @@ func TestFlashChatAgentOutputBudget(t *testing.T) {
 		Limit      int    `json:"max_tokens"`
 		OtherLimit *int   `json:"max_completion_tokens"`
 		Effort     string `json:"reasoning_effort"`
+		Tools      []json.RawMessage
+		Session    string
+		Thinking   json.RawMessage `json:"thinking"`
 		Messages   []json.RawMessage
 		Choice     string `json:"tool_choice"`
 	}
@@ -41,6 +44,7 @@ func TestFlashChatAgentOutputBudget(t *testing.T) {
 		}
 		mu.Lock()
 		defer mu.Unlock()
+		req.Session = r.Header.Get("session_id")
 		requests = append(requests, req)
 		w.Header().Set("Content-Type", "text/event-stream")
 		switch len(requests) {
@@ -54,7 +58,7 @@ func TestFlashChatAgentOutputBudget(t *testing.T) {
 	}))
 	defer server.Close()
 	client := &llm.Client{Provider: llm.Provider{Protocol: llm.ProtocolOpenAIChat, BaseURL: server.URL}, HTTPClient: server.Client()}
-	cfg := RunConfig{Model: flashModel, ContextWindow: 1 << 19, Effort: "low", Tools: []Tool{dummyTool{}}}
+	cfg := RunConfig{Model: flashModel, ContextWindow: 1 << 19, Effort: "low", System: "system", SessionID: "cache-id", Tools: []Tool{dummyTool{}}}
 	res, err := Run(t.Context(), client, cfg, []llm.Part{{Text: "task"}})
 	if err != nil || res.Text != "done" || res.Stats.ToolCalls["noop"] != 1 || res.Stats.FormatRetries != 0 || res.Stats.Turns != 2 ||
 		res.Usage != (llm.Usage{UncachedInput: 170000, Output: 2058, Reasoning: 2048}) {
@@ -62,13 +66,23 @@ func TestFlashChatAgentOutputBudget(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(requests) != 3 || !reflect.DeepEqual(requests[0].Messages, requests[1].Messages) {
-		t.Fatal("unexpected request count or replay history")
+	if len(requests) != 3 || len(requests[0].Messages) != 2 || len(requests[1].Messages) != 2 || len(requests[2].Messages) != 4 ||
+		!reflect.DeepEqual(requests[0].Messages[0], requests[1].Messages[0]) {
+		t.Fatal("unexpected request count or changed system message")
 	}
 	for i, req := range requests {
+		if req.Session != "cache-id" || len(req.Tools) != 1 || !reflect.DeepEqual(req.Tools, requests[0].Tools) || req.Thinking != nil {
+			t.Errorf("request %d changed session, tools or provider settings", i)
+		}
+		if strings.Contains(string(req.Messages[1]), "Output limit reached") != (i == 1) {
+			t.Errorf("expected compact instruction only on the actual stream replay, request %d", i)
+		}
 		if req.Limit != maxOutputTokenReserve || req.OtherLimit != nil || req.Model != flashModel || req.Choice != "" || req.Effort != "low" {
 			t.Errorf("request %d: limit=%d other=%v model=%s choice=%q effort=%q", i, req.Limit, req.OtherLimit, req.Model, req.Choice, req.Effort)
 		}
+	}
+	if !reflect.DeepEqual(requests[0].Messages, requests[2].Messages[:2]) || len(res.Messages) != 4 {
+		t.Fatal("replay leaked into later turns")
 	}
 }
 
@@ -124,8 +138,10 @@ func TestFlashLengthRetryKeepsEvidenceAndRejectsDrafts(t *testing.T) {
 					}
 				}
 			}
-			if lastUserText(t, s.requests[2]) == lastUserText(t, s.requests[3]) {
-				t.Fatal("repeated the same instruction after another length stop")
+			first, second := lastUserText(t, s.requests[2]), lastUserText(t, s.requests[3])
+			if !strings.Contains(first, "Output limit reached") || strings.Contains(second, "Output limit reached") ||
+				strings.Contains(first, "complete JSON") != structured || !cp.FlashRecoveryUsed {
+				t.Fatal("length repair was missing, repeated or requested the wrong format")
 			}
 		})
 	}
