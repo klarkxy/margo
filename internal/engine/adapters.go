@@ -68,10 +68,18 @@ func (x RunnerExecutor) prepare(ctx context.Context, cfg store.Config, a Attempt
 		// failing with IncompleteRetryableError when no follow-up batch retry exists.
 		retriesRemaining = 0
 	}
+	client := x.githubClient()
+	if a.retryBinding != nil {
+		var err error
+		ctx, err = a.retryBinding.Bind(ctx, client, a.Me)
+		if err != nil {
+			return ExecResult{Err: err}
+		}
+	}
 	deps := runner.Deps{
 		Config:            cfg,
 		Ledger:            x.Book,
-		GitHub:            x.githubClient(),
+		GitHub:            client,
 		NewGitHub:         x.NewGitHub,
 		Pool:              x.Pool,
 		Live:              x.Live,

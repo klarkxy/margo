@@ -62,10 +62,26 @@ func (a *App) retryTarget(it PRItem) (engine.ReviewTarget, bool) {
 		a.snap.AuthErr != nil || a.snap.Auth.IdentityError != "" || a.identity() == "" ||
 		it.Attention != attnFailed || it.Historical || v.State != "open" || v.Head == "" ||
 		v.Request != nil || v.Running != nil || v.Publishing || at == nil || at.ID == "" ||
-		v.Last == nil || v.Last.ID != at.ID || !strings.EqualFold(at.Head, v.Head) || at.ErrorClass == policy.ErrClassTooLarge {
+		v.Last == nil || v.Last.ID == "" || !strings.EqualFold(at.Head, v.Head) || at.ErrorClass == policy.ErrClassTooLarge {
 		return engine.ReviewTarget{}, false
 	}
-	return engine.ReviewTarget{AttemptID: at.ID, Head: v.Head, Account: a.identity()}, true
+	// Older services only accept a single ID. Never infer ownership from
+	// a replay-only failure that has no attempts in this account's run.
+	if v.Current == nil || v.Current.State != "failed" {
+		return engine.ReviewTarget{}, false
+	}
+	if eligible := v.Current.RetryEligible; eligible == nil {
+		if v.Current.Attempts == 0 || v.Last.ID != at.ID {
+			return engine.ReviewTarget{}, false
+		}
+	} else if !*eligible {
+		return engine.ReviewTarget{}, false
+	}
+	target := engine.ReviewTarget{AttemptID: at.ID, Head: v.Head, Account: a.identity()}
+	if v.Last.ID != at.ID {
+		target.LastAttemptID = v.Last.ID
+	}
+	return target, true
 }
 
 func (a *App) retryCurrent(m manualForm, repo string, num int) bool {
@@ -74,7 +90,7 @@ func (a *App) retryCurrent(m manualForm, repo string, num int) bool {
 		return false
 	}
 	target, ok := a.retryTarget(it)
-	return ok && m.retryID == target.AttemptID && m.head == target.Head && m.account == target.Account
+	return ok && m.retryID == target.AttemptID && m.lastAttemptID == target.LastAttemptID && m.head == target.Head && m.account == target.Account
 }
 
 func (a *App) submitReview(m manualForm, repo string, num int) {
@@ -88,13 +104,13 @@ func (a *App) submitReview(m manualForm, repo string, num int) {
 	a.do("pr.action", func(ctx context.Context) error {
 		var err error
 		if m.retryID != "" {
-			key, _, err = a.client.RetryReview(ctx, want, m.params, engine.ReviewTarget{AttemptID: m.retryID, Head: m.head, Account: m.account})
+			key, _, err = a.client.RetryReview(ctx, want, m.params, engine.ReviewTarget{AttemptID: m.retryID, LastAttemptID: m.lastAttemptID, Head: m.head, Account: m.account})
 		} else {
 			key, _, err = a.client.RequestReview(ctx, want, m.params, "tray")
 		}
 		return err
 	}, func(err error) {
-		if epoch != a.targetEpoch {
+		if epoch != a.targetEpoch || m.retryID != "" && a.prs.selected != selected {
 			return
 		}
 		if err != nil {
@@ -124,6 +140,7 @@ func (a *App) targetError(err error) {
 
 func init() {
 	register(map[string]msg{
+		"target.unowned":        {"无法确认这条历史记录所属的账号，不能直接重试。请在时间线查看失败详情。", "The account for this past review could not be verified. Retry is disabled. See the timeline for details.", "過去のレビューのアカウントを確認できないため、再試行できません。詳細はタイムラインで確認してください。"},
 		"target.accountChanged": {"GitHub 账号已变化，请重新核对邀请。", "GitHub account changed. Check the invitation again.", "GitHub アカウントが変更されました。招待を再確認してください。"},
 		"target.upgrade":        {"请更新后台服务以安全执行此操作。", "Update the service to use this action safely.", "この操作を安全に実行するにはサービスを更新してください。"},
 	})

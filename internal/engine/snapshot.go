@@ -110,6 +110,10 @@ func (e *Engine) buildPRView(pr *prState) *PRView {
 	}
 	view.Last = e.lastFinished(pr.key)
 	view.Current = e.currentRun(pr, view)
+	if view.Current.State == "failed" {
+		eligible := e.retryEligible(pr, view)
+		view.Current.RetryEligible = &eligible
+	}
 	view.AttemptsRevision = pr.historyRev
 	return view
 }

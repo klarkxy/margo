@@ -1,10 +1,12 @@
 package engine
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
 
+	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
@@ -71,6 +73,44 @@ func TestCancelTargetDoesNotFollowReplacement(t *testing.T) {
 	}
 }
 
+func TestCancelConfirmedReplacementWhilePreviousDrains(t *testing.T) {
+	h, a := startTargetReview(t)
+	e, k := h.engine, a.PR
+	if _, err := e.Request(h.ctx, k, state.ReviewParams{Full: true}, "cli"); err != nil {
+		t.Fatal(err)
+	}
+	h.exec.waitCanceled(t, a.ID)
+	v := e.Snapshot().PRs[0]
+	if v.Running == nil || v.Running.ID != a.ID || v.Request == nil || v.Request.ID == "" {
+		t.Fatal("missing replacement")
+	}
+	target := ReviewTarget{Head: v.Head, AttemptID: a.ID, RequestID: v.Request.ID, Account: "me"}
+	for _, stale := range []ReviewTarget{{Head: v.Head, RequestID: v.Request.ID}, {Head: v.Head, AttemptID: a.ID}, {Head: v.Head, AttemptID: a.ID, RequestID: "older"}} {
+		if err := e.CancelTarget(h.ctx, k, stale); !errors.Is(err, ErrReviewChanged) {
+			t.Fatalf("stale %+v: %v", stale, err)
+		}
+	}
+	if err := e.call(h.ctx, func() error { e.watcher = &retryIdentityWatcher{fakeWatcher: h.watcher, login: "other"}; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.CancelTarget(h.ctx, k, target); !errors.Is(err, ErrReviewChanged) {
+		t.Fatalf("cancel crossed account switch: %v", err)
+	}
+	if err := e.call(h.ctx, func() error { e.watcher = h.watcher; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.CancelTarget(h.ctx, k, target); err != nil {
+		t.Fatal(err)
+	}
+	if h.book.Request(k) != nil || h.book.CanceledHead(k) != a.Head {
+		t.Fatal("replacement still queued")
+	}
+	if got := h.finishAndWait(a.ID, ExecResult{Err: context.Canceled}); got.Outcome != state.OutcomeSuperseded {
+		t.Fatalf("changed predecessor: %+v", got)
+	}
+	h.expectNoStart()
+}
+
 func TestCancelTargetQueuedOnly(t *testing.T) {
 	h := newHarness(t)
 	h.watcher.scopes["o/r"] = policy.RepoScope{Blocked: true}
@@ -131,6 +171,61 @@ type retryIdentityWatcher struct {
 
 func (w *retryIdentityWatcher) DiscoveryLogin() string         { return w.login }
 func (w *retryIdentityWatcher) DiscoveryIdentityExpired() bool { return false }
+
+func TestRetryAccountChangeAtExecutorHandoff(t *testing.T) {
+	h, first := startTargetReview(t)
+	h.finishAndWait(first.ID, ExecResult{Err: errors.New("terminal failure")})
+	active := &gh.Client{User: "me", Token: "fake"}
+	if err := h.engine.call(h.ctx, func() error {
+		h.engine.watcher = &liveClientWatcher{h.watcher, active}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	target := ReviewTarget{Head: first.Head, AttemptID: first.ID, Account: "ME"}
+	if _, err := h.engine.RetryFailed(h.ctx, first.PR, state.ReviewParams{}, target); err != nil {
+		t.Fatal(err)
+	}
+	a := h.awaitStarted()
+	if a.retryBinding == nil {
+		t.Fatal("dispatch dropped account binding")
+	}
+	if _, err := a.retryBinding.Bind(h.ctx, active, a.Me); err != nil {
+		t.Fatalf("unchanged client refused: %v", err)
+	}
+	// Reproduce the executor lookup after the actor released the attempt.
+	for _, replacement := range []*gh.Client{nil, {User: "other", Token: "other-fake"}, {User: "me", Token: "fake"}} {
+		x := RunnerExecutor{GitHubFunc: func() *gh.Client { return replacement }, NewGitHub: func(context.Context, string) (*gh.Client, error) {
+			t.Fatal("retried with fallback credentials")
+			return nil, nil
+		}}
+		if got := x.Run(h.ctx, h.cfg, a, func(Progress) {}); !errors.Is(got.Err, gh.ErrReadHeld) {
+			t.Fatalf("replaced client ran: %v", got.Err)
+		}
+	}
+	// The service replaces the client before discovery accepts the login.
+	if err := h.engine.call(h.ctx, func() error {
+		h.engine.watcher = &liveClientWatcher{h.watcher, &gh.Client{User: "other", Token: "other-fake"}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.finishAndWait(a.ID, ExecResult{Err: gh.ErrReadHeld})
+	if v := h.engine.Snapshot().PRs[0]; v.Running != nil || v.Reason != policy.ReasonIdentityUnknown || v.Request == nil || v.Request.ID != a.RequestID {
+		t.Fatalf("retry was not held during account change: %+v", v)
+	}
+	if err := h.engine.call(h.ctx, func() error {
+		h.engine.me = "other"
+		h.engine.decideAndDispatch([]state.PRKey{first.PR})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if h.book.Request(first.PR) != nil {
+		t.Fatal("held retry crossed accounts")
+	}
+	h.expectNoStart()
+}
 
 func TestRetryAccountChangeBeforeDispatch(t *testing.T) {
 	h, first := startTargetReview(t)

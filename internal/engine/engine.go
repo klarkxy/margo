@@ -40,6 +40,7 @@ type PRProber interface {
 var ErrStopped = errors.New("engine stopped")
 
 type Attempt struct {
+	retryBinding       *gh.ReadBinding
 	cliRetry           bool
 	replyLogin         string
 	replyViewer        int64

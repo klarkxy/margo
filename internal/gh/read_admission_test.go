@@ -11,6 +11,29 @@ import (
 	"time"
 )
 
+func TestBoundReviewReadsRejectChangedToken(t *testing.T) {
+	var reads atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { reads.Add(1); http.NotFound(w, r) }))
+	defer server.Close()
+	c := &Client{BaseURL: server.URL, HTTP: server.Client(), Token: "fake-a"}
+	pin := c.PinReads("alice")
+	ctx, err := pin.Bind(t.Context(), c, "ALICE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = pin.Bind(t.Context(), c, "bob"); !errors.Is(err, ErrReadHeld) {
+		t.Fatalf("different account accepted: %v", err)
+	}
+	c.setToken("fake-b")
+	c.setToken("fake-a") // Restoring the original credential must not revive the old binding.
+	if _, err = pin.Bind(t.Context(), c, "alice"); !errors.Is(err, ErrReadHeld) {
+		t.Fatalf("rotated credential accepted: %v", err)
+	}
+	if _, err = c.GetPR(ctx, "o", "r", 1); !errors.Is(err, ErrReadHeld) || reads.Load() != 0 {
+		t.Fatalf("unexpected read: %v, requests=%d", err, reads.Load())
+	}
+}
+
 func TestReadAdmission(t *testing.T) {
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
