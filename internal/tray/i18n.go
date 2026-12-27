@@ -87,7 +87,7 @@ func init() {
 		"service.recoveryFailed": {"服务恢复失败，请查看日志", "Service recovery failed; check the log", "サービスの復旧に失敗しました。ログを確認してください"},
 		"service.degraded":       {"部分数据未能刷新", "Some data failed to refresh", "一部のデータを更新できませんでした"},
 		"service.start":          {"启动服务", "Start service", "サービスを起動"},
-		"service.pause":          {"暂停监控", "Pause watch", "監視を一時停止"},
+		"service.pause":          {"暂停监控", "Pause watch", "監視を休止"},
 		"service.resume":         {"恢复监控", "Resume watch", "監視を再開"},
 		"service.reviewing":      {"审查 %d/%d", "Reviewing %d/%d", "レビュー中 %d/%d"},
 		"service.lastPoll":       {"上次轮询", "Last poll", "前回のポーリング"},
