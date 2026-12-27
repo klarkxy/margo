@@ -20,6 +20,22 @@ func reviewLink(target, ref string) bool {
 	return err == nil && u.User == nil && u.Scheme == "https" && u.Host == "github.com" && strings.EqualFold(strings.Split(target, "#")[0], ref)
 }
 
+func (r postReceipt) matches(it PRItem, login string) bool {
+	if r.id == "" || r.identity != login {
+		return false
+	}
+	if d := it.Draft; d != nil {
+		return r.id == d.ID && strings.EqualFold(r.head, d.HeadSHA)
+	}
+	if r.head == "" || !strings.EqualFold(r.head, it.View.Head) {
+		return false
+	}
+	if last := it.View.Last; last != nil && strings.EqualFold(last.Head, r.head) && last.DraftID != "" {
+		return last.DraftID == r.id
+	}
+	return true
+}
+
 func (a *App) showReceipt(c *ui.Context, it PRItem) {
 	r, ok := a.prs.receipts[it.Key]
 	var id int64
@@ -33,7 +49,7 @@ func (a *App) showReceipt(c *ui.Context, it PRItem) {
 			muted(c, firstLine(w)).FillWidth()
 		}
 	}
-	if ok && r.identity == a.identity() && r.head == it.View.Head && (it.Draft == nil || it.Draft.ID == r.id) {
+	if ok && r.matches(it, a.identity()) {
 		if r.result.ReviewID != 0 {
 			id, link = r.result.ReviewID, r.result.HTMLURL
 		}
@@ -48,6 +64,9 @@ func (a *App) showReceipt(c *ui.Context, it PRItem) {
 		return
 	}
 	label := fmt.Sprintf("%s #%d", a.T("pr.receipt"), id)
+	if d := it.Draft; d != nil && d.HeadSHA != "" {
+		label += " · " + shortHead(d.HeadSHA)
+	}
 	if a.OpenURL != nil && reviewLink(link, it.URL) {
 		if ui.Button(c, label).Clicked() {
 			a.toastErr(a.OpenURL(link))

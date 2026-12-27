@@ -71,6 +71,9 @@ func (b batchView) running() bool {
 }
 
 type reviewDialog struct {
+	draftHead, findingID                              string
+	detail                                            *prDetails
+	exclude                                           bool
 	requestID, attemptID                              string
 	open                                              bool
 	action, key, id, intent, head, identity, revision string

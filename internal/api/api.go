@@ -775,6 +775,8 @@ func NewServer(b Backend) *Handler {
 				if a.Publish != nil {
 					summaries[i].PublishStatus = a.Publish.Status
 					summaries[i].PublishReason = a.Publish.Reason
+					summaries[i].PublishRetryAt = a.Publish.RetryAt
+					summaries[i].CanTakeOver = a.Publish.Status == engine.PublicationDeferred
 					summaries[i].PublishError = a.Publish.Error
 					summaries[i].PublishWarnings = slices.Clone(a.Publish.Warnings)
 				}
@@ -864,15 +866,27 @@ func NewServer(b Backend) *Handler {
 		if comments == nil {
 			comments = []gh.ReviewComment{}
 		}
-		writeJSON(w, 200, map[string]any{"owner": draft.Owner, "repo": draft.Repo, "number": draft.Number, "head_sha": review.CommitID, "body": review.Body, "comments": comments})
+		digest := reviewDigest(draft, review)
+		if digest == "" {
+			writeError(w, errors.New("could not fingerprint review"))
+			return
+		}
+		writeJSON(w, 200, DraftReview{
+			Owner: draft.Owner, Repo: draft.Repo, Number: draft.Number, HeadSHA: review.CommitID,
+			Body: review.Body, Comments: comments, Digest: digest,
+			Rechecks: draft.ReviewRechecks(), PendingRechecks: len(draft.PendingRechecks),
+			Incomplete: draft.IsIncomplete() || draft.Coverage.IsIncomplete(),
+		})
 	})
 
+	h.mux.HandleFunc("POST /api/drafts/{id}/manual", h.takeOverDraft)
 	h.mux.HandleFunc("POST /api/drafts/{id}/post", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			Drop          []string
-			Confirm       bool
-			ExpectedLogin string `json:"expected_login"`
-			ExpectedHead  string `json:"expected_head"`
+			Drop           []string
+			Confirm        bool
+			ExpectedLogin  string `json:"expected_login"`
+			ExpectedHead   string `json:"expected_head"`
+			ExpectedReview string `json:"expected_review"`
 		}
 		if !decode(w, r, &body) {
 			return
@@ -888,7 +902,7 @@ func NewServer(b Backend) *Handler {
 		}
 		draftID := r.PathValue("id")
 		d := deps(config)
-		if body.ExpectedLogin != "" || body.ExpectedHead != "" {
+		if body.ExpectedLogin != "" || body.ExpectedHead != "" || body.ExpectedReview != "" {
 			// Bind the confirmation to this exact client, even if a new default
 			// GitHub account is selected between the preview and the click.
 			if d.GitHub == nil || body.ExpectedLogin == "" || body.ExpectedHead == "" {
@@ -900,10 +914,9 @@ func NewServer(b Backend) *Handler {
 				writeJSON(w, http.StatusConflict, map[string]string{"error": "publication identity changed, preview the draft again"})
 				return
 			}
+			d.ReviewGuard = reviewGuard(body.ExpectedHead, body.ExpectedReview)
 		}
-		result, err := runner.Post(r.Context(), d, draftID, body.Drop, func(draft store.Draft, _ string) bool {
-			return body.ExpectedHead == "" || strings.EqualFold(draft.HeadSHA, body.ExpectedHead)
-		})
+		result, err := runner.Post(r.Context(), d, draftID, body.Drop, func(store.Draft, string) bool { return true })
 		if draft, derr := book.LoadDraft(draftID); derr == nil {
 			docChanged(draft)
 		}

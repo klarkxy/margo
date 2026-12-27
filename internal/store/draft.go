@@ -159,6 +159,18 @@ func (d Draft) FailedPaths() []string {
 	return paths
 }
 
+// ReviewRechecks returns the saved publication decisions when available.
+// A legacy receipt may only have the original draft's rechecks.
+func (d Draft) ReviewRechecks() []finding.Recheck {
+	if d.Posted != nil && len(d.Posted.Rechecks) > 0 {
+		return d.Posted.Rechecks
+	}
+	if d.Posted == nil && d.PublishIntent != nil && d.PublishIntent.Rechecks != nil {
+		return d.PublishIntent.Rechecks
+	}
+	return d.Rechecks
+}
+
 type DraftSummary struct {
 	ID               string           `json:"id"`
 	Owner            string           `json:"owner"`
@@ -190,6 +202,10 @@ type DraftSummary struct {
 	PublishReason    string           `json:"publish_reason,omitempty"`
 	PublishError     string           `json:"publish_error,omitempty"`
 	PublishWarnings  []string         `json:"publish_warnings,omitempty"`
+
+	PublishRetryAt      time.Time `json:"publish_retry_at,omitzero"`
+	CanTakeOver         bool      `json:"can_take_over,omitempty"`
+	PendingRecheckCount int       `json:"pending_recheck_count,omitempty"`
 }
 
 // NeedsDraftAttention includes unpublished drafts and any unresolved publish receipt.
@@ -215,6 +231,8 @@ func SummarizeDraft(draft Draft, posting bool) DraftSummary {
 		Warnings:      slices.Clone(draft.Warnings),
 		RetryDrops:    draft.RetryDrops,
 		FullReason:    draft.FullReason,
+
+		PendingRecheckCount: len(draft.PendingRechecks),
 	}
 	if draft.Coverage != nil {
 		cov := draft.Coverage.Sanitized()

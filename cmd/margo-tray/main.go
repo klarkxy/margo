@@ -156,6 +156,22 @@ func (h *clientHolder) PostDraftAs(ctx context.Context, id string, drop []string
 	}
 	return c.PostDraftAs(ctx, id, drop, login, head)
 }
+func (h *clientHolder) PostDraftConfirmed(ctx context.Context, id string, drop []string, login, head, digest string) (runner.PostResult, error) {
+	c, err := h.get()
+	if err != nil {
+		return runner.PostResult{}, err
+	}
+	return c.PostDraftConfirmed(ctx, id, drop, login, head, digest)
+}
+
+func (h *clientHolder) TakeOverDraft(ctx context.Context, id, head, login string) error {
+	c, err := h.get()
+	if err != nil {
+		return err
+	}
+	return c.TakeOverDraft(ctx, id, head, login)
+}
+
 func (h *clientHolder) ReconcileDraft(ctx context.Context, id, intentID string) (runner.PostResult, error) {
 	c, e := h.get()
 	if e != nil {

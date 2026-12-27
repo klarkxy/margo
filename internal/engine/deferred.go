@@ -138,13 +138,20 @@ func (e *Engine) recordPublication(pr *prState, attemptID, draftID string, publi
 		}
 		return
 	}
-	pev := state.AttemptEvent{
-		Ev: state.EvPublished, ID: attemptID, At: e.clock.Now(),
-		DraftID: draftID, Publish: &publication,
-	}
-	if err := e.store.AppendAttempt(pev); err != nil {
+	if err := e.appendPublication(attemptID, draftID, publication); err != nil {
 		e.logf("publish event %s: %v", attemptID, err)
 	}
+	e.applyPublication(pr, attemptID, publication)
+}
+
+func (e *Engine) appendPublication(attemptID, draftID string, publication state.Publication) error {
+	return e.store.AppendAttempt(state.AttemptEvent{
+		Ev: state.EvPublished, ID: attemptID, At: e.clock.Now(),
+		DraftID: draftID, Publish: &publication,
+	})
+}
+
+func (e *Engine) applyPublication(pr *prState, attemptID string, publication state.Publication) {
 	if view, ok := e.attempts[attemptID]; ok {
 		pub := publication
 		view.Publish = &pub
