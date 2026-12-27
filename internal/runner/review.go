@@ -207,7 +207,9 @@ func executeReviewPasses(ctx context.Context, cfg store.Config, opts ReviewOptio
 	}
 
 	var cumulativeUsage llm.Usage
-	freshPending := opts.Fresh
+	if opts.Fresh {
+		ctx = review.TrackFreshCheckpoint(ctx)
+	}
 	var failoverWait, activeTime time.Duration
 	passTimeout := opts.Timeout
 	var jobWindow func() time.Duration
@@ -273,8 +275,7 @@ func executeReviewPasses(ctx context.Context, cfg store.Config, opts ReviewOptio
 				}
 			}
 
-			runFresh := freshPending
-			freshPending = false
+			runFresh := opts.Fresh && review.FreshCheckpointPending(ctx)
 			lang := opts.Language
 			if lang == "" {
 				lang = cfg.Language

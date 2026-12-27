@@ -337,6 +337,13 @@ func TestLoadConfigMigratesLegacyModelSelections(t *testing.T) {
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	preview, fingerprint, err := InspectConfigRevision()
+	if err != nil || preview.Model != "//vendor/model" || fingerprint != configRevision(data) {
+		t.Fatalf("startup inspection did not validate the existing revision: %q %v", preview.Model, err)
+	}
+	if after, err := os.ReadFile(path); err != nil || string(after) != string(data) {
+		t.Fatalf("startup inspection persisted a migration: %v", err)
+	}
 	cfg, revision, err := LoadConfigRevision()
 	if err != nil {
 		t.Fatal(err)

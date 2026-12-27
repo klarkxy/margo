@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -471,9 +472,29 @@ func TestTruncatedDirectionRetriesViaCheckpointAndDropsWhenExhausted(t *testing.
 		}}
 	}
 
-	// Attempt 1 with RetryIncomplete=true: dir-truncated triggers IncompleteRetryableError,
-	// while dir-clean is checkpointed.
-	_, err := Run(context.Background(), Options{
+	// A standalone run reports truncation directly. A service attempt
+	// prepares the verified partial for the engine's deadline decision.
+	live := NewLiveTracker()
+	var stages []string
+	progress := func(stage string) {
+		if strings.HasPrefix(stage, "directions ") {
+			stages = append(stages, stage)
+		}
+	}
+	checkProgress := func(attempt string, want ...string) {
+		t.Helper()
+		if !slices.Equal(stages, want) {
+			t.Fatalf("attempt %q: truncated direction counted as complete: %v, want %v", attempt, stages, want)
+		}
+		if !slices.ContainsFunc(live.Snapshot(), func(w LiveWorker) bool {
+			return w.AttemptID == attempt && w.Name == "reviewer-d2" && w.State == WorkerFailed && strings.Contains(w.Error, "wrapped up early")
+		}) {
+			t.Fatalf("attempt %q: live activity omitted truncation: %+v", attempt, live.Snapshot())
+		}
+	}
+	_, err := Run(t.Context(), Options{
+		Live:            live,
+		Progress:        progress,
 		Input:           input,
 		Client:          makeClient(),
 		Model:           "fake",
@@ -490,22 +511,30 @@ func TestTruncatedDirectionRetriesViaCheckpointAndDropsWhenExhausted(t *testing.
 	if d1Calls != 1 || d2Calls == 0 {
 		t.Fatalf("attempt 1 calls: d1=%d d2=%d", d1Calls, d2Calls)
 	}
+	checkProgress("", "directions 0/2", "directions 1/2")
 
 	// When the service may run out of time during handoff, the checkpoint
 	// must support both outcomes: keep the verified partial locally now,
 	// or retry again without re-running the clean direction.
+	stages = nil
 	fallback, err := Run(t.Context(), Options{
 		Input: input, Client: makeClient(), Model: "fake", Plan: "survey", Language: "en",
-		AttemptID: "shortened", ContextWindow: 1000, Checkpoints: NewCheckpointStore(cpDir), RetryIncomplete: true,
+		AttemptID: "shortened", Live: live, Progress: progress, ContextWindow: 1000, Checkpoints: NewCheckpointStore(cpDir), RetryIncomplete: true,
 	})
-	if err != nil || fallback.RetryIfTime == nil || fallback.EvidenceCheck == nil || d1Calls != 1 || len(fallback.Findings) != 1 || fallback.Findings[0].Title != "clean bug" || len(fallback.IncompleteDirections) != 1 || fallback.Coverage.ReusedDirections != 1 {
+	checkProgress("shortened", "directions 1/2")
+	if err != nil || fallback.RetryIfTime == nil || !slices.Equal(fallback.RetryIfTime.FailedAgents, []string{"reviewer-d2"}) ||
+		!slices.Equal(incErr.FailedAgents, fallback.RetryIfTime.FailedAgents) || fallback.EvidenceCheck == nil || d1Calls != 1 ||
+		len(fallback.Findings) != 1 || fallback.Findings[0].Title != "clean bug" || len(fallback.IncompleteDirections) != 1 ||
+		fallback.Coverage == nil || fallback.Coverage.ReusedDirections != 1 {
 		t.Fatalf("unusable checkpoint fallback: clean calls=%d retry=%v coverage=%+v findings=%v err=%v", d1Calls, fallback.RetryIfTime, fallback.Coverage, fallback.Findings, err)
 	}
 
 	// Final attempt with RetryIncomplete=false: dir-clean is reused from checkpoint (d1Calls stays 1),
 	// dir-truncated runs again, still hits budget limit, and is dropped cleanly without polluting findings.
 	d2Before := d2Calls
+	stages = nil
 	res, err := Run(context.Background(), Options{
+		Progress:        progress,
 		Input:           input,
 		Client:          makeClient(),
 		Model:           "fake",
@@ -523,6 +552,9 @@ func TestTruncatedDirectionRetriesViaCheckpointAndDropsWhenExhausted(t *testing.
 	}
 	if d2Calls <= d2Before {
 		t.Fatalf("expected dir-truncated to re-run on retry, d2Calls=%d before=%d", d2Calls, d2Before)
+	}
+	if !slices.Equal(stages, []string{"directions 1/2"}) {
+		t.Fatalf("expected only the restored direction to count: %v", stages)
 	}
 	if len(res.Findings) != 1 || res.Findings[0].Title != "clean bug" {
 		t.Fatalf("expected truncated direction findings to be dropped and clean findings kept, got %+v", res.Findings)

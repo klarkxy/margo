@@ -96,6 +96,7 @@ const (
 	ErrClassRefused               ErrorClass = "refused"
 	ErrClassTooLarge              ErrorClass = "too_large"
 	ErrClassCanceled              ErrorClass = "canceled"
+	ErrClassHandoff               ErrorClass = "handoff"
 	ErrClassInternal              ErrorClass = "internal"
 )
 
@@ -143,6 +144,7 @@ type AttemptSummary struct {
 	RequestID    string
 	Outcome      string
 	UserCanceled bool
+	FreshPending bool
 	ErrorClass   ErrorClass
 	StartedAt    time.Time
 	FinishedAt   time.Time
@@ -455,7 +457,7 @@ func Decide(in Input) Decision {
 		return d
 	}
 	if req := in.Request; req != nil && req.Via == string(TriggerBatchRetry) {
-		if req.BatchAttemptID == in.LastFinishedID {
+		if req.BatchAttemptID == in.LastFinishedID || resumesBatchHandoff(in, req) {
 			return batchRetry(in, d)
 		}
 		// A completed retry or newer attempt consumes the pinned request.
@@ -492,8 +494,12 @@ func Decide(in Input) Decision {
 			d.RetryTimeLimit = limit
 		}
 		params := in.Request.Params
-		if len(manualSeq) > 0 {
-			params.Fresh = false
+		if n := len(manualSeq); n > 0 {
+			// Only a matching handoff can carry an unused --fresh. Older
+			// journals and ordinary retries keep their existing resume behavior.
+			last := manualSeq[n-1]
+			params.Fresh = params.Fresh && in.Request.ID != "" && last.FreshPending &&
+				last.Outcome == state.OutcomeInterrupted && last.ErrorClass == ErrClassHandoff && last.Retry == 0
 		}
 		switch {
 		case seq.terminal:
@@ -727,6 +733,19 @@ func RecheckGate(in Input) (Reason, time.Time) {
 		}
 	})
 	return reason, at
+}
+
+// A batch is one-shot. Only an explicit handoff of this exact request can
+// continue it after a started attempt. A crash still consumes the attempt.
+func resumesBatchHandoff(in Input, req *state.Request) bool {
+	for i := len(in.Attempts) - 1; i >= 0; i-- {
+		a := in.Attempts[i]
+		if a.ID == in.LastFinishedID {
+			return a.Trigger == TriggerBatchRetry && a.RequestID == req.ID && strings.EqualFold(a.Head, req.Head) &&
+				a.Outcome == state.OutcomeInterrupted && a.ErrorClass == ErrClassHandoff
+		}
+	}
+	return false
 }
 
 func batchRetry(in Input, d Decision) Decision {

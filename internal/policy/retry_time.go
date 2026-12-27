@@ -83,6 +83,11 @@ func retryTimeLimit(seq []AttemptSummary, job time.Duration) (time.Duration, boo
 		}
 		elapsed := a.FinishedAt.Sub(a.StartedAt)
 		if a.Outcome == state.OutcomeInterrupted {
+			// An accepted service handoff continues this attempt. It keeps
+			// the previous failures' time charges and all recorded token usage.
+			if a.ErrorClass == ErrClassHandoff {
+				continue
+			}
 			// An orphan's exact stop time is unknown. Charge the upper bound
 			// through restart, including possible downtime before the historical
 			// deadline, so crashes cannot reset retries.

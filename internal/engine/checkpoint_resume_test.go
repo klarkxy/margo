@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -169,14 +170,37 @@ func setupEngineCheckpointRepo(t *testing.T) (localDir, baseSHA, headSHA string)
 	return local, baseSHA, headSHA
 }
 
+type checkpointResumeMode int
+
+const (
+	resumeAfterFailure checkpointResumeMode = iota
+	resumeAfterHandoff
+	resumeDuringFlashReplay
+)
+
 func TestEngineRunnerExecutorResumesCheckpointAcrossRetryWithDeltaUsage(t *testing.T) {
+	testRunnerCheckpointResume(t, resumeAfterFailure)
+}
+
+func TestEngineRunnerExecutorResumesCheckpointAcrossHandoffWithDeltaUsage(t *testing.T) {
+	testRunnerCheckpointResume(t, resumeAfterHandoff)
+}
+
+func TestEngineRunnerExecutorHandoffDuringFlashReplay(t *testing.T) {
+	testRunnerCheckpointResume(t, resumeDuringFlashReplay)
+}
+
+func testRunnerCheckpointResume(t *testing.T, mode checkpointResumeMode) {
+	t.Helper()
+	handoff, flash := mode != resumeAfterFailure, mode == resumeDuringFlashReplay
+	t.Setenv("GIT_ALLOW_PROTOCOL", "file")
 	store.IsolateUserDirsForTest(t)
 	t.Cleanup(store.SetConfigDirForTest(t.TempDir()))
 	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
 	secret.UseMemoryForTest(t)
 
 	_, baseSHA, headSHA := setupEngineCheckpointRepo(t)
-	cpStore := review.NewCheckpointStore(t.TempDir())
+	stateDir, checkpointDir := t.TempDir(), t.TempDir()
 
 	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -196,10 +220,11 @@ func TestEngineRunnerExecutorResumesCheckpointAcrossRetryWithDeltaUsage(t *testi
 			http.NotFound(w, r)
 		}
 	}))
-	defer ghSrv.Close()
+	t.Cleanup(ghSrv.Close)
 
 	var mu sync.Mutex
-	failD2 := true
+	failD2 := !handoff
+	d2Started, d2Canceled := make(chan struct{}), make(chan struct{})
 	stageCalls := map[string]int{}
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
@@ -219,9 +244,12 @@ func TestEngineRunnerExecutorResumesCheckpointAcrossRetryWithDeltaUsage(t *testi
 		}
 		mu.Lock()
 		shouldFailD2 := failD2
+		// Ignore transport retries of the synthetic 503. A handoff counts
+		// both the canceled stream and the successor's completed stream.
 		if stage != "d2" || !shouldFailD2 {
 			stageCalls[stage]++
 		}
+		call := stageCalls[stage]
 		mu.Unlock()
 
 		writeSSE := func(content string, inTok, outTok int) {
@@ -237,6 +265,37 @@ func TestEngineRunnerExecutorResumesCheckpointAcrossRetryWithDeltaUsage(t *testi
 		case "d1":
 			writeSSE(`{"findings":[{"kind":"bug","severity":"error","path":"pkg/f1.go","start_line":2,"end_line":2,"title":"d1 bug","scenario":"bad","evidence":[]}]}`, 60, 15)
 		case "d2":
+			if flash {
+				// Save a tool turn, bill a reasoning-only failure, and interrupt its
+				// compact replay. After restart the next billed failure can retry
+				// but cannot use a second compact instruction or repeat the tool.
+				if !strings.Contains(body, `"reasoning_effort":"low"`) || !strings.Contains(body, `"max_tokens":`) ||
+					strings.Contains(body, "Output limit reached.") != (call == 3) ||
+					strings.Contains(body, `"tool_call_id":"read-f2"`) != (call > 1) {
+					t.Errorf("unexpected Flash history or request policy on d2 call %d", call)
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				switch call {
+				case 1:
+					fmt.Fprint(w, `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"read-f2","function":{"name":"read_file","arguments":"{\"path\":\"pkg/f2.go\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":2}}`+"\n\ndata: [DONE]\n\n")
+					return
+				case 2, 4:
+					fmt.Fprint(w, `data: {"error":{"type":"api_error","message":"an empty reply - cut at its length, the whole output spent on reasoning"},"usage":{"prompt_tokens":20,"prompt_cache_hit_tokens":8,"completion_tokens":14,"completion_tokens_details":{"reasoning_tokens":14}}}`+"\n\n")
+					return
+				}
+			}
+			if handoff && ((!flash && call == 1) || (flash && call == 3)) {
+				// Leave this stream open without sending a result or usage.
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.(http.Flusher).Flush()
+				close(d2Started)
+				select {
+				case <-r.Context().Done():
+					close(d2Canceled)
+				case <-t.Context().Done():
+				}
+				return
+			}
 			if shouldFailD2 {
 				http.Error(w, `{"error":{"message":"transient 503"}}`, http.StatusServiceUnavailable)
 				return
@@ -244,136 +303,246 @@ func TestEngineRunnerExecutorResumesCheckpointAcrossRetryWithDeltaUsage(t *testi
 			writeSSE(`{"findings":[{"kind":"security","severity":"warning","path":"pkg/f2.go","start_line":3,"end_line":3,"title":"d2 sec","scenario":"bad2","evidence":[]}]}`, 70, 20)
 		}
 	}))
-	defer llmSrv.Close()
+	t.Cleanup(llmSrv.Close)
 
 	if err := secret.Set("up", "sk-test"); err != nil {
 		t.Fatal(err)
 	}
-
-	st, err := state.Open(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	book, err := state.OpenBook(st, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	clock := newFakeClock()
-	watcher := newFakeWatcher()
-	pub := newFakePublisher()
 
 	disableFilter := false
 	cfg := store.DefaultConfig()
 	cfg.Concurrency = 1
 	cfg.ConservativeFilter = &disableFilter
 	cfg.Model = "up/m1"
+	if flash {
+		cfg.Model, cfg.Effort = "up/deepseek-v4.1-flash", "low"
+	}
 	cfg.Plan = "survey"
 	cfg.Providers = []store.ProviderConfig{
 		{Name: "up", Protocol: store.ProtocolOpenAIChat, BaseURL: llmSrv.URL + "/v1"},
 	}
 	cfg.Repos = []store.RepoConfig{{Name: "o/r"}}
 
-	ghClient := &gh.Client{
-		BaseURL: ghSrv.URL,
-		Token:   "gh-token",
-		HTTP:    ghSrv.Client(),
+	openEngine := func() (*Engine, *fakeClock) {
+		t.Helper()
+		st, err := state.Open(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		book, err := state.OpenBook(st, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		clock := newFakeClock()
+		watcher := newFakeWatcher()
+		watcher.release <- struct{}{}
+		eng, err := New(Options{
+			LoadConfig: func() (store.Config, error) { return cfg, nil },
+			Store:      st,
+			Book:       book,
+			Watcher:    watcher,
+			Executor: RunnerExecutor{
+				GitHub:      &gh.Client{BaseURL: ghSrv.URL, Token: "gh-token", HTTP: ghSrv.Client()},
+				Book:        book,
+				Checkpoints: review.NewCheckpointStore(checkpointDir),
+			},
+			Publisher: newFakePublisher(),
+			Clock:     clock,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return eng, clock
 	}
-	realExec := RunnerExecutor{
-		GitHub:      ghClient,
-		Book:        book,
-		Checkpoints: cpStore,
+	start := func(eng *Engine) <-chan struct{} {
+		done := make(chan struct{})
+		ctx := t.Context()
+		go func() {
+			defer close(done)
+			if err := eng.Run(ctx); err != nil {
+				t.Errorf("engine run: %v", err)
+			}
+		}()
+		t.Cleanup(func() {
+			select {
+			case <-done:
+			case <-time.After(20 * time.Second):
+				t.Error("engine did not stop after test cancellation")
+			}
+		})
+		return done
 	}
-	eng, err := New(Options{
-		LoadConfig: func() (store.Config, error) { return cfg, nil },
-		Store:      st,
-		Book:       book,
-		Watcher:    watcher,
-		Executor:   realExec,
-		Publisher:  pub,
-		Clock:      clock,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		_ = eng.Run(ctx)
-	}()
-	defer func() {
-		cancel()
-		<-done
-	}()
-	watcher.release <- struct{}{}
 
+	eng, clock := openEngine()
+	done := start(eng)
 	key := state.NewPRKey("o", "r", 9)
-	att0ID, err := eng.Request(ctx, key, state.ReviewParams{Fresh: true}, "cli")
+	att0ID, err := eng.Request(t.Context(), key, state.ReviewParams{Fresh: true}, "cli")
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// Wait for Attempt 0 to fail transiently on d2 (agent.callWithRetries sleeps 2s+4s+8s=14s on 503,
-	// plus Windows git.exe worktree overhead, so allow a generous 60s ceiling).
-	var att0 AttemptView
-	deadline := time.Now().Add(60 * time.Second)
-	for time.Now().Before(deadline) {
-		if att0ID == "" {
-			if history := eng.Attempts("", 1); len(history) > 0 {
-				att0ID = history[0].ID
-			}
+	wantOutcome, wantClass := state.OutcomeFailed, policy.ErrClassProviderTransient
+	wantRetry, wantD2 := 1, 1
+	var request *state.Request
+	if handoff {
+		select {
+		case <-d2Started:
+		case <-time.After(60 * time.Second):
+			t.Fatalf("d2 never started: %+v", eng.Attempts("", 2))
 		}
-		v, ok := eng.Attempt(att0ID)
-		if ok && v.Outcome != "" {
-			att0 = v
-			break
+		waitForD1Checkpoint(t, checkpointDir)
+		select {
+		case <-d2Canceled:
+			t.Fatal("d2 was canceled before handoff")
+		default:
 		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if att0.Outcome != state.OutcomeFailed || att0.ErrorClass != policy.ErrClassProviderTransient {
-		t.Fatalf("attempt 0 = %+v, want failed / provider_transient", att0)
-	}
-	if att0.Usage == nil || (att0.Usage.UncachedInput+att0.Usage.Output) != 185 {
-		t.Fatalf("attempt 0 usage = %+v, want 185 tokens (survey 60 + planner 50 + d1 75)", att0.Usage)
+		request = eng.Book().Request(key)
+		if request == nil || request.ID == "" || !request.Params.Fresh {
+			t.Fatalf("missing original fresh request: %+v", request)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		if err := eng.BeginHandoff(ctx); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-done:
+		case <-ctx.Done():
+			t.Fatal("first engine did not finish handoff")
+		}
+		select {
+		case <-d2Canceled:
+		case <-ctx.Done():
+			t.Fatal("handoff did not cancel the d2 stream")
+		}
+		wantOutcome, wantClass = state.OutcomeInterrupted, policy.ErrClassHandoff
+		wantRetry, wantD2 = 0, 2
 	}
 
-	// Flip d2 to succeed and advance clock past Retry 1 backoff (1m); Fresh must NOT wipe checkpoint!
-	mu.Lock()
-	failD2 = false
-	mu.Unlock()
-	clock.Advance(policy.Backoff(1) + time.Second)
+	att0 := waitForCheckpointAttempt(t, eng, key, "")
+	if att0ID != "" && att0.ID != att0ID {
+		t.Fatalf("first attempt = %s, request returned %s", att0.ID, att0ID)
+	}
+	if att0.Outcome != wantOutcome || att0.ErrorClass != wantClass || att0.Retry != 0 || att0.DraftID != "" ||
+		att0.Trigger != policy.TriggerManual || att0.Params == nil || !att0.Params.Fresh {
+		t.Fatalf("attempt 0 = %+v, want %s / %s without a draft", att0, wantOutcome, wantClass)
+	}
+	firstUsage := state.Usage{UncachedInput: 150, Output: 35} // Survey, planner and d1.
+	nextUsage := state.Usage{UncachedInput: 70, Output: 20}   // Completed d2 only.
+	if flash {
+		wantD2 = 5
+		firstUsage = state.Usage{UncachedInput: 172, CacheRead: 8, Output: 51, Reasoning: 14}
+		nextUsage = state.Usage{UncachedInput: 82, CacheRead: 8, Output: 34, Reasoning: 14}
+	}
+	if att0.Usage == nil || *att0.Usage != firstUsage {
+		t.Fatalf("attempt 0 usage = %+v, want %+v", att0.Usage, firstUsage)
+	}
 
-	var att1 AttemptView
-	deadline = time.Now().Add(60 * time.Second)
-	for time.Now().Before(deadline) {
-		snap := eng.Snapshot()
-		for _, pv := range snap.PRs {
-			if pv.Key == key && pv.Last != nil && pv.Last.ID != att0ID && pv.Last.Outcome != "" {
-				att1 = *pv.Last
-				break
-			}
+	if handoff {
+		// Reopen every store. Do not submit a second request or advance a retry timer.
+		eng, clock = openEngine()
+		if got := eng.Book().Request(key); got == nil || got.ID != request.ID || got.Params != request.Params || got.Via != request.Via {
+			t.Fatalf("reopened request = %+v, want %+v", got, request)
 		}
-		if att1.ID != "" {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if att1.Outcome != state.OutcomeSucceeded || att1.Retry != 1 || att1.DraftID == "" {
-		t.Fatalf("attempt 1 = %+v, want succeeded retry=1 with draft", att1)
-	}
-	// Attempt 1 must report ONLY delta tokens for d2 (70 + 20 = 90), never double-counting Attempt 0's 185 tokens!
-	if att1.Usage == nil || (att1.Usage.UncachedInput+att1.Usage.Output) != 90 {
-		t.Fatalf("attempt 1 delta usage = %+v, want 90 tokens (d2 only)", att1.Usage)
-	}
-	mu.Lock()
-	if stageCalls["survey"] != 1 || stageCalls["planner"] != 1 || stageCalls["d1"] != 1 || stageCalls["d2"] != 1 {
+		start(eng)
+	} else {
+		mu.Lock()
+		failD2 = false
 		mu.Unlock()
-		t.Fatalf("stageCalls across retry = %+v, want each stage executed cleanly exactly once", stageCalls)
+		clock.Advance(policy.Backoff(1) + time.Second)
 	}
-	mu.Unlock()
 
-	savedDraft, err := book.LoadDraft(att1.DraftID)
-	if err != nil || len(savedDraft.Findings) != 2 || savedDraft.IsIncomplete() {
+	att1 := waitForCheckpointAttempt(t, eng, key, att0.ID)
+	if att1.Outcome != state.OutcomeSucceeded || att1.Retry != wantRetry || att1.DraftID == "" ||
+		att1.Trigger != policy.TriggerManual || att1.Params != nil && att1.Params.Fresh {
+		t.Fatalf("attempt 1 = %+v, want manual continuation retry=%d with draft", att1, wantRetry)
+	}
+	if att1.Usage == nil || *att1.Usage != nextUsage {
+		t.Fatalf("attempt 1 delta usage = %+v, want %+v", att1.Usage, nextUsage)
+	}
+	if handoff {
+		// AttemptView omits the request ID. Check both durable starts to
+		// exclude a replacement request that happens to have the same HEAD.
+		var starts []state.AttemptEvent
+		report, err := eng.store.ScanAttempts(func(ev state.AttemptEvent) error {
+			if ev.Ev == state.EvStarted {
+				starts = append(starts, ev)
+			}
+			return nil
+		})
+		if err != nil || len(report.Skipped) != 0 || len(starts) != 2 || starts[0].ID != att0.ID || starts[1].ID != att1.ID ||
+			starts[0].RequestID != request.ID || starts[1].RequestID != request.ID {
+			t.Fatalf("handoff starts = %+v, want two attempts for %s (scan=%+v, err=%v)", starts, request.ID, report, err)
+		}
+		if pending := eng.Book().Request(key); pending != nil {
+			t.Fatalf("completed request still pending: %+v", pending)
+		}
+		wantTokens := int64(275) // 185 from the first pass and 90 from the second.
+		if flash {
+			wantTokens += 12 + 2*34 // One tool turn and two billed cuts, including reasoning.
+		}
+		if got := eng.StatusSummary(clock.Now()).DayTokens; got != wantTokens {
+			t.Fatalf("usage across handoff = %d, want %d", got, wantTokens)
+		}
+	}
+	mu.Lock()
+	calls := maps.Clone(stageCalls)
+	mu.Unlock()
+	want := map[string]int{"survey": 1, "planner": 1, "d1": 1, "d2": wantD2}
+	if !maps.Equal(calls, want) {
+		t.Fatalf("stage calls = %v, want %v", calls, want)
+	}
+
+	savedDraft, err := eng.Book().LoadDraft(att1.DraftID)
+	if err != nil || savedDraft.HeadSHA != headSHA || len(savedDraft.Findings) != 2 || savedDraft.IsIncomplete() {
 		t.Fatalf("saved draft = %+v err=%v, want 2 complete findings", savedDraft, err)
 	}
+	paths := map[string]bool{}
+	for _, f := range savedDraft.Findings {
+		paths[f.Path] = true
+	}
+	if !paths["pkg/f1.go"] || !paths["pkg/f2.go"] {
+		t.Fatalf("missing restored or resumed finding: %+v", savedDraft.Findings)
+	}
+}
+
+func waitForCheckpointAttempt(t *testing.T, eng *Engine, key state.PRKey, previous string) AttemptView {
+	t.Helper()
+	// Allow for Windows git.exe worktree setup and the 503 transport backoff.
+	for deadline := time.Now().Add(time.Minute); time.Now().Before(deadline); {
+		for _, pr := range eng.Snapshot().PRs {
+			if pr.Key == key && pr.Last != nil && pr.Last.ID != previous && pr.Last.Outcome != "" {
+				return *pr.Last
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("no completion for %s after %q: %+v", key, previous, eng.Attempts("", 3))
+	return AttemptView{}
+}
+
+func waitForD1Checkpoint(t *testing.T, dir string) {
+	t.Helper()
+	cpStore := review.NewCheckpointStore(dir)
+	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); {
+		files, err := filepath.Glob(filepath.Join(dir, "*.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, file := range files {
+			cp, err := cpStore.Load(strings.TrimSuffix(filepath.Base(file), ".json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cp == nil || !cp.SurveyDone || len(cp.Directions) != 2 {
+				continue
+			}
+			d1 := cp.CompletedReviewers["d:1"]
+			if len(cp.CompletedReviewers) == 1 && len(d1.Candidates) == 1 && d1.Candidates[0].Path == "pkg/f1.go" {
+				return
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("d1 result did not reach the on-disk checkpoint while d2 was blocked")
 }

@@ -38,9 +38,9 @@ func TestBatchRetryPreviewCommitAndDedup(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	for _, action := range []string{"preview", "commit", "progress", "stop"} {
+	for _, action := range []string{"preview", "commit", "progress", "active", "stop"} {
 		method := "POST"
-		if action == "progress" {
+		if action == "progress" || action == "active" {
 			method = "GET"
 		}
 		if got := f.request(t, method, batchRetryPath+action, "", f.addr, "{}").Code; got != http.StatusUnauthorized {
@@ -82,6 +82,10 @@ func TestBatchRetryPreviewCommitAndDedup(t *testing.T) {
 	// Lose the first response body. Recovery has only the original batch ID.
 	if got := f.request(t, "POST", batchRetryPath+"commit", "Bearer "+f.token, f.addr, string(body)).Code; got != http.StatusOK {
 		t.Fatalf("first commit: %d", got)
+	}
+	index, err := client.ActiveBatchRetries(ctx)
+	if err != nil || index.Account != commit.Account || len(index.IDs) != 1 || index.IDs[0] != commit.BatchID {
+		t.Fatalf("discovery after lost response: %+v, %v", index, err)
 	}
 	progress, err := client.BatchRetryProgress(ctx, commit.BatchID)
 	if err != nil || progress.BatchID != commit.BatchID || len(progress.Items) != 1 || progress.Items[0].AttemptID != selected.AttemptID || progress.Items[0].RequestID == "" {

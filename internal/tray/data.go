@@ -89,13 +89,15 @@ type reloadFlags struct {
 }
 
 type traySummary struct {
-	online    bool
-	paused    bool
-	state     State
-	running   int
-	attention int
-	degraded  bool
-	readiness string
+	online       bool
+	paused       bool
+	state        State
+	running      int
+	waiting      int
+	attention    int
+	queueUnknown bool
+	degraded     bool
+	readiness    string
 }
 
 // requestReload marks data to read again and wakes the poller.
@@ -252,6 +254,14 @@ func (a *App) Refresh(ctx context.Context) ([]Event, error) {
 	}
 	wg.Wait()
 
+	// Switching to default credentials clears the configured user, but
+	// the old dedicated login can remain cached for a minute. A concurrent
+	// auth read may also predate the switch. Fetch it again next poll.
+	if next.ConfigLoaded && next.ConfigErr == nil && next.Config.ActiveGitHubUser == "" &&
+		(prev.Config.ActiveGitHubUser != "" || next.Config.Config.GitHub.User == "" && (next.Auth.ActiveUser != "" || next.Auth.ConfiguredUser != "")) {
+		next.Auth, next.AuthLoaded, next.authAt = api.GitHubAuthStatus{}, false, time.Time{}
+	}
+
 	next.PRsErr, next.DraftErr = prsErr, draftsErr
 	if prsErr == nil {
 		next.PRs = prs
@@ -263,7 +273,7 @@ func (a *App) Refresh(ctx context.Context) ([]Event, error) {
 	next.Items = inbox(next.PRs, next.Drafts)
 
 	var events []Event
-	if prsErr == nil && draftsErr == nil {
+	if next.workbenchCurrent() {
 		events = a.notify.observe(next.Items, next.Drafts)
 	}
 	a.publish(&next)
@@ -344,6 +354,9 @@ func (a *App) publish(s *Snapshot) {
 			next = &copy
 		}
 		previousAccount := a.identity()
+		// A hidden frame may have coalesced the switch and a subsequent
+		// verification of the same login with different credentials.
+		changedCredentials := !strings.EqualFold(a.snap.Config.ActiveGitHubUser, next.Config.ActiveGitHubUser)
 		if next.generation != a.snap.generation || next.Config.Revision != a.snap.Config.Revision {
 			a.models.catalog = nil
 			a.models.provider.results = nil
@@ -353,15 +366,17 @@ func (a *App) publish(s *Snapshot) {
 		a.snap = next
 		a.cfg.sync(next)
 		a.recoverModelList()
-		if login := a.identity(); previousAccount != login {
+		if login := a.identity(); previousAccount != login || changedCredentials {
 			a.prs.history = historyPage{account: login}
 			a.prs.dialog = reviewDialog{}
 			a.prs.batch = batchView{}
+			a.prs.batchIndex = nil
 			a.prs.receipts = nil
 			a.prs.exclusions = nil
 			a.prs.target = ""
 			a.prs.detail = nil
 		}
+		a.syncBatch()
 	}
 	// A hidden window may not draw a frame for days. Keep the most recent
 	// snapshot, preserving the order of any queued actions and navigation.
@@ -375,6 +390,14 @@ func (a *App) publish(s *Snapshot) {
 	a.requestRedraw()
 }
 
+func pollFailed(st api.Status) bool {
+	if st.Health == nil || st.Health.PollSummary == nil {
+		return false
+	}
+	ps := st.Health.PollSummary
+	return ps.RateLimited || ps.FailureKind != "" || ps.FailedOwners+ps.FailedRepos > 0
+}
+
 func summarize(s *Snapshot) traySummary {
 	sum := traySummary{online: s.Online, paused: s.Status.Paused, running: s.Status.Running}
 	if !s.Online {
@@ -385,12 +408,10 @@ func summarize(s *Snapshot) traySummary {
 	if h := s.Status.Health; h != nil && h.Readiness != "" {
 		sum.readiness = h.Readiness
 	}
-	for _, it := range s.Items {
-		if it.Attention != attnNone {
-			sum.attention++
-		}
-	}
-	sum.degraded = s.PRsErr != nil || s.DraftErr != nil || s.ConfigErr != nil
+	queue := s.queueStats()
+	sum.waiting, sum.attention = queue.counts[queueWaiting], queue.attention
+	sum.queueUnknown = queue.counts == nil
+	sum.degraded = sum.queueUnknown || s.ConfigErr != nil || pollFailed(s.Status)
 	switch {
 	case sum.readiness == api.DaemonRecoveryFailed:
 		sum.state = StateError
@@ -398,7 +419,7 @@ func summarize(s *Snapshot) traySummary {
 		sum.state = StateOffline
 	case sum.attention > 0:
 		sum.state = StatePending
-	case sum.running > 0:
+	case sum.running > 0 || s.Status.Ready > 0 || queue.activeWait:
 		sum.state = StateBusy
 	default:
 		sum.state = StateIdle
@@ -444,7 +465,11 @@ func (a *App) Tooltip() string {
 	if sum.paused {
 		lines[0] += " · " + tr(lang, "service.paused")
 	}
-	lines = append(lines, trf(lang, "tray.counts", sum.running, sum.attention))
+	if sum.queueUnknown {
+		lines = append(lines, trf(lang, "tray.unknownCounts", sum.running))
+	} else {
+		lines = append(lines, trf(lang, "tray.counts", sum.running, sum.waiting, sum.attention))
+	}
 	if sum.readiness == api.DaemonRecoveryFailed {
 		lines = append(lines, tr(lang, "service.recoveryFailed"))
 	}

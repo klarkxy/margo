@@ -61,6 +61,7 @@ func TestActiveTimeoutAcrossOverflowRetryAndHomeFailover(t *testing.T) {
 		want    []time.Duration
 	}{
 		{"service", true, 8 * time.Minute, []time.Duration{8 * time.Minute, 6 * time.Minute, 2 * time.Minute}},
+		{"fresh before first save", true, 8 * time.Minute, []time.Duration{8 * time.Minute, 6 * time.Minute, 2 * time.Minute}},
 		{"queue cap", true, 8 * time.Minute, []time.Duration{8 * time.Minute, 5 * time.Minute, time.Minute}},
 		{"queue exhausted", true, 8 * time.Minute, []time.Duration{8 * time.Minute, 4 * time.Minute}},
 		{"exhausted", true, 6 * time.Minute, []time.Duration{6 * time.Minute, 4 * time.Minute}},
@@ -74,7 +75,13 @@ func TestActiveTimeoutAcrossOverflowRetryAndHomeFailover(t *testing.T) {
 			var failures []string
 			rejection := &llm.HTTPError{StatusCode: 401}
 			opts := ReviewOptions{Model: "@daily", Timeout: tc.timeout, shareTimeout: tc.shared, OnFailover: func(name string, err error) { failures = append(failures, name) }}
+			// None of these passes saves a checkpoint. The time and token
+			// charges must advance without consuming the fresh request.
+			opts.Fresh = tc.name == "fresh before first save"
 			run := func(ctx context.Context, pass review.Options) (review.Result, error) {
+				if pass.Fresh != opts.Fresh || review.FreshCheckpointPending(ctx) != opts.Fresh {
+					t.Fatalf("pass %d: fresh=%v pending=%v", len(limits)+1, pass.Fresh, review.FreshCheckpointPending(ctx))
+				}
 				if (pass.JobWindow != nil) != tc.shared {
 					t.Fatalf("unexpected service deadline guard: shared=%v", tc.shared)
 				}
