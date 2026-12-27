@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/state"
@@ -85,6 +86,82 @@ func TestRetryRequiresCurrentFailureAndNewService(t *testing.T) {
 	}
 	if len(f.calls) != 0 {
 		t.Fatalf("unexpected operations: %v", f.calls)
+	}
+}
+
+func TestRetryUsesBothFailureAndLastAttempt(t *testing.T) {
+	f := sampleClient()
+	v := &f.prs[1]
+	batch := *v.Last
+	batch.ID, batch.Trigger = "batch-failure", policy.TriggerBatchRetry
+	v.Last = &batch
+	eligible := true
+	v.Current.RetryEligible = &eligible
+	a := newTestApp(f)
+	a.drain()
+	a.openPR("fei-craft/ds-bot", 4616)
+	it, _ := a.selectedPR()
+	a.reviewAgain(it)
+	m := a.prs.manual
+	if m.retryID != "att-fail" || m.lastAttemptID != batch.ID || !a.retryCurrent(m, it.Repo, it.Number) {
+		t.Fatalf("retry form %+v", m)
+	}
+	it.View.Last.ID = "newer-batch"
+	if a.retryCurrent(m, it.Repo, it.Number) {
+		t.Fatal("new batch reused confirmation")
+	}
+	it.View.Last.ID = m.retryID
+	eligible = false
+	if _, ok := a.retryTarget(it); ok {
+		t.Fatal("unowned failure enabled")
+	}
+	it.View.Current.RetryEligible = nil
+	it.View.Current.Attempts = 0
+	if _, ok := a.retryTarget(it); ok || a.reason(it) != a.T("target.unowned") {
+		t.Fatal("legacy replay enabled or shown with retry advice")
+	}
+}
+
+type conflictActions struct{ *fakeClient }
+
+func (f conflictActions) RetryReview(context.Context, string, state.ReviewParams, engine.ReviewTarget) (state.PRKey, string, error) {
+	return state.PRKey{}, "", &api.Error{Status: 409}
+}
+func (f conflictActions) CancelReviewTarget(context.Context, string, engine.ReviewTarget) error {
+	return &api.Error{Status: 409}
+}
+
+func TestTargetConflictStaysOnSelectedPR(t *testing.T) {
+	for _, action := range []string{"retry", "stop"} {
+		for _, changed := range []bool{false, true} {
+			f := sampleClient()
+			a := newTestApp(f)
+			a.drain()
+			a.client = conflictActions{f}
+			if action == "retry" {
+				a.openPR("fei-craft/ds-bot", 4616)
+				it, _ := a.selectedPR()
+				a.reviewAgain(it)
+				a.prs.manual.open = false
+				a.submitReview(a.prs.manual, it.Repo, it.Number)
+			} else {
+				a.openPR("klarkxy/margo", 414)
+				it, _ := a.selectedPR()
+				a.askReview(it, "stop")
+				a.executeReview(a.prs.dialog)
+			}
+			if !a.isBusy("pr.action") {
+				t.Fatalf("%s not sent", action)
+			}
+			// A row click changes selection without navigation or a new epoch.
+			if changed {
+				a.prs.selected = prKey("klarkxy/dorothy", 7)
+			}
+			settle(t, a, func() bool { return !a.isBusy("pr.action") })
+			if slices.Contains(a.toasts, a.T("pr.changed")) == changed {
+				t.Fatalf("%s changed=%v: %v", action, changed, a.toasts)
+			}
+		}
 	}
 }
 

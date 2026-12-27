@@ -123,6 +123,8 @@ margo repos set my-org/service --max-lines unlimited
 margo config explain --repo my-org/service
 ```
 
+新しいコミットや上限の変更があっても、`too_large` と記録された試行 ID は `margo jobs retry` で再試行できません。自動監視は新しいコミットを再判定します。行数上限を適用せずに現在のコミットをレビューするには、`margo pr` で手動レビューを開始してください。
+
 `--max-lines unlimited`、`--max-lines default`、`--max-lines 0` はどれもリポジトリ設定を解除する指定で、グローバルの `max_lines` は引き続き適用されます。たとえばグローバルの上限が 100 行、リポジトリの上書きが 5000 行なら、解除後は 100 行に戻り、`margo config explain --repo` には `source=config` と表示されます。
 
 `inline_min_severity` は、インラインコメントとして投稿する指摘の最低重大度です。`critical`、`error`、`warning`、`info` を指定できます。既定値は `warning` です。その場合、`info` の指摘は別々のインラインコメントや通知ではなく、レビュー要約の折りたたみ可能な `<details>` 欄に入ります。`info` に設定すると、すべての指摘をインラインにする従来の動作に戻せます。`config.json` でグローバルに、または `repos[]` でリポジトリ単位に設定できます。リポジトリ設定が優先され、その値と出所は `margo config explain --repo` で確認できます。

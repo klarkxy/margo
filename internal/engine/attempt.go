@@ -56,6 +56,16 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 	if req := e.book.Request(pr.key); req != nil && req.ID == d.RequestID {
 		attempt.ExpectedHead = req.Head
 		attempt.cliRetry = req.Via == ViaCLIRetry
+		if owner := req.ReviewAccount(); owner != "" || req.AwaitingAccount {
+			// CLI receipts and tray retries use different persisted fields.
+			// Pin the client before rechecking the owner, including the
+			// in-process identity for requests admitted before discovery.
+			attempt.retryBinding = e.readClient().PinReads(owner)
+			if owner != "" && !strings.EqualFold(owner, e.retryLogin()) ||
+				req.AwaitingAccount && !e.matchesRequestOwner(pr, req) {
+				return false
+			}
+		}
 	}
 	if target != nil {
 		attempt.ExpectedHead = head

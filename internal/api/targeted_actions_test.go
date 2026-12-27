@@ -15,6 +15,7 @@ import (
 	"github.com/klarkxy/margo/internal/engine/enginetest"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/policy"
+	"github.com/klarkxy/margo/internal/secret"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -111,9 +112,52 @@ func TestTargetedActionsDoNotDowngrade(t *testing.T) {
 	}
 }
 
+func TestCanceledAccountChangeDoesNotMutateCredentials(t *testing.T) {
+	secret.UseMemoryForTest(t)
+	f := newAPIFixture(t)
+	cfg := store.DefaultConfig()
+	cfg.GitHub = store.GitHubConfig{User: "alice", Accounts: []string{"alice"}}
+	if err := store.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := secret.SetGitHub("alice", "fake-token"); err != nil {
+		t.Fatal(err)
+	}
+	h := f.handler()
+	for _, tc := range []struct{ method, path, body string }{
+		{http.MethodDelete, "/api/github/auth/accounts/alice", ""},
+		{http.MethodPost, "/api/github/auth/select", `{"login":""}`},
+	} {
+		ctx, cancel := context.WithCancel(t.Context())
+		req := httptest.NewRequestWithContext(ctx, tc.method, "http://"+f.addr+tc.path, strings.NewReader(tc.body))
+		req.Header.Set("Authorization", "Bearer "+f.token)
+		rec := httptest.NewRecorder()
+		h.authOpMu.Lock()
+		done := make(chan struct{})
+		go func() { defer close(done); h.ServeHTTP(rec, req) }()
+		cancel()
+		h.authOpMu.Unlock()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("canceled operation blocked")
+		}
+		if rec.Code < 400 {
+			t.Fatalf("%s: status %d", tc.path, rec.Code)
+		}
+		got, err := store.LoadConfig()
+		if err != nil || got.GitHub.User != "alice" || len(got.GitHub.Accounts) != 1 {
+			t.Fatalf("configuration changed: %v", err)
+		}
+		if tok, err := secret.GetGitHub("alice"); err != nil || tok != "fake-token" {
+			t.Fatal("canceled logout deleted credential")
+		}
+	}
+}
+
 func TestAcceptInvitationBindsVerifiedAccount(t *testing.T) {
 	var patches, lists atomic.Int32
-	var swap atomic.Bool
+	var swap, swapDuringList atomic.Bool
 	var handler *Handler
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method + " " + r.URL.Path {
@@ -127,8 +171,23 @@ func TestAcceptInvitationBindsVerifiedAccount(t *testing.T) {
 			fmt.Fprint(w, `{"login":"Alice","id":42}`)
 		case "GET /user/repository_invitations":
 			lists.Add(1)
+			if !handler.authOpMu.TryLock() {
+				t.Error("invitation lookup blocked account operations")
+			} else {
+				if swapDuringList.Swap(false) {
+					handler.githubMu.Lock()
+					old := handler.github
+					handler.github = &gh.Client{BaseURL: old.BaseURL, HTTP: old.HTTP, Token: "new"}
+					handler.githubMu.Unlock()
+				}
+				handler.authOpMu.Unlock()
+			}
 			fmt.Fprint(w, `[{"id":99,"repository":{"full_name":"o/r"}}]`)
 		case "PATCH /user/repository_invitations/99":
+			if handler.authOpMu.TryLock() {
+				handler.authOpMu.Unlock()
+				t.Error("invitation PATCH was not guarded")
+			}
 			patches.Add(1)
 			w.WriteHeader(http.StatusNoContent)
 		default:
@@ -158,8 +217,13 @@ func TestAcceptInvitationBindsVerifiedAccount(t *testing.T) {
 	if lists.Load() != 0 || patches.Load() != 0 {
 		t.Fatal("looked up or accepted an invitation after an identity change")
 	}
+	swapDuringList.Store(true)
+	check("alice", 409)
+	if patches.Load() != 0 {
+		t.Fatal("accepted under a replaced account")
+	}
 	check("alice", 200)
-	if lists.Load() != 1 || patches.Load() != 1 {
+	if lists.Load() != 2 || patches.Load() != 1 {
 		t.Fatalf("lookup %d, acceptance %d", lists.Load(), patches.Load())
 	}
 }

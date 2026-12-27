@@ -65,7 +65,7 @@ func (a *App) reviewAgain(it PRItem) {
 			return
 		}
 		at := it.failureAttempt()
-		m.retryID, m.head, m.account = target.AttemptID, target.Head, target.Account
+		m.retryID, m.lastAttemptID, m.head, m.account = target.AttemptID, target.LastAttemptID, target.Head, target.Account
 		if at.Params != nil {
 			m.params = *at.Params
 			m.params.Fresh = false
@@ -247,7 +247,7 @@ func (a *App) executeReview(q reviewDialog) {
 		a.do("pr.action", func(ctx context.Context) error {
 			return a.client.CancelReviewTarget(ctx, q.key, target)
 		}, func(err error) {
-			if epoch != a.targetEpoch {
+			if epoch != a.targetEpoch || a.prs.selected != q.key {
 				return
 			}
 			if err != nil {

@@ -282,6 +282,73 @@ func TestReviewReceiptReplayBeyondLatestPage(t *testing.T) {
 	}
 }
 
+func TestReviewReceiptPinsCLIAccountThroughExecution(t *testing.T) {
+	for _, via := range []string{"cli", ViaCLIRetry} {
+		t.Run(via, func(t *testing.T) {
+			h, first := startTargetReview(t)
+			h.finishAndWait(first.ID, ExecResult{Err: errors.New("terminal failure")})
+			e := h.engine
+			active := &gh.Client{User: "me", Token: "synthetic"}
+			if err := e.call(h.ctx, func() error {
+				e.watcher = &liveClientWatcher{h.watcher, active}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			var target *ReviewTarget
+			limit := 0
+			if via == ViaCLIRetry {
+				target = &ReviewTarget{AttemptID: first.ID, Head: first.Head}
+				limit = 800
+			}
+			r, err := e.RequestReceipt(h.ctx, first.PR, state.ReviewParams{}, via, target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			a := h.awaitStarted()
+			if a.ID != r.AttemptID || a.RequestID != r.RequestID || r.Account != "me" || requestMaxLines(h.cfg, a) != limit {
+				t.Fatalf("wrong receipt or line limit: %+v limit=%d", r, requestMaxLines(h.cfg, a))
+			}
+			if a.retryBinding == nil {
+				t.Fatal("receipt owner was checked in the queue but not bound at dispatch")
+			}
+			if _, err := a.retryBinding.Bind(h.ctx, active, a.Me); err != nil {
+				t.Fatal(err)
+			}
+			swapped := &gh.Client{User: "other", Token: "synthetic-other"}
+			if _, err := a.retryBinding.Bind(h.ctx, swapped, a.Me); !errors.Is(err, gh.ErrReadHeld) {
+				t.Fatalf("attempt followed a different client: %v", err)
+			}
+			p, err := e.ReviewRequest(h.ctx, r.RequestID)
+			if err != nil || p.Target == nil || p.Target.AttemptID != a.ID || p.Target.RequestID != r.RequestID {
+				t.Fatalf("progress %+v %v", p, err)
+			}
+			if err := e.call(h.ctx, func() error {
+				e.watcher = &liveClientWatcher{h.watcher, swapped}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.CancelTarget(h.ctx, first.PR, *p.Target); !errors.Is(err, ErrReviewChanged) {
+				t.Fatalf("cancel crossed account: %v", err)
+			}
+			if err := e.call(h.ctx, func() error {
+				e.watcher = &liveClientWatcher{h.watcher, active}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.CancelTarget(h.ctx, first.PR, *p.Target); err != nil {
+				t.Fatal(err)
+			}
+			h.exec.waitCanceled(t, a.ID)
+			if got := h.finishAndWait(a.ID, ExecResult{Err: errors.New("canceled")}); got.Outcome != state.OutcomeStopped {
+				t.Fatalf("canceled outcome %s", got.Outcome)
+			}
+		})
+	}
+}
+
 func TestCLIConditionalRetryRejectsChangedSourceAndAccount(t *testing.T) {
 	h := newHarness(t)
 	h.watcher.results = []watch.Result{{Me: "me"}}

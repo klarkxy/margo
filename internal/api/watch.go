@@ -20,6 +20,8 @@ import (
 
 const acceptInvitationServerTimeout = 20 * time.Second
 
+var errInvitationAccountChanged = errors.New("GitHub account changed; refresh the invitation")
+
 type AcceptInvitationResult struct {
 	Repo    string        `json:"repo"`
 	Refresh *WatchRefresh `json:"refresh,omitempty"`
@@ -140,24 +142,37 @@ func (h *Handler) registerWatch() {
 		}
 		acceptCtx, cancel := context.WithTimeout(r.Context(), acceptInvitationServerTimeout)
 		defer cancel()
+		var guard func() (func(), error)
 		if expected != "" {
 			// Pin the credential as well as the client: a default account may
 			// rotate its token during the paginated invitation lookup.
+			token := ghClient.CurrentToken()
 			acceptCtx = ghClient.BindWrite(acceptCtx)
 			login, err := ghClient.VerifyIdentity(acceptCtx)
 			if err != nil {
 				writeAcceptInvitationError(w, err)
 				return
 			}
-			// Serialize acceptance with account selection, including web login.
-			h.authOpMu.Lock()
-			defer h.authOpMu.Unlock()
-			if h.currentGitHub() != ghClient || !strings.EqualFold(login, expected) {
-				writeJSON(w, http.StatusConflict, map[string]string{"code": "account_changed", "error": "GitHub account changed; refresh the invitation"})
+			current := func() bool { return h.currentGitHub() == ghClient && ghClient.CurrentToken() == token }
+			if !current() || !strings.EqualFold(login, expected) {
+				writeAcceptInvitationError(w, errInvitationAccountChanged)
 				return
 			}
+			// Serialize only the final check and PATCH with account changes.
+			guard = func() (func(), error) {
+				h.authOpMu.Lock()
+				if err := acceptCtx.Err(); err != nil {
+					h.authOpMu.Unlock()
+					return nil, err
+				}
+				if !current() {
+					h.authOpMu.Unlock()
+					return nil, errInvitationAccountChanged
+				}
+				return h.authOpMu.Unlock, nil
+			}
 		}
-		accepted, err := ghClient.AcceptRepositoryInvitation(acceptCtx, repo)
+		accepted, err := ghClient.AcceptRepositoryInvitationGuarded(acceptCtx, repo, guard)
 		if err != nil {
 			writeAcceptInvitationError(w, err)
 			return
@@ -176,6 +191,10 @@ func (h *Handler) registerWatch() {
 
 func writeAcceptInvitationError(w http.ResponseWriter, err error) {
 	msg := llm.SanitizeErrorText(err.Error())
+	if errors.Is(err, errInvitationAccountChanged) {
+		writeJSON(w, http.StatusConflict, map[string]string{"code": "account_changed", "error": msg})
+		return
+	}
 	if errors.Is(err, gh.ErrInvitationNotFound) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"code": "invitation_not_found", "error": msg})
 		return

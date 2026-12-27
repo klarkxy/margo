@@ -51,10 +51,10 @@ func (d *prDetails) expanded(key string) *bool {
 }
 
 type manualForm struct {
-	retryID, head, account string
-	open                   bool
-	repo, number           string
-	params                 state.ReviewParams
+	retryID, lastAttemptID, head, account string
+	open                                  bool
+	repo, number                          string
+	params                                state.ReviewParams
 }
 
 type batchView struct {

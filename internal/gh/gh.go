@@ -613,6 +613,9 @@ func (c *Client) doRawTracked(ctx context.Context, method, path string, payload 
 	} else {
 		token = c.currentToken()
 	}
+	if bound, ok := ctx.Value(readBindingKey{}).(*ReadBinding); ok && read && (bound.client != c || bound.life.Err() != nil) {
+		return 0, nil, nil, ErrReadHeld
+	}
 	if bound, ok := ctx.Value(writeCredential{}).(string); ok && !read && token != bound {
 		return 0, nil, nil, errors.New("GitHub identity changed before write")
 	}
