@@ -64,6 +64,13 @@ func TestAllowanceResetRequiresPlausibleZonedTime(t *testing.T) {
 		{"Jan 1 08:00", 0},
 		{"Jan 1 08:00 UTC+88", 0},
 		{"Jan 1 08:00 UTC+8:90", 0},
+		{"Jan 20 08:00 UTC+14.5", 0},
+		{"Jan 20 08:00 UTC-03.5", 0},
+		{"Jan 20 08:00 UTC+05:30.5", 0},
+		{"Jan 20 08:00 UTC+14:01", 0},
+		{"Jan 20 08:00 UTC+14.", maxAllowanceDelay},
+		{"Jan 1 08:00 UTC+8. Try later", time.Hour},
+		{"Jan 1 05:00 UTC+05:30", 30 * time.Minute},
 		{"Jan 1 25:00 UTC+8", 0},
 		{"Feb 30 10:00 UTC", 0},
 		{"Dec 30 10:00 UTC", 0},
@@ -100,6 +107,11 @@ func TestAllowanceDeadlineWithRetryAfter(t *testing.T) {
 		if !undated.IsQuotaExhausted() || !undated.QuotaResetAt(now).IsZero() {
 			t.Errorf("short header replaced quota fallback for %q: %v", body, undated.QuotaResetAt(now))
 		}
+	}
+	// An elapsed generic header must still leave the breaker its fallback.
+	undated := newProviderHTTPError(429, http.Header{"Retry-After": {"1200"}}, now, "usage_limit_reached", "")
+	if until := undated.QuotaResetAt(now.Add(21 * time.Minute)); !until.IsZero() {
+		t.Errorf("expired header suppressed the quota fallback: %v", until)
 	}
 	billing := newProviderHTTPError(429, header, now, "insufficient_quota: out of credits", "")
 	if !billing.IsQuotaExhausted() || !billing.QuotaResetAt(now).IsZero() {

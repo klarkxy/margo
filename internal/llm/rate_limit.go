@@ -40,12 +40,8 @@ func (e *HTTPError) setLimits(header http.Header, received time.Time, raw string
 		if !allowanceSummary(raw) {
 			return // Preserve the existing cooldown for billing rejections.
 		}
-		// A generic header may extend a wait, but only an explicit
-		// allowance reset can justify a shorter wait than the fallback.
 		reset := allowanceResetDelay(raw, received)
-		if reset == 0 && delay < DefaultQuotaCooldown {
-			return
-		}
+		e.quotaHeaderOnly = reset == 0 && delay > 0
 		delay = max(delay, reset)
 	} else if delay == 0 && e.StatusCode == http.StatusTooManyRequests {
 		delay = usageResetDelay(raw, received)
@@ -98,7 +94,8 @@ const DefaultQuotaCooldown = 20 * time.Minute
 // Require a labeled timestamp and explicit zone. A bare date in a diagnostic
 // or a per-minute limit must not put the endpoint on a long cooldown.
 const (
-	resetZone         = ` UTC(?:([+-])(\d{1,2})(?::(\d\d))?)?(?:$|[^a-z0-9_+:-])`
+	// A period may end a sentence, but never truncate a decimal offset.
+	resetZone         = ` UTC(?:([+-])(\d{1,2})(?::(\d\d))?)?(?:$|[^a-z0-9_+:.-]|\.(?:$|\D))`
 	allowanceLabel    = "out of its allowance: not asked again before"
 	maxAllowanceDelay = 7 * 24 * time.Hour
 )
@@ -180,7 +177,13 @@ func (e *HTTPError) QuotaResetAt(now time.Time) time.Time {
 		if !e.RetryAfterAt.IsZero() {
 			received = e.RetryAfterAt.Add(-e.RetryAfter)
 		}
-		return received.Add(min(e.RetryAfter, maxAllowanceDelay))
+		until := received.Add(min(e.RetryAfter, maxAllowanceDelay))
+		// Only an explicit reset can shorten the fallback. Compare the
+		// remaining header delay when the breaker records the failure.
+		if e.quotaHeaderOnly && until.Sub(now) < DefaultQuotaCooldown {
+			return time.Time{}
+		}
+		return until
 	}
 	if !e.quotaChecked {
 		if delay := allowanceResetDelay(e.Body, now); delay > 0 {

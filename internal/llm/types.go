@@ -166,6 +166,7 @@ type HTTPError struct {
 	anthropicThinkingRejected   bool
 	quotaChecked                bool
 	quotaExhausted              bool
+	quotaHeaderOnly             bool
 	longUsageWindow             bool
 }
 
