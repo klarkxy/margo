@@ -39,7 +39,7 @@ func (pr *prState) isRecoveredAttempt(d policy.Decision) bool {
 	return len(pr.summaries) > 0 && strings.EqualFold(pr.summaries[len(pr.summaries)-1].Head, d.Head)
 }
 
-func (pr *prState) recoveredDecision(d policy.Decision, now time.Time) policy.Decision {
+func (e *Engine) recoveredDecision(pr *prState, d policy.Decision, now time.Time) policy.Decision {
 	if d.Action != policy.ActionRun {
 		return d
 	}
@@ -54,6 +54,17 @@ func (pr *prState) recoveredDecision(d policy.Decision, now time.Time) policy.De
 			d.Retry = max(d.Retry, a.Retry)
 		}
 		break
+	}
+	// A guarded head change is refused before the runner opens a checkpoint.
+	// Restore the request's ordinal before either a failed GET or a start
+	// can be journaled, even when replaying the refusal on a different head.
+	if req := e.priorityRequest(pr, d); req != nil && req.ID != "" && len(pr.summaries) > 0 {
+		last := pr.summaries[len(pr.summaries)-1]
+		if last.RequestID == req.ID && last.Outcome == state.OutcomeSuperseded && last.ErrorClass == policy.ErrClassRefused {
+			d.Retry = max(d.Retry, last.Retry)
+			prior := e.attempts[last.ID]
+			d.Params.Fresh = req.Params.Fresh && d.Retry == 0 && prior != nil && prior.Params != nil && prior.Params.Fresh
+		}
 	}
 	if pr.recovery == nil || !pr.isRecoveredAttempt(d) {
 		return d

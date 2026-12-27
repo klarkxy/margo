@@ -99,7 +99,7 @@ type trackedDraftFacts interface {
 type PRRequest struct {
 	ExcludedReplies map[int64]bool
 	RefreshPending  func(context.Context) ([]followup.Recheck, error)
-	// ExpectedHead pins batch reviews to the selected commit.
+	// ExpectedHead pins this attempt to the selected commit.
 	ExpectedHead string
 	Target       *followup.Recheck
 	Pending      []followup.Recheck

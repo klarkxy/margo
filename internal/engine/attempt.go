@@ -65,6 +65,11 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 			}
 		}
 	}
+	// An unpinned manual request follows the PR, but an individual attempt
+	// must never produce a draft on a different head than its start event.
+	if attempt.Priority && attempt.Preflight != nil && attempt.ExpectedHead == "" {
+		attempt.ExpectedHead = head
+	}
 	if target != nil {
 		attempt.ExpectedHead = head
 		if target.bound != nil {
@@ -146,9 +151,10 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 	if e.monitorsReplies(pr.key.FullName()) {
 		attempt.RefreshPending = func(ctx context.Context) ([]followup.Recheck, error) { return e.refreshPending(ctx, pr, ra) }
 	}
-	if fact := pr.probeFact; fact != nil && fact.Detail != nil && strings.EqualFold(head, fact.Detail.HeadSHA) {
-		execCtx = runner.WithPreparePR(execCtx, ra.version.host, ra.version.identity, *fact.Detail, fact.Started)
+	if live := attempt.Preflight; live != nil && strings.EqualFold(head, live.HeadSHA) {
+		execCtx = runner.WithPreparePR(execCtx, ra.version.host, ra.version.identity, *live, pr.preflight.receivedAt)
 	}
+	pr.preflight = nil
 	go func() {
 		result := e.executor.Run(execCtx, cfg, attempt, func(p Progress) {
 			e.send(func() {
@@ -233,10 +239,16 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		switch {
 		case ra.cause == causeStopped || ra.cause == causeUserCanceled:
 			outcome = state.OutcomeStopped
-		case ra.cause == causeSuperseded:
-			outcome = state.OutcomeSuperseded
 		case ra.cause == causeShutdown:
 			outcome = state.OutcomeInterrupted
+		case ra.attempt.Priority && errors.Is(result.Err, runner.ErrRefused) &&
+			result.Pull != nil && result.Pull.Number == key.Number && result.Pull.ValidOpen() &&
+			ra.attempt.ExpectedHead != "" && !strings.EqualFold(result.Pull.HeadSHA, ra.attempt.ExpectedHead):
+			// The fact expired during executor setup. Record the old attempt
+			// as superseded and let policy re-evaluate the live observation.
+			outcome, errClass = state.OutcomeSuperseded, policy.ErrClassRefused
+		case ra.cause == causeSuperseded:
+			outcome = state.OutcomeSuperseded
 		case errors.Is(result.Err, gh.ErrReadHeld):
 			outcome, errClass = state.OutcomeInterrupted, readHeldClass
 			if ra.stopAfterHold {
