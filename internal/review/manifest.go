@@ -1019,6 +1019,13 @@ func classifyFailure(err error) store.FailureClass {
 	if errors.As(err, &httpErr) || errors.As(err, &transportErr) || errors.As(err, &streamErr) || llm.IsFailoverEligibleError(err) {
 		return store.FailureProvider
 	}
+	var disabled *agent.DisabledToolsError
+	if errors.As(err, &disabled) {
+		if disabled.Reason == agent.StopReasonNone {
+			return store.FailureFormat
+		}
+		return classifyStopReason(disabled.Reason)
+	}
 	switch {
 	case strings.Contains(msg, "reached turn limit"):
 		return store.FailureTurnLimit
@@ -1095,8 +1102,8 @@ func isTruncatedStop(stats agent.Stats) bool {
 	return stats.LimitReminderFired || stats.StopReason != agent.StopReasonNone
 }
 
-func classifyStopReason(stats agent.Stats) store.FailureClass {
-	switch stats.StopReason {
+func classifyStopReason(reason agent.StopReason) store.FailureClass {
+	switch reason {
 	case agent.StopReasonTurns:
 		return store.FailureTurnLimit
 	case agent.StopReasonDeadline:
@@ -1160,7 +1167,7 @@ func applyDirectionOutcomes(mb *ManifestBuilder, outcomes []reviewerOutcome, bud
 			continue
 		}
 		if isTruncatedStop(outcome.stats) {
-			recordFail(dirID, outcome.direction, classifyStopReason(outcome.stats), truncationFailureReason(outcome.stats))
+			recordFail(dirID, outcome.direction, classifyStopReason(outcome.stats.StopReason), truncationFailureReason(outcome.stats))
 			continue
 		}
 		if outcome.reused {

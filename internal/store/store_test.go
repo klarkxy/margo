@@ -553,6 +553,44 @@ func TestSaveConfigCleansUpOnReplacementFailure(t *testing.T) {
 	}
 }
 
+func TestConfigReplacementVerifiesDestinationWithIdenticalBytes(t *testing.T) {
+	dir := t.TempDir()
+	a, b := filepath.Join(dir, "a.json"), filepath.Join(dir, "b.json")
+	raw := []byte(`{"model":"before"}`)
+	for _, target := range []string{a, b} {
+		if err := os.WriteFile(target, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rev := configRevision(raw)
+	if err := verifyConfigReplacement(b, a, rev); !errors.Is(err, ErrConfigConflict) {
+		t.Fatalf("accepted identical content at a different destination: %v", err)
+	}
+	if runtime.GOOS == "windows" {
+		return // The Windows retry test covers the link when permitted.
+	}
+	link := filepath.Join(dir, "config.json")
+	if err := os.Symlink(a, link); err != nil {
+		t.Fatal(err)
+	}
+	target, _, err := configDestination(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyConfigReplacement(link, target, rev); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(b, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyConfigReplacement(link, target, rev); !errors.Is(err, ErrConfigConflict) {
+		t.Fatalf("accepted a changed symlink destination: %v", err)
+	}
+}
+
 func TestSaveConfigPreservesSymlink(t *testing.T) {
 	dir := t.TempDir()
 	t.Cleanup(SetConfigDirForTest(dir))
