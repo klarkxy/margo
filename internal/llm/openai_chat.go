@@ -242,7 +242,10 @@ func (b *chatSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 		}
 		if bytes.Equal(trimmed, []byte("[DONE]")) {
 			b.sawDone.Store(true)
-			return emit("", trimmed)
+			if err := emit("", trimmed); err != nil {
+				return err
+			}
+			return io.EOF
 		}
 		if bytes.Contains(data, []byte(`"error"`)) {
 			var probe map[string]json.RawMessage
@@ -262,38 +265,50 @@ func (b *chatSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 type chatStreamState struct {
 	openCalls     chatToolStream
 	usage         chatUsageAccumulator
+	usageMu       sync.Mutex
 	pendingUsage  []Usage
 	finishReason  string
 	hasContent    bool
 	hasReasoning  bool
+	sawToolCalls  bool
 	answerStarted bool
 }
 
-func (s *chatStreamState) flushPendingUsageToParts(yield func(fantasy.StreamPart) bool) bool {
+func (s *chatStreamState) appendUsage(delta Usage) {
+	s.usageMu.Lock()
+	s.pendingUsage = append(s.pendingUsage, delta)
+	s.usageMu.Unlock()
+}
+
+func (s *chatStreamState) drainPendingUsage() []Usage {
+	s.usageMu.Lock()
+	defer s.usageMu.Unlock()
 	if len(s.pendingUsage) == 0 {
-		return true
+		return nil
 	}
-	for _, u := range s.pendingUsage {
+	out := make([]Usage, len(s.pendingUsage))
+	copy(out, s.pendingUsage)
+	s.pendingUsage = s.pendingUsage[:0]
+	return out
+}
+
+func (s *chatStreamState) flushPendingUsageToParts(yield func(fantasy.StreamPart) bool) bool {
+	for _, u := range s.drainPendingUsage() {
 		delta := u
 		if !yield(chatEventPart(Event{Kind: EventUsage, Usage: &delta})) {
 			return false
 		}
 	}
-	s.pendingUsage = s.pendingUsage[:0]
 	return true
 }
 
 func (s *chatStreamState) flushPendingUsageToEmit(emit func(Event, error) bool) bool {
-	if len(s.pendingUsage) == 0 {
-		return true
-	}
-	for _, u := range s.pendingUsage {
+	for _, u := range s.drainPendingUsage() {
 		delta := u
 		if !emit(Event{Kind: EventUsage, Usage: &delta}, nil) {
 			return false
 		}
 	}
-	s.pendingUsage = s.pendingUsage[:0]
 	return true
 }
 
@@ -387,7 +402,7 @@ func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Ev
 				return fantasy.Usage{}, metadata
 			}
 			if delta := st.usage.add(chatUsageFromSDK(chunk.Usage)); delta != (Usage{}) {
-				st.pendingUsage = append(st.pendingUsage, delta)
+				st.appendUsage(delta)
 			}
 			cur := st.usage.sent
 			return fantasy.Usage{
@@ -442,14 +457,17 @@ func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Ev
 					if !st.openCalls.delta(int(tc.Index), tc.ID, tc.Function.Name, tc.Function.Arguments, emitPart) {
 						return extraCtx, false
 					}
-					st.answerStarted = st.answerStarted || len(st.openCalls.order) > 0
+					if len(st.openCalls.order) > 0 {
+						st.sawToolCalls = true
+						st.answerStarted = true
+					}
 				}
 				if choice.FinishReason != "" {
 					st.finishReason = choice.FinishReason
-					if isAbnormalChatFinish(choice.FinishReason) && st.openCalls.hasIncompleteOrInvalidArgs() {
+					if isAbnormalChatFinish(choice.FinishReason) && (st.sawToolCalls || len(st.openCalls.order) > 0) {
 						yield(fantasy.StreamPart{
 							Type:  fantasy.StreamPartTypeError,
-							Error: &StreamClosedError{Truncated: true, Reason: "tool call truncated at " + choice.FinishReason},
+							Error: &StreamClosedError{Truncated: true, Reason: "tool call turn ended abnormally (" + choice.FinishReason + ")"},
 						})
 						return extraCtx, false
 					}
@@ -537,6 +555,10 @@ type openAIChatConsumer struct {
 	state    *chatStreamState
 }
 
+func (c *openAIChatConsumer) FlushUsage(emit func(Event, error) bool) bool {
+	return c.state.flushPendingUsageToEmit(emit)
+}
+
 func (c *openAIChatConsumer) HandlePart(part fantasy.StreamPart, emit func(Event, error) bool) bool {
 	switch part.Type {
 	case fantasyPartChatEvent:
@@ -574,18 +596,18 @@ func (c *openAIChatConsumer) complete(emit func(Event, error) bool) bool {
 		emit(Event{}, &StreamClosedError{Truncated: true})
 		return false
 	}
-	if c.state.finishReason == "" && c.state.usage.sent == (Usage{}) {
-		if len(c.state.openCalls.order) > 0 {
-			emit(Event{}, &StreamClosedError{Truncated: true, Reason: "stream ended mid-tool-call without finish_reason or usage"})
+	if c.state.finishReason == "" {
+		if len(c.state.openCalls.order) > 0 && (c.state.usage.sent == (Usage{}) || c.state.openCalls.hasIncompleteOrInvalidArgs()) {
+			emit(Event{}, &StreamClosedError{Truncated: true, Reason: "stream ended mid-tool-call without finish_reason"})
 			return false
 		}
-		if c.state.hasReasoning && !c.state.hasContent {
+		if c.state.usage.sent == (Usage{}) && c.state.hasReasoning && !c.state.hasContent {
 			emit(Event{}, &StreamClosedError{Truncated: true, Reason: "stream ended mid-reasoning without finish_reason or usage"})
 			return false
 		}
 	}
-	if isAbnormalChatFinish(c.state.finishReason) && c.state.openCalls.hasIncompleteOrInvalidArgs() {
-		emit(Event{}, &StreamClosedError{Truncated: true, Reason: "tool call truncated at " + c.state.finishReason})
+	if isAbnormalChatFinish(c.state.finishReason) && (c.state.sawToolCalls || len(c.state.openCalls.order) > 0) {
+		emit(Event{}, &StreamClosedError{Truncated: true, Reason: "tool call turn ended abnormally (" + c.state.finishReason + ")"})
 		return false
 	}
 	if !c.state.openCalls.flush(true, emit) {

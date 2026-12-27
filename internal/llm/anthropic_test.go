@@ -5,12 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
+	"testing/synctest"
 	"time"
 )
 
@@ -638,6 +641,137 @@ func TestAnthropicToolExecutionGatingOnAbnormalStreams(t *testing.T) {
 		}
 		if !errors.Is(gotErr, context.Canceled) {
 			t.Fatalf("err = %v, want context.Canceled", gotErr)
+		}
+	})
+
+	t.Run("abnormal stop with closed or valid-JSON tool_use rejects completion", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			closeBlock bool
+			stopReason string
+		}{
+			{"unclosed valid JSON max_tokens", false, "max_tokens"},
+			{"closed valid JSON max_tokens", true, "max_tokens"},
+			{"closed valid JSON refusal", true, "refusal"},
+			{"closed valid JSON content_filtered", true, "content_filtered"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "text/event-stream")
+					writeSSE(w, `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"read_file"}}`)
+					writeSSE(w, `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}`)
+					if tc.closeBlock {
+						writeSSE(w, `{"type":"content_block_stop","index":0}`)
+					}
+					writeSSE(w, `{"type":"message_delta","delta":{"stop_reason":"`+tc.stopReason+`"},"usage":{"output_tokens":12}}`)
+					writeSSE(w, `{"type":"message_stop"}`)
+				}))
+				defer srv.Close()
+				c := &Client{Provider: Provider{Protocol: ProtocolAnthropic, BaseURL: srv.URL, APIKey: "k"}, HTTPClient: srv.Client()}
+				var gotErr error
+				var sawDone bool
+				var usage Usage
+				for ev, err := range c.Stream(t.Context(), Request{Model: "claude-sonnet-4", Messages: []Message{TextMessage("user", "hi")}}) {
+					if err != nil {
+						gotErr = err
+						break
+					}
+					if ev.Kind == EventUsage && ev.Usage != nil {
+						usage.Add(*ev.Usage)
+					}
+					if ev.Kind == EventDone {
+						sawDone = true
+					}
+				}
+				var closedErr *StreamClosedError
+				if sawDone || !errors.As(gotErr, &closedErr) || !closedErr.Truncated {
+					t.Fatalf("sawDone=%v err=%v, want truncated StreamClosedError", sawDone, gotErr)
+				}
+				if usage.Output != 12 {
+					t.Fatalf("usage = %+v, want Output=12 preserved before truncation error", usage)
+				}
+			})
+		}
+	})
+}
+
+func TestAnthropicMessageStopEndsStreamImmediately(t *testing.T) {
+	t.Run("keep-alive open after message_stop does not hang until idle timeout", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			r, w := io.Pipe()
+			defer w.Close()
+			go func() {
+				_, _ = io.WriteString(w,
+					"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n"+
+						"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\n"+
+						"data: {\"type\":\"content_block_stop\",\"index\":0}\n\n"+
+						"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n"+
+						"data: {\"type\":\"message_stop\"}\n\n")
+				// Intentionally leave w open to simulate an HTTP proxy keeping the SSE stream open.
+			}()
+			c := timeoutTestClient(ProtocolAnthropic, func(*http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"text/event-stream"}},
+					Body:       r,
+				}, nil
+			})
+			start := time.Now()
+			var text strings.Builder
+			var doneReason string
+			for ev, err := range c.Stream(t.Context(), Request{Model: "claude-sonnet-4", IdleTimeout: 5 * time.Second, Messages: []Message{TextMessage("user", "hi")}}) {
+				if err != nil {
+					t.Fatalf("unexpected error after message_stop: %v", err)
+				}
+				switch ev.Kind {
+				case EventTextDelta:
+					text.WriteString(ev.Text)
+				case EventDone:
+					doneReason = ev.StopReason
+				}
+			}
+			if text.String() != "done" || doneReason != "end_turn" {
+				t.Fatalf("text=%q doneReason=%q, want done/end_turn", text.String(), doneReason)
+			}
+			if elapsed := time.Since(start); elapsed >= time.Second {
+				t.Fatalf("stream waited %v after message_stop", elapsed)
+			}
+		})
+	})
+
+	t.Run("read error after message_stop does not fail completed turn", func(t *testing.T) {
+		body := io.MultiReader(
+			strings.NewReader(
+				"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n"+
+					"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n"+
+					"data: {\"type\":\"content_block_stop\",\"index\":0}\n\n"+
+					"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n"+
+					"data: {\"type\":\"message_stop\"}\n\n",
+			),
+			iotest.ErrReader(io.ErrUnexpectedEOF),
+		)
+		c := timeoutTestClient(ProtocolAnthropic, func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"text/event-stream"}},
+				Body:       io.NopCloser(body),
+			}, nil
+		})
+		var text strings.Builder
+		var doneReason string
+		for ev, err := range c.Stream(t.Context(), Request{Model: "claude-sonnet-4", Messages: []Message{TextMessage("user", "hi")}}) {
+			if err != nil {
+				t.Fatalf("unexpected error after message_stop: %v", err)
+			}
+			switch ev.Kind {
+			case EventTextDelta:
+				text.WriteString(ev.Text)
+			case EventDone:
+				doneReason = ev.StopReason
+			}
+		}
+		if text.String() != "ok" || doneReason != "end_turn" {
+			t.Fatalf("text=%q doneReason=%q, want ok/end_turn", text.String(), doneReason)
 		}
 	})
 }

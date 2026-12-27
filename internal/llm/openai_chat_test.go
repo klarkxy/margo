@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -1021,5 +1023,113 @@ func TestOpenAIChatToolExecutionGatingOnAbnormalStreams(t *testing.T) {
 		if !errors.Is(gotErr, context.Canceled) {
 			t.Fatalf("err = %v, want context.Canceled", gotErr)
 		}
+	})
+
+	t.Run("missing finish_reason after prior usage rejects empty or invalid tool args", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			args string
+		}{
+			{"empty args", `""`},
+			{"truncated json", `"{\"path\":\"a"`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "text/event-stream")
+					writeSSE(w, `{"usage":{"prompt_tokens":100,"completion_tokens":5}}`)
+					writeSSE(w, `{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"read_file","arguments":`+tc.args+`}}]}}]}`)
+					writeSSE(w, `[DONE]`)
+				}))
+				defer srv.Close()
+				c := &Client{Provider: Provider{Protocol: ProtocolOpenAIChat, BaseURL: srv.URL, APIKey: "k"}, HTTPClient: srv.Client()}
+				var closedErr *StreamClosedError
+				var sawEnd, sawDone bool
+				for ev, err := range c.Stream(t.Context(), Request{Model: "m", Messages: []Message{TextMessage("user", "hi")}}) {
+					if err != nil {
+						if !errors.As(err, &closedErr) || !closedErr.Truncated {
+							t.Fatalf("err = %v, want truncated StreamClosedError", err)
+						}
+						break
+					}
+					if ev.Kind == EventToolCallEnd {
+						sawEnd = true
+					}
+					if ev.Kind == EventDone {
+						sawDone = true
+					}
+				}
+				if sawEnd || sawDone || closedErr == nil {
+					t.Fatalf("sawEnd=%v sawDone=%v err=%v", sawEnd, sawDone, closedErr)
+				}
+			})
+		}
+	})
+
+	t.Run("abnormal finish with valid-JSON tool call rejects completion", func(t *testing.T) {
+		for _, reason := range []string{"length", "content_filter", "insufficient_system_resource"} {
+			t.Run(reason, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "text/event-stream")
+					writeSSE(w, `{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"read_file","arguments":"{}"}}]}}]}`)
+					writeSSE(w, `{"choices":[{"finish_reason":"`+reason+`"}]}`)
+					writeSSE(w, `[DONE]`)
+				}))
+				defer srv.Close()
+				c := &Client{Provider: Provider{Protocol: ProtocolOpenAIChat, BaseURL: srv.URL, APIKey: "k"}, HTTPClient: srv.Client()}
+				var closedErr *StreamClosedError
+				var sawEnd, sawDone bool
+				for ev, err := range c.Stream(t.Context(), Request{Model: "m", Messages: []Message{TextMessage("user", "hi")}}) {
+					if err != nil {
+						if !errors.As(err, &closedErr) || !closedErr.Truncated {
+							t.Fatalf("reason=%s err = %v, want truncated StreamClosedError", reason, err)
+						}
+						break
+					}
+					if ev.Kind == EventToolCallEnd {
+						sawEnd = true
+					}
+					if ev.Kind == EventDone {
+						sawDone = true
+					}
+				}
+				if sawEnd || sawDone || closedErr == nil {
+					t.Fatalf("reason=%s sawEnd=%v sawDone=%v err=%v", reason, sawEnd, sawDone, closedErr)
+				}
+			})
+		}
+	})
+
+	t.Run("usage-only chunk before idle timeout still reports billed usage", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			r, w := io.Pipe()
+			defer w.Close()
+			go func() {
+				_, _ = io.WriteString(w, "data: {\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":5}}\n\n")
+			}()
+			c := timeoutTestClient(ProtocolOpenAIChat, func(*http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"text/event-stream"}},
+					Body:       r,
+				}, nil
+			})
+			var usage Usage
+			var idleErr *StreamIdleError
+			for ev, err := range c.Stream(t.Context(), Request{Model: "m", IdleTimeout: time.Second, Messages: []Message{TextMessage("user", "hi")}}) {
+				if err != nil {
+					if !errors.As(err, &idleErr) {
+						t.Fatalf("err = %v, want StreamIdleError", err)
+					}
+					break
+				}
+				if ev.Kind == EventUsage && ev.Usage != nil {
+					usage.Add(*ev.Usage)
+				}
+			}
+			want := Usage{UncachedInput: 100, Output: 5}
+			if idleErr == nil || usage != want {
+				t.Fatalf("idleErr=%v usage=%+v, want %+v", idleErr, usage, want)
+			}
+		})
 	})
 }

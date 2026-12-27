@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"testing/synctest"
 	"time"
 
@@ -177,6 +178,88 @@ func TestFantasyHTTPClientIsolatesConcurrentHeadersAndEnv(t *testing.T) {
 	wg.Wait()
 }
 
+func TestFantasyStreamIsolatesAmbientSDKEnv(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "env-openai-key")
+	t.Setenv("OPENAI_ORG_ID", "env-org")
+	t.Setenv("OPENAI_PROJECT_ID", "env-proj")
+	t.Setenv("OPENAI_CUSTOM_HEADERS", "X-Leaked-OpenAI: secret-o\nX-Extra: bad")
+	t.Setenv("ANTHROPIC_API_KEY", "env-anthropic-key")
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", "env-anthropic-token")
+	t.Setenv("ANTHROPIC_CUSTOM_HEADERS", "X-Leaked-Anthropic: secret-a")
+
+	checkNoLeaks := func(t *testing.T, h http.Header, wantAuth, wantXAPIKey string, wantAnthropicVer bool) {
+		t.Helper()
+		if got := h.Get("Authorization"); got != wantAuth {
+			t.Errorf("Authorization = %q, want %q", got, wantAuth)
+		}
+		if got := h.Get("X-Api-Key"); got != wantXAPIKey {
+			t.Errorf("X-Api-Key = %q, want %q", got, wantXAPIKey)
+		}
+		for _, forbidden := range []string{"Openai-Organization", "Openai-Project", "X-Leaked-Openai", "X-Leaked-Anthropic", "X-Extra"} {
+			if got := h.Get(forbidden); got != "" {
+				t.Errorf("ambient header %s leaked: %q", forbidden, got)
+			}
+		}
+		if wantAnthropicVer && h.Get("anthropic-version") != "2023-06-01" {
+			t.Errorf("anthropic-version = %q, want 2023-06-01", h.Get("anthropic-version"))
+		}
+	}
+
+	t.Run("openai chat keyed and keyless", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			apiKey   string
+			wantAuth string
+		}{
+			{"keyed", "provider-chat-key", "Bearer provider-chat-key"},
+			{"keyless", "", ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var gotHeaders http.Header
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					gotHeaders = r.Header.Clone()
+					w.Header().Set("Content-Type", "text/event-stream")
+					writeSSE(w, `{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}`)
+					writeSSE(w, `[DONE]`)
+				}))
+				defer srv.Close()
+				c := &Client{Provider: Provider{Name: "chat", Protocol: ProtocolOpenAIChat, BaseURL: srv.URL, APIKey: tc.apiKey}, HTTPClient: srv.Client()}
+				collectEvents(t, c, Request{Model: "gpt-4o", Messages: []Message{TextMessage("user", "hi")}})
+				checkNoLeaks(t, gotHeaders, tc.wantAuth, "", false)
+			})
+		}
+	})
+
+	t.Run("anthropic keyed and keyless", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			apiKey      string
+			wantAuth    string
+			wantXAPIKey string
+		}{
+			{"keyed", "provider-anth-key", "Bearer provider-anth-key", "provider-anth-key"},
+			{"keyless", "", "", ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var gotHeaders http.Header
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					gotHeaders = r.Header.Clone()
+					w.Header().Set("Content-Type", "text/event-stream")
+					writeSSE(w, `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`)
+					writeSSE(w, `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}`)
+					writeSSE(w, `{"type":"content_block_stop","index":0}`)
+					writeSSE(w, `{"type":"message_delta","delta":{"stop_reason":"end_turn"}}`)
+					writeSSE(w, `{"type":"message_stop"}`)
+				}))
+				defer srv.Close()
+				c := &Client{Provider: Provider{Name: "anth", Protocol: ProtocolAnthropic, BaseURL: srv.URL, APIKey: tc.apiKey}, HTTPClient: srv.Client()}
+				collectEvents(t, c, Request{Model: "claude-sonnet-4", Messages: []Message{TextMessage("user", "hi")}})
+				checkNoLeaks(t, gotHeaders, tc.wantAuth, tc.wantXAPIKey, true)
+			})
+		}
+	})
+}
+
 func TestSSEFramePipePropagatesErrorsAndDrainsOnClose(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r, w := io.Pipe()
@@ -202,6 +285,35 @@ func TestSSEFramePipePropagatesErrorsAndDrainsOnClose(t *testing.T) {
 			t.Fatalf("Close: %v", err)
 		}
 	})
+}
+
+func TestSSEFramePipeMidFrameReadErrorPrecedesFinalFlush(t *testing.T) {
+	// A socket drop mid-frame leaves partial JSON in the scanner buffer.
+	// newSSEFramePipe must propagate the read error instead of flushing the
+	// truncated JSON into the protocol validator as a non-retryable syntax error.
+	partial := io.MultiReader(
+		strings.NewReader(`data: {"type":"content_block_delta","delta":{"text":"hel`),
+		iotest.ErrReader(io.ErrUnexpectedEOF),
+	)
+	client := timeoutTestClient(ProtocolAnthropic, func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"text/event-stream"}},
+			Body:       io.NopCloser(partial),
+		}, nil
+	})
+	var gotErr error
+	for _, err := range client.Stream(t.Context(), Request{Model: "claude-sonnet-4", Messages: []Message{TextMessage("user", "hi")}}) {
+		if err != nil {
+			gotErr = err
+			break
+		}
+	}
+	var closedErr *StreamClosedError
+	var protoErr *StreamProtocolError
+	if !errors.As(gotErr, &closedErr) || !closedErr.Truncated || errors.As(gotErr, &protoErr) || !IsTransientError(gotErr) {
+		t.Fatalf("mid-frame read error = %T (%v), want retryable truncated StreamClosedError (not StreamProtocolError)", gotErr, gotErr)
+	}
 }
 
 func TestMapFantasyStreamErrorPreservesTypedErrors(t *testing.T) {

@@ -299,24 +299,23 @@ type anthropicUsage struct {
 //
 // Removable once upstream anthropic-sdk-go and Fantasy cover these invariants.
 type anthropicSSEBoundary struct {
-	mu           sync.Mutex
-	sentUsage    Usage
-	usageDeltas  []Usage
-	openBlocks   map[int]string
-	openToolArgs map[int]*strings.Builder
-	toolIndex    map[string]int
-	stopReason   string
-	sawStop      bool
-	errType      string
-	errMessage   string
-	errRaw       string
+	mu          sync.Mutex
+	sentUsage   Usage
+	usageDeltas []Usage
+	openBlocks  map[int]string
+	toolIndex   map[string]int
+	sawToolUse  bool
+	stopReason  string
+	sawStop     bool
+	errType     string
+	errMessage  string
+	errRaw      string
 }
 
 func newAnthropicSSEBoundary() *anthropicSSEBoundary {
 	return &anthropicSSEBoundary{
-		openBlocks:   make(map[int]string),
-		openToolArgs: make(map[int]*strings.Builder),
-		toolIndex:    make(map[string]int),
+		openBlocks: make(map[int]string),
+		toolIndex:  make(map[string]int),
 	}
 }
 
@@ -352,7 +351,7 @@ func (b *anthropicSSEBoundary) lookupToolIndex(id string) int {
 	return b.toolIndex[id]
 }
 
-func (b *anthropicSSEBoundary) terminalInfo() (stopReason string, sawStop bool, hasOpenTool bool) {
+func (b *anthropicSSEBoundary) terminalInfo() (stopReason string, sawStop, hasOpenTool, sawToolUse bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for _, typ := range b.openBlocks {
@@ -361,7 +360,7 @@ func (b *anthropicSSEBoundary) terminalInfo() (stopReason string, sawStop bool, 
 			break
 		}
 	}
-	return b.stopReason, b.sawStop, hasOpenTool
+	return b.stopReason, b.sawStop, hasOpenTool, b.sawToolUse
 }
 
 func (b *anthropicSSEBoundary) streamErrorInfo() (errType, errMsg, raw string) {
@@ -443,8 +442,8 @@ func (b *anthropicSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 				b.openBlocks[ev.Index] = block.Type
 			}
 			if block.Type == "tool_use" {
+				b.sawToolUse = true
 				b.toolIndex[block.ID] = ev.Index
-				b.openToolArgs[ev.Index] = &strings.Builder{}
 			}
 		case "content_block_delta":
 			var delta struct {
@@ -463,13 +462,9 @@ func (b *anthropicSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 					b.mu.Unlock()
 					return streamProtocolErrorf("anthropic: tool arguments outside a tool block")
 				}
-				if buf := b.openToolArgs[ev.Index]; buf != nil {
-					buf.WriteString(delta.PartialJSON)
-				}
 			}
 		case "content_block_stop":
 			delete(b.openBlocks, ev.Index)
-			delete(b.openToolArgs, ev.Index)
 		case "message_delta":
 			if len(ev.Delta) > 0 {
 				var delta struct {
@@ -481,20 +476,9 @@ func (b *anthropicSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 				}
 				if delta.StopReason != "" {
 					b.stopReason = delta.StopReason
-					if isAbnormalAnthropicStop(delta.StopReason) {
-						for idx, typ := range b.openBlocks {
-							if typ != "tool_use" {
-								continue
-							}
-							rawArgs := ""
-							if buf := b.openToolArgs[idx]; buf != nil {
-								rawArgs = strings.TrimSpace(buf.String())
-							}
-							if rawArgs == "" || !json.Valid([]byte(rawArgs)) {
-								b.mu.Unlock()
-								return &StreamClosedError{Truncated: true, Reason: "anthropic: tool call truncated at " + delta.StopReason}
-							}
-						}
+					if isAbnormalAnthropicStop(delta.StopReason) && b.sawToolUse {
+						b.mu.Unlock()
+						return &StreamClosedError{Truncated: true, Reason: "anthropic: tool call turn ended abnormally (" + delta.StopReason + ")"}
 					}
 				}
 			}
@@ -528,6 +512,10 @@ type anthropicStreamConsumer struct {
 	boundary        *anthropicSSEBoundary
 	thinkingBlocks  map[int]*anthropicThinkingState
 	redactedEmitted map[int]bool
+}
+
+func (c *anthropicStreamConsumer) FlushUsage(emit func(Event, error) bool) bool {
+	return c.flushUsage(emit)
 }
 
 func (c *anthropicStreamConsumer) flushUsage(emit func(Event, error) bool) bool {
@@ -665,9 +653,13 @@ func (c *anthropicStreamConsumer) HandlePart(part fantasy.StreamPart, emit func(
 		if !c.flushUsage(emit) {
 			return false
 		}
-		stopReason, _, _ := c.boundary.terminalInfo()
+		stopReason, _, _, sawToolUse := c.boundary.terminalInfo()
 		if stopReason == "" {
 			stopReason = string(part.FinishReason)
+		}
+		if isAbnormalAnthropicStop(stopReason) && sawToolUse {
+			emit(Event{}, &StreamClosedError{Truncated: true, Reason: "anthropic: tool call turn ended abnormally (" + stopReason + ")"})
+			return false
 		}
 		return emit(Event{Kind: EventDone, StopReason: stopReason}, nil)
 	}
@@ -678,7 +670,11 @@ func (c *anthropicStreamConsumer) Finish(emit func(Event, error) bool) {
 	if !c.flushUsage(emit) {
 		return
 	}
-	stopReason, sawStop, hasOpenTool := c.boundary.terminalInfo()
+	stopReason, sawStop, hasOpenTool, sawToolUse := c.boundary.terminalInfo()
+	if isAbnormalAnthropicStop(stopReason) && sawToolUse {
+		emit(Event{}, &StreamClosedError{Truncated: true, Reason: "anthropic: tool call turn ended abnormally (" + stopReason + ")"})
+		return
+	}
 	if stopReason != "" && !hasOpenTool {
 		emit(Event{Kind: EventDone, StopReason: stopReason}, nil)
 		return
@@ -701,7 +697,10 @@ func (c *anthropicStreamConsumer) MapError(err error, emit func(Event, error) bo
 	// message_stop cleanly without open tool blocks, accept that terminal.
 	var providerErr *fantasy.ProviderError
 	if errors.As(err, &providerErr) && errors.Is(providerErr.Cause, io.ErrUnexpectedEOF) {
-		stopReason, sawStop, hasOpenTool := c.boundary.terminalInfo()
+		stopReason, sawStop, hasOpenTool, sawToolUse := c.boundary.terminalInfo()
+		if isAbnormalAnthropicStop(stopReason) && sawToolUse {
+			return &StreamClosedError{Truncated: true, Reason: "anthropic: tool call turn ended abnormally (" + stopReason + ")"}
+		}
 		if stopReason != "" && !hasOpenTool {
 			emit(Event{Kind: EventDone, StopReason: stopReason}, nil)
 			return nil

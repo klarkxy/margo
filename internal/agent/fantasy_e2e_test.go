@@ -216,6 +216,28 @@ func TestFantasyAbnormalStreamsExecuteZeroToolCalls(t *testing.T) {
 			wantErr: func(err error) bool { return err != nil },
 		},
 		{
+			name:     "chat valid JSON tool call at length",
+			protocol: llm.ProtocolOpenAIChat,
+			handler: func(w http.ResponseWriter, r *http.Request, _ context.CancelFunc) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				writeTestSSE(w, `{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"side_effect","arguments":"{\"ok\":true}"}}]}}]}`)
+				writeTestSSE(w, `{"choices":[{"finish_reason":"length"}]}`)
+				writeTestSSE(w, `[DONE]`)
+			},
+			wantErr: func(err error) bool { return err != nil },
+		},
+		{
+			name:     "chat empty tool args after usage without finish_reason",
+			protocol: llm.ProtocolOpenAIChat,
+			handler: func(w http.ResponseWriter, r *http.Request, _ context.CancelFunc) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				writeTestSSE(w, `{"usage":{"prompt_tokens":50,"completion_tokens":4}}`)
+				writeTestSSE(w, `{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"side_effect","arguments":""}}]}}]}`)
+				writeTestSSE(w, `[DONE]`)
+			},
+			wantErr: func(err error) bool { return err != nil },
+		},
+		{
 			name:     "chat rate limit 429",
 			protocol: llm.ProtocolOpenAIChat,
 			handler: func(w http.ResponseWriter, r *http.Request, _ context.CancelFunc) {
@@ -257,6 +279,19 @@ func TestFantasyAbnormalStreamsExecuteZeroToolCalls(t *testing.T) {
 				w.Header().Set("Content-Type", "text/event-stream")
 				writeTestSSE(w, `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"side_effect"}}`)
 				writeTestSSE(w, `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"ok\":"}}`)
+				writeTestSSE(w, `{"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":9}}`)
+				writeTestSSE(w, `{"type":"message_stop"}`)
+			},
+			wantErr: func(err error) bool { return err != nil },
+		},
+		{
+			name:     "anthropic closed valid JSON tool call at max_tokens",
+			protocol: llm.ProtocolAnthropic,
+			handler: func(w http.ResponseWriter, r *http.Request, _ context.CancelFunc) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				writeTestSSE(w, `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"side_effect"}}`)
+				writeTestSSE(w, `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"ok\":true}"}}`)
+				writeTestSSE(w, `{"type":"content_block_stop","index":0}`)
 				writeTestSSE(w, `{"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":9}}`)
 				writeTestSSE(w, `{"type":"message_stop"}`)
 			},

@@ -113,31 +113,36 @@ func (d *fantasyHTTPClient) Do(req *http.Request) (*http.Response, error) {
 	d.lastErr = nil
 	parentCtx := req.Context()
 	out := req.Clone(parentCtx)
-	// Strip ambient SDK environment headers that do not come from Provider.
-	out.Header.Del("Openai-Organization")
-	out.Header.Del("Openai-Project")
-	out.Header.Set("Accept", "text/event-stream")
-	if d.userAgent != "" {
-		out.Header.Set("User-Agent", d.userAgent)
-	}
-	if d.apiKey == "" {
-		out.Header.Del("Authorization")
-		out.Header.Del("X-Api-Key")
+	// Rebuild headers from an explicit allowlist so ambient SDK environment
+	// variables (OPENAI_ORG_ID, OPENAI_PROJECT_ID, OPENAI_CUSTOM_HEADERS,
+	// ANTHROPIC_AUTH_TOKEN, ANTHROPIC_CUSTOM_HEADERS) never leak across clients.
+	headers := make(http.Header, 8)
+	if ct := req.Header.Get("Content-Type"); ct != "" {
+		headers.Set("Content-Type", ct)
 	} else {
-		out.Header.Set("Authorization", "Bearer "+d.apiKey)
+		headers.Set("Content-Type", "application/json")
+	}
+	if ce := req.Header.Get("Content-Encoding"); ce != "" {
+		headers.Set("Content-Encoding", ce)
+	}
+	headers.Set("Accept", "text/event-stream")
+	if d.userAgent != "" {
+		headers.Set("User-Agent", d.userAgent)
+	}
+	if d.apiKey != "" {
+		headers.Set("Authorization", "Bearer "+d.apiKey)
 		if d.protocol == ProtocolAnthropic {
-			out.Header.Set("x-api-key", d.apiKey)
-		} else {
-			out.Header.Del("X-Api-Key")
+			headers.Set("x-api-key", d.apiKey)
 		}
 	}
 	if d.sessionID != "" {
-		out.Header.Set("session_id", d.sessionID)
-		out.Header.Set("X-Session-Id", d.sessionID)
+		headers.Set("session_id", d.sessionID)
+		headers.Set("X-Session-Id", d.sessionID)
 	}
 	if d.protocol == ProtocolAnthropic {
-		out.Header.Set("anthropic-version", "2023-06-01")
+		headers.Set("anthropic-version", "2023-06-01")
 	}
+	out.Header = headers
 
 	resp, cancel, err := d.client.doModelRequest(parentCtx, d.protocol, out, d.idle)
 	if err != nil {
@@ -247,6 +252,14 @@ type fantasyStreamConsumer interface {
 	MapError(err error, emit func(Event, error) bool) error
 }
 
+// fantasyUsageFlusher is optionally implemented by a fantasyStreamConsumer
+// that buffers incremental usage deltas across chunks without content (such as
+// usage-only frames) so billed usage is still emitted before idle timeouts or
+// context cancellation.
+type fantasyUsageFlusher interface {
+	FlushUsage(emit func(Event, error) bool) bool
+}
+
 // runFantasyStream pumps a Fantasy StreamResponse into Margo's iter.Seq2
 // contract with progress-only mid-stream idle timeout enforcement and clean
 // cancellation/drain on exit.
@@ -266,13 +279,14 @@ func runFantasyStream(ctx context.Context, stream fantasy.StreamResponse, idle t
 				}
 			}
 		}()
-		defer func() {
+		cleanup := sync.OnceFunc(func() {
 			if state != nil {
 				state.abort()
 			}
 			close(stop)
 			<-producerDone
-		}()
+		})
+		defer cleanup()
 
 		timer := time.NewTimer(idle)
 		defer timer.Stop()
@@ -302,12 +316,26 @@ func runFantasyStream(ctx context.Context, stream fantasy.StreamResponse, idle t
 			return yield(ev, nil)
 		}
 
+		flushBeforeAbort := func() bool {
+			cleanup()
+			if flusher, ok := consumer.(fantasyUsageFlusher); ok {
+				return flusher.FlushUsage(emit)
+			}
+			return true
+		}
+
 		for {
 			select {
 			case <-ctx.Done():
+				if !flushBeforeAbort() {
+					return
+				}
 				yield(Event{}, ctx.Err())
 				return
 			case <-timer.C:
+				if !flushBeforeAbort() {
+					return
+				}
 				if err := ctx.Err(); err != nil {
 					yield(Event{}, err)
 					return
@@ -318,6 +346,9 @@ func runFantasyStream(ctx context.Context, stream fantasy.StreamResponse, idle t
 				if !ok {
 					if !terminated {
 						if err := ctx.Err(); err != nil {
+							if !flushBeforeAbort() {
+								return
+							}
 							yield(Event{}, err)
 							return
 						}
@@ -327,9 +358,13 @@ func runFantasyStream(ctx context.Context, stream fantasy.StreamResponse, idle t
 				}
 				if part.Type == fantasy.StreamPartTypeError {
 					if err := ctx.Err(); err != nil {
+						if !flushBeforeAbort() {
+							return
+						}
 						yield(Event{}, err)
 						return
 					}
+					cleanup()
 					if mapped := consumer.MapError(part.Error, emit); mapped != nil {
 						emit(Event{}, mapped)
 					}
@@ -496,16 +531,16 @@ func newSSEFramePipe(rc io.ReadCloser, transform func(event string, data []byte,
 				data = append(data, bytes.Clone(d))
 			}
 		}
+		if err := sc.Err(); err != nil {
+			_ = pw.CloseWithError(err)
+			return
+		}
 		if err := flush(); err != nil {
 			if errors.Is(err, io.EOF) {
 				_ = pw.Close()
 			} else {
 				_ = pw.CloseWithError(err)
 			}
-			return
-		}
-		if err := sc.Err(); err != nil {
-			_ = pw.CloseWithError(err)
 			return
 		}
 		_ = pw.Close()
