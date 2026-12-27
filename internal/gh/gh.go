@@ -612,8 +612,8 @@ func (c *Client) doRawTracked(ctx context.Context, method, path string, payload 
 	} else {
 		token = c.currentToken()
 	}
-	if bound, ok := ctx.Value(publicationCredential{}).(string); ok && token != bound {
-		return 0, nil, nil, errors.New("GitHub identity changed during publication")
+	if err := checkPublicationCredential(ctx, token); err != nil {
+		return 0, nil, nil, err
 	}
 	var reader io.Reader
 	if payload != nil {
@@ -1545,6 +1545,21 @@ func (c *Client) ListPullComments(ctx context.Context, owner, repo string, numbe
 }
 
 type publicationCredential struct{}
+
+var ErrPublicationCredentialChanged = errors.New("GitHub identity changed during publication")
+
+func checkPublicationCredential(ctx context.Context, token string) error {
+	if bound, ok := ctx.Value(publicationCredential{}).(string); ok && token != bound {
+		return ErrPublicationCredentialChanged
+	}
+	return nil
+}
+
+// CheckPublicationCredential also detects a refresh during an operation
+// whose individual HTTP failures were collected as warnings.
+func (c *Client) CheckPublicationCredential(ctx context.Context) error {
+	return checkPublicationCredential(ctx, c.currentToken())
+}
 
 // BindPublication keeps verification, recovery reads and all subsequent
 // writes on one credential, including after a concurrent token refresh.

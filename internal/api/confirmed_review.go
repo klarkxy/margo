@@ -57,14 +57,15 @@ func (c *Client) ReconcileDraftAs(ctx context.Context, id, intentID, login strin
 
 // Verify the captured client that will perform the write, even when a
 // receipt already exists and the runner can skip its remote author lookup.
-func checkPublicationLogin(w http.ResponseWriter, ctx context.Context, client *gh.Client, expected string) bool {
+func checkPublicationLogin(w http.ResponseWriter, ctx context.Context, client *gh.Client, expected string) (context.Context, bool) {
 	if client != nil && strings.TrimSpace(expected) != "" {
-		if login, err := client.VerifyIdentity(ctx); err == nil && strings.EqualFold(login, expected) {
-			return true
+		ctx = client.BindPublication(ctx)
+		if login, err := client.VerifyIdentity(ctx); err == nil && strings.EqualFold(login, expected) && client.CheckPublicationCredential(ctx) == nil {
+			return ctx, true
 		}
 	}
 	writeJSON(w, http.StatusConflict, map[string]string{"error": "publication identity changed, preview the draft again"})
-	return false
+	return ctx, false
 }
 
 type takeoverRequest struct {

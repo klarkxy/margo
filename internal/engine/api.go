@@ -260,9 +260,19 @@ func (e *Engine) SetPaused(ctx context.Context, paused bool) error {
 	})
 }
 
-func (e *Engine) ConfigChanged() {
+func (e *Engine) ConfigChanged() { e.configChanged(false) }
+
+// GitHubChanged also covers replacing the default client without a
+// change to github.user.
+func (e *Engine) GitHubChanged() { e.configChanged(true) }
+
+func (e *Engine) configChanged(githubChanged bool) {
 	e.send(func() {
+		previous := e.cfg.GitHub.User
 		e.reloadConfig()
+		if githubChanged || !strings.EqualFold(previous, e.cfg.GitHub.User) {
+			e.recheckReceipts = true
+		}
 		e.configSchedule()
 		e.decideAndDispatch(nil)
 	})

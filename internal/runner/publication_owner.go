@@ -21,6 +21,9 @@ type reviewViewer struct {
 
 func verifiedReviewViewer(ctx context.Context, client *gh.Client) (reviewViewer, error) {
 	login, err := client.VerifyIdentity(ctx)
+	if changed := client.CheckPublicationCredential(ctx); changed != nil {
+		return reviewViewer{}, changed
+	}
 	if err != nil {
 		var apiErr *gh.APIError
 		if client.User == "" && errors.As(err, &apiErr) && apiErr.Status == http.StatusForbidden && !apiErr.RateLimited {

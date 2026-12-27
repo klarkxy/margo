@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -190,6 +191,85 @@ func TestReconcileBindsVerifiedCredentialThroughLabelWrite(t *testing.T) {
 	if !errors.Is(err, store.ErrPublishPending) || result.Reconciled || result.ReviewID != 123 || users.Load() != 2 || writes.Load() != 0 ||
 		loadErr != nil || got.PublishIntent == nil || got.PublishIntent.LabelsSynced {
 		t.Fatalf("rotation escaped verification: result=%+v users=%d writes=%d error=%v", result, users.Load(), writes.Load(), err)
+	}
+}
+
+func TestVerifiedLegacyReceiptSurvivesPendingEffects(t *testing.T) {
+	st, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopen := func() bookLedger {
+		t.Helper()
+		b, err := state.OpenBook(st, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return bookLedger{b}
+	}
+	db := reopen()
+	d := savedReviewOwnerFixture(t, db, 0)
+	id := d.PublishIntent.ID
+	doc, ok, err := st.LoadPR(state.NewPRKey("o", "r", 7))
+	if err != nil || !ok || len(doc.Drafts) != 1 {
+		t.Fatalf("legacy fixture: %v %v", ok, err)
+	}
+	doc.Drafts[0].Posted.PublishID = ""
+	if err := st.SavePR(doc); err != nil {
+		t.Fatal(err)
+	}
+	var lists, labels, writes atomic.Int32
+	var viewer atomic.Int64
+	viewer.Store(11)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "GET /user":
+			fmt.Fprintf(w, `{"login":"alice","id":%d}`, viewer.Load())
+		case "GET /repos/o/r/pulls/7/reviews":
+			if lists.Add(1) > 1 {
+				http.Error(w, "unavailable", 503)
+				return
+			}
+			fmt.Fprintf(w, `[{"id":123,"user":{"id":11,"login":"alice"},"state":"COMMENTED","commit_id":%q,"submitted_at":"2026-01-03T03:04:05Z","body":%q}]`, d.HeadSHA, publishMarker(id))
+		case "GET /repos/o/r/labels":
+			if labels.Add(1) == 1 {
+				http.Error(w, "unavailable", 503)
+				return
+			}
+			fmt.Fprint(w, `[{"name":"reviewed"}]`)
+		case "GET /repos/o/r/issues/7/labels":
+			fmt.Fprint(w, "[]")
+		case "POST /repos/o/r/issues/7/labels":
+			writes.Add(1)
+			fmt.Fprint(w, "[]")
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	deps := Deps{Ledger: reopen(), GitHub: &gh.Client{BaseURL: server.URL, HTTP: server.Client()}}
+	deps.Config.Labels.Approved = "reviewed"
+	if res, err := Reconcile(t.Context(), deps, d.ID, id); !errors.Is(err, store.ErrPublishPending) || res.ReviewID != 123 || res.Reconciled {
+		t.Fatalf("missing pending receipt: %+v %v", res, err)
+	}
+	db = reopen()
+	saved, err := db.LoadDraft(d.ID)
+	if err != nil || saved.Posted == nil || saved.Posted.PublisherID != 11 || saved.Posted.PublishID != id ||
+		saved.PublishIntent == nil || saved.PublishIntent.ID != id || saved.PublishIntent.LabelsSynced || saved.Posting {
+		t.Fatalf("owner not persisted: %+v intent=%+v err=%v", saved.Posted, saved.PublishIntent, err)
+	}
+	deps.Ledger = db
+	viewer.Store(22)
+	if _, err := Reconcile(t.Context(), deps, d.ID, id); !errors.Is(err, store.ErrPublishPending) || writes.Load() != 0 || labels.Load() != 1 {
+		t.Fatalf("foreign publisher reached label sync: %v", err)
+	}
+	viewer.Store(11)
+	res, err := Reconcile(t.Context(), deps, d.ID, id)
+	saved, readErr := reopen().LoadDraft(d.ID)
+	if err != nil || readErr != nil || !res.Reconciled || res.ReviewID != 123 || lists.Load() != 1 || writes.Load() != 1 ||
+		saved.PublishIntent != nil || saved.Posted == nil || saved.Posted.PublisherID != 11 || saved.Posted.PublishID != id {
+		t.Fatalf("recovery: %+v %v, receipt=%+v lists=%d writes=%d", res, err, saved.Posted, lists.Load(), writes.Load())
 	}
 }
 

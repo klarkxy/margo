@@ -1102,8 +1102,19 @@ func (b *Book) FinishPublish(id, token string, record store.PostRecord, entries 
 	} else if work.Posted.ReviewID != record.ReviewID {
 		return fmt.Errorf("cannot repair findings for review %d", record.ReviewID)
 	} else {
-		if len(record.RootCommentIDs) > 0 {
+		// A verified legacy receipt can gain its intent and author even if
+		// the review has no inline comments. Never replace known evidence.
+		if work.Posted.PublishID != "" && work.Posted.PublishID != record.PublishID {
+			return fmt.Errorf("saved receipt belongs to another publish intent: %s", id)
+		}
+		if record.PublisherID > 0 {
+			if work.Posted.PublisherID > 0 && work.Posted.PublisherID != record.PublisherID {
+				return fmt.Errorf("saved receipt belongs to another publisher: %s", id)
+			}
 			work.Posted.PublisherID = record.PublisherID
+		}
+		work.Posted.PublishID = record.PublishID
+		if len(record.RootCommentIDs) > 0 {
 			work.Posted.RootCommentIDs = maps.Clone(record.RootCommentIDs)
 		}
 		if len(record.ReviewIDs) > 0 {
@@ -1163,7 +1174,8 @@ func (b *Book) SavePublishEffects(id, token, publishID string, labelsSynced bool
 	if err != nil {
 		return err
 	}
-	if draft.Posted == nil || draft.PublishIntent == nil || draft.PublishIntent.ID != publishID {
+	if draft.Posted == nil || draft.PublishIntent == nil || draft.PublishIntent.ID != publishID ||
+		draft.Posted.PublishID != "" && draft.Posted.PublishID != publishID {
 		return fmt.Errorf("publish intent does not match saved receipt: %s", id)
 	}
 	tx := b.tx()
