@@ -305,6 +305,21 @@ func makeRunnerBatchFindings(n int) []finding.Finding {
 	return out
 }
 
+func TestReviewPlanExcludesFailedResolutionButKeepsRecordedTargets(t *testing.T) {
+	d := store.Draft{Rechecks: []finding.Recheck{
+		{ID: "failed", Status: finding.RecheckResolved, ExecutionFailed: true},
+		{ID: "checked", Status: finding.RecheckResolved},
+	}}
+	roots := map[string]int64{"failed": 42, "checked": 43}
+	if got := reviewPlan(d, "", nil, roots).ResolutionCommentIDs; len(got) != 1 || got["checked"] != 43 {
+		t.Fatalf("fresh resolution targets = %v", got)
+	}
+	d.PublishIntent = &store.PublishIntent{ID: "existing", ResolutionCommentIDs: map[string]int64{"checked": 99}}
+	if got := reviewPlan(d, "", nil, roots).ResolutionCommentIDs; len(got) != 1 || got["checked"] != 99 {
+		t.Fatalf("reconciliation changed the confirmed target: %v", got)
+	}
+}
+
 func TestPublicationDraftKeepsKnownBlockerWhenRecheckFailed(t *testing.T) {
 	db := openBookLedger(t)
 	f := finding.Finding{ID: "prior", Title: "Previously confirmed", Kind: finding.KindBug, Severity: finding.SeverityError, Path: "a.go", StartLine: 5}

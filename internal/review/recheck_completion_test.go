@@ -18,33 +18,48 @@ import (
 )
 
 func TestRecheckLimitRejectsResolvedAndRetriesCleanly(t *testing.T) {
-	for _, retry := range []bool{false, true} {
-		input := recheckOnlyInput(t)
-		read := toolCallEvents("r", "read_file", `{"path":"a.go"}`)
-		read = append(read[:len(read)-1], llm.Event{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 950}}, llm.Event{Kind: llm.EventDone, StopReason: "tool_use"})
-		client := &sequenceStreamer{responses: [][]llm.Event{
-			read, terminalEvents("", `{"rechecks":[{"id":"f1","status":"resolved","note":"unsafe decision"}]}`),
-		}}
-		opts := Options{Input: input, Client: client, Model: "fake", ContextWindow: 1000, Language: "en", RetryIncomplete: retry, Checkpoints: NewCheckpointStore(t.TempDir())}
-		key := ComputeInputFingerprint(BuildCommonWithBudget(input, "en", 1000), opts)
-		res, err := Run(t.Context(), opts)
-		var inc *IncompleteRetryableError
-		if retry && (!errors.As(err, &inc) || !slices.Equal(inc.FailedAgents, []string{"recheck"})) || !retry && err != nil {
-			t.Fatalf("retry=%v: %v", retry, err)
-		}
-		if len(res.Rechecks) != 1 || !res.Rechecks[0].ExecutionFailed || res.Rechecks[0].Status != finding.RecheckUnclear || res.Rechecks[0].Note != "" ||
-			len(res.Failures) != 1 || !res.Agents[0].Failed || res.Coverage.RunFailure == nil || res.Coverage.RunFailure.Classification != store.FailureBudget {
-			t.Fatalf("unsafe result: rechecks=%+v reports=%+v coverage=%+v", res.Rechecks, res.Agents, res.Coverage)
-		}
-		saved, err := opts.Checkpoints.Load(key)
-		if err != nil || saved == nil || saved.RecheckDone || saved.RecheckReport != nil || len(saved.Rechecks) != 0 || len(saved.InProgressAgents) != 0 {
-			t.Fatalf("polluted recheck checkpoint: %+v err=%v", saved, err)
-		}
-		next := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("", `{"rechecks":[{"id":"f1","status":"open","note":"checked"}]}`)}}
-		opts.Client = next
-		fresh, err := Run(t.Context(), opts)
-		if err != nil || len(next.requests) != 1 || next.requests[0].ToolChoice != "" || fresh.Rechecks[0].Status != finding.RecheckOpen {
-			t.Fatalf("retry did not restart cleanly: %+v err=%v", fresh.Rechecks, err)
+	for _, cleanRound := range []bool{false, true} {
+		for _, retry := range []bool{false, true} {
+			input := recheckOnlyInput(t)
+			read := toolCallEvents("r", "read_file", `{"path":"a.go"}`)
+			read = append(read[:len(read)-1], llm.Event{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 950}}, llm.Event{Kind: llm.EventDone, StopReason: "tool_use"})
+			client := &sequenceStreamer{responses: [][]llm.Event{
+				read, terminalEvents("", `{"rechecks":[{"id":"f1","status":"resolved","note":"unsafe decision"}]}`),
+			}}
+			if cleanRound {
+				client.responses = append([][]llm.Event{wrapUpRead("before-limit", llm.Usage{UncachedInput: 10, Output: 2})}, client.responses...)
+			}
+			opts := Options{Input: input, Client: client, Model: "fake", ContextWindow: 1000, Language: "en", RetryIncomplete: retry, Checkpoints: NewCheckpointStore(t.TempDir())}
+			key := ComputeInputFingerprint(BuildCommonWithBudget(input, "en", 1000), opts)
+			res, err := Run(t.Context(), opts)
+			var inc *IncompleteRetryableError
+			if retry && (!errors.As(err, &inc) || !slices.Equal(inc.FailedAgents, []string{"recheck"})) || !retry && err != nil {
+				t.Fatalf("retry=%v: %v", retry, err)
+			}
+			if len(res.Rechecks) != 1 || !res.Rechecks[0].ExecutionFailed || res.Rechecks[0].Status != finding.RecheckUnclear || res.Rechecks[0].Note != "" ||
+				len(res.Failures) != 1 || !res.Agents[0].Failed || res.Coverage.RunFailure == nil || res.Coverage.RunFailure.Classification != store.FailureBudget {
+				t.Fatalf("unsafe result: rechecks=%+v reports=%+v coverage=%+v", res.Rechecks, res.Agents, res.Coverage)
+			}
+			saved, err := opts.Checkpoints.Load(key)
+			// The first round can already hit the context fuse. In that case
+			// there is no clean snapshot to write. A previous round must be
+			// explicitly retired, leaving no expired turn or unsafe decision.
+			if len(client.requests) != len(client.responses) || client.requests[len(client.requests)-1].ToolChoice != llm.ToolChoiceNone {
+				t.Fatalf("incorrect forced final turn: %d calls", len(client.requests))
+			}
+			if !cleanRound {
+				if err != nil || saved != nil {
+					t.Fatalf("first fused round created a checkpoint: %+v err=%v", saved, err)
+				}
+			} else if err != nil || saved == nil || saved.RecheckDone || saved.RecheckReport != nil || len(saved.Rechecks) != 0 || len(saved.InProgressAgents) != 0 {
+				t.Fatalf("polluted recheck checkpoint: %+v err=%v", saved, err)
+			}
+			next := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("", `{"rechecks":[{"id":"f1","status":"open","note":"checked"}]}`)}}
+			opts.Client = next
+			fresh, err := Run(t.Context(), opts)
+			if err != nil || len(next.requests) != 1 || next.requests[0].ToolChoice != "" || fresh.Rechecks[0].Status != finding.RecheckOpen {
+				t.Fatalf("retry did not restart cleanly: %+v err=%v", fresh.Rechecks, err)
+			}
 		}
 	}
 }
@@ -82,12 +97,32 @@ func TestRecheckPartialBatchKeepsCompletedWorkAndRetriesOnlyRecheck(t *testing.T
 	if !draft.BlocksAutoPost() || sink.Verdict(draft, nil) == sink.VerdictApproved {
 		t.Fatal("failed placeholders alone must prevent approval and auto-post")
 	}
+	// A canceled retry may still receive a well-formed reply. It must
+	// neither settle the recheck nor discard the completed direction.
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	late := false
+	opts.Client = &scriptedStreamer{fn: func(_ context.Context, req llm.Request) ([]llm.Event, error) {
+		late = strings.Contains(lastText(req), "rechecker")
+		cancel()
+		return terminalEvents("", `{"rechecks":[{"id":"good","status":"resolved"},{"id":"missing","status":"resolved"},{"id":"duplicate","status":"resolved"}]}`), nil
+	}}
+	if _, err := Run(ctx, opts); !late || !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled recheck: reached=%t err=%v", late, err)
+	}
+	key := ComputeInputFingerprint(BuildCommonWithBudget(input, "en", effectiveContextWindow(opts.Model, 0)), opts)
+	if saved, err := opts.Checkpoints.Load(key); err != nil || saved == nil || saved.RecheckDone || len(saved.Rechecks) != 0 || len(saved.CompletedReviewers) != 1 {
+		t.Fatalf("late reply changed saved progress: %+v err=%v", saved, err)
+	}
 	next := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("", `{"rechecks":[{"id":"good","status":"resolved"},{"id":"missing","status":"unclear"},{"id":"duplicate","status":"open"}]}`)}}
 	opts.Client = next
 	fresh, err := Run(t.Context(), opts)
 	if err != nil || len(next.requests) != 1 || !strings.Contains(lastText(next.requests[0]), "rechecker") || fresh.Coverage.ReusedDirections != 1 ||
 		fresh.Coverage.IsIncomplete() || fresh.Rechecks[1].ExecutionFailed || len(fresh.Findings) != 1 {
 		t.Fatalf("bad retry: err=%v calls=%d coverage=%+v rechecks=%+v", err, len(next.requests), fresh.Coverage, fresh.Rechecks)
+	}
+	if saved, err := opts.Checkpoints.Load(key); err != nil || saved != nil {
+		t.Fatalf("successful repair did not retire checkpoint: %+v err=%v", saved, err)
 	}
 }
 

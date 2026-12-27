@@ -1,6 +1,7 @@
 package review
 
 import (
+	"context"
 	"errors"
 
 	"github.com/klarkxy/margo/internal/agent"
@@ -68,7 +69,8 @@ func resetFailedRecheck(c *checkpointCoordinator, err error, stats agent.Stats) 
 	if c == nil {
 		return
 	}
-	if providerFailure(err) && (stats.StopReason == agent.StopReasonNone || stats.StopReason == agent.StopReasonDeadline) {
+	interrupted := providerFailure(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrReviewTimeout)
+	if interrupted && stats.StopReason != agent.StopReasonContextWindow && stats.StopReason != agent.StopReasonTokens {
 		if !stats.LimitReminderFired {
 			return
 		}

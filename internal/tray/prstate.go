@@ -212,6 +212,7 @@ type EventDraftReady struct {
 
 // EventDraftPosted: a review was published to GitHub.
 type EventDraftPosted struct {
+	Partial  bool
 	Repo     string
 	Number   int
 	DraftID  string
@@ -262,7 +263,7 @@ func (n *notifyTracker) observe(items []PRItem, drafts []store.DraftSummary) []E
 			if !n.posted[d.ID] {
 				n.posted[d.ID] = true
 				if n.seeded {
-					events = append(events, EventDraftPosted{Repo: repo, Number: d.Number, DraftID: d.ID, Findings: findingTotal(&ds)})
+					events = append(events, EventDraftPosted{Repo: repo, Number: d.Number, DraftID: d.ID, Findings: findingTotal(&ds), Partial: d.PostedPartial})
 				}
 			}
 		}
@@ -299,6 +300,9 @@ func NotificationText(language string, event Event) (title, body, id string) {
 		return "Margo", trf(lang, "notify.ready", ref, e.Findings), "draft:" + e.DraftID
 	case EventDraftPosted:
 		ref := prRef(e.Repo, e.Number)
+		if e.Partial {
+			return "Margo", trf(lang, "notify.partial", ref), "posted:" + e.DraftID
+		}
 		if e.Findings == 0 {
 			return "Margo", trf(lang, "notify.posted0", ref), "posted:" + e.DraftID
 		}

@@ -10,7 +10,7 @@ import (
 )
 
 func TestDraftResponseGuardsLegacyApprovalWithoutChangingReceipt(t *testing.T) {
-	original := store.Draft{ID: "old", Posting: true,
+	original := store.Draft{ID: "old", Posting: true, PreviouslyPosted: []string{"f1"},
 		Assessment: &finding.Assessment{Verdict: finding.AssessmentApproved, Summary: "Original."},
 		Coverage:   &store.CoverageSummary{Status: store.CoverageFailed},
 		Posted:     &store.PostRecord{ReviewID: 123, Verdict: finding.AssessmentApproved},
@@ -22,6 +22,9 @@ func TestDraftResponseGuardsLegacyApprovalWithoutChangingReceipt(t *testing.T) {
 	var wire draftResponse
 	if err := json.Unmarshal(raw, &wire); err != nil {
 		t.Fatal(err)
+	}
+	if got := wire.toDraft().PreviouslyPosted; len(got) != 1 || got[0] != "f1" {
+		t.Fatalf("previously posted finding lost in draft response: %v", got)
 	}
 	legacy := draftResponse{Draft: original, Posting: true}
 	for _, d := range []store.Draft{wire.Draft, legacy.toDraft()} {

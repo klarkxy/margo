@@ -73,6 +73,10 @@ type Deps struct {
 	SkipDraft        bool
 	AllowAutoPost    func(gh.PR) bool
 
+	// ReviewGuard binds a fresh manual confirmation to the exact payload
+	// rendered under the draft claim. A new intent needs separate consent.
+	ReviewGuard func(store.Draft, ReviewPlan) bool
+
 	CanWriteReview              func(owner, repo string) error
 	RetryForbiddenPublishWrites bool
 	WriteReviewAvailable        func(owner, repo string) bool
@@ -960,33 +964,6 @@ func previewDraftInputs(ledger Ledger, d store.Draft, drop map[string]bool) (sto
 	return publication, drop, commentIDs, nil
 }
 
-func PreviewDraftReview(ledger Ledger, d store.Draft, drop map[string]bool) (gh.ReviewRequest, error) {
-	if d.Reply != nil {
-		return gh.ReviewRequest{CommitID: d.HeadSHA, Body: d.Reply.Body}, nil
-	}
-	publication, drop, commentIDs, err := previewDraftInputs(ledger, d, drop)
-	if err != nil {
-		return gh.ReviewRequest{}, err
-	}
-	body, comments, _, _ := sink.GitHubReview(publication, drop, commentIDs)
-	return gh.ReviewRequest{CommitID: d.HeadSHA, Body: body, Comments: comments}, nil
-}
-
-func PreviewDraft(ledger Ledger, d store.Draft, drop map[string]bool) (string, error) {
-	if d.Reply != nil {
-		return d.Reply.Body, nil
-	}
-	publication, drop, commentIDs, err := previewDraftInputs(ledger, d, drop)
-	if err != nil {
-		return "", err
-	}
-	preview := sink.DraftPreview(publication, drop, commentIDs)
-	if d.FullReason != "" {
-		return "Full review: " + d.FullReason + "\n" + preview, nil
-	}
-	return preview, nil
-}
-
 func publishMarker(id string) string {
 	return sink.PublishMarker(id)
 }
@@ -1523,6 +1500,9 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 			return PostResult{}, err
 		}
 	}
+	if d.ReviewGuard != nil && (draft.PublishIntent != nil || draft.Reply != nil) {
+		return PostResult{}, refusedErrorf("draft changed; review its publication status again")
+	}
 	if intentID != "" && (draft.PublishIntent == nil || draft.PublishIntent.ID != intentID) {
 		return PostResult{}, refusedErrorf("publish intent changed; refresh the draft before trying again")
 	}
@@ -1557,7 +1537,11 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 	}
 	inlineMinSeverity := store.DraftInlineMinSeverity(draft, d.Config)
 	publication.InlineMinSeverity = inlineMinSeverity
-	_, comments, postedFindings, skippedFindings := sink.GitHubReview(publication, drop, commentIDs)
+	body, comments, postedFindings, skippedFindings := sink.GitHubReview(publication, drop, commentIDs)
+	plan := reviewPlan(draft, body, comments, commentIDs)
+	if d.ReviewGuard != nil && !d.ReviewGuard(draft, plan) {
+		return PostResult{}, refusedErrorf("review preview changed; preview the draft again")
+	}
 	recheckCommentIDs := make(map[string]int64)
 	for _, recheck := range publication.Rechecks {
 		if id := commentIDs[recheck.ID]; id != 0 {
@@ -1566,12 +1550,11 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 	}
 	var result PostResult
 	var record reviewReceipt
-	var resolutionCommentIDs map[string]int64
+	resolutionCommentIDs := plan.ResolutionCommentIDs
 	var postedReviewIDs []int64
 	expectedComments := comments
 	if draft.PublishIntent != nil {
 		result.ReviewAttempted = true
-		resolutionCommentIDs = draft.PublishIntent.ResolutionCommentIDs
 		record, err = reconcileReview(ctx, d, client, draft, publication, drop, commentIDs, comments, token)
 		if err != nil {
 			// A supplemental lookup can fail before we reach comment repair.
@@ -1618,15 +1601,6 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 		if d.CanWriteReview != nil {
 			if err := d.CanWriteReview(draft.Owner, draft.Repo); err != nil {
 				return PostResult{}, err
-			}
-		}
-		resolutionCommentIDs = make(map[string]int64)
-		for _, recheck := range draft.Rechecks {
-			if _, requested := draft.ReplyRequests[recheck.ID]; requested || recheck.ExecutionFailed {
-				continue
-			}
-			if commentID := commentIDs[recheck.ID]; recheck.Status == finding.RecheckResolved && commentID > 0 {
-				resolutionCommentIDs[recheck.ID] = commentID
 			}
 		}
 		// Only a fresh automatic publication is subject to this gate. A

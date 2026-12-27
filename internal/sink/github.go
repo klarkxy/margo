@@ -1099,6 +1099,19 @@ func foldedBefore(f finding.Finding, commentIDs map[string]int64, threshold find
 	return commentIDs[f.ID] != 0 && belowInlineThreshold(f, threshold)
 }
 
+// PreviouslyPosted returns the IDs that would be folded into this review
+// but already have a root comment, independently of the user's selection.
+func PreviouslyPosted(d store.Draft, commentIDs map[string]int64) []string {
+	threshold := inlineThreshold(d)
+	var ids []string
+	for _, f := range d.Findings {
+		if !skippedByDropOrKind(f, nil) && foldedBefore(f, commentIDs, threshold) {
+			ids = append(ids, f.ID)
+		}
+	}
+	return ids
+}
+
 func reviewDrops(d store.Draft, drop map[string]bool) map[string]bool {
 	if d.Posted == nil || len(drop) > 0 || len(d.Posted.Dropped) == 0 {
 		return drop
@@ -1675,21 +1688,28 @@ func truncateRunesWithNotice(s string, maxRunes int, notice string) string {
 	return strings.TrimRight(head, " \t\r\n") + notice
 }
 
-func appendBodySuffix(body, suffix string) string {
+// ReviewBody returns the visible part of the primary review, reserving
+// space for the exact suffix used by PublishGitHubReview.
+func ReviewBody(body, suffix string) string {
 	body = strings.TrimSpace(body)
 	suffix = strings.TrimSpace(suffix)
-	if suffix == "" {
-		return truncateRunesWithNotice(body, maxGitHubReviewBodyRunes, "\n\n... (truncated to fit GitHub review body limit)")
+	limit := maxGitHubReviewBodyRunes
+	if suffix != "" {
+		limit -= utf8.RuneCountInString("\n\n" + suffix)
 	}
-	const sep = "\n\n"
-	suffixRunes := utf8.RuneCountInString(sep) + utf8.RuneCountInString(suffix)
-	if suffixRunes < maxGitHubReviewBodyRunes {
-		body = truncateRunesWithNotice(body, maxGitHubReviewBodyRunes-suffixRunes, "\n\n... (truncated to fit GitHub review body limit)")
+	return truncateRunesWithNotice(body, limit, "\n\n... (truncated to fit GitHub review body limit)")
+}
+
+func appendBodySuffix(body, suffix string) string {
+	body = ReviewBody(body, suffix)
+	suffix = strings.TrimSpace(suffix)
+	if suffix == "" {
+		return body
 	}
 	if body == "" {
 		return suffix
 	}
-	return body + sep + suffix
+	return body + "\n\n" + suffix
 }
 
 func truncateQuarantinedFinding(f finding.Finding) finding.Finding {

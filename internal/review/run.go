@@ -67,6 +67,7 @@ type Options struct {
 	sessionID      string
 	checklists     *checklistSnapshot
 	surveyTaskText string
+	restoredSurvey *agent.Result
 	metrics        *MetricsCollector
 	scaleBudget    reviewScaleBudget
 	budgetTracker  *softBudgetTracker
@@ -262,7 +263,7 @@ func (opts Options) shouldRetryIncomplete(err error) bool {
 	if err == nil {
 		return false
 	}
-	if opts.FailoverIncomplete && llm.IsFailoverEligibleError(err) {
+	if opts.FailoverIncomplete && (errors.Is(err, errWorkerWindow) || llm.IsFailoverEligibleError(err)) {
 		return true
 	}
 	if opts.RetryIncomplete && llm.IsTransientError(err) {
@@ -446,9 +447,9 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	fingerprint := computeInputFingerprintWithSnapshot(common, opts, opts.checklists)
 	// Route the whole review (including resumed turns) by its stable input identity.
 	opts.sessionID = fingerprint[:32]
-	cp := newCheckpointCoordinator(opts.Checkpoints, fingerprint, opts.checkpointEndpoint(), opts.Fresh)
+	cp, releaseCheckpoint := beginCheckpoint(opts, common, fingerprint)
+	defer releaseCheckpoint()
 	if cp != nil {
-		cp.logf = opts.Logf
 		if opts.Discussions != nil {
 			cp.discussionIncomplete = opts.Discussions.Incomplete
 			if cp.cp.DiscussionIncomplete {
@@ -605,7 +606,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 				Summary: sensitiveOnlySummary(opts.Language),
 			}
 		}
-		cp.clear()
+		cp.finish(opts)
 		finalize()
 		return result, nil
 	}
@@ -623,7 +624,8 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		var surveyRes agent.Result
 		var surveyReport AgentReport
 		var surveyRestored bool
-		if surveyRes, surveyReport, surveyRestored = cp.surveyState(common, opts.surveyTaskText); surveyRestored {
+		if surveyRes, surveyReport, surveyRestored = cp.surveyState(common, opts, toolset); surveyRestored {
+			opts.restoredSurvey = &surveyRes
 			result.Agents = append(result.Agents, surveyReport)
 		} else {
 			progress("survey")
@@ -1082,8 +1084,9 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		_ = artifacts.WriteJSON("failures.json", result.Failures)
 	}
 	_ = artifacts.WriteDebugJSON("agents.json", result.Agents)
-	if len(result.Failures) == 0 && !result.TimedOut {
-		cp.clear()
+	// A failed recheck can be repaired without rerunning completed directions.
+	if recheckErr == nil {
+		cp.finish(opts)
 	}
 	finalize()
 	return result, nil
@@ -1320,7 +1323,6 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 		contextWindow /= 2
 	}
 	surveyEndpoint := opts.checkpointEndpoint()
-	resume, onCheckpoint := cp.agentHooks("survey", nil, surveyEndpoint)
 	// A fast model can exhaust every survey turn before a time-based hint.
 	// Keep enough turns for a concise handoff even without a wall-clock limit.
 	wrapUpCfg := peerWrapUpConfig{
@@ -1352,20 +1354,17 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 		Logger:          logger,
 		Observer:        agentObserverInterface(obs),
 		OnLiveEvent:     wrapUp.observe(0, wrapLiveEventWithBudget(liveWorker.OnAgentEvent, opts.budgetTracker)),
-		Resume:          resume,
-		OnCheckpoint:    onCheckpoint,
 	}
 	taskText := opts.surveyTaskText
 	if taskText == "" {
 		taskText = surveyTaskForOpts(common, opts, opts.checklists)
 	}
 	activeStart := time.Now()
-	res, err = runAgent(ctx, opts.Client, cfg, surveyInitialParts(common, taskText))
+	res, err = cp.runAgent(ctx, "survey", opts.Client, cfg, surveyInitialParts(common, taskText), nil)
 	obs.RecordTiming(activeStart, time.Now())
 	report.Stats = res.Stats
 	addUsage("survey", res.Usage)
 	if err != nil {
-		cp.clearExhaustedProgress("survey", err)
 		err = timeoutError(ctx, err, opts.Timeout)
 		report.fail(err)
 	}
@@ -1404,7 +1403,6 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 	obs.SetModel(model, effort, false)
 	plannerEndpoint := opts.checkpointEndpoint()
 	liveWorker.SlotAcquired(plannerEndpoint, false)
-	resume, onCheckpoint := cp.agentHooks("planner", survey.Messages, plannerEndpoint)
 	// Only the completed request tells us whether the shared prefix was
 	// warm. The review total still includes all failed, billable attempts.
 	onPlannerEvent := func(ev agent.LiveEvent) {
@@ -1428,18 +1426,14 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 		Observer:        agentObserverInterface(obs),
 		OnLiveEvent:     wrapLiveEventWithBudget(onPlannerEvent, opts.budgetTracker),
 		History:         survey.Messages,
-		Resume:          resume,
-		OnCheckpoint:    onCheckpoint,
 		Finish:          directionsFinishForMax(opts.Experiments.ReasoningFirst, scaleBudget.MaxDirections, logger),
 	}
 	activeStart := time.Now()
-	hints := plannerHints(common.changeHintsFor(opts.Input), survey.Messages)
-	res, runErr := runAgent(ctx, opts.Client, cfg, []llm.Part{{Kind: llm.PartText, Text: planTaskWithOptionsAndMax(opts.Input, hints, opts.Language, opts.Experiments.ReasoningFirst, scaleBudget.MaxDirections)}})
+	res, runErr := cp.runAgent(ctx, "planner", opts.Client, cfg, plannerInitial(opts, common, survey.Messages), nil)
 	obs.RecordTiming(activeStart, time.Now())
 	report.Stats = res.Stats
 	addUsage("planner", res.Usage)
 	if runErr != nil {
-		cp.clearExhaustedProgress("planner", runErr)
 		err = timeoutError(ctx, runErr, opts.Timeout)
 		report.fail(err)
 		return nil, nil, report, res.Usage, err
@@ -1592,17 +1586,6 @@ func runDirectionReviewersWithCheckpoint(
 				failures[i] = Failure{Agent: name, Group: k, Direction: directionLabel, Error: reports[i].Error}
 				errs[i] = err
 				outcomes[i].err = err
-				var idleErr *llm.StreamIdleError
-				if persistCheckpoints {
-					if isTruncatedStop(outcomes[i].stats) {
-						cp.clearInProgressAgent(name)
-					} else if !errors.As(err, &idleErr) {
-						switch classifyFailure(err) {
-						case store.FailureTurnLimit, store.FailureBudget, store.FailureFormat, store.FailureTimeout:
-							cp.clearInProgressAgent(name)
-						}
-					}
-				}
 			}
 			// Acquire launchGate BEFORE WorkerPool slot so waiting workers never hog pool slots.
 			var gateRelease func()
@@ -1650,10 +1633,11 @@ func runDirectionReviewersWithCheckpoint(
 			if historyFor != nil {
 				history = historyFor(slot.Endpoint)
 			}
-			var resume *agent.TurnCheckpoint
-			var onCheckpoint func(agent.TurnCheckpoint)
+			// runAgent binds the checkpoint to the selected history and slot.
+			// The fallback direction has no persisted planner identity.
+			var workerCP *checkpointCoordinator
 			if persistCheckpoints {
-				resume, onCheckpoint = cp.agentHooks(name, history, slot.Name)
+				workerCP = cp
 			}
 			searchCheckpointAfter := 0
 			if opts.Experiments.SearchCheckpointRounds > 0 && len(reviewed) > 1 {
@@ -1679,14 +1663,16 @@ func runDirectionReviewersWithCheckpoint(
 				Observer:              agentObserverInterface(obs),
 				OnLiveEvent:           onDirLiveEvent,
 				History:               history,
-				Resume:                resume,
-				OnCheckpoint:          onCheckpoint,
 				OnFirstResponse:       gateRelease,
 			}
 			checklistsSection := snap.directionChecklistForHistory(directions[k-1], reviewed, history)
 			initial := []llm.Part{{Kind: llm.PartText, Text: directionTaskWithBudget(directions, k, opts.Language, checklistsSection, opts.Experiments.ReasoningFirst, scaleBudget.DirectionMaxTurns)}}
+			if err := opts.fitRestoredWorker(&cfg, initial); err != nil {
+				fail(fmt.Errorf("direction %d: %w", k, slot.wrap(err)))
+				return
+			}
 			activeStart := time.Now()
-			res, err := runAgent(ctx, slot.Client, cfg, initial)
+			res, err := workerCP.runAgent(ctx, name, slot.Client, cfg, initial, nil)
 			activeEnd := time.Now()
 			obs.RecordTiming(activeStart, activeEnd)
 			outcomes[i].duration = activeEnd.Sub(activeStart)
@@ -1708,14 +1694,8 @@ func runDirectionReviewersWithCheckpoint(
 			}
 			reports[i].Findings = len(found)
 			outcomes[i].candidates = found
-			if persistCheckpoints {
-				if isTruncatedStop(res.Stats) {
-					// Clear the wrap-up turn checkpoint so the next retry starts this
-					// direction fresh instead of resuming with a stale StopReason.
-					cp.clearInProgressAgent(name)
-				} else {
-					cp.recordReviewerDone(cpKey, name, found, nil, reports[i])
-				}
+			if !isTruncatedStop(res.Stats) {
+				workerCP.recordReviewerDone(cpKey, name, found, nil, reports[i])
 			}
 		}()
 		if i == firstLiveDir && afterFirstGate != nil {

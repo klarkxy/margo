@@ -260,7 +260,7 @@ func (r recheckRead) containsLine(number int) bool {
 	}
 	numbered := fmt.Sprintf("%5d  ", number)
 	for line := range strings.Lines(r.output) {
-		if strings.HasPrefix(line, "[dependency fallback:") {
+		if agent.IsDependencySourceNote(line) {
 			return false
 		} else if strings.HasPrefix(line, numbered) {
 			return true
@@ -464,19 +464,10 @@ func runRecheckWithCheckpoint(
 		history = historyFor(slot.Endpoint)
 	}
 	toolset, fileReader := trackRecheckReads(toolset)
-	resume, onCheckpoint := cp.agentHooks("recheck", history, slot.Name)
-	// A crash can leave a forced final turn on disk before failure cleanup.
-	// Do not reuse its deadline or seed evidence from a discarded transcript.
-	if resume != nil && resume.LimitReminderFired {
-		cp.clearInProgressAgent("recheck")
-		resume = nil
-	}
+	// runAgent validates this slot's selected history and receipts before
+	// seeding the reader with the accepted worker turns.
 	fileReader.head = opts.Input.Head
 	cfg := agent.RunConfig{
-		OnStart: func(accepted *agent.TurnCheckpoint) {
-			ownsTurn = accepted != nil
-			fileReader.seedFromResumedTurnCheckpoint(accepted)
-		},
 		Model:           slot.Model,
 		CheckpointModel: slot.Name,
 		Effort:          effort,
@@ -494,17 +485,7 @@ func runRecheckWithCheckpoint(
 		Observer:        agentObserverInterface(obs),
 		OnLiveEvent:     wrapLiveEventWithBudget(liveWorker.OnAgentEvent, opts.budgetTracker),
 		History:         history,
-		Resume:          resume,
 		OnFirstResponse: gateRelease,
-	}
-	if onCheckpoint != nil {
-		cfg.OnCheckpoint = func(turn agent.TurnCheckpoint) {
-			if !ownsTurn && turn.CompletedTurns == 0 {
-				return
-			}
-			ownsTurn = true
-			onCheckpoint(turn)
-		}
 	}
 	task := recheckTaskWithOptions(prior, opts.Language, opts.Experiments.ReasoningFirst)
 	if opts.TargetOnly {
@@ -514,15 +495,16 @@ func runRecheckWithCheckpoint(
 	if history != nil {
 		initial = []llm.Part{{Kind: llm.PartText, Text: task}}
 	}
+	if err := opts.fitRestoredWorker(&cfg, initial); err != nil {
+		finish(err)
+		return out
+	}
 	activeStart := time.Now()
-	res, err := runAgent(ctx, slot.Client, cfg, initial)
+	res, ownsTurn, err := cp.runAgentWithOwnership(ctx, "recheck", slot.Client, cfg, initial, fileReader.seedFromResumedTurnCheckpoint)
 	obs.RecordTiming(activeStart, time.Now())
 	report.Stats = res.Stats
 	addUsage("recheck", res.Usage)
 	if err != nil {
-		if ownsTurn {
-			cp.clearExhaustedProgress("recheck", err)
-		}
 		finish(err)
 		return out
 	}

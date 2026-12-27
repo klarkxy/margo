@@ -136,6 +136,7 @@ const (
 )
 
 type runningAttempt struct {
+	obsoleteAt      time.Time // First observation superseding this worker, never its exit time.
 	stopAfterHold   bool
 	awaitingHandoff bool
 	target          *targetJob
@@ -318,6 +319,7 @@ type Engine struct {
 	book              *state.Book
 	watcher           Watcher
 	executor          Executor
+	checkpointGC      checkpointCleanup
 	publisher         Publisher
 	loadConfig        func() (store.Config, error)
 	pool              *review.WorkerPool

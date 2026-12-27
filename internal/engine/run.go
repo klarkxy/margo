@@ -163,10 +163,10 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 			}
 		case state.EvPublished:
 			if view, ok := e.attempts[ev.ID]; ok {
-				view.Publish = ev.Publish
+				view.Publish = replayPublication(view.Publish, ev.Publish)
 				e.syncAttemptIndex(view)
 			} else {
-				published[ev.ID] = ev.Publish
+				published[ev.ID] = replayPublication(published[ev.ID], ev.Publish)
 			}
 		}
 		return nil
@@ -199,6 +199,13 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 				e.logf("recover finish %s: conflicting journal entry", ev.ID)
 				recoverFailed = true
 				continue
+			}
+			if view.Trigger != triggerRecheck && ev.Outcome == state.OutcomeSucceeded && ev.DraftID != "" {
+				if err := e.finishDraftCheckpoint(key, ev); err != nil {
+					e.logf("recover checkpoint finish %s: %v", ev.ID, err)
+					recoverFailed = true
+					continue
+				}
 			}
 			if err := e.book.AcknowledgeAttemptFinish(key, ev.ID); err != nil {
 				e.logf("acknowledge recovered finish %s: %v", ev.ID, err)

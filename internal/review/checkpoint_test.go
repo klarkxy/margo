@@ -569,9 +569,14 @@ func TestSingleModelRetryIncompletePreservesFindingsOnNonTransient4xx(t *testing
 	if len(res.IncompleteDirections) != 1 {
 		t.Fatalf("incomplete directions = %v, want 1", res.IncompleteDirections)
 	}
-	entries, _ := os.ReadDir(cpDir)
-	if len(entries) != 1 {
-		t.Fatalf("expected checkpoint retained after partial failure, got %d files", len(entries))
+	entries, globErr := filepath.Glob(filepath.Join(cpDir, "*.json"))
+	if globErr != nil || len(entries) != 1 {
+		t.Fatalf("expected checkpoint retained after partial failure, got %v, err=%v", entries, globErr)
+	}
+	savedKey := strings.TrimSuffix(filepath.Base(entries[0]), ".json")
+	saved, loadErr := cpStore.Load(savedKey)
+	if loadErr != nil || saved == nil || len(saved.CompletedReviewers) != 1 || saved.CompletedReviewers["d:1"].Report.Name != "reviewer-d1" || saved.CompletedReviewers["d:1"].Report.Failed {
+		t.Fatalf("lost completed direction after rejection: %v", loadErr)
 	}
 
 	// Pool mode (FailoverIncomplete=true): the same 400 MUST return IncompleteRetryableError
@@ -589,6 +594,15 @@ func TestSingleModelRetryIncompletePreservesFindingsOnNonTransient4xx(t *testing
 	var incErr *IncompleteRetryableError
 	if !errors.As(err, &incErr) {
 		t.Fatalf("expected IncompleteRetryableError when FailoverIncomplete=true, got %v", err)
+	}
+	// Only a completed retry may retire the standalone checkpoint.
+	retry := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("", `{"findings":[]}`)}}
+	res, err = Run(t.Context(), Options{Input: input, Client: retry, Model: "m1", EndpointModel: "p1/m1", Plan: "survey", Checkpoints: cpStore})
+	if err != nil || len(retry.requests) != 1 || len(res.Findings) != 1 || res.Findings[0].Title != "d1 bug" || res.Coverage == nil || res.Coverage.ReusedDirections != 1 {
+		t.Fatalf("failed to reuse successful direction: calls=%d err=%v", len(retry.requests), err)
+	}
+	if saved, err := cpStore.Load(savedKey); err != nil || saved != nil {
+		t.Fatalf("terminal review retained its checkpoint: %+v, %v", saved, err)
 	}
 }
 
@@ -637,7 +651,8 @@ func TestCheckpointCoordinatorConcurrentPersistAndErrorLogging(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			name := fmt.Sprintf("reviewer-d%d", i+1)
-			_, onCP := cp.agentHooks(name, nil, "p1/m1")
+			cfg := agent.RunConfig{CheckpointModel: "p1/m1"}
+			_, onCP := cp.agentHooks(name, cfg)
 			for turn := 1; turn <= 5; turn++ {
 				onCP(agent.TurnCheckpoint{
 					Model:          "p1/m1",
