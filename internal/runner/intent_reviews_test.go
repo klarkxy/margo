@@ -71,6 +71,24 @@ func TestReceiptRecoversLateBatchComments(t *testing.T) {
 	if err != nil || held.Posted == nil || !slices.Equal(held.Posted.ReviewIDs, []int64{100, 102}) || held.PublishIntent == nil {
 		t.Fatalf("lost initial receipt: %+v %v", held.Posted, err)
 	}
+	// A later lookup can fail before comment repair. Keep the verified
+	// receipt visible and leave the intent intact for the next attempt.
+	ts.mu.Lock()
+	ts.failListReviews = true
+	ts.mu.Unlock()
+	again, err := Reconcile(t.Context(), deps, d.ID, id)
+	if !errors.Is(err, store.ErrPublishPending) || again.ReviewID != 102 || again.HTMLURL == "" || again.HTMLURL != held.Posted.HTMLURL || len(again.Warnings) != 1 {
+		t.Fatalf("lost known receipt after discovery failed: %+v err=%v", again, err)
+	}
+	deps.Ledger = reopen()
+	stillHeld, err := deps.Ledger.LoadDraft(d.ID)
+	if err != nil || stillHeld.PublishIntent == nil || stillHeld.PublishIntent.ID != id || stillHeld.Posted == nil ||
+		!slices.Equal(stillHeld.Posted.ReviewIDs, held.Posted.ReviewIDs) {
+		t.Fatalf("failed read changed the receipt: %v", err)
+	}
+	ts.mu.Lock()
+	ts.failListReviews = false
+	ts.mu.Unlock()
 	// Only the new part is visible. Keep the primary and old part, ignore
 	// duplicates, a foreign marker, an unrelated head and a new pending ID.
 	foreign, wrongHead, pending := b, b, b

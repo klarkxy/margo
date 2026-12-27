@@ -33,11 +33,14 @@ type DraftExcluded struct {
 }
 
 type PostRecord struct {
-	ReplyIDs          map[int64]int64   `json:"reply_ids,omitempty"` // reply ID to root comment ID
-	PublisherID       int64             `json:"publisher_id,omitempty"`
-	RootCommentIDs    map[string]int64  `json:"root_comment_ids,omitempty"`
-	ReviewID          int64             `json:"review_id"`
-	ReviewIDs         []int64           `json:"review_ids,omitempty"`
+	ReplyIDs       map[int64]int64  `json:"reply_ids,omitempty"` // reply ID to root comment ID
+	PublisherID    int64            `json:"publisher_id,omitempty"`
+	RootCommentIDs map[string]int64 `json:"root_comment_ids,omitempty"`
+	ReviewID       int64            `json:"review_id"`
+	ReviewIDs      []int64          `json:"review_ids,omitempty"`
+	// Only a direct submission can confirm that every batch ID was seen.
+	// Older receipts and receipts reconstructed from a list may omit parts.
+	ReviewIDsComplete bool              `json:"review_ids_complete,omitempty"`
 	PendingReviewIDs  []int64           `json:"pending_review_ids,omitempty"` // Verified leftovers awaiting cleanup, never submitted IDs.
 	Quarantined       []string          `json:"quarantined,omitempty"`
 	Partial           bool              `json:"partial,omitempty"`

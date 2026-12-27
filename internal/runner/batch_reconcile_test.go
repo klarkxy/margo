@@ -30,6 +30,7 @@ type batchReviewServer struct {
 	failReview422Msg   string
 	leavePendingOn422  bool
 	failListComments   bool
+	failListReviews    bool
 	loseReviewResponse bool
 	hiddenPrimaryReads int
 	reviewSnapshots    [][]storedReview
@@ -215,6 +216,11 @@ func newBatchReviewServer(t *testing.T, headSHA string) *batchReviewServer {
 			_, _ = fmt.Fprint(w, `{"id":101,"state":"PENDING"}`)
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7/reviews":
 			s.mu.Lock()
+			if s.failListReviews {
+				s.mu.Unlock()
+				http.Error(w, "review list unavailable", http.StatusServiceUnavailable)
+				return
+			}
 			reviews := append([]storedReview(nil), s.reviews...)
 			if len(s.reviewSnapshots) > 0 {
 				reviews = s.reviewSnapshots[0]

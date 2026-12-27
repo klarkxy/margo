@@ -1222,7 +1222,9 @@ func validateRecoveryPR(ctx context.Context, d Deps, client *gh.Client, draft st
 func reconcileReview(ctx context.Context, d Deps, client *gh.Client, draft, publication store.Draft, drop map[string]bool, commentIDs map[string]int64, expectedInline []gh.ReviewComment, token string) (reviewReceipt, error) {
 	if draft.Posted != nil {
 		record := reviewReceipt{PostRecord: *draft.Posted}
-		if len(record.PendingReviewIDs) != 0 || needsCommentRepair(record.PostRecord, expectedInline) {
+		// A known complete submission only needs comment readback. Pending
+		// cleanup always requires fresh verification, even for known IDs.
+		if len(record.PendingReviewIDs) != 0 || !record.ReviewIDsComplete && needsCommentRepair(record.PostRecord, expectedInline) {
 			found, err := findIntentReviews(ctx, client, draft)
 			if err != nil {
 				return reviewReceipt{}, err
@@ -1572,6 +1574,12 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 		resolutionCommentIDs = draft.PublishIntent.ResolutionCommentIDs
 		record, err = reconcileReview(ctx, d, client, draft, publication, drop, commentIDs, comments, token)
 		if err != nil {
+			// A supplemental lookup can fail before we reach comment repair.
+			// Do not hide the durable receipt or signal a successful recovery.
+			if posted := draft.Posted; posted != nil && posted.ReviewID > 0 && (posted.PublishID == "" || posted.PublishID == draft.PublishIntent.ID) {
+				result.ReviewID, result.HTMLURL = posted.ReviewID, posted.HTMLURL
+				result.Warnings = append(result.Warnings, "Review already submitted. Receipt reconciliation is still pending.")
+			}
 			var abandoned *partialAbandonError
 			if errors.As(err, &abandoned) {
 				if errors.Is(abandoned.cause, ErrPartialAbandon) {
@@ -1754,8 +1762,10 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 				return result, reconciliationError(draftID, errors.New("GitHub did not return a review submission time"))
 			}
 			record.PostRecord = store.PostRecord{
-				ReviewID:          posted.ID,
-				ReviewIDs:         postedReviewIDs,
+				ReviewID:  posted.ID,
+				ReviewIDs: postedReviewIDs,
+				ReviewIDsComplete: len(postedReviewIDs) == len(pub.Reviews) && slices.Contains(postedReviewIDs, posted.ID) &&
+					!slices.ContainsFunc(pub.Reviews, func(r gh.ReviewResult) bool { return r.SubmittedAt.IsZero() }),
 				Quarantined:       quarantinedFindingIDs(pub.Quarantined),
 				HTMLURL:           posted.HTMLURL,
 				PostedAt:          posted.SubmittedAt,
