@@ -376,6 +376,7 @@ type Engine struct {
 	inFlightPubs         int
 	reconciles           []pendingReconcile
 	reconciling          bool
+	recheckReceipts      bool
 	loopDone             chan struct{}
 
 	bgCtx        context.Context

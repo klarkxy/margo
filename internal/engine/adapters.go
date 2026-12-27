@@ -365,11 +365,21 @@ func (p RunnerPublisher) Reconcile(ctx context.Context, draftID, intentID string
 		}
 		return true
 	}
+	if ghClient != nil {
+		ctx = ghClient.BindPublication(ctx)
+	}
 	_, err = runner.Reconcile(ctx, runner.Deps{
 		Config: cfg, Ledger: p.Book, GitHub: ghClient, NewGitHub: p.NewGitHub,
 		SkipDraft: true, AllowAutoPost: allow,
 		CanWriteReview: p.CanWriteReview, WriteReviewAvailable: p.WriteReviewAvailable, Now: p.Now,
 	}, draftID, intentID)
+	// Label and reply failures can surface only as a pending receipt.
+	// A new attempt must start with a fresh binding and author check.
+	if ghClient != nil && errors.Is(err, store.ErrPublishPending) && !errors.Is(err, gh.ErrPublicationCredentialChanged) {
+		if changed := ghClient.CheckPublicationCredential(ctx); changed != nil {
+			return errors.Join(err, changed)
+		}
+	}
 	return err
 }
 

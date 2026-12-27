@@ -1009,6 +1009,8 @@ func TestPublicationErrorsReturnKnownReceipt(t *testing.T) {
 	const reviewURL = "https://example.test/review/123"
 	github := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
+		case "/user":
+			fmt.Fprint(w, `{"id":42,"login":"reviewer"}`)
 		case "/repos/o/r/pulls/7":
 			fmt.Fprint(w, `{"number":7,"base":{"repo":{"full_name":"o/r"}},"state":"open","head":{"sha":"h"}}`)
 		case "/repos/o/r/pulls/7/reviews":
@@ -1016,7 +1018,7 @@ func TestPublicationErrorsReturnKnownReceipt(t *testing.T) {
 				t.Errorf("unexpected review listing: %s", r.Method)
 			}
 			posts.Add(1)
-			fmt.Fprintf(w, `{"id":123,"html_url":%q,"submitted_at":"2026-01-03T03:04:05Z"}`, reviewURL)
+			fmt.Fprintf(w, `{"id":123,"user":{"id":42,"login":"reviewer"},"html_url":%q,"submitted_at":"2026-01-03T03:04:05Z"}`, reviewURL)
 		case "/repos/o/r/pulls/7/reviews/123/comments":
 			if r.Method != http.MethodGet {
 				t.Errorf("unexpected comment request: %s", r.Method)
@@ -1059,7 +1061,7 @@ func TestPublicationErrorsReturnKnownReceipt(t *testing.T) {
 		}
 		held, err := f.harness.Book.LoadDraft(draft.ID)
 		if err != nil || held.PublishIntent == nil || held.PublishIntent.ID == "" || held.Posted == nil ||
-			held.Posted.PublishID != held.PublishIntent.ID || !held.Posted.ReviewIDsComplete ||
+			held.Posted.PublishID != held.PublishIntent.ID || held.Posted.PublisherID != 42 || !held.Posted.ReviewIDsComplete ||
 			(reconcile && held.PublishIntent.ID != intentID) {
 			t.Fatalf("reconcile=%v: lost pending receipt: %+v, %v", reconcile, held.Posted, err)
 		}

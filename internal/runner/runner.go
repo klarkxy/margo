@@ -1208,21 +1208,7 @@ func validateRecoveryPR(ctx context.Context, d Deps, client *gh.Client, draft st
 
 func reconcileReview(ctx context.Context, d Deps, client *gh.Client, draft, publication store.Draft, drop map[string]bool, commentIDs map[string]int64, expectedInline []gh.ReviewComment, token string) (reviewReceipt, error) {
 	if draft.Posted != nil {
-		record := reviewReceipt{PostRecord: *draft.Posted}
-		// A known complete submission only needs comment readback. Pending
-		// cleanup always requires fresh verification, even for known IDs.
-		if len(record.PendingReviewIDs) != 0 || !record.ReviewIDsComplete && needsCommentRepair(record.PostRecord, expectedInline) {
-			found, err := findIntentReviews(ctx, client, draft)
-			if err != nil {
-				return reviewReceipt{}, err
-			}
-			if found.primary.ID != 0 && found.primary.ID != record.ReviewID {
-				return reviewReceipt{}, errors.New("multiple GitHub reviews match the publish intent")
-			}
-			record.ReviewIDs = found.submittedIDs(record.PostRecord)
-			record.PendingReviewIDs, record.cleanupErr = found.recheckPending(ctx, client, draft, nil)
-		}
-		return record, nil
+		return verifySavedReview(ctx, client, draft, expectedInline)
 	}
 	intent := draft.PublishIntent
 	found, err := findIntentReviews(ctx, client, draft)
@@ -1256,6 +1242,7 @@ func reconcileReview(ctx context.Context, d Deps, client *gh.Client, draft, publ
 		}
 		record := store.PostRecord{
 			ReviewID:          found.primary.ID,
+			PublisherID:       found.primary.User.ID,
 			ReviewIDs:         submitted,
 			PendingReviewIDs:  pending,
 			Quarantined:       quarantined,
@@ -1386,6 +1373,7 @@ func reconcileReview(ctx context.Context, d Deps, client *gh.Client, draft, publ
 		allReviewIDs := append(partIDs, uniqueReviewIDs(pub.Reviews)...)
 		return reviewReceipt{PostRecord: store.PostRecord{
 			ReviewID:          pub.Primary.ID,
+			PublisherID:       pub.Primary.User.ID,
 			ReviewIDs:         allReviewIDs,
 			Quarantined:       quarantinedFindingIDs(pub.Quarantined),
 			HTMLURL:           pub.Primary.HTMLURL,
@@ -1541,6 +1529,7 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 	if draft.Reply != nil {
 		return postReply(ctx, d, client, draft, token, confirm)
 	}
+	ctx = client.BindPublication(ctx)
 	publication, commentIDs, err := publicationDraft(d.Ledger, draft)
 	if err != nil {
 		return PostResult{}, fmt.Errorf("could not read prior findings: %w", err)
@@ -1571,7 +1560,7 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 			// Do not hide the durable receipt or signal a successful recovery.
 			if posted := draft.Posted; posted != nil && posted.ReviewID > 0 && (posted.PublishID == "" || posted.PublishID == draft.PublishIntent.ID) {
 				result.ReviewID, result.HTMLURL = posted.ReviewID, posted.HTMLURL
-				result.Warnings = append(result.Warnings, "Review already submitted. Receipt reconciliation is still pending.")
+				result.Warnings = append(result.Warnings, "Review already submitted. Receipt reconciliation is still pending. Check the original publishing account and review before retrying.")
 			}
 			var abandoned *partialAbandonError
 			if errors.As(err, &abandoned) {
@@ -1746,8 +1735,9 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 				return result, reconciliationError(draftID, errors.New("GitHub did not return a review submission time"))
 			}
 			record.PostRecord = store.PostRecord{
-				ReviewID:  posted.ID,
-				ReviewIDs: postedReviewIDs,
+				ReviewID:    posted.ID,
+				PublisherID: posted.User.ID,
+				ReviewIDs:   postedReviewIDs,
 				ReviewIDsComplete: len(postedReviewIDs) == len(pub.Reviews) && slices.Contains(postedReviewIDs, posted.ID) &&
 					!slices.ContainsFunc(pub.Reviews, func(r gh.ReviewResult) bool { return r.SubmittedAt.IsZero() }),
 				Quarantined:       quarantinedFindingIDs(pub.Quarantined),
@@ -1917,7 +1907,7 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 		if record.ReplyIDs == nil {
 			record.ReplyIDs = make(map[int64]int64)
 		}
-		effectsErr := finishResolutionReplies(effectsCtx, client, draft, record.PublishID, resolutionCommentIDs, record.ReplyIDs, func() error { return saveEffects(false) }, permanentWriteError, warn)
+		effectsErr := finishResolutionReplies(effectsCtx, client, draft, record.PublishID, record.PublisherID, resolutionCommentIDs, record.ReplyIDs, func() error { return saveEffects(false) }, permanentWriteError, warn)
 		if effectsErr == nil {
 			complete := commentsErr == nil && labelsSynced && len(resolutionCommentIDs) == 0
 			effectsErr = saveEffects(complete)
@@ -1937,7 +1927,7 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 	return result, nil
 }
 
-func finishResolutionReplies(ctx context.Context, client *gh.Client, draft store.Draft, publishID string, pending map[string]int64, replies map[int64]int64, save func() error, permanentWriteError func(error) bool, warn func(string, ...any)) error {
+func finishResolutionReplies(ctx context.Context, client *gh.Client, draft store.Draft, publishID string, publisher int64, pending map[string]int64, replies map[int64]int64, save func() error, permanentWriteError func(error) bool, warn func(string, ...any)) error {
 	if len(pending) == 0 {
 		return nil
 	}
@@ -1956,10 +1946,6 @@ func finishResolutionReplies(ctx context.Context, client *gh.Client, draft store
 		if !permanentPublishEffectError(err) && !errors.Is(err, gh.ErrThreadResolutionForbidden) {
 			return nil
 		}
-	}
-	var publisher int64
-	if draft.Posted != nil {
-		publisher = draft.Posted.PublisherID
 	}
 	for _, recheck := range draft.Rechecks {
 		commentID := pending[recheck.ID]
