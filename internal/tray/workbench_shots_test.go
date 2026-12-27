@@ -29,6 +29,7 @@ func TestWorkbenchShots(t *testing.T) {
 		prepare func(*App)
 	}{
 		{"draft", PagePRs, "en", func(a *App) { a.openPR("klarkxy/dorothy", 7) }},
+		{"history-small", PageHistory, "zh", showSampleHistory},
 		{"manual", PagePRs, "ja", func(a *App) { a.prs.manual.open = true }},
 		{"reviewing", PagePRs, "zh", func(a *App) { a.openPR("klarkxy/margo", 414) }},
 		{"workers", PagePRs, "zh", func(a *App) {
@@ -125,6 +126,7 @@ func sampleBatch(a *App) batchView {
 }
 
 func init() {
+	extraShots["history"] = showSampleHistory
 	extraShots["repo-open"] = func(a *App) { a.page = string(PageRepos); a.repos.selected = "Fei-Craft/DS-Bot" }
 	extraShots["pr-draft"] = func(a *App) { a.openPR("klarkxy/dorothy", 7); a.OpenURL = func(string) error { return nil } }
 	extraShots["settings-providers"] = func(a *App) { a.page = string(PageSettings); a.settings.jump = "models" }

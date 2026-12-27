@@ -39,6 +39,8 @@ func (a *App) shell(c *ui.Context) {
 					return
 				}
 				switch Page(a.page) {
+				case PageHistory:
+					a.historyView(c)
 				case PageRepos:
 					a.reposView(c)
 				case PageUsage:
@@ -79,6 +81,7 @@ func (a *App) navigation(c *ui.Context) {
 				ui.Badge(c, fmt.Sprint(attention))
 			}
 		})
+		ui.SidebarItem(c, string(PageHistory), historyIcon, a.T("nav.history"))
 		ui.SidebarItem(c, string(PageRepos), repoIcon, a.T("nav.repos"))
 		ui.SidebarItem(c, string(PageUsage), usageIcon, a.T("nav.usage"))
 		ui.SidebarItem(c, string(PageSettings), settingsIcon, a.T("nav.settings"))
