@@ -62,10 +62,6 @@ func prKey(repo string, number int) string {
 
 func prRef(repo string, number int) string { return fmt.Sprintf("%s#%d", repo, number) }
 
-func isReplyDraft(id string) bool {
-	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(id)), "reply-")
-}
-
 func classifyPRs(prs []engine.PRView, drafts []store.DraftSummary) []PRItem {
 	rows := make([]api.WorkbenchPull, len(prs))
 	for i, v := range prs {
@@ -77,7 +73,7 @@ func classifyPRs(prs []engine.PRView, drafts []store.DraftSummary) []PRItem {
 func inbox(rows []api.WorkbenchPull, drafts []store.DraftSummary) []PRItem {
 	byPR := make(map[state.PRKey][]store.DraftSummary)
 	for _, d := range drafts {
-		if d.ID != "" && d.Owner != "" && d.Repo != "" && d.Number > 0 && !isReplyDraft(d.ID) {
+		if d.Owner != "" && d.Repo != "" && d.Number > 0 && api.IsReviewDraft(d.ID, d.Kind) {
 			k := state.NewPRKey(d.Owner, d.Repo, d.Number)
 			byPR[k] = append(byPR[k], d)
 		}
@@ -232,7 +228,7 @@ func (n *notifyTracker) observe(items []PRItem, drafts []store.DraftSummary) []E
 	}
 	var events []Event
 	for _, d := range drafts {
-		if d.ID == "" || isReplyDraft(d.ID) {
+		if !api.IsReviewDraft(d.ID, d.Kind) {
 			continue
 		}
 		repo := d.Owner + "/" + d.Repo

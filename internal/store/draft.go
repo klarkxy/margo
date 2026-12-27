@@ -159,7 +159,24 @@ func (d Draft) FailedPaths() []string {
 	return paths
 }
 
+// DraftKind is derived from the stored draft, including drafts created before
+// the API exposed a kind. No change to the on-disk draft is required.
+type DraftKind string
+
+const (
+	DraftKindReview DraftKind = "review"
+	DraftKindReply  DraftKind = "reply"
+)
+
+func (d *Draft) Kind() DraftKind {
+	if d.Reply != nil {
+		return DraftKindReply
+	}
+	return DraftKindReview
+}
+
 type DraftSummary struct {
+	Kind             DraftKind        `json:"kind,omitempty"`
 	ID               string           `json:"id"`
 	Owner            string           `json:"owner"`
 	Repo             string           `json:"repo"`
@@ -199,6 +216,7 @@ func NeedsDraftAttention(status string, hasPublishIntent bool) bool {
 
 func SummarizeDraft(draft Draft, posting bool) DraftSummary {
 	sum := DraftSummary{
+		Kind:          draft.Kind(),
 		ID:            draft.ID,
 		Owner:         draft.Owner,
 		Repo:          draft.Repo,

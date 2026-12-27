@@ -261,6 +261,7 @@ type AttemptView struct {
 	ErrorClass  policy.ErrorClass   `json:"error_class,omitempty"`
 	Error       string              `json:"error,omitempty"`
 	DraftID     string              `json:"draft_id,omitempty"`
+	DraftKind   store.DraftKind     `json:"draft_kind,omitempty"`
 	Model       string              `json:"model,omitempty"`
 	ModelSource string              `json:"model_source,omitempty"`
 	LogDir      string              `json:"log_dir,omitempty"`

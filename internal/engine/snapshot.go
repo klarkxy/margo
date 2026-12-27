@@ -364,6 +364,9 @@ func (e *Engine) indexFinishedAttempt(pr *prState, view *AttemptView) {
 func (e *Engine) indexDraft(view *AttemptView) {
 	position := e.attemptPositions[view.ID]
 	if view.DraftID != "" {
+		if e.book != nil {
+			view.DraftKind = e.book.DraftKind(view.DraftID)
+		}
 		if e.lastByDraft == nil {
 			e.lastByDraft = make(map[string]string)
 		}
