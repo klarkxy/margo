@@ -4,10 +4,12 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -25,6 +27,61 @@ func TestReviewScopeLegacyAndManualWork(t *testing.T) {
 	s.Status.Workbench = false
 	if legacy := s.reviewScope(); !legacy.includes("other/manual", "") || legacy.includes("team/project", "bob") {
 		t.Fatal("lost old service compatibility or ignored explicit owner")
+	}
+}
+
+func TestReviewScopeMixedCurrentEvidence(t *testing.T) {
+	for _, foreign := range []string{"latest", "failure"} {
+		t.Run(foreign, func(t *testing.T) {
+			key := state.NewPRKey("org", "shared", 2)
+			latest := &engine.AttemptView{ID: "latest", ReviewLogin: "bob", Outcome: state.OutcomeSucceeded}
+			failure := &engine.AttemptView{ID: "failure", ReviewLogin: "bob", Outcome: state.OutcomeFailed}
+			source := &engine.RunStatus{State: "failed", Reason: "failed", Attempts: 7, NextAt: time.Now(), Latest: latest, LastFailure: failure}
+			wantLatest, wantFailure := latest, failure
+			if foreign == "latest" {
+				latest.ReviewLogin, wantLatest = "alice", nil
+				source.State = "running"
+			} else {
+				failure.ReviewLogin, wantFailure = "alice", nil
+			}
+			v := engine.PRView{Key: key, Current: source, Reason: policy.ReasonFailed}
+			row := api.WorkbenchPull{PRView: v, Review: api.DescribePull(v, nil)}
+			s := Snapshot{Online: true, AuthLoaded: true, Auth: api.GitHubAuthStatus{VerifiedLogin: "bob"}, PRs: []api.WorkbenchPull{row}}
+			s.scopeReviews()
+			items := inbox(s.PRs, s.Drafts)
+			if len(items) != 1 {
+				t.Fatal("lost the visible record")
+			}
+			it := items[0]
+			c := it.View.Current
+			if c == nil || c.Latest != wantLatest || c.LastFailure != wantFailure {
+				t.Fatalf("incorrectly filtered attempt evidence: %+v", c)
+			}
+			if c == source || source.Latest != latest || source.LastFailure != failure || source.Attempts != 7 {
+				t.Fatal("mutated shared workbench response")
+			}
+			if c.State != "unknown" || c.Attempts != 0 || c.Reason != "" || !c.NextAt.IsZero() ||
+				it.Kind != kindSkipped || it.Reason != "" || it.Attention != attnNone || len(failedIDs(items)) != 0 {
+				t.Fatalf("mixed state retained an action or untrusted summary: %+v, %+v", c, it)
+			}
+		})
+	}
+}
+
+func TestReviewScopeKeepsOnlyConfirmedLiveWork(t *testing.T) {
+	own := &engine.AttemptView{ID: "current", ReviewLogin: "bob"}
+	old := &engine.AttemptView{ID: "old", ReviewLogin: "alice", Outcome: state.OutcomeFailed}
+	c := &engine.RunStatus{State: "running", Latest: own, LastFailure: old}
+	s := Snapshot{Online: true, AuthLoaded: true, Auth: api.GitHubAuthStatus{VerifiedLogin: "bob"}}
+	for _, at := range []*engine.AttemptView{nil, old, own} {
+		v := engine.PRView{Key: state.NewPRKey("org", "shared", 1), Current: c, Running: at}
+		s.PRs = []api.WorkbenchPull{{PRView: v, Review: api.DescribePull(v, nil)}}
+		s.scopeReviews()
+		row := s.PRs[0]
+		if row.Current.Latest != own || row.Current.LastFailure != nil ||
+			(row.Current.State == "running") != (at == own) || (row.Review.State == "running") != (at == own) {
+			t.Fatalf("unverified live state for %+v: %+v", at, row)
+		}
 	}
 }
 
@@ -99,14 +156,14 @@ func TestAccountSharedJournalSurvivesSwitch(t *testing.T) {
 		c.history = append(c.history, x)
 	}
 	c.history = append(c.history, own)
-	a.moreHistory()
+	a.loadHistory(true)
 	settle(t, a, func() bool { return !a.isBusy("history") })
-	if len(a.prs.history.rows) != 0 || a.prs.history.done || a.prs.history.before != "99" {
+	if len(a.prs.history.attempts) != 0 || len(a.prs.history.rows) != 0 || a.prs.history.done || a.prs.history.before != "99" {
 		t.Fatalf("lost raw cursor: %+v", a.prs.history)
 	}
-	a.moreHistory()
+	a.loadHistory(true)
 	settle(t, a, func() bool { return !a.isBusy("history") })
-	if len(a.prs.history.rows) != 1 || !a.prs.history.done || a.prs.history.rows[0].View.Last.ID != own.ID {
+	if len(a.prs.history.attempts) != 1 || a.prs.history.attempts[0].ID != own.ID || len(a.prs.history.rows) != 1 || !a.prs.history.done || a.prs.history.rows[0].View.Last.ID != own.ID {
 		t.Fatal("lost current history after a filtered page")
 	}
 	if f.prs[1].Last != &other || len(f.drafts) != 5 || len(f.attempts[shared.String()]) != 2 {

@@ -99,6 +99,9 @@ func (a *App) loadDraft(d *prDetails) {
 
 func (a *App) details(it PRItem) *prDetails {
 	id, sig := "", string(it.Kind)+":"+it.Reason
+	if it.Historical && it.View.Last != nil {
+		sig += ":history:" + it.View.Last.ID
+	}
 	if it.Draft != nil {
 		id = it.Draft.ID
 		sig += fmt.Sprint(it.Draft.Status, it.Draft.Posting, it.Draft.PublishIntentID, it.Draft.RetryDrops)

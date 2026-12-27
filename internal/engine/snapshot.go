@@ -72,13 +72,18 @@ func (e *Engine) publishSnapshot(readiness string) {
 	e.snapshot.Store(snap)
 }
 
+func (v *AttemptView) reviewLogin() string {
+	login := cmp.Or(v.login, v.boundLogin)
+	if login == "" && v.Publish != nil {
+		return v.Publish.Account
+	}
+	return login
+}
+
 // displayAttempt projects the original owner, never the login currently
 // viewing the journal. Preserve private ownership fields for engine policy.
 func (v AttemptView) displayAttempt() AttemptView {
-	v.ReviewLogin = cmp.Or(v.login, v.boundLogin)
-	if v.ReviewLogin == "" && v.Publish != nil {
-		v.ReviewLogin = v.Publish.Account
-	}
+	v.ReviewLogin = v.reviewLogin()
 	return v
 }
 

@@ -2,6 +2,7 @@ package tray
 
 import (
 	"slices"
+	"time"
 
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/engine"
@@ -58,6 +59,34 @@ func attemptLogin(at *engine.AttemptView) string {
 	return at.ReviewLogin
 }
 
+// A mixed summary cannot establish a retry, its timing or its result.
+// Keep each visible attempt. Only a matching live attempt can confirm
+// that the visible work is still running.
+func scopedRun(c *engine.RunStatus, running *engine.AttemptView, foreign func(*engine.AttemptView) bool) *engine.RunStatus {
+	if c == nil {
+		return nil
+	}
+	latest, failure := c.Latest, c.LastFailure
+	if foreign(latest) {
+		latest = nil
+	}
+	if foreign(failure) {
+		failure = nil
+	}
+	if latest == c.Latest && failure == c.LastFailure {
+		return c
+	}
+	if latest == nil && failure == nil {
+		return nil
+	}
+	visible := &engine.RunStatus{State: "unknown", Latest: latest, LastFailure: failure}
+	if c.State == "running" && running != nil && latest != nil && latest.ID != "" &&
+		running.ID == latest.ID && running.Outcome == "" && latest.Outcome == "" {
+		visible.State = "running"
+	}
+	return visible
+}
+
 // Filter before joining drafts to pulls, synthesizing unpaired rows or
 // seeding notifications. Work on copies, including on partial poll failures.
 func (s *Snapshot) scopeReviews() {
@@ -93,8 +122,9 @@ func (s *Snapshot) scopeReviews() {
 			row.Running = nil
 			changed = true
 		}
-		if c := row.Current; c != nil && (foreign(c.Latest) || foreign(c.LastFailure)) {
-			row.Current = nil
+		if current := scopedRun(row.Current, row.Running, foreign); current != row.Current {
+			row.Current = current
+			row.Action, row.Reason, row.At = "", "", time.Time{}
 			changed = true
 		}
 		if row.Request != nil && !scope.includes(repo, row.Request.BatchAccount) {

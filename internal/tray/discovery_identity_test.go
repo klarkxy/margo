@@ -395,7 +395,7 @@ func TestAccountSplitConfigCannotRestoreOldPermissions(t *testing.T) {
 		refreshIdentity(t, a)
 		assertOldAccountGone(t, a)
 	}
-	a.moreHistory()
+	a.loadHistory(true)
 	if a.isBusy("history") {
 		t.Fatal("unconfirmed account requested previous PR history")
 	}

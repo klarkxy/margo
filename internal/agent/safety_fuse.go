@@ -111,6 +111,10 @@ func maxInputBudget(contextWindow int) int {
 // context-window wrap-up turns so maxInputBudget(win) + wrapUpMaxTokens(win)
 // always stays strictly below win with headroom for inline reminders.
 func wrapUpMaxTokens(contextWindow int) int {
+	return min(outputHeadroom(contextWindow), 16_384)
+}
+
+func outputHeadroom(contextWindow int) int {
 	win := effectiveSafetyContextWindow(contextWindow)
 	avail := win - maxInputBudget(win)
 	if avail <= 1 {
@@ -120,7 +124,7 @@ func wrapUpMaxTokens(contextWindow int) int {
 	if avail <= margin {
 		return max(1, avail/2)
 	}
-	return min(avail-margin, 16_384)
+	return avail - margin
 }
 
 func checkWindowSafetyFuse(contextWindow, reportedPromptTokens int, system string, tools []llm.ToolDef, msgs []llm.Message, reportedMsgCount int) (int, bool) {

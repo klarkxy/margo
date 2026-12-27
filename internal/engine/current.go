@@ -118,7 +118,9 @@ func (e *Engine) bindUntaggedAttempts(login string) {
 }
 
 func legacyUntagged(a *AttemptView) bool {
-	return a != nil && a.login == ""
+	// A missing journal login can still have an owner bound by discovery
+	// or identified by publication. Such evidence is not a legacy fallback.
+	return a != nil && a.reviewLogin() == ""
 }
 
 func requestTrigger(req *state.Request) policy.Trigger {
