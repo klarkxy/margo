@@ -44,7 +44,9 @@ type Client interface {
 	Drafts(ctx context.Context) ([]store.DraftSummary, error)
 	DraftPreview(ctx context.Context, id string, drop []string) (store.Draft, string, error)
 	PostDraftAs(ctx context.Context, id string, drop []string, login, head string) (runner.PostResult, error)
-	ReconcileDraft(ctx context.Context, id, intentID string) (runner.PostResult, error)
+	PostDraftConfirmed(ctx context.Context, id string, drop []string, login, head, digest string) (runner.PostResult, error)
+	TakeOverDraft(ctx context.Context, id, head, login string) error
+	ReconcileDraftAs(ctx context.Context, id, intentID, login string) (runner.PostResult, error)
 	DiscardDraft(ctx context.Context, id string) error
 	Pause(ctx context.Context) error
 	Resume(ctx context.Context) error
@@ -80,6 +82,7 @@ type Page string
 
 const (
 	PagePRs      Page = "/prs"
+	PageHistory  Page = "/history"
 	PageRepos    Page = "/repos"
 	PageUsage    Page = "/usage"
 	PageSettings Page = "/settings"
@@ -117,6 +120,8 @@ type App struct {
 	prefs     prefsBinding
 
 	// Main-thread state.
+	frameHints fetchHints
+
 	snap     *Snapshot
 	page     string
 	theme    int // 0 system, 1 light, 2 dark
@@ -129,6 +134,8 @@ type App struct {
 	models   modelsState
 	setup    setupPage
 	cfg      configDraft
+
+	dismissedBatches batchDismissals
 }
 
 // NewApp creates the window state for a service client.
@@ -383,10 +390,10 @@ func (a *App) openPR(repo string, number int) {
 
 // navigate switches the sidebar page. UI thread only.
 func (a *App) navigate(p Page) {
+	if p == PagePRs {
+		a.prs.scope = ""
+	}
 	a.page = string(p)
-	a.mu.Lock()
-	a.hints.page = p
-	a.mu.Unlock()
 }
 
 // View builds the window. It is the window's content function.

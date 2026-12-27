@@ -71,11 +71,11 @@ func (f *fakeClient) DraftReview(ctx context.Context, id string, drop []string) 
 	return api.DraftReview{Owner: d.Owner, Repo: d.Repo, Number: d.Number, HeadSHA: d.HeadSHA, Body: body}, err
 }
 func (f *fakeClient) BatchRetryProgress(_ context.Context, id string) (engine.BatchProgress, error) {
-	return engine.BatchProgress{BatchID: id, Done: true}, nil
+	return engine.BatchProgress{BatchID: id, Account: "margorita", Done: true}, nil
 }
 func (f *fakeClient) StopBatchRetry(_ context.Context, id string) (engine.BatchProgress, error) {
 	f.record("stop " + id)
-	return engine.BatchProgress{BatchID: id, Stopped: true}, nil
+	return engine.BatchProgress{BatchID: id, Account: "margorita", Stopped: true}, nil
 }
 
 func (f *fakeClient) record(call string) {
@@ -153,7 +153,7 @@ func (f *fakeClient) PreviewBatchRetry(context.Context, engine.BatchFilter) (eng
 
 func (f *fakeClient) CommitBatchRetry(_ context.Context, commit engine.BatchCommit) (engine.BatchProgress, error) {
 	f.record("batch commit")
-	return engine.BatchProgress{BatchID: "batch-1"}, nil
+	return engine.BatchProgress{BatchID: commit.BatchID, Account: commit.Account}, nil
 }
 
 func (f *fakeClient) Drafts(context.Context) ([]store.DraftSummary, error) {
@@ -180,7 +180,17 @@ func (f *fakeClient) PostDraftAs(_ context.Context, id string, _ []string, login
 	return runner.PostResult{ReviewID: 1, HTMLURL: "https://github.com/o/r/pull/1#review"}, nil
 }
 
-func (f *fakeClient) ReconcileDraft(_ context.Context, id, _ string) (runner.PostResult, error) {
+func (f *fakeClient) PostDraftConfirmed(ctx context.Context, id string, drop []string, login, head, digest string) (runner.PostResult, error) {
+	f.record("confirmed " + digest)
+	return f.PostDraftAs(ctx, id, drop, login, head)
+}
+
+func (f *fakeClient) TakeOverDraft(_ context.Context, id, head, login string) error {
+	f.record("takeover " + id)
+	return nil
+}
+
+func (f *fakeClient) ReconcileDraftAs(_ context.Context, id, _, _ string) (runner.PostResult, error) {
 	f.record("reconcile " + id)
 	return runner.PostResult{Reconciled: true}, nil
 }
@@ -442,18 +452,21 @@ func sampleClient() *fakeClient {
 
 	f.metrics = api.Metrics{TotalJobs: 516, DoneJobs: 455, ErrorJobs: 20, RunningJobs: 2, QueuedJobs: 4, CanceledJobs: 39,
 		SuccessRate: 0.958, UsageJobs: 351, FinishedUsageJobs: 351, MissingUsageJobs: 124, AvgDurationSec: 650,
-		Usage: llm.Usage{UncachedInput: 5_295_930_000, Output: 63_740_000},
+		Usage: llm.Usage{CacheRead: 4_766_337_000, UncachedInput: 529_593_000, Output: 63_740_000},
 		ByRepo: []api.RepoMetrics{
-			{Repo: "fei-craft/ds-bot", Runs: 402, Usage: llm.Usage{UncachedInput: 4_100_000_000, Output: 57_730_000}, AvgDuration: 637},
-			{Repo: "klarkxy/bunny-acp-conductor", Runs: 44, Usage: llm.Usage{UncachedInput: 510_000_000, Output: 4_180_000}, AvgDuration: 718},
-			{Repo: "klarkxy/doro", Runs: 27, Usage: llm.Usage{UncachedInput: 410_000_000, Output: 3_120_000}, AvgDuration: 822},
+			{Repo: "fei-craft/ds-bot", Runs: 402, UsageRuns: 301, Errors: 19, Usage: llm.Usage{UncachedInput: 4_100_000_000, Output: 57_730_000}, AvgDuration: 637},
+			{Repo: "klarkxy/bunny-acp-conductor", Runs: 44, UsageRuns: 30, Errors: 1, Usage: llm.Usage{UncachedInput: 510_000_000, Output: 4_180_000}, AvgDuration: 718},
+			{Repo: "klarkxy/doro", Runs: 27, UsageRuns: 20, Usage: llm.Usage{UncachedInput: 410_000_000, Output: 3_120_000}, AvgDuration: 822},
 		},
-		ByModel: []api.ModelMetrics{{Model: "deepseek/deepseek-chat", Runs: 470, Usage: llm.Usage{UncachedInput: 5_295_930_000, Output: 63_740_000}}},
+		ByModel: []api.ModelMetrics{
+			{Model: "magpie/remote-magpie/group/deepseek-v4.1-flash", Runs: 366, UsageRuns: 260, Errors: 14, Usage: llm.Usage{CacheRead: 3_854_337_000, UncachedInput: 441_593_000, Output: 50_000_000}},
+			{Model: "magpie/codex/gpt-6.3-astra", Runs: 109, UsageRuns: 91, Errors: 6, Usage: llm.Usage{CacheRead: 912_000_000, UncachedInput: 88_000_000, Output: 13_740_000}},
+		},
 	}
 	f.full["draft-dorothy-7"] = store.Draft{ID: "draft-dorothy-7", Owner: "klarkxy", Repo: "dorothy", Number: 7, HeadSHA: p3.Head, Title: p3.Title, Status: store.DraftOpen, Assessment: &finding.Assessment{Verdict: "changes_requested", Summary: "流式回复的重试路径需要处理连接中断。"}, Findings: []finding.Finding{
-		{ID: "c1", Path: "internal/stream/flush.go", StartLine: 120, Severity: finding.SeverityCritical, Title: "连接关闭后仍然写入响应", Scenario: "连接中断时，写入循环没有退出。", Fix: "监听请求上下文的取消事件。"},
-		{ID: "e1", Path: "internal/stream/session.go", StartLine: 54, Severity: finding.SeverityError, Title: "重试后消息重复发送"},
-		{ID: "w1", Path: "cmd/server/main.go", StartLine: 22, Severity: finding.SeverityWarning, Title: "响应超时未配置"},
+		{ID: "c1", Kind: finding.KindBug, Path: "internal/stream/flush.go", StartLine: 120, Severity: finding.SeverityCritical, Title: "连接关闭后仍然写入响应", Scenario: "连接中断时，写入循环没有退出。", Fix: "监听请求上下文的取消事件。"},
+		{ID: "e1", Kind: finding.KindBug, Path: "internal/stream/session.go", StartLine: 54, Severity: finding.SeverityError, Title: "重试后消息重复发送"},
+		{ID: "w1", Kind: finding.KindBug, Path: "cmd/server/main.go", StartLine: 22, Severity: finding.SeverityWarning, Title: "响应超时未配置"},
 	}}
 	for j, v := range []int{10, 9, 8, 22, 31, 12, 23, 27, 19, 42, 26, 46, 35, 52, 33, 40, 38, 50, 35, 45, 29, 38, 33, 24} {
 		f.metrics.Trend = append(f.metrics.Trend, api.MetricBucket{Start: ago(time.Duration(23-j) * time.Hour).Truncate(time.Hour), Reviews: v/2 + j%9, Tokens: int64(v) * 7_000_000})

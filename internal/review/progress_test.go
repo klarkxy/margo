@@ -56,6 +56,27 @@ func (f progressStreamFunc) Stream(ctx context.Context, req llm.Request) iter.Se
 	return f(ctx, req)
 }
 
+func TestDirectionProgressExcludesFailedWorkers(t *testing.T) {
+	store.IsolateUserDirsForTest(t)
+	artifacts, err := NewArtifacts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer artifacts.Close()
+	directions := []Direction{{Name: "first"}, {Name: "second"}}
+	client := &scriptedStreamer{fn: func(context.Context, llm.Request) ([]llm.Event, error) {
+		return nil, context.Canceled
+	}}
+	var stages []string
+	_, failures, _, err := runDirectionReviewersWithCheckpoint(t.Context(),
+		Options{Client: client, Model: "fake"}, CommonPrompts{}, directions,
+		nil, nil, artifacts, nil, false, nil, func(string, llm.Usage) {},
+		func(stage string) { stages = append(stages, stage) }, nil)
+	if err == nil || len(failures) != 2 || !reflect.DeepEqual(stages, []string{"directions 0/2"}) {
+		t.Fatalf("failed directions advanced progress: %v, failures=%d err=%v", stages, len(failures), err)
+	}
+}
+
 func TestRunReportsRecheckOnlyAfterPrimaryReview(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
