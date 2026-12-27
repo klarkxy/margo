@@ -13,52 +13,39 @@ import (
 	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/state"
-	"github.com/klarkxy/margo/internal/watch"
 )
 
-type priorityPreflight struct {
-	version pullVersion
-	fact    *watch.ProbedPR
+// Keep a completed GET on its PR until admission, including an ordinary
+// request that lost the opening to a priority refresh. The original response
+// time and pull version bound reuse across actor events.
+type preparedPull struct {
+	version    pullVersion
+	detail     *gh.PR
+	receivedAt time.Time
+	batch      bool
 }
 
-// A detail callback lends its fact for one dispatch. Save every valid queued
-// result before checking slots, including a result that lost the last slot.
-// Never renew the response time when the actor revisits the queue.
-func (e *Engine) priorityPreflight(pr *prState) *watch.ProbedPR {
-	cached, ok := e.preparedPriority[pr.key]
-	if !ok && pr.probeFact == nil {
-		return nil
+func (e *Engine) checkPreflight(pr *prState) {
+	p := pr.preflight
+	if p == nil {
+		return
 	}
-	if !pr.ready || pr.running != nil || !e.isPriorityPR(pr) {
-		delete(e.preparedPriority, pr.key)
-		return nil
+	if !pr.ready || pr.running != nil || p.version != e.pullVersion(pr.key) {
+		pr.preflight = nil
+		return
 	}
-	version := e.pullVersion(pr.key)
-	if pr.probeFact != nil {
-		cached = priorityPreflight{version: version, fact: pr.probeFact}
-	}
-	if cached.version != version || cached.fact.Detail == nil {
-		delete(e.preparedPriority, pr.key)
-		pr.probeFact = nil
-		return nil
-	}
-	if pr.probeFact != nil {
-		if e.preparedPriority == nil {
-			e.preparedPriority = make(map[state.PRKey]priorityPreflight)
+	if !runner.PreparePRFresh(p.receivedAt, time.Now()) {
+		// Only priority reads need the timestamp to order expired refreshes.
+		if e.isPriorityPR(pr) {
+			p.detail = nil
+		} else {
+			pr.preflight = nil
 		}
-		e.preparedPriority[pr.key] = cached
 	}
-	if !runner.PreparePRFresh(cached.fact.Started, time.Now()) {
-		// Keep the version-matched entry to distinguish a refresh from
-		// first contact. Never offer the expired detail for admission.
-		pr.probeFact = nil
-		return nil
-	}
-	return cached.fact
 }
 
 // Check again at the handoff in case the fact expired during this dispatch.
-func (e *Engine) priorityDetailReady(pr *prState) bool {
+func (e *Engine) detailReady(pr *prState) bool {
 	client := e.preflightClient()
 	if client == nil {
 		return true
@@ -67,11 +54,8 @@ func (e *Engine) priorityDetailReady(pr *prState) bool {
 		pr.ready = false
 		return false
 	}
-	if pr.preparedDetail() == nil || !runner.PreparePRFresh(pr.probeFact.Started, time.Now()) {
-		pr.probeFact = nil
-		return false
-	}
-	return true
+	e.checkPreflight(pr)
+	return pr.preparedDetail() != nil
 }
 
 func waitingForEndpoints(waiting [][]string, endpoints []string) bool {
@@ -87,7 +71,7 @@ func (e *Engine) protectPriorityRefresh(key state.PRKey, r *detailRead) {
 		e.send(func() {
 			if !e.shutdown && e.preparingPriority[key] == r {
 				r.refreshing = false
-				e.dispatch(e.clock.Now())
+				e.wakePool()
 			}
 		})
 	})
@@ -115,10 +99,10 @@ func (e *Engine) preflightClient() *gh.Client {
 }
 
 func (pr *prState) preparedDetail() *gh.PR {
-	if pr.probeFact == nil {
+	if pr.preflight == nil {
 		return nil
 	}
-	return pr.probeFact.Detail
+	return pr.preflight.detail
 }
 
 // Consume completed reads before allocating their vacancies to new preflights

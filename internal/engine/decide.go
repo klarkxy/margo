@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/margo/internal/policy"
+	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -256,7 +257,7 @@ func (e *Engine) applyDecision(pr *prState, d policy.Decision, now time.Time) {
 	if !d.NeedChecks && pr.checksCancel != nil {
 		pr.cancelChecks()
 	}
-	d = e.nextAction(pr, pr.recoveredDecision(d, now), now)
+	d = e.nextAction(pr, e.recoveredDecision(pr, d, now), now)
 	if d.NeedChecks && pr.checksHeldUntil.After(now) {
 		d.NeedChecks = false
 		d.At = pr.checksHeldUntil
@@ -418,18 +419,19 @@ func isDirectLocalVia(via string) bool {
 	}
 }
 
-func (e *Engine) isPriorityDecision(pr *prState, d policy.Decision) bool {
+func (e *Engine) priorityRequest(pr *prState, d policy.Decision) *state.Request {
 	if pr == nil || d.Trigger != policy.TriggerManual {
-		return false
+		return nil
 	}
 	req := e.book.Request(pr.key)
-	if req == nil {
-		return false
+	if req == nil || d.RequestID != "" && req.ID != d.RequestID || !isDirectLocalVia(req.Via) {
+		return nil
 	}
-	if d.RequestID != "" && req.ID != d.RequestID {
-		return false
-	}
-	return isDirectLocalVia(req.Via)
+	return req
+}
+
+func (e *Engine) isPriorityDecision(pr *prState, d policy.Decision) bool {
+	return e.priorityRequest(pr, d) != nil
 }
 
 func (e *Engine) isPriorityPR(pr *prState) bool {
@@ -450,11 +452,7 @@ func (e *Engine) runningBreakdown() (total, priority int) {
 
 func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 	for _, k := range keys {
-		pr := e.prs[k]
-		if fact := e.priorityPreflight(pr); fact != nil && pr.probeFact == nil {
-			pr.probeFact = fact
-			defer func() { pr.probeFact = nil }()
-		}
+		e.checkPreflight(e.prs[k])
 	}
 	watchStarted := false
 	for {
@@ -468,12 +466,16 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 		priorityActive := priorityRunning + len(e.preparingPriority)
 		// A read-ahead can coexist with a prepared PR, but it cannot
 		// occupy the express slot a second time when background work runs.
-		prioritySlots := min(base-priorityRunning, base+expressConcurrency-inFlight)
-		canRunPriority := prioritySlots > 0
+		openSlots := base + expressConcurrency - inFlight
+		priorityLimit := base - priorityRunning
+		canRunPriority := openSlots > 0 && priorityLimit > 0
 		canRunNormal := total < base && inFlight < base+min(priorityActive, expressConcurrency) && workerSlots > 0
 		refreshes := e.priorityRefreshes(keys)
+		// Each protected refresh is already counted in inFlight. Only that
+		// read can turn its slot into a start without another PR opening.
+		protectedSlots := min(priorityLimit, openSlots+len(refreshes))
 		if !canRunNormal && !canRunPriority {
-			e.pool.SetPriorityWaiters(refreshes, len(refreshes))
+			e.pool.SetPriorityWaiters(refreshes, protectedSlots)
 			break
 		}
 
@@ -509,10 +511,13 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 			if !canRunNormal || needsRead && (!canPrepareNormal || e.preparing[k.FullName()] != nil) {
 				continue
 			}
-			if pr.decision.Trigger == policy.TriggerBatchRetry && (!e.batchSlotAvailable() || !pr.batchPrepared && now.Before(e.lastBatchStart.Add(batchStartInterval))) {
-				continue
+			if pr.decision.Trigger == policy.TriggerBatchRetry {
+				preparedBatch := pr.preflight != nil && pr.preflight.batch
+				if !e.batchSlotAvailable() || !preparedBatch && now.Before(e.lastBatchStart.Add(batchStartInterval)) {
+					continue
+				}
 			}
-			if !e.poolCanStartPR(pr) {
+			if !e.pool.CanPrepare(false, e.admissionEndpointsForPR(pr)...) {
 				continue
 			}
 			if pick == nil || e.beforeCandidate(pr, pick) {
@@ -527,47 +532,58 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 		// Keep expired but previously verified requests behind fresh ones
 		// until the actor can start their refresh. Clearing them first would
 		// synchronously wake a background waiter on the same model.
-		slots := max(prioritySlots, len(refreshes))
+		queue := review.PriorityQueue{
+			Ready: waiting, Refreshing: refreshes,
+			OpenSlots: openSlots, Limit: protectedSlots,
+		}
 		for _, pr := range priorityReads {
-			if _, ok := e.preparedPriority[pr.key]; ok {
-				refreshes = append(refreshes, e.admissionEndpointsForPR(pr))
+			if pr.preflight != nil {
+				queue.Expired = append(queue.Expired, e.admissionEndpointsForPR(pr))
 			}
 		}
-		if i, lane := e.pool.TryAdmitPriority(waiting, slots, refreshes...); lane != nil {
+		if i, lane := e.pool.TryAdmitPriorityQueue(queue); lane != nil {
 			pr := prepared[i]
 			e.applyDecision(pr, policy.Decide(e.input(pr, now)), now)
-			if pr.decision.Action != policy.ActionRun || !e.isPriorityPR(pr) || !e.priorityDetailReady(pr) {
-				e.pool.RollbackPriority(lane)
+			if pr.decision.Action != policy.ActionRun || !e.isPriorityPR(pr) || !e.detailReady(pr) {
+				if pr.preflight != nil && pr.preflight.detail == nil {
+					e.pool.RequeueExpiredPriority(lane)
+				} else {
+					e.pool.RollbackPriority(lane)
+				}
 				continue
 			}
-			delete(e.preparedPriority, pr.key)
 			if !e.startAttemptWithLane(pr, now, nil, lane) {
 				e.pool.RollbackPriority(lane)
 				pr.ready = false
 			}
 			continue
 		}
+		// Check admission only after publishing this scan's waiters. A refresh
+		// may have just started or timed out. A GET can still run in parallel.
+		if pick != nil && (!preflight || pick.preparedDetail() != nil) && !e.poolCanStartPR(pick) {
+			pick = nil
+		}
 		// A completed read already waiting on the same endpoints covers the
 		// next opening. Let a different model prepare even if that one is full.
 		var refresh *prState
 		var oldest time.Time
 		hasViableWaiter := workerSlots == 0 && slices.ContainsFunc(waiting, func(models []string) bool {
-			return e.pool.CanRefreshPriority(models...)
+			return e.pool.CanPrepare(true, models...)
 		})
 		for _, pr := range priorityReads {
 			endpoints := e.admissionEndpointsForPR(pr)
 			if waitingForEndpoints(waiting, endpoints) {
 				continue
 			}
-			if cached, ok := e.preparedPriority[pr.key]; ok {
-				if !e.pool.CanRefreshPriority(endpoints...) {
+			if cached := pr.preflight; cached != nil {
+				if !e.pool.CanPrepare(true, endpoints...) {
 					continue
 				}
 				// With no free worker, give first reads the next turn. One
 				// fresh waiter is enough: completing a slow refresh must
 				// not immediately trigger another expired request's GET.
 				if workerSlots == 0 {
-					at := cached.fact.Started
+					at := cached.receivedAt
 					if !hasViableWaiter && (refresh == nil || at.Before(oldest) || at.Equal(oldest) && e.comparePriority(pr, refresh) < 0) {
 						refresh, oldest = pr, at
 					}
@@ -614,7 +630,7 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 					}
 					decision := pick.decision
 					e.preparingPriority[pick.key] = e.readDetail(pick, client, false, &decision)
-					if _, ok := e.preparedPriority[pick.key]; ok {
+					if pick.preflight != nil {
 						e.protectPriorityRefresh(pick.key, e.preparingPriority[pick.key])
 					}
 					pick.ready = false
@@ -643,9 +659,14 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 			// A decision that just became ready must join the ordered scan.
 			continue
 		}
+		if !e.detailReady(pick) {
+			continue
+		}
 		lane := e.pool.TryReserveLane(e.admissionEndpointsForPR(pick)...)
 		if lane == nil {
-			continue
+			// Capacity changed after the scan. Yield to the actor so a release,
+			// refresh completion or timeout can make progress.
+			break
 		}
 		if !e.startAttemptWithLane(pick, now, nil, lane) {
 			e.pool.ReleaseLane(lane)

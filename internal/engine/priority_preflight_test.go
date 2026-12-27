@@ -8,6 +8,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/state"
@@ -360,6 +361,71 @@ func TestPriorityPreflightHeadMovesDuringRunnerSetup(t *testing.T) {
 		}
 		h.finishAndWait(b.ID, successResult("h2"))
 	})
+}
+
+func TestPriorityPreflightFailureAfterHeadChangeKeepsRetry(t *testing.T) {
+	for _, maxRetries := range []int{1, 2} {
+		admissionTest(t, fmt.Sprintf("limit=%d", maxRetries), func(t *testing.T) {
+			h := newPriorityHarness(t)
+			h.cfg.Watch.MaxRetries = &maxRetries
+			var reads atomic.Int32
+			client := admissionClient(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := reads.Add(1)
+				if n > 3 {
+					http.Error(w, "unavailable", http.StatusServiceUnavailable)
+					return
+				}
+				// The initial attempt and its retry see h1. The runner then
+				// observes two successive pushes before opening a checkpoint.
+				fmt.Fprintf(w, `{"number":1,"state":"open","head":{"sha":"h%d"},"user":{"login":"me"},"base":{"repo":{"full_name":"o/local"}}}`, max(1, n-1))
+			}))
+			h.engine.executor = queueExecutor{h.exec, client}
+			h.start()
+			defer h.stop()
+			h.releasePoll()
+			key := state.NewPRKey("o", "local", 1)
+			if _, err := h.engine.Request(h.ctx, key, state.ReviewParams{Model: "up/a", Fresh: true}, "cli"); err != nil {
+				t.Fatal(err)
+			}
+			first := h.awaitStarted()
+			if !first.Params.Fresh || first.Retry != 0 {
+				t.Fatalf("initial attempt: %+v", first)
+			}
+			h.finishAndWait(first.ID, ExecResult{Err: &llm.HTTPError{StatusCode: 503}})
+			h.advance(policy.Backoff(1))
+			for i, head := range []string{"h1", "h2"} {
+				retry := h.awaitStarted()
+				if retry.Retry != 1 || retry.RequestID != first.RequestID || retry.Params.Fresh || retry.ExpectedHead != head {
+					t.Fatalf("retry on %s: %+v", head, retry)
+				}
+				live := openPull(1, "me", fmt.Sprintf("h%d", i+2))
+				h.finishAndWait(retry.ID, ExecResult{Err: runner.ErrRefused, Pull: &live})
+			}
+			synctest.Wait()
+			h.stop()
+			replay, book := recoverFinishForTest(t, h)
+			pr := replay.prs[key]
+			if len(pr.summaries) != 4 {
+				t.Fatalf("unexpected history: %+v", pr.summaries)
+			}
+			last := pr.summaries[3]
+			if last.RequestID != first.RequestID || last.Retry != 1 || last.Head != "h3" || last.ErrorClass != policy.ErrClassGitHubTransient || replay.attempts[last.ID].Stage != "prepare" {
+				t.Fatalf("replayed preflight reset the retry budget: %+v", last)
+			}
+			if maxRetries == 1 {
+				if req := book.Request(key); req != nil {
+					t.Fatalf("exhausted request still pending: %+v", req)
+				}
+				return
+			}
+			replay.watcher = h.watcher
+			replay.observeOpenPull(key, openPull(1, "me", "h3"), h.clock.Now())
+			d := policy.Decide(replay.input(pr, h.clock.Now()))
+			if d.Reason != policy.ReasonRetryBackoff || d.Retry != 2 || d.RequestID != first.RequestID || !d.At.Equal(last.FinishedAt.Add(policy.Backoff(2))) {
+				t.Fatalf("expected second retry with its original deadline, got %+v", d)
+			}
+		})
+	}
 }
 
 func TestPriorityPreflightFreshOnReplay(t *testing.T) {

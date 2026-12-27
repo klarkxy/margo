@@ -55,17 +55,6 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 	}
 	if req := e.book.Request(pr.key); req != nil && req.ID == d.RequestID {
 		attempt.ExpectedHead = req.Head
-		// A guarded head mismatch is refused before the runner opens a
-		// checkpoint. Preserve the retry number and any unused --fresh
-		// across that handoff, including after journal replay.
-		if attempt.Priority && req.ID != "" && len(pr.summaries) > 0 {
-			last := pr.summaries[len(pr.summaries)-1]
-			if last.RequestID == req.ID && last.Outcome == state.OutcomeSuperseded && last.ErrorClass == policy.ErrClassRefused {
-				attempt.Retry = max(attempt.Retry, last.Retry)
-				prior := e.attempts[last.ID]
-				attempt.Params.Fresh = req.Params.Fresh && attempt.Retry == 0 && prior != nil && prior.Params != nil && prior.Params.Fresh
-			}
-		}
 	}
 	// An unpinned manual request follows the PR, but an individual attempt
 	// must never produce a draft on a different head than its start event.
@@ -149,9 +138,10 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 	if e.monitorsReplies(pr.key.FullName()) {
 		attempt.RefreshPending = func(ctx context.Context) ([]followup.Recheck, error) { return e.refreshPending(ctx, pr, ra) }
 	}
-	if fact := pr.probeFact; fact != nil && fact.Detail != nil && strings.EqualFold(head, fact.Detail.HeadSHA) {
-		execCtx = runner.WithPreparePR(execCtx, ra.version.host, ra.version.identity, *fact.Detail, fact.Started)
+	if live := attempt.Preflight; live != nil && strings.EqualFold(head, live.HeadSHA) {
+		execCtx = runner.WithPreparePR(execCtx, ra.version.host, ra.version.identity, *live, pr.preflight.receivedAt)
 	}
+	pr.preflight = nil
 	go func() {
 		result := e.executor.Run(execCtx, cfg, attempt, func(p Progress) {
 			e.send(func() {

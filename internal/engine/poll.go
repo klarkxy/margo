@@ -439,8 +439,9 @@ func (e *Engine) handlePollResult(ctx context.Context, result watch.Result, prob
 			}
 		case p.State == watch.ProbeOpen && p.Pull.State == "open" && p.Pull.Number == key.Number && p.Pull.HeadSHA != "":
 			e.observeOpenPull(key, p.Pull, now)
-			pr.probeFact = &p
-			defer func() { pr.probeFact = nil }()
+			if p.Detail != nil {
+				pr.preflight = &preparedPull{version: e.pullVersion(key), detail: p.Detail, receivedAt: p.Started}
+			}
 		default:
 			e.probeFailed(pr, p.Reason, now)
 		}

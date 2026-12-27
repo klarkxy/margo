@@ -156,6 +156,32 @@ func TestWorkerPoolPriorityAdmissionReturnsUnusedWorker(t *testing.T) {
 	}
 }
 
+func TestWorkerPoolPriorityAdmissionRefreshOnly(t *testing.T) {
+	p := NewWorkerPool(2)
+	p.SetPolicy(2, nil, func(string) int { return 1 })
+	busy := p.TryAcquire("manual")
+	defer busy()
+	if _, lane := p.TryAdmitPriority(nil, 1, []string{"manual"}); lane != nil {
+		t.Fatal("refresh started a lane")
+	}
+	if !p.CanReserveLane("normal") {
+		t.Fatal("capped refresh blocked a different model")
+	}
+	busy()
+	if !p.CanPrepare(false, "normal") || p.CanReserveLane("normal") || p.TryReserveLane("normal") != nil {
+		t.Fatal("a feasible refresh should allow a GET but block normal lane admission")
+	}
+	p.SetPriorityWaiters(nil, 0)
+	if !p.CanReserveLane("normal") {
+		t.Fatal("withdrawn refresh still blocks admission")
+	}
+	lane := p.TryReserveLane("normal")
+	if lane == nil {
+		t.Fatal("lost the opening after withdrawal")
+	}
+	p.ReleaseLane(lane)
+}
+
 func TestWorkerPoolPriorityAdmissionPreservesIdleLane(t *testing.T) {
 	p := NewWorkerPool(1)
 	lane := p.TryReserveLane("model")
