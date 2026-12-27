@@ -96,6 +96,7 @@ const (
 	ErrClassRefused               ErrorClass = "refused"
 	ErrClassTooLarge              ErrorClass = "too_large"
 	ErrClassCanceled              ErrorClass = "canceled"
+	ErrClassHandoff               ErrorClass = "handoff"
 	ErrClassInternal              ErrorClass = "internal"
 )
 
@@ -143,6 +144,7 @@ type AttemptSummary struct {
 	RequestID    string
 	Outcome      string
 	UserCanceled bool
+	FreshPending bool
 	ErrorClass   ErrorClass
 	StartedAt    time.Time
 	FinishedAt   time.Time
@@ -452,7 +454,7 @@ func Decide(in Input) Decision {
 		return d
 	}
 	if req := in.Request; req != nil && req.Via == string(TriggerBatchRetry) {
-		if req.BatchAttemptID == in.LastFinishedID {
+		if req.BatchAttemptID == in.LastFinishedID || resumesBatchHandoff(in, req) {
 			return batchRetry(in, d)
 		}
 		// A completed retry or newer attempt consumes the pinned request.
@@ -480,8 +482,12 @@ func Decide(in Input) Decision {
 		manualSeq := manualAttempts(in.Attempts, in.Request)
 		seq := analyzeSequence(manualSeq, maxRetries)
 		params := in.Request.Params
-		if len(manualSeq) > 0 {
-			params.Fresh = false
+		if n := len(manualSeq); n > 0 {
+			// Only a matching handoff can carry an unused --fresh. Older
+			// journals and ordinary retries keep their existing resume behavior.
+			last := manualSeq[n-1]
+			params.Fresh = params.Fresh && in.Request.ID != "" && last.FreshPending &&
+				last.Outcome == state.OutcomeInterrupted && last.ErrorClass == ErrClassHandoff && last.Retry == 0
 		}
 		switch {
 		case seq.terminal:
@@ -692,6 +698,19 @@ func RecheckGate(in Input) (Reason, time.Time) {
 		}
 	})
 	return reason, at
+}
+
+// A batch is one-shot. Only an explicit handoff of this exact request can
+// continue it after a started attempt. A crash still consumes the attempt.
+func resumesBatchHandoff(in Input, req *state.Request) bool {
+	for i := len(in.Attempts) - 1; i >= 0; i-- {
+		a := in.Attempts[i]
+		if a.ID == in.LastFinishedID {
+			return a.Trigger == TriggerBatchRetry && a.RequestID == req.ID && strings.EqualFold(a.Head, req.Head) &&
+				a.Outcome == state.OutcomeInterrupted && a.ErrorClass == ErrClassHandoff
+		}
+	}
+	return false
 }
 
 func batchRetry(in Input, d Decision) Decision {
@@ -954,7 +973,7 @@ func Backoff(retry int) time.Duration {
 }
 
 const (
-	DefaultQuotaCooldown     = 20 * time.Minute
+	DefaultQuotaCooldown     = llm.DefaultQuotaCooldown
 	DefaultAuthCooldown      = 2 * time.Minute
 	DefaultRateLimitCooldown = 2 * time.Minute
 	MinRateLimitCooldown     = 30 * time.Second
@@ -1047,8 +1066,8 @@ func clampRateLimitCooldown(retryAfter, fallback time.Duration) time.Duration {
 // Inspect all failures for one endpoint. A joined error's first status can
 // hide another worker's authentication failure, quota or rate limit.
 type providerLimits struct {
-	auth, quota, rateLimited bool
-	rateUntil                time.Time
+	auth, undatedQuota, rateLimited bool
+	rateUntil, quotaUntil           time.Time
 }
 
 func endpointLimits(err error, at time.Time, defaultCooldown time.Duration) providerLimits {
@@ -1066,7 +1085,18 @@ func endpointLimits(err error, at time.Time, defaultCooldown time.Duration) prov
 				return
 			}
 			if httpErr.IsQuotaExhausted() {
-				limits.quota = true
+				until := httpErr.QuotaResetAt(at)
+				if until.IsZero() {
+					limits.undatedQuota = true
+					return
+				}
+				// Apply the same floor as ordinary 429s, anchored at receipt.
+				if d := httpErr.RetryAfter; d > 0 && d < MinRateLimitCooldown {
+					until = until.Add(MinRateLimitCooldown - d)
+				}
+				if until.After(limits.quotaUntil) {
+					limits.quotaUntil = until
+				}
 				return
 			}
 			if httpErr.StatusCode != http.StatusTooManyRequests {
@@ -1197,7 +1227,12 @@ func (s *BreakerSet) RecordError(endpoint string, err error, class ErrorClass, a
 		s.breakers[key] = b
 	}
 	limits := endpointLimits(err, at, b.RateLimitCooldown)
-	if class == ErrClassProviderQuota || limits.quota {
+	// A delayed report must not restart an elapsed wait or hide another
+	// worker's independent rejection on this endpoint.
+	if limits.quotaUntil.After(at) && limits.quotaUntil.After(b.cooldownUntil) {
+		b.cooldownUntil = limits.quotaUntil
+	}
+	if limits.undatedQuota || class == ErrClassProviderQuota && limits.quotaUntil.IsZero() {
 		b.Record(ErrClassProviderQuota, at)
 		return
 	}
@@ -1208,7 +1243,9 @@ func (s *BreakerSet) RecordError(endpoint string, err error, class ErrorClass, a
 		b.recordRateLimitUntil(at, limits.rateUntil)
 		return
 	}
-	b.Record(class, at)
+	if limits.quotaUntil.IsZero() {
+		b.Record(class, at)
+	}
 }
 
 func (s *BreakerSet) OpenUntil(endpoint string, now time.Time) time.Time {

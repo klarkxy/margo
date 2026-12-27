@@ -35,6 +35,14 @@ func (h *Handler) registerBatchRetry() {
 		}
 		writeJSON(w, http.StatusOK, out)
 	})
+	h.mux.HandleFunc("GET "+batchRetryPath+"active", func(w http.ResponseWriter, r *http.Request) {
+		out, err := h.engine.ActiveBatchRetries(r.Context())
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, out)
+	})
 	h.mux.HandleFunc("GET "+batchRetryPath+"progress", func(w http.ResponseWriter, r *http.Request) {
 		out, err := h.engine.BatchRetryProgress(r.Context(), r.URL.Query().Get("batch_id"))
 		if err != nil {
@@ -60,6 +68,10 @@ func (c *Client) PreviewBatchRetry(ctx context.Context, f engine.BatchFilter) (e
 func (c *Client) CommitBatchRetry(ctx context.Context, commit engine.BatchCommit) (engine.BatchProgress, error) {
 	var out engine.BatchProgress
 	return out, c.do(ctx, "POST", batchRetryPath+"commit", commit, &out)
+}
+func (c *Client) ActiveBatchRetries(ctx context.Context) (engine.BatchIndex, error) {
+	var out engine.BatchIndex
+	return out, c.do(ctx, "GET", batchRetryPath+"active", nil, &out)
 }
 func (c *Client) BatchRetryProgress(ctx context.Context, id string) (engine.BatchProgress, error) {
 	var out engine.BatchProgress

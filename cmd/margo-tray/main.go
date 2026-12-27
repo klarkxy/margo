@@ -107,6 +107,13 @@ func (h *clientHolder) CommitBatchRetry(ctx context.Context, commit engine.Batch
 	}
 	return c.CommitBatchRetry(ctx, commit)
 }
+func (h *clientHolder) ActiveBatchRetries(ctx context.Context) (engine.BatchIndex, error) {
+	c, e := h.get()
+	if e != nil {
+		return engine.BatchIndex{}, e
+	}
+	return c.ActiveBatchRetries(ctx)
+}
 func (h *clientHolder) BatchRetryProgress(ctx context.Context, id string) (engine.BatchProgress, error) {
 	c, err := h.get()
 	if err != nil {

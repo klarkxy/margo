@@ -175,6 +175,20 @@ type reviewerOutcome struct {
 	reused     bool
 }
 
+// Count a direction only if its findings can participate in the review.
+// A worker can return valid JSON during a forced wrap-up and still leave
+// the direction incomplete.
+func (o *reviewerOutcome) complete() bool {
+	return o.err == nil && !isTruncatedStop(o.stats)
+}
+
+func (o *reviewerOutcome) liveError() error {
+	if o.err == nil && isTruncatedStop(o.stats) {
+		return errors.New(truncationFailureReason(o.stats))
+	}
+	return o.err
+}
+
 func agentObserverInterface(obs *AgentMetricsCollector) agent.Observer {
 	if obs == nil {
 		return nil
@@ -423,6 +437,9 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	if cp != nil && cp.store != nil {
 		outputs = agent.ResumeOutputs(cp.store.dir, fingerprint, opts.Input.Head, cp.cp.Outputs)
 		cp.outputs = outputs
+		if opts.Fresh {
+			cp.freshSaved = freshCheckpointSaved(ctx)
+		}
 	}
 	defer func() {
 		if cp != nil && cp.store != nil {
@@ -792,7 +809,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	completedDirectionCount := func() int {
 		n := 0
 		for _, outcome := range reviewers {
-			if outcome.err == nil && !isTruncatedStop(outcome.stats) {
+			if outcome.complete() {
 				n++
 			}
 		}
@@ -818,7 +835,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		for _, outcome := range reviewers {
 			// Once retries are exhausted, drop directions that still failed or hit
 			// budget/turn limits instead of mixing truncated output into the review.
-			if outcome.err != nil || isTruncatedStop(outcome.stats) {
+			if !outcome.complete() {
 				if outcome.err == nil && outcome.direction != "" && !slices.Contains(result.IncompleteDirections, outcome.direction) {
 					result.IncompleteDirections = append(result.IncompleteDirections, outcome.direction)
 				}
@@ -1477,7 +1494,10 @@ func runDirectionReviewersWithCheckpoint(
 	var wg sync.WaitGroup
 	var progressMu sync.Mutex
 	done := len(directions) - liveCount
-	finished := func() {
+	finished := func(outcome *reviewerOutcome) {
+		if !outcome.complete() {
+			return
+		}
 		progressMu.Lock()
 		defer progressMu.Unlock()
 		done++
@@ -1527,7 +1547,7 @@ func runDirectionReviewersWithCheckpoint(
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			defer finished()
+			defer finished(&outcomes[i])
 			k := i + 1
 			directionLabel := outcomes[i].direction
 			name := outcomes[i].agentName
@@ -1579,7 +1599,7 @@ func runDirectionReviewersWithCheckpoint(
 				return
 			}
 			liveWorker := opts.Live.StartWorker(opts.AttemptID, opts.PR, name, "reviewer", directionLabel, opts.checkpointEndpoint())
-			defer func() { liveWorker.Finish(outcomes[i].err) }()
+			defer func() { liveWorker.Finish(outcomes[i].liveError()) }()
 			slotStart := time.Now()
 			slot, err := acquireAgentSlot(ctx, opts, cp, name, priorityFanout, true)
 			obs.RecordQueueWait(time.Since(slotStart))

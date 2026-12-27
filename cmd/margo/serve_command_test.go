@@ -22,6 +22,17 @@ func serveStatusFixture(t *testing.T, version string, schema int) string {
 	return serveStatusResponseFixture(t, fmt.Sprintf(`{"version":%q,"schema_version":%d}`, version, schema))
 }
 
+func TestServeRestartRefusesLegacyDaemon(t *testing.T) {
+	serveStatusResponseFixture(t, `{"version":"old","api_version":3,"format_version":1,"readiness":"ready"}`)
+	var stdout, stderr bytes.Buffer
+	if code := runServeRestart(t.Context(), &stdout, &stderr); code == 0 || stdout.Len() != 0 || !strings.Contains(stderr.String(), "does not support checkpoint restart") {
+		t.Fatalf("legacy restart code=%d out=%q err=%q", code, stdout.String(), stderr.String())
+	}
+	if code := runServe([]string{"--handoff=invalid"}); code != 2 {
+		t.Fatalf("invalid target returned %d", code)
+	}
+}
+
 func serveStatusResponseFixture(t *testing.T, body string) string {
 	t.Helper()
 	cache := t.TempDir()
@@ -84,6 +95,14 @@ func TestServeStatusDaemonHealth(t *testing.T) {
 	}
 }
 
+func TestServeStatusExplainsScanTimeoutBeforeEnumeration(t *testing.T) {
+	serveStatusResponseFixture(t, `{"version":"test","api_version":3,"health":{"poll_summary":{"failure_kind":"timeout"}}}`)
+	var stdout, stderr bytes.Buffer
+	if code := runServeStatus(context.Background(), &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "Poll summary: scan timed out;") {
+		t.Fatalf("status=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+}
+
 func TestServeStatusReportsRunningBuildWithoutOpeningDatabase(t *testing.T) {
 	state := serveStatusFixture(t, "0.1.0", 4)
 	var stdout, stderr bytes.Buffer
@@ -91,6 +110,7 @@ func TestServeStatusReportsRunningBuildWithoutOpeningDatabase(t *testing.T) {
 		t.Fatalf("serve status exit = %d: %s", code, stderr.String())
 	}
 	want := fmt.Sprintf("Log file: %s\n", filepath.Join(state, "serve.log")) +
+		"CLI build: " + api.BuildVersion() + "\n" +
 		"Service build: 0.1.0\n" +
 		"Load: system 41%, margo 3%, subprocesses 0 active, workers 1/2, memory 57 MB, priority low\n" +
 		"Readiness: \nPaused: no\nRunning: 0/0, ready: 0\n" +

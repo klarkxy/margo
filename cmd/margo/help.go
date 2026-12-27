@@ -16,11 +16,11 @@ var helpGroups = []struct {
 	{helpText{"Run reviews", "发起审查", "レビューを実行"}, "review pr"},
 	{helpText{"Manage attempts and drafts", "管理任务和草稿", "試行と下書きを管理"}, "jobs drafts post discard"},
 	{helpText{"Set up reviews", "配置审查", "レビューを設定"}, "github providers models pools repos config"},
-	{helpText{"Operate and diagnose", "服务运维和诊断", "運用と診断"}, "serve doctor state-import"},
+	{helpText{"Operate and diagnose", "服务运维和诊断", "運用と診断"}, "serve version doctor state-import"},
 }
 
 var helpSubcommands = map[string]string{
-	"jobs": "wait retry", "drafts": "preview", "serve": "status",
+	"jobs": "wait retry", "drafts": "preview", "serve": "status restart",
 	"github": "status login import use logout accept", "providers": "list add remove set-key clear-key test",
 	"pools": "list add remove", "repos": "list set clear", "config": "path validate explain limits",
 }
@@ -182,7 +182,7 @@ func parseCLIFlags(fs *flag.FlagSet, args []string) error {
 // are also handled here so their overview is distinct from explicit subhelp.
 func overviewHasNoFlags(path string) bool {
 	switch path {
-	case "github", "pools", "providers", "repos", "config", "config path", "serve", "serve status", "providers clear-key", "jobs discard":
+	case "github", "pools", "providers", "repos", "config", "config path", "serve", "serve status", "serve restart", "version", "providers clear-key", "jobs discard":
 		return true
 	}
 	return false
@@ -231,7 +231,9 @@ func dispatchCLIHelp(args []string, w io.Writer) (int, bool) {
 		return 0, false
 	}
 	path := command
-	if strings.HasPrefix(command, "-") { // Implicit review, e.g. margo --json --help.
+	if command == "--version" {
+		path = "version"
+	} else if strings.HasPrefix(command, "-") { // Implicit review, e.g. margo --json --help.
 		path, rest = "review", args
 	}
 	if len(rest) != 0 {
@@ -405,6 +407,10 @@ const attemptExample = "0123456789abcdef01234"
 const draftExample = "0123456789abcdef01234567"
 
 var helpPages = map[string]helpPage{
+	"version": {
+		summary:  helpText{"Show the local CLI build without starting a service.", "显示本机 CLI 版本，无需启动服务。", "サービスを起動せずにローカル CLI のバージョンを表示します。"},
+		examples: []string{"margo --version", "margo serve status"},
+	},
 	"review": {
 		args:     "[options]",
 		summary:  helpText{"Review local changes (the default command).", "审查本地变更（默认命令）。", "ローカルの変更をレビューします（既定のコマンド）。"},
@@ -462,14 +468,19 @@ var helpPages = map[string]helpPage{
 		summary: helpText{"This action was removed. Use margo discard <draft-id> to discard a draft.", "此操作已移除。请用 margo discard <draft-id> 丢弃草稿。", "この操作は廃止されました。下書きの破棄には margo discard <draft-id> を使います。"},
 	},
 	"serve": {
-		args:     "[status]",
-		summary:  helpText{"Run the local review service or inspect its status.", "运行本地审查服务或查看状态。", "ローカルのレビューサービスを実行するか、状態を確認します。"},
+		args:     "[status|restart]",
+		summary:  helpText{"Run, inspect or restart the local review service.", "运行、检查或重启本地审查服务。", "ローカルのレビューサービスを実行、確認、再起動します。"},
 		examples: []string{"margo serve status"},
 		note:     helpText{"Pausing discovery in the tray stops polling for new PR work. The service and existing attempts keep running.", "在托盘中暂停发现会停止轮询新的 PR；服务和已有任务会继续运行。", "トレイで検出を一時停止すると、新しい PR のポーリングが止まります。サービスと既存の試行は継続します。"},
 	},
 	"serve status": {
 		summary:  helpText{"Show service, polling, and queue status.", "显示服务、轮询和队列状态。", "サービス、ポーリング、キューの状態を表示します。"},
 		examples: []string{"margo serve status"},
+	},
+	"serve restart": {
+		summary:  helpText{"Restart the service with this CLI build and resume compatible checkpoints.", "用当前 CLI 版本重启服务并从兼容的检查点续跑。", "現在の CLI でサービスを再起動し、互換性のあるチェックポイントから再開します。"},
+		note:     helpText{"The queue and discovery setting are preserved. An unfinished model call may be repeated.", "保留队列和发现设置。尚未完成的模型调用可能会重跑。", "キューと検出設定は維持されます。完了していないモデル呼び出しは再実行される場合があります。"},
+		examples: []string{"margo serve restart"},
 	},
 	"github": {
 		args:     "[subcommand]",

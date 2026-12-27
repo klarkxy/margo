@@ -16,7 +16,7 @@ type captureBatchClient struct {
 
 func (f *captureBatchClient) CommitBatchRetry(_ context.Context, commit engine.BatchCommit) (engine.BatchProgress, error) {
 	f.commit = commit
-	return engine.BatchProgress{BatchID: commit.BatchID, Done: true}, nil
+	return engine.BatchProgress{BatchID: commit.BatchID, Account: commit.Account, Done: true}, nil
 }
 func TestBatchCommitsOnlyCheckedAttempts(t *testing.T) {
 	f := &captureBatchClient{fakeClient: sampleClient()}
