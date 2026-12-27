@@ -8,6 +8,12 @@ import (
 	"strings"
 )
 
+// NormalizeText canonicalizes prose for model input. Keep GitHub responses
+// byte-exact for persisted comment identities and legacy checkpoint keys.
+func NormalizeText(s string) string {
+	return strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n")
+}
+
 // DiscussionReview is one submitted pull request review entry returned by
 // GitHub's GET /repos/{owner}/{repo}/pulls/{number}/reviews endpoint.
 type DiscussionReview struct {

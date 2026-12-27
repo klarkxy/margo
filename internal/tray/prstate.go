@@ -8,6 +8,7 @@ import (
 
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/engine"
+	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -74,6 +75,18 @@ func classifyPRs(prs []engine.PRView, drafts []store.DraftSummary) []PRItem {
 	return inbox(rows, drafts)
 }
 
+// Only reinterpret known older API v3 classifications. A newer service
+// may use the same state and attention for a different reason.
+func legacyReviewState(reason policy.Reason, r api.ReviewState) bool {
+	switch reason {
+	case policy.ReasonAccessBlocked:
+		return r.Attention == "verify" || r.State == "skipped" && r.Attention == "blocked"
+	case policy.ReasonQuotaHour, policy.ReasonQuotaDay, policy.ReasonTokenBudgetGlobal, policy.ReasonTokenBudgetRepo, policy.ReasonRuleSkip:
+		return r.State == "skipped" && r.Attention == "blocked"
+	}
+	return false
+}
+
 func inbox(rows []api.WorkbenchPull, drafts []store.DraftSummary) []PRItem {
 	byPR := make(map[state.PRKey][]store.DraftSummary)
 	for _, d := range drafts {
@@ -84,7 +97,7 @@ func inbox(rows []api.WorkbenchPull, drafts []store.DraftSummary) []PRItem {
 	}
 	items := make([]PRItem, 0, len(rows))
 	add := func(v engine.PRView, r api.ReviewState, d *store.DraftSummary) {
-		if r.State == "" || d != nil || r.DraftID != "" {
+		if r.State == "" || d != nil || r.DraftID != "" || legacyReviewState(v.Reason, r) {
 			r = api.DescribePull(v, d)
 		}
 		repo := v.Key.FullName()
@@ -199,6 +212,7 @@ type EventDraftReady struct {
 
 // EventDraftPosted: a review was published to GitHub.
 type EventDraftPosted struct {
+	Partial  bool
 	Repo     string
 	Number   int
 	DraftID  string
@@ -249,7 +263,7 @@ func (n *notifyTracker) observe(items []PRItem, drafts []store.DraftSummary) []E
 			if !n.posted[d.ID] {
 				n.posted[d.ID] = true
 				if n.seeded {
-					events = append(events, EventDraftPosted{Repo: repo, Number: d.Number, DraftID: d.ID, Findings: findingTotal(&ds)})
+					events = append(events, EventDraftPosted{Repo: repo, Number: d.Number, DraftID: d.ID, Findings: findingTotal(&ds), Partial: d.PostedPartial})
 				}
 			}
 		}
@@ -286,6 +300,9 @@ func NotificationText(language string, event Event) (title, body, id string) {
 		return "Margo", trf(lang, "notify.ready", ref, e.Findings), "draft:" + e.DraftID
 	case EventDraftPosted:
 		ref := prRef(e.Repo, e.Number)
+		if e.Partial {
+			return "Margo", trf(lang, "notify.partial", ref), "posted:" + e.DraftID
+		}
 		if e.Findings == 0 {
 			return "Margo", trf(lang, "notify.posted0", ref), "posted:" + e.DraftID
 		}

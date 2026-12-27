@@ -8,12 +8,15 @@ import (
 	"time"
 
 	"github.com/klarkxy/margo/internal/policy"
+	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/watch"
 )
 
 func TestFailedFinishJournalBlocksAutoPostAndRecoversDraft(t *testing.T) {
 	h := newHarness(t)
+	dir := t.TempDir()
+	h.engine.executor = checkpointExecutor{h.exec, review.NewCheckpointStore(dir)}
 	h.cfg.Watch.AutoPost = true
 	h.watcher.results = []watch.Result{pullResult("o/r", "o", "r", openPull(1, "me", "aaa111"))}
 	h.start()
@@ -32,6 +35,7 @@ func TestFailedFinishJournalBlocksAutoPostAndRecoversDraft(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	before := seedPRCheckpointAt(t, dir, "a", "o/r#1", "aaa111", h.clock.Now().Add(-time.Second))
 	view := h.finishAndWait(attempt.ID, ExecResult{Draft: draftFor("o", "r", 1, "aaa111")})
 	if view.Outcome != state.OutcomeInterrupted || view.DraftID == "" || h.engine.Snapshot().Readiness != "recovery_failed" {
 		t.Fatalf("must retain the draft without reporting success: %+v", view)
@@ -50,7 +54,12 @@ func TestFailedFinishJournalBlocksAutoPostAndRecoversDraft(t *testing.T) {
 	}
 	h.stop()
 
+	checkPRCheckpoint(t, dir, before, true)
+	after := seedPRCheckpointAt(t, dir, "b", "o/r#1", "aaa111", h.clock.Now().Add(time.Second))
 	recovered, book := recoverFinishForTest(t, h)
+	recovered.bgWG.Wait()
+	checkPRCheckpoint(t, dir, before, false)
+	checkPRCheckpoint(t, dir, after, true)
 	if got, ok := recovered.attemptByID(attempt.ID); !ok || got.Outcome != state.OutcomeSucceeded || got.DraftID != view.DraftID {
 		t.Fatalf("recovered attempt = %+v, want success with original draft %q", got, view.DraftID)
 	}
@@ -94,7 +103,7 @@ func recoverFinishForTest(t *testing.T, h *harness) (*Engine, *state.Book) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	engine, err := New(Options{Store: h.store, Book: book, Clock: h.clock, LoadConfig: h.engine.loadConfig})
+	engine, err := New(Options{Store: h.store, Book: book, Clock: h.clock, LoadConfig: h.engine.loadConfig, Executor: h.engine.executor})
 	if err != nil {
 		t.Fatal(err)
 	}

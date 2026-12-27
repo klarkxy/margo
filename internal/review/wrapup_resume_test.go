@@ -95,8 +95,10 @@ func TestDirectionWrapUpResumesOutputAndHintsWithoutRebilling(t *testing.T) {
 		t.Fatalf("prior usage charged again: %+v / %+v", delta.Usage, delta.UsageByAgent)
 	}
 	third, final := wrapUpAttempt(t, opts, wrapUpRead("four", llm.Usage{Output: 48_000}), terminalEvents("", `{"findings":[]}`))
+	// A sent hint remains recorded in the budget, but is not replayed
+	// in the inherited transcript or injected a second time.
 	for _, req := range third {
-		if hintCount(req, directionOutputMessage) != 1 || hintCount(req, defaultSoftBudgetWrapUpMessage) != 0 || req.ToolChoice == llm.ToolChoiceNone {
+		if hintCount(req, directionOutputMessage) != 0 || hintCount(req, defaultSoftBudgetWrapUpMessage) != 0 || req.ToolChoice == llm.ToolChoiceNone {
 			t.Fatal("direction output hint duplicated, rebilled globally or disabled tools")
 		}
 	}
@@ -176,7 +178,7 @@ func TestSurveyWrapUpResumesWithoutDuplicateTurnHint(t *testing.T) {
 	second, res := wrapUpAttempt(t, opts, wrapUpRead("g", llm.Usage{Output: 7}),
 		terminalEvents("", "Survey facts."), terminalEvents("", directionsJSON(1)), terminalEvents("", `{"findings":[]}`))
 	for _, req := range second[:2] {
-		if got := hintCount(req, surveyTurnMessage); got != 1 || req.ToolChoice == llm.ToolChoiceNone {
+		if got := hintCount(req, surveyTurnMessage); got != 0 || req.ToolChoice == llm.ToolChoiceNone {
 			t.Fatalf("survey hint count=%d tool choice=%q", got, req.ToolChoice)
 		}
 	}
@@ -199,7 +201,7 @@ func TestDirectionWrapUpResumesPendingCause(t *testing.T) {
 		t.Fatal("expected the turn reminder alone on the interrupted request")
 	}
 	next, result := wrapUpAttempt(t, opts, wrapUpRead("last", llm.Usage{}), terminalEvents("", `{"findings":[]}`))
-	if hintCount(next[1], defaultSoftTurnWrapUpMessage) != 1 || hintCount(next[1], directionOutputMessage) != 1 || next[1].ToolChoice == llm.ToolChoiceNone {
+	if hintCount(next[1], defaultSoftTurnWrapUpMessage) != 0 || hintCount(next[1], directionOutputMessage) != 1 || next[1].ToolChoice == llm.ToolChoiceNone {
 		t.Fatal("pending output reminder lost or delivered turn reminder repeated")
 	}
 	if report := agentReportByName(t, result, "reviewer-d1"); report.Stats.Turns != 14 || report.Stats.LimitReminderFired {
@@ -346,7 +348,10 @@ func TestHeavySurveyCorrectionAtTurnCeiling(t *testing.T) {
 				t.Fatalf("expected retryable survey failure: stats=%+v err=%v", res.Stats, err)
 			}
 			restored := newCheckpointCoordinator(opts.Checkpoints, key, opts.Model, false)
-			if prior, _ := restored.agentHooks("survey", nil, opts.Model); prior != nil {
+			if _, exists := restored.cp.InProgressAgents["survey"]; exists {
+				t.Fatal("exhausted survey was not retired")
+			}
+			if prior, _ := restored.agentHooks("survey", agent.RunConfig{Model: opts.Model, MaxTurns: 60}); prior != nil {
 				t.Fatal("resumed the exhausted survey")
 			}
 		})
@@ -410,7 +415,10 @@ func TestPlannerRestartsAfterLastTurnRefusal(t *testing.T) {
 	const key = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	store := NewCheckpointStore(t.TempDir())
 	opts := Options{Input: makeDiffInput(t, 1, 20), Model: "home", ContextWindow: 256_000}
-	survey := agent.Result{Messages: []llm.Message{llm.TextMessage("user", "task"), llm.TextMessage("assistant", "survey")}}
+	survey := agent.Result{Messages: []llm.Message{
+		{Role: "user", Parts: []llm.Part{{Kind: llm.PartText, Text: "repo"}, {Kind: llm.PartText, Text: "change"}, {Kind: llm.PartText, Text: "task"}}},
+		llm.TextMessage("assistant", "survey"),
+	}}
 	run := func(s agent.Streamer) (AgentReport, error) {
 		opts.Client = s
 		cp := newCheckpointCoordinator(store, key, opts.Model, false)
@@ -429,12 +437,12 @@ func TestPlannerRestartsAfterLastTurnRefusal(t *testing.T) {
 		t.Fatalf("expected two remaining turns: requests=%d stats=%+v err=%v", len(last.requests), report.Stats, err)
 	}
 	cp := newCheckpointCoordinator(store, key, opts.Model, false)
-	if saved, _ := cp.agentHooks("planner", survey.Messages, opts.Model); saved != nil {
+	if saved, _ := cp.agentHooks("planner", agent.RunConfig{History: survey.Messages, Model: opts.Model, MaxTurns: 3}); saved != nil {
 		t.Error("terminal planner progress was not retired")
 	}
 
 	// Older checkpoints can already contain the final allowed turn.
-	_, save := cp.agentHooks("planner", survey.Messages, opts.Model)
+	_, save := cp.agentHooks("planner", agent.RunConfig{History: survey.Messages, Model: opts.Model, MaxTurns: 3})
 	save(agent.TurnCheckpoint{Model: opts.Model, BaseHistoryLen: len(survey.Messages), CompletedTurns: 3,
 		Messages: last.requests[1].Messages, LimitReminderActive: true, StopReason: agent.StopReasonTurns})
 	next := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("", directionsJSON(1))}}

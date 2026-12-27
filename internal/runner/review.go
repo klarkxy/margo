@@ -116,6 +116,11 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 			cpStore = defaultStore
 		}
 	}
+	if opts.Fresh && cpStore != nil {
+		var release func()
+		cpStore, release = cpStore.ForFreshRun()
+		defer release()
+	}
 	canonical := func(endpoint string) string { return store.CanonicalModelEndpoint(cfg, endpoint) }
 	pool := opts.Pool
 	if pool == nil {
@@ -184,7 +189,9 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 	}
 
 	var cumulativeUsage llm.Usage
-	freshPending := opts.Fresh
+	if opts.Fresh {
+		ctx = review.TrackFreshCheckpoint(ctx)
+	}
 	var failoverWait time.Duration
 
 	for i := 0; i < len(candidates); i++ {
@@ -241,8 +248,7 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 				}
 			}
 
-			runFresh := freshPending
-			freshPending = false
+			runFresh := opts.Fresh && review.FreshCheckpointPending(ctx)
 			lang := opts.Language
 			if lang == "" {
 				lang = cfg.Language

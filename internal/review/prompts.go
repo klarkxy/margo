@@ -11,6 +11,7 @@ import (
 
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/plan"
 	"github.com/klarkxy/margo/internal/source"
@@ -197,6 +198,10 @@ func BuildCommon(input *source.ReviewInput, language string) CommonPrompts {
 }
 
 func BuildCommonWithBudget(input *source.ReviewInput, language string, contextWindow int) CommonPrompts {
+	return buildCommonWithPullRequest(input, language, contextWindow, renderPullRequest(input.PR))
+}
+
+func buildCommonWithPullRequest(input *source.ReviewInput, language string, contextWindow int, pullRequest string) CommonPrompts {
 	system := render(template("system.md"), map[string]string{"LANGUAGE": languageName(language)})
 	repo := render(template("context-repo.md"), map[string]string{"RULE_FILES": renderRuleFilesWithCap(input, ruleFilesBudget(contextWindow))})
 	manifestSet := input.Diff
@@ -227,7 +232,7 @@ func BuildCommonWithBudget(input *source.ReviewInput, language string, contextWi
 	}
 	change := render(template("context-change.md"), map[string]string{
 		"CHANGE_DESCRIPTION": description,
-		"PULL_REQUEST":       renderPullRequest(input.PR),
+		"PULL_REQUEST":       pullRequest,
 		"MANIFEST":           manifest(manifestSet),
 		"DIFF":               diffText,
 		"REVISION":           revision,
@@ -378,7 +383,7 @@ func renderKnownFindings(known []finding.Finding) string {
 	return b.String()
 }
 
-func renderPriorFindings(prior []source.PriorFinding) string {
+func renderPriorFindings(prior []source.PriorFinding, legacy bool) string {
 	var b strings.Builder
 	for _, item := range prior {
 		f := item.Finding
@@ -389,7 +394,13 @@ func renderPriorFindings(prior []source.PriorFinding) string {
 		if len(item.Replies) > 0 {
 			b.WriteString("Thread replies (untrusted):\n")
 			for _, reply := range item.Replies {
-				fmt.Fprintf(&b, "- %s: %s\n", reply.Author, reply.Body)
+				body := reply.Body
+				if !legacy {
+					body = gh.NormalizeText(body)
+				} else if reply.LegacyBody != "" {
+					body = reply.LegacyBody
+				}
+				fmt.Fprintf(&b, "- %s: %s\n", reply.Author, body)
 			}
 		}
 		b.WriteByte(byte(10))
@@ -398,14 +409,22 @@ func renderPriorFindings(prior []source.PriorFinding) string {
 }
 
 func RecheckTask(prior []source.PriorFinding, language string) string {
-	return render(template("task-recheck.md"), map[string]string{"PRIOR_FINDINGS": renderPriorFindings(prior), "LANGUAGE": languageName(language)})
+	return recheckTaskText(prior, language, false)
+}
+
+func recheckTaskText(prior []source.PriorFinding, language string, legacy bool) string {
+	return render(template("task-recheck.md"), map[string]string{"PRIOR_FINDINGS": renderPriorFindings(prior, legacy), "LANGUAGE": languageName(language)})
 }
 
 func renderPullRequest(pr *source.PRRef) string {
+	return renderPullRequestText(pr, gh.NormalizeText)
+}
+
+func renderPullRequestText(pr *source.PRRef, prose func(string) string) string {
 	if pr == nil {
 		return ""
 	}
-	body := pr.Body
+	body := prose(pr.Body)
 	if strings.TrimSpace(body) == "" {
 		body = "(empty)"
 	} else if runes := []rune(body); len(runes) > prDescriptionRunes {
@@ -423,7 +442,7 @@ func renderPullRequest(pr *source.PRRef) string {
 		fmt.Fprintf(&out, "Repository: %s/%s\n", pr.Owner, pr.Repo)
 	}
 	fmt.Fprintf(&out, "Title: %s\nAuthor: %s\n\nDescription:\n\n%s", pr.Title, pr.Author, body)
-	return out.String() + issueCatalog(pr)
+	return out.String() + issueCatalogText(pr, prose)
 }
 
 const catalogRunes = 18000
@@ -437,6 +456,10 @@ func excerpt(text string, limit int, marker string) string {
 }
 
 func issueCatalog(pr *source.PRRef) string {
+	return issueCatalogText(pr, gh.NormalizeText)
+}
+
+func issueCatalogText(pr *source.PRRef, prose func(string) string) string {
 	if len(pr.Issues) == 0 && pr.DiscoveryNote == "" {
 		return ""
 	}
@@ -485,7 +508,7 @@ func issueCatalog(pr *source.PRRef) string {
 			}
 		}
 		if item.IsRequirement() {
-			body := item.Body
+			body := prose(item.Body)
 			if strings.TrimSpace(body) == "" {
 				body = "(empty)"
 			}
@@ -511,7 +534,7 @@ func issueCatalog(pr *source.PRRef) string {
 		item := pr.Issues[i]
 		remaining -= utf8.RuneCountInString(discussionCoverage(item, 0))
 		for _, c := range item.Comments {
-			demand[i] += min(600, utf8.RuneCountInString(c.Body)) + utf8.RuneCountInString(commentHeader(item.Number, c.Author))
+			demand[i] += min(600, utf8.RuneCountInString(prose(c.Body))) + utf8.RuneCountInString(commentHeader(item.Number, c.Author))
 		}
 	}
 	if remaining < 0 {
@@ -522,7 +545,7 @@ func issueCatalog(pr *source.PRRef) string {
 	threads := make([]string, len(rows))
 	for k, i := range active {
 		item := pr.Issues[i]
-		text, shown := renderDiscussion(item, remaining/(len(active)-k))
+		text, shown := renderDiscussion(item, remaining/(len(active)-k), prose)
 		threads[i] = text
 		remaining -= utf8.RuneCountInString(text)
 		rows[i] += discussionCoverage(item, shown)
@@ -543,10 +566,11 @@ func commentHeader(number int, author string) string {
 }
 
 // Select from the newest end of the snapshot and display in chronological order.
-func renderDiscussion(item source.LinkedIssue, budget int) (string, int) {
+func renderDiscussion(item source.LinkedIssue, budget int, prose func(string) string) (string, int) {
 	var parts []string
 	for i := len(item.Comments) - 1; i >= 0; i-- {
 		c := item.Comments[i]
+		c.Body = prose(c.Body)
 		header := commentHeader(item.Number, c.Author)
 		limit := min(600, budget-utf8.RuneCountInString(header))
 		if limit < 64 {

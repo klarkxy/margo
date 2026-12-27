@@ -406,6 +406,9 @@ func (s *scriptedStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq
 }
 
 func TestTruncatedDirectionRetriesViaCheckpointAndDropsWhenExhausted(t *testing.T) {
+	// The real worker prefix must fit on resume. Trigger the fuse with
+	// reported usage after the tool call, keeping the original 95% ratio.
+	const window, nearLimit = 32000, 30400
 	cpDir := t.TempDir()
 	input := truncationTestInput(t)
 	d1Calls := 0
@@ -453,7 +456,7 @@ func TestTruncatedDirectionRetriesViaCheckpointAndDropsWhenExhausted(t *testing.
 						{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{Index: 0, ID: "c1", Name: "read_file"}},
 						{Kind: llm.EventToolCallArgsDelta, ToolCall: &llm.ToolCallDelta{Index: 0, Args: `{"path":"a.go"}`}},
 						{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{Index: 0}},
-						{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 950, Output: 20}},
+						{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: nearLimit, Output: 20}},
 						{Kind: llm.EventDone, StopReason: "tool_use"},
 					}, nil
 				}
@@ -490,7 +493,7 @@ func TestTruncatedDirectionRetriesViaCheckpointAndDropsWhenExhausted(t *testing.
 		Model:           "fake",
 		Plan:            "survey",
 		Language:        "en",
-		ContextWindow:   1000,
+		ContextWindow:   window,
 		Checkpoints:     NewCheckpointStore(cpDir),
 		RetryIncomplete: true,
 	})
@@ -521,7 +524,7 @@ func TestTruncatedDirectionRetriesViaCheckpointAndDropsWhenExhausted(t *testing.
 		Model:           "fake",
 		Plan:            "survey",
 		Language:        "en",
-		ContextWindow:   1000,
+		ContextWindow:   window,
 		Checkpoints:     NewCheckpointStore(cpDir),
 		RetryIncomplete: false,
 	})
@@ -592,7 +595,7 @@ func TestTruncatedDirectionRetriesViaCheckpointAndDropsWhenExhausted(t *testing.
 						{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{Index: 0, ID: "c1", Name: "read_file"}},
 						{Kind: llm.EventToolCallArgsDelta, ToolCall: &llm.ToolCallDelta{Index: 0, Args: `{"path":"a.go"}`}},
 						{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{Index: 0}},
-						{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 950, Output: 20}},
+						{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: nearLimit, Output: 20}},
 						{Kind: llm.EventDone, StopReason: "tool_use"},
 					}, nil
 				}
@@ -616,7 +619,7 @@ func TestTruncatedDirectionRetriesViaCheckpointAndDropsWhenExhausted(t *testing.
 		Model:           "fake",
 		Plan:            "survey",
 		Language:        "en",
-		ContextWindow:   1000,
+		ContextWindow:   window,
 		Checkpoints:     NewCheckpointStore(cpDirRecover),
 		RetryIncomplete: true,
 	}); !errors.As(err, &incErr) {
@@ -629,7 +632,7 @@ func TestTruncatedDirectionRetriesViaCheckpointAndDropsWhenExhausted(t *testing.
 		Model:           "fake",
 		Plan:            "survey",
 		Language:        "en",
-		ContextWindow:   1000,
+		ContextWindow:   window,
 		Checkpoints:     NewCheckpointStore(cpDirRecover),
 		RetryIncomplete: true,
 	})

@@ -253,16 +253,16 @@ func TestAstraFanoutRequiresMeasuredSavingsAndKeepsWindowLimits(t *testing.T) {
 		base := len(survey.Messages)
 		progress := agent.TurnCheckpoint{Model: opts.Model, BaseHistoryLen: base, CompletedTurns: 1}
 		progress.Messages = append(append([]llm.Message(nil), survey.Messages...), llm.TextMessage("user", "review"), survey.Messages[1], survey.Messages[2])
-		_, save := cp.agentHooks("reviewer-d1", survey.Messages, opts.Model)
+		_, save := cp.agentHooks("reviewer-d1", agent.RunConfig{CheckpointModel: opts.Model, History: survey.Messages})
 		save(progress)
 		retry := newCheckpointCoordinator(cps, key, opts.Model, false)
 		plan := retry.directionsState()
-		restored, _, ok := retry.surveyState(common, "task")
+		restored, _, ok := retry.surveyState(common, opts, nil)
 		if !ok || plan == nil || !plan.cache.warm || plan.cache.verifiedInput != warm.verifiedInput || plan.cache.restoredFull == nil || !*plan.cache.restoredFull {
 			t.Fatal("lost measured handoff on restart")
 		}
 		history, full := directionHistory(opts, common, restored, 7, plan.cache)
-		resume, _ := retry.agentHooks("reviewer-d1", history(opts.homeEndpoint()), opts.Model)
+		resume, _ := retry.agentHooks("reviewer-d1", agent.RunConfig{CheckpointModel: opts.Model, History: history(opts.homeEndpoint())})
 		if !full || resume == nil || resume.CompletedTurns != 1 {
 			t.Fatal("restored plan invalidated a completed tool turn")
 		}
@@ -306,18 +306,18 @@ func TestResumeRefreshesEqualLengthSurveyPrefix(t *testing.T) {
 		}},
 	}
 	short := slimSurveyHistory(common, "task", agent.Result{Messages: raw, Text: "facts"}, 128_000, true)
-	for _, name := range []string{"reviewer-d1", "recheck"} {
+	for _, name := range []string{"planner", "reviewer-d1", "recheck"} {
 		cp := newCheckpointCoordinator(NewCheckpointStore(t.TempDir()), strings.Repeat("a", 64), "home", false)
-		_, save := cp.agentHooks(name, raw, "home")
+		_, save := cp.agentHooks(name, agent.RunConfig{CheckpointModel: "home", History: raw})
 		msgs := append(append([]llm.Message(nil), raw...), llm.TextMessage("user", "worker task"), llm.TextMessage("assistant", "answer"))
 		msgs[3].Parts[0].Cache = true
 		save(agent.TurnCheckpoint{Model: "home", BaseHistoryLen: len(raw), CompletedTurns: 1, Messages: msgs, CacheMarks: agent.ExtractCacheMarks(msgs)})
-		resume, _ := cp.agentHooks(name, short, "home")
+		resume, _ := cp.agentHooks(name, agent.RunConfig{CheckpointModel: "home", History: short})
 		if resume == nil || len(short) != len(raw) || !reflect.DeepEqual(resume.Messages[:2], short) ||
 			!reflect.DeepEqual(resume.Messages[2:], msgs[2:]) || !reflect.DeepEqual(resume.CacheMarks, agent.ExtractCacheMarks(resume.Messages)) {
 			t.Fatalf("invalid %s history after window change: %+v", name, resume)
 		}
-		again, _ := cp.agentHooks(name, raw, "home")
+		again, _ := cp.agentHooks(name, agent.RunConfig{CheckpointModel: "home", History: raw})
 		if again == nil || !reflect.DeepEqual(again.Messages, msgs) {
 			t.Fatal("changed the stored worker history")
 		}

@@ -346,7 +346,7 @@ func (s *forbiddenSurveyTool) Call(context.Context, json.RawMessage) (string, er
 	return "unexpected read", nil
 }
 
-func TestSurveyCompletionRejectsToolCallsWithoutCheckpointing(t *testing.T) {
+func TestSurveyCompletionRejectsToolCallsWithoutSavingInvalidHistory(t *testing.T) {
 	tool := &forbiddenSurveyTool{}
 	client := &sequenceStreamer{responses: [][]llm.Event{
 		terminalEvents("", cutSurvey),
@@ -354,7 +354,15 @@ func TestSurveyCompletionRejectsToolCallsWithoutCheckpointing(t *testing.T) {
 	}}
 	cfg := agent.RunConfig{
 		Model: "fake", Tools: []agent.Tool{tool},
-		OnCheckpoint: func(agent.TurnCheckpoint) { t.Fatal("incomplete exchange was checkpointed") },
+		OnCheckpoint: func(cp agent.TurnCheckpoint) {
+			// V8 persists billed attempts and rejected tool counts even when
+			// there is no good tool round. Only the clean prefix can resume.
+			if cp.CompletedTurns != 0 || len(cp.Messages) != 1 ||
+				cp.Messages[0].Role != "user" || len(cp.Messages[0].Parts) != 1 ||
+				cp.Messages[0].Parts[0].Text != "Survey." {
+				t.Fatalf("incomplete exchange was checkpointed: %+v", cp)
+			}
+		},
 	}
 	res, err := runSurveyWithCompletion(t.Context(), client, cfg, []llm.Part{{Kind: llm.PartText, Text: "Survey."}})
 	if !errors.Is(err, errIncompleteSurvey) || len(client.requests) != 2 || tool.called || res.Stats.ToolCalls["read_file"] != 1 ||

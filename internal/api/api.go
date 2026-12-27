@@ -59,6 +59,7 @@ type RepoInfo interface {
 }
 
 type Backend struct {
+	BeginHandoff    func(context.Context, HandoffRequest) error
 	Engine          *engine.Engine
 	Watcher         RepoInfo
 	GitHub          *gh.Client
@@ -75,6 +76,7 @@ type Backend struct {
 }
 
 type Handler struct {
+	handoff         serviceHandoff
 	mux             *http.ServeMux
 	token           string
 	addr            string
@@ -132,11 +134,12 @@ func writePostResult(w http.ResponseWriter, result runner.PostResult, err error)
 
 type draftResponse struct {
 	store.Draft
-	Posting bool `json:"posting"`
+	Posting          bool     `json:"posting"`
+	PreviouslyPosted []string `json:"previously_posted,omitempty"`
 }
 
 func draftForAPI(draft store.Draft) draftResponse {
-	return draftResponse{Draft: draft, Posting: draft.Posting}
+	return draftResponse{Draft: draft, Posting: draft.Posting, PreviouslyPosted: draft.PreviouslyPosted}
 }
 
 // inlineMinSeverityForPreview resolves the live threshold for an open draft.
@@ -158,6 +161,7 @@ func inlineMinSeverityForPreview(draft *store.Draft, cfg func() (store.Config, e
 func (d draftResponse) toDraft() store.Draft {
 	draft := d.Draft
 	draft.Posting = d.Posting
+	draft.PreviouslyPosted = d.PreviouslyPosted
 	return draft
 }
 
@@ -377,6 +381,15 @@ func NewServer(b Backend) *Handler {
 		live:            b.Live,
 	}
 
+	if b.BeginHandoff != nil {
+		h.handoff.begin = func(ctx context.Context, request HandoffRequest) error {
+			if h.webLogin.Snapshot().InProgress() {
+				return engine.ErrHandoffBusy
+			}
+			return b.BeginHandoff(ctx, request)
+		}
+		h.mux.HandleFunc("POST "+handoffPath, h.handoff.request)
+	}
 	h.registerWatch()
 	h.registerWorkbench()
 	h.registerBatchRetry()
@@ -387,7 +400,7 @@ func NewServer(b Backend) *Handler {
 		language, settings, access := snap.WatchStatus()
 		// CLI edits can predate the next poll. Only display settings come
 		// from the live loader; discovery facts stay on one generation.
-		if b.Config != nil {
+		if b.Config != nil && !h.handoff.accepted.Load() {
 			if live, err := cfg(); err == nil {
 				if current, err := store.ResolveWatch(live); err == nil {
 					language, settings = live.Language, current
@@ -405,6 +418,7 @@ func NewServer(b Backend) *Handler {
 		}
 		now := time.Now()
 		status := Status{
+			HandoffID:        h.handoff.id,
 			Workbench:        true,
 			InventoryVersion: snap.Watch.InventoryVersion,
 			SnapshotVersion:  snap.Version,
@@ -417,6 +431,9 @@ func NewServer(b Backend) *Handler {
 			WatchedRepos:     watchedRepos,
 			Concurrency:      snap.Concurrency,
 			Running:          snap.Running,
+		}
+		if h.handoff.accepted.Load() {
+			status.Readiness = DaemonRestarting
 		}
 		status.DirectionLimits = directionLimits()
 		if h.pool != nil {
@@ -468,7 +485,7 @@ func NewServer(b Backend) *Handler {
 			wh := h.watcher.Health()
 			health := DaemonHealth{
 				LastFullCoverageAt:   snap.Watch.LastFullCoverageAt,
-				Readiness:            snap.Readiness,
+				Readiness:            status.Readiness,
 				DiscoveryPaused:      snap.Paused,
 				LastSuccessfulPollAt: cloneTimePtr(wh.LastSuccessfulPollAt),
 			}
@@ -767,6 +784,7 @@ func NewServer(b Backend) *Handler {
 			}
 			byDraft := eng.AttemptsByDraftIDs(r.Context(), ids)
 			for i := range summaries {
+				summaries[i].TakeoverSupported = true
 				a, ok := byDraft[summaries[i].ID]
 				if !ok {
 					continue
@@ -775,6 +793,8 @@ func NewServer(b Backend) *Handler {
 				if a.Publish != nil {
 					summaries[i].PublishStatus = a.Publish.Status
 					summaries[i].PublishReason = a.Publish.Reason
+					summaries[i].PublishRetryAt = a.Publish.RetryAt
+					summaries[i].CanTakeOver = a.CanTakeOver && !summaries[i].Posting && !summaries[i].HasPublishIntent && summaries[i].Status == store.DraftOpen
 					summaries[i].PublishError = a.Publish.Error
 					summaries[i].PublishWarnings = slices.Clone(a.Publish.Warnings)
 				}
@@ -828,11 +848,12 @@ func NewServer(b Backend) *Handler {
 			writeError(w, err)
 			return
 		}
-		preview, err := runner.PreviewDraft(book, draft, drop)
+		preview, previouslyPosted, err := runner.PreviewDraftDetails(book, draft, drop)
 		if err != nil {
 			writeError(w, err)
 			return
 		}
+		draft.PreviouslyPosted = previouslyPosted
 		writeJSON(w, 200, map[string]any{"draft": draftForAPI(draft), "preview": preview})
 	})
 
@@ -855,7 +876,7 @@ func NewServer(b Backend) *Handler {
 			writeError(w, err)
 			return
 		}
-		review, err := runner.PreviewDraftReview(book, draft, drop)
+		review, err := runner.PreviewReviewPlan(book, draft, drop)
 		if err != nil {
 			writeError(w, err)
 			return
@@ -864,15 +885,33 @@ func NewServer(b Backend) *Handler {
 		if comments == nil {
 			comments = []gh.ReviewComment{}
 		}
-		writeJSON(w, 200, map[string]any{"owner": draft.Owner, "repo": draft.Repo, "number": draft.Number, "head_sha": review.CommitID, "body": review.Body, "comments": comments})
+		digest := reviewDigest(draft, review)
+		if digest == "" {
+			writeError(w, errors.New("could not fingerprint review"))
+			return
+		}
+		out := DraftReview{
+			Owner: draft.Owner, Repo: draft.Repo, Number: draft.Number, HeadSHA: review.CommitID,
+			Body: review.Body, Comments: comments, Digest: digest,
+			BodyTruncated: review.UntruncatedBody != "", ResolutionReplies: len(review.ResolutionCommentIDs),
+			Rechecks: draft.ReviewRechecks(), PendingRechecks: len(draft.PendingRechecks), PendingRecheckIDs: append([]string{}, draft.PendingRechecks...),
+			Incomplete: draft.IsIncomplete() || draft.Coverage.IsIncomplete(),
+		}
+		if draft.Posted != nil && draft.Posted.Partial {
+			out.Partial = true
+			out.PlannedVerdict = draft.Posted.Verdict
+		}
+		writeJSON(w, 200, out)
 	})
 
+	h.mux.HandleFunc("POST /api/drafts/{id}/manual", h.takeOverDraft)
 	h.mux.HandleFunc("POST /api/drafts/{id}/post", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			Drop          []string
-			Confirm       bool
-			ExpectedLogin string `json:"expected_login"`
-			ExpectedHead  string `json:"expected_head"`
+			Drop           []string
+			Confirm        bool
+			ExpectedLogin  string `json:"expected_login"`
+			ExpectedHead   string `json:"expected_head"`
+			ExpectedReview string `json:"expected_review"`
 		}
 		if !decode(w, r, &body) {
 			return
@@ -888,22 +927,19 @@ func NewServer(b Backend) *Handler {
 		}
 		draftID := r.PathValue("id")
 		d := deps(config)
-		if body.ExpectedLogin != "" || body.ExpectedHead != "" {
+		if body.ExpectedLogin != "" || body.ExpectedHead != "" || body.ExpectedReview != "" {
 			// Bind the confirmation to this exact client, even if a new default
 			// GitHub account is selected between the preview and the click.
 			if d.GitHub == nil || body.ExpectedLogin == "" || body.ExpectedHead == "" {
 				writeJSON(w, http.StatusConflict, map[string]string{"error": "incomplete publication identity"})
 				return
 			}
-			login, err := d.GitHub.VerifyIdentity(r.Context())
-			if err != nil || !strings.EqualFold(login, body.ExpectedLogin) {
-				writeJSON(w, http.StatusConflict, map[string]string{"error": "publication identity changed, preview the draft again"})
+			if !checkPublicationLogin(w, r.Context(), d.GitHub, body.ExpectedLogin) {
 				return
 			}
+			d.ReviewGuard = reviewGuard(body.ExpectedHead, body.ExpectedReview)
 		}
-		result, err := runner.Post(r.Context(), d, draftID, body.Drop, func(draft store.Draft, _ string) bool {
-			return body.ExpectedHead == "" || strings.EqualFold(draft.HeadSHA, body.ExpectedHead)
-		})
+		result, err := runner.Post(r.Context(), d, draftID, body.Drop, func(store.Draft, string) bool { return true })
 		if draft, derr := book.LoadDraft(draftID); derr == nil {
 			docChanged(draft)
 		}
@@ -927,7 +963,8 @@ func NewServer(b Backend) *Handler {
 
 	h.mux.HandleFunc("POST /api/drafts/{id}/reconcile", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			IntentID string `json:"intent_id"`
+			IntentID      string  `json:"intent_id"`
+			ExpectedLogin *string `json:"expected_login,omitempty"`
 		}
 		if !decode(w, r, &body) {
 			return
@@ -938,7 +975,11 @@ func NewServer(b Backend) *Handler {
 			return
 		}
 		draftID := r.PathValue("id")
-		result, err := runner.Reconcile(r.Context(), deps(config), draftID, body.IntentID)
+		d := deps(config)
+		if body.ExpectedLogin != nil && !checkPublicationLogin(w, r.Context(), d.GitHub, *body.ExpectedLogin) {
+			return
+		}
+		result, err := runner.Reconcile(r.Context(), d, draftID, body.IntentID)
 		if draft, derr := book.LoadDraft(draftID); derr == nil {
 			docChanged(draft)
 		}
@@ -1328,6 +1369,20 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 401, map[string]string{"error": "unauthorized"})
 		return
 	}
+	if h.handoff.begin != nil && !(r.Method == http.MethodPost && r.URL.Path == handoffPath) {
+		// Even a GET can persist config migrations. Only the live stream
+		// may stay open across the switch; it reads from the tracker alone.
+		read := r.Method == http.MethodGet || r.Method == http.MethodHead
+		_, pattern := h.mux.Handler(r)
+		if pattern != "GET /api/live/workers/{id}/stream" {
+			h.handoff.writes.RLock()
+			defer h.handoff.writes.RUnlock()
+		}
+		if h.handoff.accepted.Load() && !(read && (r.URL.Path == "/api/status" || r.URL.Path == "/api/alerts")) {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "service is restarting", "code": "restarting"})
+			return
+		}
+	}
 	h.mux.ServeHTTP(w, r.WithContext(gh.WithReadClass(r.Context(), gh.ReadInteractive)))
 }
 
@@ -1369,6 +1424,15 @@ func ListenIn(ctx context.Context, handler *Handler, addr, stateDir string) (str
 		return "", nil, err
 	}
 	handler.token = token
+	if handler.handoff.begin != nil {
+		// Public generation identifier, independent of the API credential.
+		id, err := randomToken()
+		if err != nil {
+			_ = listener.Close()
+			return "", nil, err
+		}
+		handler.handoff.id = id[:32]
+	}
 	handler.addr = actual
 	dir := stateDir
 	if dir == "" {

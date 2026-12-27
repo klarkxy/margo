@@ -211,7 +211,8 @@ Key invariants:
 - `watch.who: requested` tracks individual reviewer requests, not team membership. If eligibility is lost before auto-post, the draft stays local. Restoring the request does not automatically repost an existing draft.
 - Manual PR reviews keep any resulting draft local. Background watch and batch-retry reviews auto-post when effective auto-post is enabled (matching `routes[].auto_post`, then `repos[].auto_post`, then global `watch.auto_post`). Failed or truncated review directions automatically retry via checkpoints up to `watch.max_retries` (default 3); once retries are exhausted, unfinished directions are dropped and remaining findings auto-post without exposing internal coverage gaps in public GitHub reviews.
 - If a draft is marked reconciliation pending after an interrupted publish, run `margo post <draft-id> --reconcile` to look up the original review without posting a duplicate.
-- Stop `margo serve` and `margo-tray` and back up the state directory before upgrading. Verify the running build with `margo serve status`.
+- For a compatible update, run `margo serve restart` from the newly installed CLI. The replacement checks the configuration, waits for active writes, and takes ownership after the previous service closes its journal. The queue and discovery pause setting survive the switch. Running attempts are marked interrupted and resume from compatible saved checkpoints. An unfinished model call may repeat. The command waits for the new service to become ready. Check the running build with `margo serve status`.
+- Restart the tray separately to load UI changes. For the first upgrade from a service without checkpoint restart, or when the API or state format changes, wait for work to finish, stop both processes and back up the state directory before upgrading.
 
 ## Filesystem backends and LayerFS
 

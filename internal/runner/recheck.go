@@ -99,17 +99,29 @@ func threadPrior(req PRRequest, url string, row store.PRFinding, comments []gh.P
 		replies = replies[len(replies)-5:]
 	}
 	for _, c := range replies {
+		var legacy string
 		if req.Target == nil {
-			if runes := []rune(c.Body); len(runes) > 2000 {
-				c.Body = string(runes[:2000]) + "\n\n[reply truncated]"
+			// v7 clipped the original body. The model now receives an LF
+			// excerpt with a stable rune budget across GitHub editors.
+			legacy = replyExcerpt(c.Body)
+			c.Body = replyExcerpt(gh.NormalizeText(c.Body))
+			if c.Body == legacy {
+				legacy = ""
 			}
 		}
 		if c.ID > 0 {
 			c.Author += " " + commentLink(req, url, c.ID)
 		}
-		prior.Replies = append(prior.Replies, source.ThreadReply{Author: c.Author, Body: c.Body})
+		prior.Replies = append(prior.Replies, source.ThreadReply{Author: c.Author, Body: c.Body, LegacyBody: legacy})
 	}
 	return prior, len(triggers) > 0
+}
+
+func replyExcerpt(body string) string {
+	if runes := []rune(body); len(runes) > 2000 {
+		return string(runes[:2000]) + "\n\n[reply truncated]"
+	}
+	return body
 }
 
 func linkResolvedHistory(found []finding.Finding, rows []store.PRFinding, req PRRequest, url string) {

@@ -196,10 +196,16 @@ func TestManualReviewAndBatchPreview(t *testing.T) {
 	if !f.called("batch commit") || !a.prs.batch.running() {
 		t.Fatal("no batch progress")
 	}
+	id := a.prs.batch.id
 	a.retryBatch("stop")
 	settle(t, a, func() bool { return !a.isBusy("batch") })
-	if !f.called("stop batch-1") || a.prs.batch.running() {
-		t.Fatal("batch not stopped")
+	if !f.called("stop "+id) || !a.prs.batch.progress.Stopped || !a.prs.batch.running() {
+		t.Fatal("stop must keep unfinished work visible")
+	}
+	a.retryBatch("refresh")
+	settle(t, a, func() bool { return !a.isBusy("batch") })
+	if a.prs.batch.running() || !a.prs.batch.progress.Done {
+		t.Fatal("finished batch did not settle")
 	}
 }
 

@@ -535,7 +535,7 @@ func TestSingleModelRetryIncompletePreservesPartialDraftOnNonTransient4xx(t *tes
 	}}
 
 	// Single model (FailoverIncomplete=false, RetryIncomplete=true): non-transient 400 on d2
-	// must NOT discard d1's completed findings; it returns a partial result and retains checkpoint.
+	// must NOT discard d1's completed findings; the partial result is terminal without a failover.
 	res, err := Run(context.Background(), Options{
 		Input:              input,
 		Client:             streamer,
@@ -556,8 +556,8 @@ func TestSingleModelRetryIncompletePreservesPartialDraftOnNonTransient4xx(t *tes
 		t.Fatalf("incomplete directions = %v, want 1", res.IncompleteDirections)
 	}
 	entries, _ := os.ReadDir(cpDir)
-	if len(entries) != 1 {
-		t.Fatalf("expected checkpoint retained after partial failure, got %d files", len(entries))
+	if len(entries) != 0 {
+		t.Fatalf("expected terminal partial review to retire its checkpoint, got %d files", len(entries))
 	}
 
 	// Pool mode (FailoverIncomplete=true): the same 400 MUST return IncompleteRetryableError
@@ -578,6 +578,38 @@ func TestSingleModelRetryIncompletePreservesPartialDraftOnNonTransient4xx(t *tes
 	}
 }
 
+func TestFreshCheckpointRequiresSuccessfulSave(t *testing.T) {
+	parent := t.Context()
+	attempt := TrackFreshCheckpoint(parent)
+	other := TrackFreshCheckpoint(parent)
+	candidate := TrackFreshCheckpoint(attempt)
+	key := strings.Repeat("c", 64)
+	blocked := filepath.Join(t.TempDir(), "not-a-directory")
+	if err := os.WriteFile(blocked, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	save := func(ctx context.Context, s *CheckpointStore) {
+		cp := newCheckpointCoordinator(s, key, "p/m", true)
+		cp.freshSaved = freshCheckpointSaved(ctx)
+		cp.recordSurveyDone(agent.Result{Text: "new survey"}, AgentReport{}, "survey")
+	}
+	save(candidate, NewCheckpointStore(blocked))
+	if !FreshCheckpointPending(candidate) || !FreshCheckpointPending(attempt) {
+		t.Fatal("failed save consumed --fresh")
+	}
+	store := NewCheckpointStore(t.TempDir())
+	save(TrackFreshCheckpoint(attempt), store)
+	if loaded, err := store.Load(key); err != nil || loaded == nil || !loaded.SurveyDone {
+		t.Fatalf("missing new survey: checkpoint=%+v err=%v", loaded, err)
+	}
+	if FreshCheckpointPending(attempt) || FreshCheckpointPending(candidate) {
+		t.Fatal("later candidate did not share the first successful save")
+	}
+	if FreshCheckpointPending(parent) || !FreshCheckpointPending(other) {
+		t.Fatal("checkpoint state leaked outside the attempt")
+	}
+}
+
 func TestCheckpointCoordinatorConcurrentPersistAndErrorLogging(t *testing.T) {
 	cpDir := t.TempDir()
 	cpStore := NewCheckpointStore(cpDir)
@@ -591,7 +623,8 @@ func TestCheckpointCoordinatorConcurrentPersistAndErrorLogging(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			name := fmt.Sprintf("reviewer-d%d", i+1)
-			_, onCP := cp.agentHooks(name, nil, "p1/m1")
+			cfg := agent.RunConfig{CheckpointModel: "p1/m1"}
+			_, onCP := cp.agentHooks(name, cfg)
 			for turn := 1; turn <= 5; turn++ {
 				onCP(agent.TurnCheckpoint{
 					Model:          "p1/m1",

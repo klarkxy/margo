@@ -98,16 +98,28 @@ func TestTextCompletionFailureChargesOnlyTheLastCleanCheckpoint(t *testing.T) {
 			},
 		}}
 		res, err := Run(t.Context(), stream, cfg, []llm.Part{{Kind: llm.PartText, Text: "Survey."}})
-		if !errors.Is(err, interrupted) || len(saved) != 2 || stream.calls != 3 {
+		// The v8 store charges the partial answer before the repair starts.
+		// Only a billed interruption needs one more accounting update.
+		wantSaves := 2
+		if billed != (llm.Usage{}) {
+			wantSaves++
+		}
+		if !errors.Is(err, interrupted) || len(saved) != wantSaves || stream.calls != 3 {
 			t.Fatalf("failed correction: err=%v checkpoints=%d calls=%d", err, len(saved), stream.calls)
 		}
 		want := saved[0]
-		want.PriorUsage = llm.Usage{UncachedInput: 20, Output: 4, Reasoning: billed.Reasoning}
-		want.BudgetOutputTokens = 4 + billed.Reasoning
-		if !reflect.DeepEqual(saved[1], want) || res.Usage != want.PriorUsage || saved[1].CompletedTurns != 1 {
-			t.Fatalf("partial reply leaked or missing usage: turn=%d usage=%+v budget=%d", saved[1].CompletedTurns, saved[1].PriorUsage, saved[1].BudgetOutputTokens)
+		want.PriorUsage = llm.Usage{UncachedInput: 20, Output: 4}
+		want.BudgetOutputTokens = 4
+		if !reflect.DeepEqual(saved[1], want) {
+			t.Fatalf("uncommitted reply in pre-repair checkpoint: %+v", saved[1])
 		}
-		cfg.Resume = &saved[1]
+		want.PriorUsage.Add(billed)
+		want.BudgetOutputTokens += billed.Reasoning
+		last := saved[len(saved)-1]
+		if !reflect.DeepEqual(last, want) || res.Usage != want.PriorUsage || last.CompletedTurns != 1 {
+			t.Fatalf("partial reply leaked or missing usage: turn=%d usage=%+v budget=%d", last.CompletedTurns, last.PriorUsage, last.BudgetOutputTokens)
+		}
+		cfg.Resume = &last
 		next := &fakeStreamer{responses: [][]llm.Event{textEvents("complete", "stop")}}
 		res, err = Run(t.Context(), next, cfg, nil)
 		if err != nil || res.Stats.Turns != 2 || res.Usage.Output != 2 || len(next.requests) != 1 || next.requests[0].ToolChoice != "" {

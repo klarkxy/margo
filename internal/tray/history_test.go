@@ -222,6 +222,27 @@ func TestHistoryPreservesEveryAttemptAndRefreshesClosedPRs(t *testing.T) {
 	}
 }
 
+func TestHistoryFooterFollowsQueueScope(t *testing.T) {
+	a, f := newBrowser(t, sampleAttempts())
+	f.err = errors.New("history unavailable")
+	a.prs.filter, a.prs.filterChosen = prFilterAll, true
+	a.selectQueue(queueFailed)
+	tt := ui.NewTester(a.View, 1180, 760)
+	tt.Frame()
+	if a.isBusy("history") || !a.prs.history.checked.IsZero() || tt.HasText(a.T("pr.history")) {
+		t.Fatal("queue shortcut requested or offered historical rows")
+	}
+	click(t, tt, a.T("queue.back"))
+	framesUntil(t, tt, func() bool { return !a.isBusy("history") })
+	if !a.prs.showHistory() || !tt.HasText(a.Tf("history.failedRead", f.err.Error())) {
+		t.Fatal("returning to All did not load history and show its footer")
+	}
+	click(t, tt, a.T("queue.failed"))
+	if a.prs.scope != queueFailed || tt.HasText(f.err.Error()) {
+		t.Fatal("history footer leaked into the failed queue")
+	}
+}
+
 func TestRunBrowserNavigationAndSearch(t *testing.T) {
 	a, _ := newBrowser(t, sampleAttempts())
 	tt := ui.NewTester(a.View, 1180, 760)
@@ -235,8 +256,11 @@ func TestRunBrowserNavigationAndSearch(t *testing.T) {
 	if a.prs.history.selected != "run-41" || a.prs.history.index != 0 {
 		t.Fatal("filtering out the first row lost the selection at the same index")
 	}
-	click(t, tt, a.T("history.failures"))
-	if len(a.prs.history.matches()) != 2 {
+	// The queue shortcut has the same label. Move within the focused
+	// result filter from Succeeded to Failed.
+	tt.Key(0, ui.KeyLeft)
+	tt.Frame()
+	if a.page != string(PageHistory) || a.prs.history.filter != historyFailures || len(a.prs.history.matches()) != 2 {
 		t.Fatal("failures for same PR were collapsed")
 	}
 	click(t, tt, a.T("history.find"))

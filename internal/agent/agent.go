@@ -183,38 +183,44 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 	limitReminderActive := false
 	contextFuseActive := false
 	disabledToolTurns := 0
-	budgetOutput := 0
 	var wrapUpCauses []string
-	var committed *TurnCheckpoint
+	progress := retryProgress{publish: cfg.OnCheckpoint}
 	priorSearchRounds := 0
 	priorSearchFired := false
 	startTurn := 1
 
 	degradedEffortCap := ""
-	var flash flashRecovery
+	flash := &progress.flash
 
-	// A previous attempt may have saved its final allowed turn. Never
-	// seed this attempt's history, evidence or budgets from that state.
-	if cfg.Resume.ValidFor(cpModel, baseHistoryLen) && cfg.Resume.CompletedTurns < cfg.MaxTurns {
-		committed = cfg.Resume
+	// A fallback's limits do not apply to another endpoint's history.
+	if cfg.Resume.ValidFor(cpModel, baseHistoryLen) {
+		// Restarting an exhausted worker requires a fresh task. A caller
+		// supplying only the saved turn cannot reset its token allowance.
+		if len(initial) == 0 && cfg.MaxTokens > 0 && cfg.Resume.PriorUsage.Total() >= cfg.MaxTokens {
+			if cfg.OnStart != nil {
+				cfg.OnStart(nil)
+			}
+			stats.StopReason = StopReasonTokens
+			return Result{Stats: stats}, errTokenLimit
+		}
+		cfg.Resume = cfg.Resume.ForRetry(cfg.MaxTurns, cfg.MaxTokens)
+	} else {
+		cfg.Resume = nil
+	}
+	if cfg.CheckpointFits(cfg.Resume) {
 		messages = CloneMessagesWithCacheMarks(cfg.Resume.Messages, cfg.Resume.CacheMarks)
+		progress.last = cfg.Resume
+		progress.budgetOutput = cfg.Resume.PriorBudgetOutput()
 		priorUsage = cfg.Resume.PriorUsage
-		budgetOutput = cfg.Resume.PriorBudgetOutput()
 		wrapUpCauses = slices.Clone(cfg.Resume.WrapUpCauses)
 		disabledToolTurns = cfg.Resume.DisabledToolTurns
 		stats.Turns = cfg.Resume.CompletedTurns
 		for k, v := range cfg.Resume.ToolCalls {
 			stats.ToolCalls[k] = v
 		}
-		stats.LimitReminderFired = cfg.Resume.LimitReminderFired
-		stats.StopReason = cfg.Resume.StopReason
-		stats.FormatRetries = cfg.Resume.FormatRetries
 		stats.SearchCheckpointFired = cfg.Resume.SearchCheckpointFired
 		stats.StreamDrops = cfg.Resume.StreamDrops
 		streaks = newToolFailureStreak(cfg.Resume.ToolFailureStreaks)
-		limitReminderUsed = cfg.Resume.LimitReminderUsed
-		limitReminderActive = cfg.Resume.LimitReminderActive
-		contextFuseActive = cfg.Resume.ContextFuseActive || cfg.Resume.StopReason == StopReasonContextWindow
 		priorSearchRounds = cfg.Resume.SearchCheckpointRounds
 		priorSearchFired = cfg.Resume.SearchCheckpointFired
 		degradedEffortCap = cfg.Resume.DegradedEffortCap
@@ -229,11 +235,12 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 	}
 
 	if cfg.OnStart != nil {
-		cfg.OnStart(committed)
+		cfg.OnStart(progress.last)
 	}
 	logged := len(messages)
 	frozenEnd := frozenPrefixLen(baseHistoryLen, len(initial), messages)
 	searchCheckpoint := newSearchCheckpointTracker(cfg.SearchCheckpointAfter, cfg.SearchCheckpointText, priorSearchRounds, priorSearchFired)
+
 	cumulativeUsage := func() llm.Usage {
 		u := priorUsage
 		u.Add(deltaUsage)
@@ -241,18 +248,13 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 	}
 	defer func() {
 		res.Usage = deltaUsage
-		// A billed attempt can fail in the stream, in backoff, or in final
-		// validation after a successful replay. Only advance counters on the
-		// last committed transcript. Never commit an invalid final answer.
-		if runErr != nil && committed != nil && cfg.OnCheckpoint != nil {
-			usage := cumulativeUsage()
-			if usage != committed.PriorUsage || flash.used != committed.FlashRecoveryUsed {
-				saved := *committed
-				saved.PriorUsage = usage
-				saved.BudgetOutputTokens = budgetOutput
-				saved.FlashRecoveryUsed = flash.used
-				cfg.OnCheckpoint(saved)
-			}
+		// Charge terminal failures (including stream backoff and validation)
+		// and successful deadline answers against the last clean history.
+		if runErr != nil || res.Stats.StopReason == StopReasonDeadline {
+			progress.updateUsage(cfg, initial, cumulativeUsage(), false)
+		}
+		if res.Stats.StopReason == StopReasonDeadline || res.Stats.StopReason == StopReasonTokens || errors.Is(runErr, context.DeadlineExceeded) {
+			progress.expire()
 		}
 	}()
 	resultStats := func() Stats {
@@ -264,9 +266,10 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		st.ToolCalls = calls
 		return st
 	}
-	emitCheckpoint := func(completedTurn int) {
-		if cfg.OnCheckpoint == nil {
-			return
+	captureCheckpoint := func(completedTurn int) *TurnCheckpoint {
+		if cfg.OnCheckpoint == nil || ctx.Err() != nil || completedTurn >= cfg.MaxTurns ||
+			limitReminderUsed || contextFuseActive || stats.FormatRetries != 0 {
+			return nil
 		}
 		cp := buildTurnCheckpoint(
 			cpModel,
@@ -276,19 +279,10 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			cumulativeUsage(),
 			stats,
 			streaks.clone(),
-			limitReminderUsed,
-			limitReminderActive,
-			contextFuseActive,
 		)
 		cp.SearchCheckpointRounds, cp.SearchCheckpointFired = searchCheckpoint.state()
 		cp.DegradedEffortCap = degradedEffortCap
-		cp.FlashRecoveryUsed = flash.used
-		cp.RepairPromptTokens = flash.repairInput
-		cp.DisabledToolTurns = disabledToolTurns
-		cp.BudgetOutputTokens = budgetOutput
-		cp.WrapUpCauses = slices.Clone(wrapUpCauses)
-		committed = &cp
-		cfg.OnCheckpoint(cp)
+		return &cp
 	}
 
 	defs := toolDefs(cfg.Tools)
@@ -297,7 +291,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 	if outputLimit > 0 {
 		flash.Streamer, flash.structured = client, cfg.Finish != nil
 		flash.window = effectiveSafetyContextWindow(cfg.ContextWindow)
-		streamClient = &flash
+		streamClient = flash
 	}
 	var slowest time.Duration
 	completingText := false
@@ -385,7 +379,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		}
 		if cfg.OnCheckpoint != nil || cfg.OnLiveEvent != nil {
 			onFailedUsage = func(u llm.Usage) {
-				budgetOutput += u.BudgetOutputTokens()
+				progress.budgetOutput += u.BudgetOutputTokens()
 				emitLive(cfg.OnLiveEvent, LiveEvent{Kind: LiveEventFailedUsage, Turn: turn, Usage: &u})
 			}
 		}
@@ -436,13 +430,15 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			keepEffort: completingText && EffortScopedCache(client, req.Model),
 		})
 		deltaUsage.Add(retryUsage)
+
 		if elapsed := time.Since(reqStart); elapsed > slowest {
 			slowest = elapsed
 		}
 		if err != nil {
+			// A provider rejection overrides any earlier attempt-local reminder.
 			if errors.Is(err, errTokenLimit) {
 				stats.StopReason = StopReasonTokens
-			} else if errors.Is(err, errRepairWindow) {
+			} else if errors.Is(err, errRepairWindow) || contextWindowRejected(err) {
 				stats.StopReason = StopReasonContextWindow
 			} else if stats.StopReason == StopReasonNone {
 				if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -458,7 +454,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		fireFirstResp()
 		assistant, usage, stopReason := reply.message, reply.usage, reply.stopReason
 		deltaUsage.Add(usage)
-		budgetOutput += usage.BudgetOutputTokens()
+		progress.budgetOutput += usage.BudgetOutputTokens()
 		lastPromptTokens := usage.UncachedInput + usage.CacheRead + usage.CacheWrite
 		estPromptTokens := 0
 		if cfg.Observer != nil && lastPromptTokens == 0 {
@@ -549,12 +545,12 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 				completingText = true
 			}
 			flash.used = flash.used || useRecovery
+			// Persist accounting and the one-shot recovery decision together.
+			// Only this live attempt can see the correction prompt.
+			progress.updateUsage(cfg, initial, cumulativeUsage(), false)
 			stats.FormatRetries++
 			messages = next
 			observeFinal("format_retry")
-			if !completingText {
-				emitCheckpoint(turn)
-			}
 			continue
 		}
 		for _, call := range calls {
@@ -594,13 +590,26 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		case turnsLeft <= 2:
 			limitReason = StopReasonTurns
 		}
-		var injectedCause string
-		searchCheckpoint.recordRound(cfg.Tools, calls)
-		if searchCheckpoint.shouldFire(limitReminderUsed || limitReminderActive || limitReason != StopReasonNone) {
+		var injectedCause, wrapUpCause string
+		if turnToolChoice == llm.ToolChoiceNone {
+			// Account for the request as sent, before this turn can newly
+			// trigger a limit reminder. Expired budgets keep only usage.
+			rejected := !contextFuseActive && !timeNear && !tokenNear && stats.StopReason != StopReasonDeadline && stats.StopReason != StopReasonTokens
+			progress.updateUsage(cfg, initial, cumAfter, rejected)
+		} else {
+			searchCheckpoint.recordRound(cfg.Tools, calls)
+		}
+		if turnToolChoice != llm.ToolChoiceNone && searchCheckpoint.shouldFire(limitReminderUsed || limitReminderActive || limitReason != StopReasonNone) {
 			if searchCheckpoint.apply(&messages, frozenEnd) {
 				stats.SearchCheckpointFired = true
 				injectedCause = "search_checkpoint"
 			}
+		}
+		// Capture the completed tool round before injecting attempt-local reminders.
+		// A wrap-up or failed final reply must never replace the last clean turn.
+		var snapshot *TurnCheckpoint
+		if !contextNear && turnToolChoice != llm.ToolChoiceNone && (cfg.MaxTokens <= 0 || cumAfter.Total() < cfg.MaxTokens) {
+			snapshot = captureCheckpoint(turn)
 		}
 		if contextNear {
 			// The fuse can replace or remove previous tool results.
@@ -640,14 +649,21 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		} else if !limitReminderActive && cfg.WrapUpSignal != nil {
 			select {
 			case hint, ok := <-cfg.WrapUpSignal:
-				if ok && !slices.Contains(wrapUpCauses, hint.Cause) && appendInlineReminder(&messages, frozenEnd, hint.Text) {
+				if ok && !slices.Contains(wrapUpCauses, hint.Cause) && appendAttemptReminder(&messages, frozenEnd, hint.Text) {
 					// A queued hint can still lose to a hard stop or a failed turn.
 					// Only record a cause once it is present in this transcript.
 					wrapUpCauses = append(wrapUpCauses, hint.Cause)
-					injectedCause = hint.Cause
+					injectedCause, wrapUpCause = hint.Cause, hint.Cause
 				}
 			default:
 			}
+		}
+		if snapshot != nil {
+			progress.save(*snapshot, wrapUpCause, limitReason == StopReasonDeadline || limitReason == StopReasonTokens)
+		} else if ctx.Err() != nil && turnToolChoice != llm.ToolChoiceNone {
+			// The model was already billed before tool execution was canceled.
+			// Keep the previous turn, never the interrupted tool results.
+			progress.updateUsage(cfg, initial, cumAfter, false)
 		}
 		if cfg.Observer != nil {
 			cfg.Observer.OnTurn(TurnEvent{
@@ -679,7 +695,6 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 				return Result{Usage: deltaUsage, Messages: messages, Stats: resultStats()}, &DisabledToolsError{Reason: stats.StopReason}
 			}
 		}
-		emitCheckpoint(turn)
 	}
 }
 
