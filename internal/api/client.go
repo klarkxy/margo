@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/margo/internal/engine"
+	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/perf"
@@ -572,6 +573,18 @@ func (c *Client) draftPreview(ctx context.Context, id string, drop []string) (st
 }
 
 type DraftReview struct {
+	// Local context for historical drafts and publication warnings. Only Body
+	// and Comments form the GitHub preview.
+	Rechecks          []finding.Recheck `json:"rechecks,omitempty"`
+	Incomplete        bool              `json:"incomplete,omitempty"`
+	PendingRechecks   int               `json:"pending_rechecks,omitempty"`
+	PendingRecheckIDs []string          `json:"pending_recheck_ids"`
+	Partial           bool              `json:"partial,omitempty"`
+	PlannedVerdict    string            `json:"planned_verdict,omitempty"`
+	BodyTruncated     bool              `json:"body_truncated,omitempty"`
+	ResolutionReplies int               `json:"resolution_replies,omitempty"`
+
+	Digest   string             `json:"review_digest,omitempty"`
 	Owner    string             `json:"owner"`
 	Repo     string             `json:"repo"`
 	Number   int                `json:"number"`
