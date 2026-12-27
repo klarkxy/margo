@@ -57,3 +57,44 @@ func TestFinishPublishPreservesFailedRecheckHistory(t *testing.T) {
 		}
 	}
 }
+
+func TestUnconfirmedReviewEvidenceBoundToClaimAndIntent(t *testing.T) {
+	book := openTestBook(t)
+	d := bookTestDraft()
+	if err := book.SaveDraft(&d); err != nil {
+		t.Fatal(err)
+	}
+	_, token, err := book.ClaimDraft(d.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	intent, err := book.BeginPublish(d.ID, token, store.PublishIntent{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parts, pending := []int64{98}, []int64{101}
+	if book.SaveUnconfirmedReviews(d.ID, "stale", intent.ID, parts, pending) == nil || book.SaveUnconfirmedReviews(d.ID, token, "stale", parts, pending) == nil {
+		t.Fatal("accepted a stale claim or intent")
+	}
+	if err := book.SaveUnconfirmedReviews(d.ID, token, intent.ID, parts, pending); err != nil {
+		t.Fatal(err)
+	}
+	parts[0], pending[0] = 1, 2
+	saved, err := book.LoadDraft(d.ID)
+	if err != nil || saved.PublishIntent == nil || !reflect.DeepEqual(saved.PublishIntent.PartReviewIDs, []int64{98}) ||
+		!reflect.DeepEqual(saved.PublishIntent.PendingReviewIDs, []int64{101}) {
+		t.Fatalf("aliased evidence: %+v %v", saved.PublishIntent, err)
+	}
+	record := store.PostRecord{PublishID: intent.ID, ReviewID: 99, PostedAt: time.Now(), ReviewIDs: []int64{98, 99}, PendingReviewIDs: []int64{101}}
+	if err := book.FinishPublish(d.ID, token, record, nil, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := book.SaveUnconfirmedReviews(d.ID, token, intent.ID, nil, nil); err == nil {
+		t.Fatal("changed confirmed receipt")
+	}
+	saved, err = book.LoadDraft(d.ID)
+	if err != nil || saved.PublishIntent == nil || saved.Posted == nil || len(saved.PublishIntent.PartReviewIDs)+len(saved.PublishIntent.PendingReviewIDs) != 0 ||
+		!reflect.DeepEqual(saved.Posted.PendingReviewIDs, record.PendingReviewIDs) {
+		t.Fatalf("wrong evidence owner after receipt: %+v %v", saved, err)
+	}
+}

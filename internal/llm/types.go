@@ -258,6 +258,13 @@ func (e *HTTPError) Retryable() bool {
 	return e.StatusCode == 429 || e.StatusCode >= 500
 }
 
+// RequestError is a permanent failure to send a model request, such as
+// a certificate or redirect policy rejection. Preserve the underlying cause.
+type RequestError struct{ Err error }
+
+func (e *RequestError) Error() string { return e.Err.Error() }
+func (e *RequestError) Unwrap() error { return e.Err }
+
 type TransportError struct{ Err error }
 
 func (e *TransportError) Error() string {

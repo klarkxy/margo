@@ -280,6 +280,7 @@ func TestPartialReviewProviderSignals(t *testing.T) {
 func TestProviderFailureCannotSucceedAtLastEndpoint(t *testing.T) {
 	for _, failure := range []error{
 		&llm.StreamProtocolError{Err: errors.New("invalid reviewer stream")},
+		&llm.RequestError{Err: errors.New("redirect blocked")},
 		&llm.HTTPError{StatusCode: 401},
 		&llm.HTTPError{StatusCode: 429, Body: `{"error":{"code":"insufficient_quota"}}`},
 		&llm.HTTPError{StatusCode: 402, Body: "Insufficient Balance"},

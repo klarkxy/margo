@@ -493,6 +493,14 @@ func TestRedirectPolicyAndCertErrorsAreNotTransportErrors(t *testing.T) {
 	if errors.As(certErr, &te) {
 		t.Fatalf("x509 cert error wrapped in TransportError: %v", certErr)
 	}
+	for _, err := range []error{redirectErr, certErr} {
+		if !errors.As(err, new(*RequestError)) || IsTransientError(err) || IsFailoverEligibleError(err) {
+			t.Errorf("wrong permanent request failure: %T %v", err, err)
+		}
+	}
+	if !errors.Is(redirectErr, errRedirectBlocked) {
+		t.Fatal("lost redirect policy cause")
+	}
 }
 
 func TestMagpieDialAndProbeErrorsAreTransportErrors(t *testing.T) {

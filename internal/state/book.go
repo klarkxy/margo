@@ -98,6 +98,8 @@ func clonePostRecord(r store.PostRecord) store.PostRecord {
 }
 
 func clonePublishIntent(p store.PublishIntent) store.PublishIntent {
+	p.PartReviewIDs = slices.Clone(p.PartReviewIDs)
+	p.PendingReviewIDs = slices.Clone(p.PendingReviewIDs)
 	p.Dropped = slices.Clone(p.Dropped)
 	p.Rechecks = slices.Clone(p.Rechecks)
 	p.RecheckCommentIDs = maps.Clone(p.RecheckCommentIDs)
@@ -956,6 +958,15 @@ func (b *Book) updateUnconfirmedPublish(id, token, publishID string, fn func(dra
 	return tx.commit()
 }
 
+// SaveUnconfirmedReviews preserves partial publish evidence under the same
+// claim and intent checks as the verdict of a resumed submission.
+func (b *Book) SaveUnconfirmedReviews(id, token, publishID string, parts, pending []int64) error {
+	return b.updateUnconfirmedPublish(id, token, publishID, func(draft *store.Draft) {
+		draft.PublishIntent.PartReviewIDs = slices.Clone(parts)
+		draft.PublishIntent.PendingReviewIDs = slices.Clone(pending)
+	})
+}
+
 // SetUnconfirmedVerdict pins the verdict for a resumed primary submission.
 // The active claim and intent must still match and no receipt may exist.
 func (b *Book) SetUnconfirmedVerdict(id, token, publishID, verdict string) error {
@@ -1141,6 +1152,10 @@ func (b *Book) FinishPublish(id, token string, record store.PostRecord, entries 
 	work.RetryDrops = nil
 	if !keepIntent {
 		work.PublishIntent = nil
+	} else {
+		// From here the receipt is the sole source of cleanup obligations.
+		work.PublishIntent.PartReviewIDs = nil
+		work.PublishIntent.PendingReviewIDs = nil
 	}
 	sortDocFindings(clone)
 	tx.dirty[key] = true

@@ -3,6 +3,7 @@ package review
 import (
 	"context"
 	"errors"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -153,6 +154,7 @@ func TestIncompleteRecheckAttributedToOverflow(t *testing.T) {
 func TestPlannerProviderFailureCannotFallBackToApprovedReview(t *testing.T) {
 	for _, cause := range []error{
 		&llm.StreamBreakerError{Drops: 3},
+		&llm.RequestError{Err: errors.New("certificate rejected")},
 		&llm.StreamError{Type: "invalid_request_error"},
 		&llm.TransportError{Err: context.DeadlineExceeded},
 	} {
@@ -255,6 +257,7 @@ func TestUpstreamRecheckFailureSurvivesLastEndpoint(t *testing.T) {
 		&llm.HTTPError{StatusCode: 400},
 		&llm.StreamError{Type: "invalid_request_error", Summary: "rejected"},
 		&llm.StreamProtocolError{Err: errors.New("invalid recheck stream")},
+		&llm.RequestError{Err: errors.New("redirect blocked")},
 		&llm.StreamIdleError{},
 		&llm.StreamBreakerError{Drops: 3},
 		&llm.TransportError{Err: context.DeadlineExceeded},
@@ -353,5 +356,66 @@ func TestFailoverEndpointsKeepOnlyProviderFailuresAndLimits(t *testing.T) {
 				t.Fatalf("lost explicit home limit: %v", got)
 			}
 		}
+	}
+}
+
+func TestRecheckCheckpointOwnership(t *testing.T) {
+	for _, mode := range []string{"gate", "pool", "other endpoint", "resumed"} {
+		t.Run(mode, func(t *testing.T) {
+			checkpoints := NewCheckpointStore(t.TempDir())
+			key := strings.Repeat("e", 64)
+			turn := agent.TurnCheckpoint{Model: "home", CompletedTurns: 3, Messages: []llm.Message{llm.TextMessage("user", "evidence")}}
+			if err := checkpoints.Save(&Checkpoint{Version: checkpointFormatVersion, Key: key, InProgressAgents: map[string]agent.TurnCheckpoint{"recheck": turn}}); err != nil {
+				t.Fatal(err)
+			}
+			opts := Options{Input: recheckOnlyInput(t), Model: "home", Client: &errorStreamer{err: agent.ErrTurnLimit}}
+			if mode == "other endpoint" {
+				opts.EndpointModel = "backup"
+			}
+			cp := newCheckpointCoordinator(checkpoints, key, opts.checkpointEndpoint(), false)
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancelCause(t.Context())
+				defer cancel(nil)
+				var gate *launchGate
+				switch mode {
+				case "gate":
+					gate = newLaunchGateWithTimeout(0)
+					release, err := gate.Acquire(ctx)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer release()
+				case "pool":
+					opts.Pool = NewWorkerPool(1)
+					release := opts.Pool.TryAcquire("home")
+					defer release()
+				}
+				done := make(chan recheckOutcome, 1)
+				go func() {
+					done <- runRecheckWithCheckpoint(ctx, opts, CommonPrompts{}, nil, nil, cp, gate, func(string, llm.Usage) {}, nil)
+				}()
+				want := agent.ErrTurnLimit
+				if mode == "gate" || mode == "pool" {
+					synctest.Wait()
+					cancel(ErrReviewTimeout)
+					want = ErrReviewTimeout
+				}
+				if out := <-done; !errors.Is(out.err, want) {
+					t.Fatalf("got %v, want %v", out.err, want)
+				}
+			})
+			saved, err := checkpoints.Load(key)
+			if err != nil || saved == nil {
+				t.Fatal("missing checkpoint", err)
+			}
+			got, exists := saved.InProgressAgents["recheck"]
+			if mode == "resumed" {
+				if exists {
+					t.Fatal("exhausted resumed turn not cleared")
+				}
+			} else if !exists || !reflect.DeepEqual(got, turn) {
+				t.Fatalf("lost prior evidence: %+v", got)
+			}
+		})
 	}
 }

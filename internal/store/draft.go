@@ -52,6 +52,11 @@ type PostRecord struct {
 }
 
 type PublishIntent struct {
+	// Verified observations retained across interruptions before the primary
+	// receipt exists. Pending IDs always require fresh verification.
+	PartReviewIDs    []int64 `json:"part_review_ids,omitempty"`
+	PendingReviewIDs []int64 `json:"pending_review_ids,omitempty"`
+
 	AutoReplies           bool              `json:"auto_replies,omitempty"`
 	ID                    string            `json:"id"`
 	StartedAt             time.Time         `json:"started_at,omitzero"`
@@ -117,6 +122,8 @@ type Draft struct {
 	FullReason           string              `json:"full_reason,omitempty"`
 	Rechecks             []finding.Recheck   `json:"rechecks,omitempty"`
 	PendingRechecks      []string            `json:"pending_rechecks,omitempty"`
+	// Only a successful handoff may undo this coverage-based downgrade.
+	RecheckApprovalWithheld bool `json:"recheck_approval_withheld,omitempty"`
 	// InlineMinSeverity is the resolved threshold used when rendering this
 	// draft. It is derived per read and is not persisted on the draft itself.
 	InlineMinSeverity string `json:"-"`
@@ -127,6 +134,19 @@ type Draft struct {
 func (d Draft) HasReviewFailures() bool {
 	return d.Coverage.HasFailures() || len(d.IncompleteDirections) > 0 || len(d.FailedPaths()) > 0 ||
 		slices.ContainsFunc(d.Rechecks, func(r finding.Recheck) bool { return r.ExecutionFailed })
+}
+
+// ForReport also guards older drafts that record failures without coverage.
+// Keep recovery details private to the ledger and preserve historical receipts.
+func (d Draft) ForReport() Draft {
+	d.Assessment = reportAssessment(d.Assessment, d.Coverage.IsIncomplete() || d.HasReviewFailures())
+	d.RecheckApprovalWithheld = false
+	if intent := d.PublishIntent; intent != nil && (len(intent.PartReviewIDs) > 0 || len(intent.PendingReviewIDs) > 0) {
+		public := *intent
+		public.PartReviewIDs, public.PendingReviewIDs = nil, nil
+		d.PublishIntent = &public
+	}
+	return d
 }
 
 func (d Draft) IsIncomplete() bool {
@@ -191,6 +211,11 @@ func (d *Draft) ClearRecheckFailure() {
 		return
 	}
 	d.Coverage = &clean
+	if d.RecheckApprovalWithheld && d.Assessment != nil && d.Assessment.Verdict == finding.AssessmentNeedsDecision {
+		d.Assessment = finding.CloneAssessment(d.Assessment)
+		d.Assessment.Verdict = finding.AssessmentApproved
+	}
+	d.RecheckApprovalWithheld = false
 	d.Warnings = slices.DeleteFunc(slices.Clone(d.Warnings), func(w string) bool {
 		return w == RecheckIncompleteWarning ||
 			strings.HasPrefix(w, "recheck stopped at ") && strings.HasSuffix(w, " before completing; review coverage may be incomplete.")

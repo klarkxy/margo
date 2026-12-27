@@ -188,6 +188,11 @@ func independentGroupHandoff(t *testing.T) (*harness, func(func()), func(int32),
 		t.Fatalf("expected a real recheck-only failure, got %+v, %v", res.Coverage, err)
 	}
 	d.Coverage = res.Coverage
+	d.Assessment = res.Assessment
+	d.RecheckApprovalWithheld = res.RecheckApprovalWithheld
+	if d.Assessment == nil || d.Assessment.Verdict != finding.AssessmentNeedsDecision {
+		t.Fatalf("approval not withheld: %+v", d.Assessment)
+	}
 	d.Rechecks = append(res.Rechecks, finding.Recheck{ID: "f1", Status: finding.RecheckOpen})
 	v := h.finishAndWait(push.ID, ExecResult{Draft: d, Usage: &state.Usage{Output: 17}})
 	if v.Publish == nil || v.Publish.Status != PublicationDeferred || v.Publish.Reason != ReasonRecheckPending {
@@ -266,6 +271,9 @@ func TestRecheckIndependentGroupHandoff(t *testing.T) {
 	}
 	if saved.Coverage == nil || saved.Coverage.RunFailure != nil || saved.Coverage.Status != store.CoverageComplete || saved.BlocksAutoPost() {
 		t.Fatal("repaired coverage still blocked", saved.Coverage)
+	}
+	if saved.Assessment == nil || saved.Assessment.Verdict != finding.AssessmentApproved || saved.Assessment.Summary != "ok" {
+		t.Fatalf("repaired draft lost original assessment: %+v", saved.Assessment)
 	}
 	select {
 	case posted := <-h.publisher.posts:

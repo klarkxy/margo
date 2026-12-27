@@ -117,6 +117,18 @@ type Result struct {
 	FilterReport         *ConservativeFilterReport
 	Manifest             *CoverageManifest
 	Coverage             *store.CoverageSummary
+
+	RecheckApprovalWithheld bool `json:"-"`
+}
+
+// ApplyCoverageAssessment records why an approval changed before the draft
+// is persisted. Reapplying it at the PR boundary preserves that provenance.
+func (r *Result) ApplyCoverageAssessment() {
+	assessed := r.Coverage.ReportAssessment(r.Assessment)
+	if assessed != r.Assessment && r.Coverage.RunFailure != nil && r.Coverage.RunFailure.RecheckOnly {
+		r.RecheckApprovalWithheld = true
+	}
+	r.Assessment = assessed
 }
 
 func (r *Result) finalizeMetrics(metrics *MetricsCollector, artifacts *Artifacts) {
@@ -397,7 +409,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			applyMergeConflictOutcome(&out, opts.Input, opts.Language)
 		}
 		if out.Assessment != nil {
-			out.Assessment = out.Coverage.ReportAssessment(out.Assessment)
+			out.ApplyCoverageAssessment()
 			_ = artifacts.WriteDebugJSON("assessment.json", out.Assessment)
 		}
 	}()

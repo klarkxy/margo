@@ -127,7 +127,11 @@ func (c *CoverageSummary) IsIncomplete() bool {
 // Copy only when withholding approval so retries can reuse the original plan.
 // Explicit exclusions outside the selected scope do not imply failed coverage.
 func (c *CoverageSummary) ReportAssessment(a *finding.Assessment) *finding.Assessment {
-	if a == nil || !c.IsIncomplete() || !strings.EqualFold(strings.TrimSpace(a.Verdict), finding.AssessmentApproved) {
+	return reportAssessment(a, c.IsIncomplete())
+}
+
+func reportAssessment(a *finding.Assessment, incomplete bool) *finding.Assessment {
+	if a == nil || !incomplete || !strings.EqualFold(strings.TrimSpace(a.Verdict), finding.AssessmentApproved) {
 		return a
 	}
 	out := *a

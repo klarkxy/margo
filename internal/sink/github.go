@@ -1420,7 +1420,8 @@ type PublishOptions struct {
 	BatchSize          int
 	// CleanupPending, if set, removes any unsubmitted PENDING review belonging
 	// to this publish intent after a 422 before retrying a subset or probe.
-	CleanupPending func(ctx context.Context) error
+	// Already submitted reviews are read-only and must never be deleted.
+	CleanupPending func(ctx context.Context, submitted []gh.ReviewResult) error
 }
 
 // PublishResult reports the reviews and comments submitted by PublishGitHubReview.
@@ -1826,7 +1827,7 @@ func PublishGitHubReview(ctx context.Context, client GitHubReviewCreator, opts P
 		if opts.CleanupPending == nil {
 			return nil
 		}
-		if err := opts.CleanupPending(ctx); err != nil {
+		if err := opts.CleanupPending(ctx, result.Reviews); err != nil {
 			// Format cause with %v and wrap only the cleanup error with %w so a
 			// transient cleanup failure is not misclassified as a deterministic
 			// 422 rejection from cause.

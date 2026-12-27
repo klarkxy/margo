@@ -402,6 +402,9 @@ func runRecheckWithCheckpoint(
 	out := recheckOutcome{report: report}
 	prior := opts.Input.Prior
 	var slot agentSlot
+	// A queue timeout or a fresh attempt on another endpoint cannot
+	// invalidate a turn this agent never resumed or replaced.
+	ownsTurn := false
 	finish := func(err error) {
 		err = timeoutError(ctx, err, opts.Timeout)
 		out.err = slot.wrap(err)
@@ -415,7 +418,9 @@ func runRecheckWithCheckpoint(
 			}
 		}
 		if err != nil {
-			resetFailedRecheck(cp, err, report.Stats)
+			if ownsTurn {
+				resetFailedRecheck(cp, err, report.Stats)
+			}
 			report.fail(err)
 			out.failure = &Failure{Agent: "recheck", Error: report.Error}
 		}
@@ -468,7 +473,10 @@ func runRecheckWithCheckpoint(
 	}
 	fileReader.head = opts.Input.Head
 	cfg := agent.RunConfig{
-		OnStart:         fileReader.seedFromResumedTurnCheckpoint,
+		OnStart: func(accepted *agent.TurnCheckpoint) {
+			ownsTurn = accepted != nil
+			fileReader.seedFromResumedTurnCheckpoint(accepted)
+		},
 		Model:           slot.Model,
 		CheckpointModel: slot.Name,
 		Effort:          effort,
@@ -487,8 +495,16 @@ func runRecheckWithCheckpoint(
 		OnLiveEvent:     wrapLiveEventWithBudget(liveWorker.OnAgentEvent, opts.budgetTracker),
 		History:         history,
 		Resume:          resume,
-		OnCheckpoint:    onCheckpoint,
 		OnFirstResponse: gateRelease,
+	}
+	if onCheckpoint != nil {
+		cfg.OnCheckpoint = func(turn agent.TurnCheckpoint) {
+			if !ownsTurn && turn.CompletedTurns == 0 {
+				return
+			}
+			ownsTurn = true
+			onCheckpoint(turn)
+		}
 	}
 	task := recheckTaskWithOptions(prior, opts.Language, opts.Experiments.ReasoningFirst)
 	if opts.TargetOnly {
@@ -504,7 +520,9 @@ func runRecheckWithCheckpoint(
 	report.Stats = res.Stats
 	addUsage("recheck", res.Usage)
 	if err != nil {
-		cp.clearExhaustedProgress("recheck", err)
+		if ownsTurn {
+			cp.clearExhaustedProgress("recheck", err)
+		}
 		finish(err)
 		return out
 	}

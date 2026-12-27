@@ -32,6 +32,7 @@ type batchReviewServer struct {
 	failListComments   bool
 	loseReviewResponse bool
 	hiddenPrimaryReads int
+	reviewSnapshots    [][]storedReview
 	reviewLookupStatus int
 	reviewLookups      int
 	addedLabels        []string
@@ -215,6 +216,10 @@ func newBatchReviewServer(t *testing.T, headSHA string) *batchReviewServer {
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7/reviews":
 			s.mu.Lock()
 			reviews := append([]storedReview(nil), s.reviews...)
+			if len(s.reviewSnapshots) > 0 {
+				reviews = s.reviewSnapshots[0]
+				s.reviewSnapshots = s.reviewSnapshots[1:]
+			}
 			if s.hiddenPrimaryReads > 0 && len(reviews) > 0 {
 				reviews = reviews[:1] // Only the first submitted part is visible.
 				s.hiddenPrimaryReads--
@@ -428,6 +433,24 @@ func TestPostMultiBatchFailureKeepsPendingIntentAndResumesWithoutDuplicates(t *t
 		t.Fatalf("draft should remain open with pending intent after mid-batch failure: status=%q posted=%#v intent=%#v err=%v",
 			loaded.Status, loaded.Posted, loaded.PublishIntent, err)
 	}
+
+	// A confirmed POST also outranks an old PENDING list result, even
+	// after the normal grace period for an ambiguous request has expired.
+	if !slices.Equal(loaded.PublishIntent.PartReviewIDs, []int64{100}) {
+		t.Fatalf("lost submitted review: %+v", loaded.PublishIntent)
+	}
+	deps.Now = func() time.Time { return loaded.PublishIntent.StartedAt.Add(2 * AmbiguousPublishGrace) }
+	ts.mu.Lock()
+	ts.reviewSnapshots = [][]storedReview{{{ID: 100, CommitID: head, Body: publishPartMarker(loaded.PublishIntent.ID), State: "PENDING"}}}
+	ts.mu.Unlock()
+	if _, err := Reconcile(ctx, deps, draft.ID, loaded.PublishIntent.ID); !errors.Is(err, store.ErrPublishPending) {
+		t.Fatalf("stale page cleared confirmed submission: %v", err)
+	}
+	ts.mu.Lock()
+	if len(ts.deletedReviewIDs) != 0 || ts.reviewAttempts != 2 {
+		t.Errorf("unsafe retry: deletes=%v posts=%d", ts.deletedReviewIDs, ts.reviewAttempts)
+	}
+	ts.mu.Unlock()
 
 	// Reconcile resumes only the unsent batch (10 comments) + primary review.
 	ts.mu.Lock()
@@ -939,6 +962,20 @@ func TestMissingPendingReviewRequiresVisibleReceipt(t *testing.T) {
 	}
 	client := &gh.Client{BaseURL: ts.server.URL, HTTP: ts.server.Client(), Token: "test"}
 	_, err := findIntentReviews(t.Context(), client, draft)
+	if err == nil {
+		t.Fatal("accepted a foreign review as proof of ownership")
+	}
+	ts.mu.Lock()
+	ts.reviews = nil
+	ts.mu.Unlock()
+	found, err := findIntentReviews(t.Context(), client, draft)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remaining, err := found.recheckPending(t.Context(), client, draft, nil)
+	if !slices.Equal(remaining, []int64{101}) {
+		t.Fatalf("missing receipt cleared cleanup: %v", remaining)
+	}
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
 	if err == nil || ts.reviewLookups != 0 || len(ts.deletedReviewIDs) > 0 || ts.reviewAttempts != 0 {
