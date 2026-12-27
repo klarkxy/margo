@@ -155,23 +155,7 @@ func executeReviewPasses(ctx context.Context, cfg store.Config, opts ReviewOptio
 			func(endpoint string) int { return store.ModelConcurrency(cfg, endpoint) },
 		)
 	}
-	if poolCfg != nil && poolCfg.EffectiveStrategy() == store.PoolStrategyRoundRobin && len(candidates) > 1 {
-		// Prefer round-robin members that currently have free per-model capacity
-		// so a freshly admitted PR does not stall on a saturated member while
-		// another healthy pool member is idle.
-		withCap := make([]string, 0, len(candidates))
-		saturated := make([]string, 0, len(candidates))
-		for _, c := range candidates {
-			if (opts.IsEndpointHealthy == nil || opts.IsEndpointHealthy(c)) && pool.HasModelCapacity(c) {
-				withCap = append(withCap, c)
-			} else {
-				saturated = append(saturated, c)
-			}
-		}
-		if len(withCap) > 0 {
-			candidates = append(withCap, saturated...)
-		}
-	}
+	roundRobin := poolCfg != nil && poolCfg.EffectiveStrategy() == store.PoolStrategyRoundRobin
 	overflowEnabled := poolCfg != nil && poolCfg.Overflow
 	resolvedClients := map[string]*llm.ResolvedModel{}
 	resolve := func(candidate string) (*llm.ResolvedModel, error) {
@@ -200,11 +184,36 @@ func executeReviewPasses(ctx context.Context, cfg store.Config, opts ReviewOptio
 	isFailed := func(endpoint string) bool {
 		return failedEndpoints[endpoint] || failedEndpoints[canonical(endpoint)]
 	}
+	healthy := func(ep string) bool {
+		return !isFailed(ep) && (opts.IsEndpointHealthy == nil || opts.IsEndpointHealthy(ep))
+	}
+	// Re-evaluate the remaining healthy members just before announcing a
+	// home. Only round-robin pools allow capacity to change that order.
+	bindHome := func(i int) {
+		tail := candidates[i:]
+		choices := tail[:1]
+		if roundRobin && len(tail) > 1 {
+			available := slices.DeleteFunc(slices.Clone(tail), func(ep string) bool { return !healthy(ep) })
+			if len(available) > 0 {
+				choices = available
+			} else if i == 0 {
+				// Manual attempts may try a degraded pool when all breakers
+				// are open. Admission also considers every member then.
+				choices = tail
+			}
+		}
+		home := pool.BindLaneEndpoint(ctx, choices)
+		if j := slices.Index(tail, home); j > 0 {
+			// Leave the other members in order for overflow and failover.
+			copy(tail[1:j+1], tail[:j])
+			tail[0] = home
+		}
+	}
 	nextHealthyCandidate := func(after int) int {
 		for j := after + 1; j < len(candidates); j++ {
 			// The ordered list retains degraded members for manual attempts.
 			// Recheck their breaker before offering a failover or retry.
-			if !isFailed(candidates[j]) && (opts.IsEndpointHealthy == nil || opts.IsEndpointHealthy(candidates[j])) {
+			if healthy(candidates[j]) {
 				return j
 			}
 		}
@@ -222,11 +231,11 @@ func executeReviewPasses(ctx context.Context, cfg store.Config, opts ReviewOptio
 		jobWindow = func() time.Duration { return serviceReviewWindow(deadline) }
 	}
 
+	if len(candidates) > 0 {
+		bindHome(0)
+	}
 	for i := 0; i < len(candidates); i++ {
 		candidate := candidates[i]
-		if isFailed(candidate) {
-			continue
-		}
 		phaseStart := time.Now()
 		activeSource := formatCandidateSource(opts.ModelSource, poolKey, candidate)
 		fmt.Fprintf(stderr, "model: %s (%s)\n", candidate, activeSource)
@@ -239,6 +248,7 @@ func executeReviewPasses(ctx context.Context, cfg store.Config, opts ReviewOptio
 				if opts.OnFailover != nil {
 					opts.OnFailover(candidate, err)
 				}
+				bindHome(nextIdx)
 				fmt.Fprintf(stderr, "warning: pool @%s member %s unavailable (%s); failing over to %s\n",
 					poolKey, candidate, llm.SanitizeErrorText(err.Error()), candidates[nextIdx])
 				i = nextIdx - 1
@@ -386,6 +396,7 @@ func executeReviewPasses(ctx context.Context, cfg store.Config, opts ReviewOptio
 					if homeFailed && opts.OnFailover != nil {
 						opts.OnFailover(candidate, homeCause)
 					}
+					bindHome(nextIdx)
 					fmt.Fprintf(stderr, "warning: pool @%s member %s failed (%s); failing over to %s\n",
 						poolKey, candidate, llm.SanitizeErrorText(err.Error()), candidates[nextIdx])
 					i = nextIdx - 1

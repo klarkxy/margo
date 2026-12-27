@@ -507,7 +507,9 @@ func (e *Engine) loop(ctx context.Context) {
 }
 
 func (e *Engine) wakePool() {
-	if e.shutdown || e.paused || e.recoveryFailed {
+	// Pausing watch does not pause an explicit local request.
+	if e.shutdown || e.recoveryFailed {
+		e.pool.SetPriorityWaiters(nil, 0)
 		return
 	}
 	e.dispatch(e.clock.Now())
@@ -579,6 +581,9 @@ func (e *Engine) beginShutdown() {
 			pr.running.cancel()
 		}
 	}
+	// Withdrawing interest wakes queued workers synchronously. Cancel their
+	// attempts first so no newly granted worker can start another call.
+	e.pool.SetPriorityWaiters(nil, 0)
 	if !e.handoff && (e.inFlightPubs > 0 || len(e.runningAttempts()) > 0) {
 		e.shutdownGraceTimer = time.AfterFunc(e.shutdownGrace, func() {
 			e.pubCancel()
