@@ -33,6 +33,17 @@ func (e *Engine) receipt(k state.PRKey, id string, reused bool) ReviewReceipt {
 	return r
 }
 
+// A new CLI review can start before discovery finishes when startup
+// verified the login and the live watcher still owns that identity.
+// Replays of a confirmed failure require discovery as before.
+func (e *Engine) requestLogin(req *state.Request) string {
+	if e.me == "" && req.Account != "" && req.RetryAccount == "" && req.RetryAttemptID == "" &&
+		e.initialLogin != "" && e.receiptAccountMatches(req.Account) {
+		return e.initialLogin
+	}
+	return e.retryLogin()
+}
+
 func (e *Engine) receiptAccountMatches(account string) bool {
 	if account != "" && !strings.EqualFold(account, e.displayLogin()) {
 		return false

@@ -123,7 +123,7 @@ func (e *Engine) nextAction(pr *prState, d policy.Decision, now time.Time) polic
 			return d
 		}
 		if req != nil && req.ID == d.RequestID && req.ReviewAccount() != "" {
-			if login := e.retryLogin(); login == "" {
+			if login := e.requestLogin(req); login == "" {
 				d.Action, d.Reason, d.At = policy.ActionWait, policy.ReasonIdentityUnknown, time.Time{}
 				return d
 			} else if !strings.EqualFold(req.ReviewAccount(), login) {

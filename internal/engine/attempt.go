@@ -61,9 +61,12 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 			// Pin the client before rechecking the owner, including the
 			// in-process identity for requests admitted before discovery.
 			attempt.retryBinding = e.readClient().PinReads(owner)
-			if owner != "" && !strings.EqualFold(owner, e.retryLogin()) ||
+			if owner != "" && !strings.EqualFold(owner, e.requestLogin(req)) ||
 				req.AwaitingAccount && !e.matchesRequestOwner(pr, req) {
 				return false
+			}
+			if owner != "" && attempt.Me == "" {
+				attempt.Me = owner
 			}
 		}
 	}
