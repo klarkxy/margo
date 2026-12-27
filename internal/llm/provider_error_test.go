@@ -98,7 +98,12 @@ func TestProviderErrorSignalsBeforeRedaction(t *testing.T) {
 			defer s.Close()
 			p := Provider{Name: "stub", Protocol: ProtocolOpenAIChat, BaseURL: s.URL, APIKey: "test-key"}
 			c := Client{Provider: p}
-			_, postErr := c.post(t.Context(), ProtocolOpenAIChat, map[string]any{}, "", time.Second)
+			var postErr error
+			for _, streamErr := range c.Stream(t.Context(), Request{Model: "m"}) {
+				if streamErr != nil {
+					postErr = streamErr
+				}
+			}
 			_, remoteErr := listRemoteProviderModels(t.Context(), p)
 			_, localErr := listMagpieModelsOnce(t.Context(), p)
 			for name, err := range map[string]error{"post": postErr, "remote": remoteErr, "local": localErr} {

@@ -90,12 +90,416 @@ func TestOpenAIResponsesRequestAndStream(t *testing.T) {
 }
 
 func TestOpenAIResponsesReasoningRoundTripEncoding(t *testing.T) {
-	raw := json.RawMessage(`{"id":"rs_1","type":"reasoning","encrypted_content":"encrypted"}`)
-	input := openAIResponsesInput([]Message{{Role: "assistant", Parts: []Part{{Kind: PartReasoning, Reasoning: &ReasoningBlock{Protocol: ProtocolOpenAIResponses, Raw: raw, EncryptedContent: "encrypted"}}}}})
-	item := input[0].(map[string]any)
-	if item["id"] != "rs_1" || item["encrypted_content"] != "encrypted" {
-		t.Fatalf("reasoning item not passed back verbatim: %#v", item)
+	collectTurn := func(t *testing.T, client *Client, req Request) Message {
+		t.Helper()
+		msg := Message{Role: "assistant"}
+		tools := map[int]*ToolUse{}
+		reasoning := map[int]*ReasoningBlock{}
+		for _, ev := range collectEvents(t, client, req) {
+			switch ev.Kind {
+			case EventTextDelta:
+				if ev.Text == "" {
+					if ev.Phase != "" {
+						for i := len(msg.Parts) - 1; i >= 0; i-- {
+							if msg.Parts[i].Kind == PartText {
+								if msg.Parts[i].Phase == "" {
+									msg.Parts[i].Phase = ev.Phase
+								}
+								break
+							}
+						}
+					}
+					continue
+				}
+				if len(msg.Parts) == 0 || msg.Parts[len(msg.Parts)-1].Kind != PartText ||
+					(ev.Phase != "" && msg.Parts[len(msg.Parts)-1].Phase != "" && msg.Parts[len(msg.Parts)-1].Phase != ev.Phase) {
+					msg.Parts = append(msg.Parts, Part{Kind: PartText, Phase: ev.Phase})
+				} else if ev.Phase != "" && msg.Parts[len(msg.Parts)-1].Phase == "" {
+					msg.Parts[len(msg.Parts)-1].Phase = ev.Phase
+				}
+				msg.Parts[len(msg.Parts)-1].Text += ev.Text
+			case EventReasoningDelta:
+				r := ev.Reasoning
+				if r == nil {
+					continue
+				}
+				blk := reasoning[r.Index]
+				if blk == nil {
+					blk = &ReasoningBlock{Index: r.Index, Protocol: r.Protocol, Model: r.Model}
+					reasoning[r.Index] = blk
+					msg.Parts = append(msg.Parts, Part{Kind: PartReasoning, Reasoning: blk})
+				}
+				if r.Model != "" && blk.Model == "" {
+					blk.Model = r.Model
+				}
+				if r.TextDelta != "" {
+					blk.Text += r.TextDelta
+				}
+				if r.EncryptedContent != "" {
+					blk.EncryptedContent = r.EncryptedContent
+				}
+				if len(r.Raw) > 0 {
+					blk.Raw = append(json.RawMessage(nil), r.Raw...)
+				}
+			case EventToolCallStart:
+				call := &ToolUse{Index: ev.ToolCall.Index, ID: ev.ToolCall.ID, Name: ev.ToolCall.Name}
+				tools[call.Index] = call
+				msg.Parts = append(msg.Parts, Part{Kind: PartToolUse, ToolUse: call})
+			case EventToolCallArgsDelta:
+				if call := tools[ev.ToolCall.Index]; call != nil {
+					call.Args = append(call.Args, ev.ToolCall.Args...)
+				}
+			case EventToolCallEnd:
+				if call := tools[ev.ToolCall.Index]; call != nil && ev.ToolCall.Args != "" {
+					call.Args = json.RawMessage(ev.ToolCall.Args)
+				}
+				delete(tools, ev.ToolCall.Index)
+			}
+		}
+		return msg
 	}
+
+	t.Run("output_item.done encrypted_content only without summary and empty text on custom model", func(t *testing.T) {
+		var turn atomic.Int32
+		var bodies []map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode body: %v", err)
+			}
+			bodies = append(bodies, body)
+			w.Header().Set("Content-Type", "text/event-stream")
+			if turn.Add(1) == 1 {
+				// Reasoning arrives ONLY in output_item.done with no summary and empty message text.
+				writeSSE(w, `{"type":"response.output_item.done","output_index":0,"item":{"id":"rs_done","type":"reasoning","encrypted_content":"enc_done_only"}}`)
+				writeSSE(w, `{"type":"response.output_item.done","output_index":1,"item":{"id":"msg_empty","type":"message","content":[{"type":"output_text","text":""}]}}`)
+				writeSSE(w, `{"type":"response.output_item.added","output_index":2,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"read_file"}}`)
+				writeSSE(w, `{"type":"response.function_call_arguments.done","output_index":2,"item_id":"fc_1","arguments":"{\"path\":\"a.go\"}"}`)
+				writeSSE(w, `{"type":"response.completed","response":{"id":"resp_1","status":"completed","usage":{"input_tokens":100,"output_tokens":10}}}`)
+				return
+			}
+			writeSSE(w, `{"type":"response.output_text.delta","item_id":"msg_2","delta":"ok"}`)
+			writeSSE(w, `{"type":"response.completed","response":{"id":"resp_2","status":"completed"}}`)
+		}))
+		defer srv.Close()
+
+		c := &Client{Provider: Provider{Name: "magpie", Protocol: ProtocolOpenAIResponses, BaseURL: srv.URL, APIKey: "k"}, HTTPClient: srv.Client()}
+		baseReq := Request{
+			Model:    "codex/gpt-6.3-astra",
+			System:   "sys",
+			Effort:   "high",
+			Messages: []Message{TextMessage("user", "inspect")},
+			Tools:    []ToolDef{{Name: "read_file", Description: "read", Schema: json.RawMessage(`{"type":"object"}`)}},
+		}
+		assistant := collectTurn(t, c, baseReq)
+
+		turn2Req := baseReq
+		turn2Req.Messages = []Message{
+			TextMessage("user", "inspect"),
+			assistant,
+			{Role: "user", Parts: []Part{{Kind: PartToolResult, ToolResult: &ToolResult{ToolUseID: "call_1", Content: "file body"}}}},
+		}
+		collectTurn(t, c, turn2Req)
+
+		if len(bodies) != 2 {
+			t.Fatalf("captured %d requests, want 2", len(bodies))
+		}
+		for i, b := range bodies {
+			if b["store"] != false {
+				t.Fatalf("turn %d store = %#v, want false", i+1, b["store"])
+			}
+			if rObj, ok := b["reasoning"].(map[string]any); !ok || rObj["effort"] != "high" {
+				t.Fatalf("turn %d reasoning = %#v, want effort=high", i+1, b["reasoning"])
+			}
+			inc, _ := b["include"].([]any)
+			if len(inc) != 1 || inc[0] != "reasoning.encrypted_content" {
+				t.Fatalf("turn %d include = %#v", i+1, inc)
+			}
+		}
+		input := bodies[1]["input"].([]any)
+		if len(input) != 4 {
+			t.Fatalf("turn 2 input len = %d, want 4 (user, reasoning, function_call, function_call_output): %#v", len(input), input)
+		}
+		reas := input[1].(map[string]any)
+		if reas["type"] != "reasoning" || reas["id"] != "rs_done" || reas["encrypted_content"] != "enc_done_only" {
+			t.Fatalf("turn 2 inline reasoning item = %#v", reas)
+		}
+		if summary, ok := reas["summary"].([]any); !ok || len(summary) != 0 {
+			t.Fatalf("turn 2 empty reasoning summary = %#v, want []", reas["summary"])
+		}
+		fc := input[2].(map[string]any)
+		if fc["type"] != "function_call" || fc["call_id"] != "call_1" {
+			t.Fatalf("turn 2 function_call = %#v", fc)
+		}
+		fco := input[3].(map[string]any)
+		if fco["type"] != "function_call_output" || fco["call_id"] != "call_1" || fco["output"] != "file body" {
+			t.Fatalf("turn 2 function_call_output = %#v", fco)
+		}
+	})
+
+	t.Run("response.completed encrypted_content only without summary restores output_index order", func(t *testing.T) {
+		var turn atomic.Int32
+		var turn2Body map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode body: %v", err)
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			if turn.Add(1) == 1 {
+				// Tool call streams at output_index 1; reasoning only appears in response.completed output[0].
+				writeSSE(w, `{"type":"response.output_item.added","output_index":1,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"read_file"}}`)
+				writeSSE(w, `{"type":"response.function_call_arguments.done","output_index":1,"item_id":"fc_1","arguments":"{\"path\":\"b.go\"}"}`)
+				writeSSE(w, `{"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[{"id":"rs_comp","type":"reasoning","encrypted_content":"enc_completed_only"},{"id":"fc_1","type":"function_call","call_id":"call_1","name":"read_file","arguments":"{\"path\":\"b.go\"}"}],"usage":{"input_tokens":50,"output_tokens":5}}}`)
+				return
+			}
+			turn2Body = body
+			writeSSE(w, `{"type":"response.output_text.delta","delta":"done"}`)
+			writeSSE(w, `{"type":"response.completed","response":{"status":"completed"}}`)
+		}))
+		defer srv.Close()
+
+		c := &Client{Provider: Provider{Name: "test", Protocol: ProtocolOpenAIResponses, BaseURL: srv.URL, APIKey: "k"}, HTTPClient: srv.Client()}
+		req := Request{
+			Model:    "gpt-5.4",
+			System:   "sys",
+			Effort:   "medium",
+			Messages: []Message{TextMessage("user", "go")},
+			Tools:    []ToolDef{{Name: "read_file", Schema: json.RawMessage(`{"type":"object"}`)}},
+		}
+		assistant := collectTurn(t, c, req)
+		req.Messages = []Message{
+			TextMessage("user", "go"),
+			assistant,
+			{Role: "user", Parts: []Part{{Kind: PartToolResult, ToolResult: &ToolResult{ToolUseID: "call_1", Content: "ok"}}}},
+		}
+		collectTurn(t, c, req)
+
+		if turn2Body["store"] != false {
+			t.Fatalf("turn 2 store = %#v, want false", turn2Body["store"])
+		}
+		input := turn2Body["input"].([]any)
+		if len(input) != 4 {
+			t.Fatalf("turn 2 input = %#v, want 4 items", input)
+		}
+		reas := input[1].(map[string]any)
+		fc := input[2].(map[string]any)
+		if reas["type"] != "reasoning" || reas["id"] != "rs_comp" || reas["encrypted_content"] != "enc_completed_only" {
+			t.Fatalf("reasoning not placed before function_call: %#v", input)
+		}
+		if fc["type"] != "function_call" || fc["call_id"] != "call_1" {
+			t.Fatalf("function_call misplaced: %#v", input)
+		}
+	})
+
+	t.Run("response.incomplete late encrypted_content and custom -chat model effort", func(t *testing.T) {
+		var turn atomic.Int32
+		var bodies []map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode body: %v", err)
+			}
+			bodies = append(bodies, body)
+			w.Header().Set("Content-Type", "text/event-stream")
+			if turn.Add(1) == 1 {
+				writeSSE(w, `{"type":"response.output_text.delta","item_id":"msg_1","delta":"partial"}`)
+				writeSSE(w, `{"type":"response.incomplete","response":{"status":"incomplete","output":[{"id":"rs_inc","type":"reasoning","encrypted_content":"enc_inc"},{"id":"msg_1","type":"message","phase":"commentary","content":[{"type":"output_text","text":"partial"}]}],"usage":{"input_tokens":80,"output_tokens":12}}}`)
+				return
+			}
+			writeSSE(w, `{"type":"response.output_text.delta","delta":"complete"}`)
+			writeSSE(w, `{"type":"response.completed","response":{"status":"completed"}}`)
+		}))
+		defer srv.Close()
+
+		c := &Client{Provider: Provider{Name: "test", Protocol: ProtocolOpenAIResponses, BaseURL: srv.URL, APIKey: "k"}, HTTPClient: srv.Client()}
+		req := Request{
+			Model:    "custom/my-chat-reasoning",
+			System:   "sys",
+			Effort:   "low",
+			Messages: []Message{TextMessage("user", "go")},
+		}
+		assistant := collectTurn(t, c, req)
+		req.Messages = []Message{TextMessage("user", "go"), assistant, TextMessage("user", "continue")}
+		collectTurn(t, c, req)
+
+		if len(bodies) != 2 {
+			t.Fatalf("got %d bodies, want 2", len(bodies))
+		}
+		if rObj, ok := bodies[0]["reasoning"].(map[string]any); !ok || rObj["effort"] != "low" {
+			t.Fatalf("custom -chat model lost reasoning effort: %#v", bodies[0]["reasoning"])
+		}
+		if bodies[1]["store"] != false {
+			t.Fatalf("turn 2 store = %#v, want false", bodies[1]["store"])
+		}
+		input := bodies[1]["input"].([]any)
+		var sawReas, sawPhase bool
+		for _, raw := range input {
+			m := raw.(map[string]any)
+			if m["type"] == "reasoning" && m["encrypted_content"] == "enc_inc" {
+				sawReas = true
+			}
+			if m["role"] == "assistant" && m["phase"] == "commentary" && m["content"] == "partial" {
+				sawPhase = true
+			}
+		}
+		if !sawReas || !sawPhase {
+			t.Fatalf("expected late reasoning + phase in turn 2 input: %#v", input)
+		}
+	})
+
+	t.Run("restart recovery and phase preservation across output_item.done and response.completed", func(t *testing.T) {
+		var turn atomic.Int32
+		var turn2Body map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode body: %v", err)
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			if turn.Add(1) == 1 {
+				writeSSE(w, `{"type":"response.output_item.done","output_index":0,"item":{"id":"rs_restart","type":"reasoning","encrypted_content":"enc_restart","summary":[{"type":"summary_text","text":"plan"}]}}`)
+				writeSSE(w, `{"type":"response.output_text.delta","output_index":1,"item_id":"msg_c","delta":"checking file"}`)
+				writeSSE(w, `{"type":"response.output_item.done","output_index":1,"item":{"id":"msg_c","type":"message","phase":"commentary","content":[{"type":"output_text","text":"checking file"}]}}`)
+				writeSSE(w, `{"type":"response.output_item.added","output_index":2,"item":{"id":"fc_r","type":"function_call","call_id":"call_r","name":"read_file"}}`)
+				writeSSE(w, `{"type":"response.function_call_arguments.done","output_index":2,"item_id":"fc_r","arguments":"{\"path\":\"x.go\"}"}`)
+				writeSSE(w, `{"type":"response.completed","response":{"status":"completed"}}`)
+				return
+			}
+			turn2Body = body
+			writeSSE(w, `{"type":"response.output_text.delta","delta":"final"}`)
+			writeSSE(w, `{"type":"response.completed","response":{"status":"completed"}}`)
+		}))
+		defer srv.Close()
+
+		c := &Client{Provider: Provider{Name: "test", Protocol: ProtocolOpenAIResponses, BaseURL: srv.URL, APIKey: "k"}, HTTPClient: srv.Client()}
+		req := Request{
+			Model:    "gpt-5.3-codex",
+			System:   "sys",
+			Effort:   "medium",
+			Messages: []Message{TextMessage("user", "start")},
+			Tools:    []ToolDef{{Name: "read_file", Schema: json.RawMessage(`{"type":"object"}`)}},
+		}
+		assistant := collectTurn(t, c, req)
+		// Simulate process restart via JSON checkpoint persistence + legacy model-less reasoning item.
+		persisted := []Message{
+			TextMessage("user", "start"),
+			{Role: "assistant", Parts: []Part{{Kind: PartReasoning, Reasoning: &ReasoningBlock{
+				Protocol:         ProtocolOpenAIResponses,
+				Raw:              json.RawMessage(`{"id":"rs_legacy","type":"reasoning","encrypted_content":"enc_legacy"}`),
+				EncryptedContent: "enc_legacy",
+			}}}},
+			assistant,
+			{Role: "user", Parts: []Part{{Kind: PartToolResult, ToolResult: &ToolResult{ToolUseID: "call_r", Content: "body"}}}},
+		}
+		blob, err := json.Marshal(persisted)
+		if err != nil {
+			t.Fatalf("marshal checkpoint: %v", err)
+		}
+		var restored []Message
+		if err := json.Unmarshal(blob, &restored); err != nil {
+			t.Fatalf("unmarshal checkpoint: %v", err)
+		}
+
+		cRestarted := &Client{Provider: Provider{Name: "test", Protocol: ProtocolOpenAIResponses, BaseURL: srv.URL, APIKey: "k"}, HTTPClient: srv.Client()}
+		req.Messages = restored
+		collectTurn(t, cRestarted, req)
+
+		if turn2Body["store"] != false {
+			t.Fatalf("restarted turn 2 store = %#v, want false", turn2Body["store"])
+		}
+		input := turn2Body["input"].([]any)
+		// user, legacy reasoning, restart reasoning, assistant commentary message, function_call, function_call_output
+		if len(input) != 6 {
+			t.Fatalf("restarted turn 2 input len = %d, want 6: %#v", len(input), input)
+		}
+		if m := input[1].(map[string]any); m["id"] != "rs_legacy" || m["encrypted_content"] != "enc_legacy" {
+			t.Fatalf("legacy reasoning not recovered: %#v", m)
+		}
+		if m := input[2].(map[string]any); m["id"] != "rs_restart" || m["encrypted_content"] != "enc_restart" {
+			t.Fatalf("restarted reasoning not recovered: %#v", m)
+		}
+		if m := input[3].(map[string]any); m["role"] != "assistant" || m["content"] != "checking file" || m["phase"] != "commentary" {
+			t.Fatalf("restarted assistant message phase not recovered: %#v", m)
+		}
+	})
+
+	t.Run("drops ephemeral-id-only reasoning and isolates across models and protocols", func(t *testing.T) {
+		var body map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode body: %v", err)
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			writeSSE(w, `{"type":"response.completed","response":{"status":"completed"}}`)
+		}))
+		defer srv.Close()
+
+		c := &Client{Provider: Provider{Name: "test", Protocol: ProtocolOpenAIResponses, BaseURL: srv.URL, APIKey: "k"}, HTTPClient: srv.Client()}
+		req := Request{
+			Model:  "o3",
+			System: "sys",
+			Messages: []Message{
+				TextMessage("user", "hi"),
+				{Role: "assistant", Parts: []Part{
+					// Ephemeral ID without encrypted_content: must be dropped.
+					{Kind: PartReasoning, Reasoning: &ReasoningBlock{
+						Protocol: ProtocolOpenAIResponses,
+						Model:    "o3",
+						Raw:      json.RawMessage(`{"id":"rs_ephemeral","type":"reasoning","summary":[{"type":"summary_text","text":"no cipher"}]}`),
+					}},
+					// Foreign Responses model: must be dropped (and suppresses foreign phase).
+					{Kind: PartReasoning, Reasoning: &ReasoningBlock{
+						Protocol:         ProtocolOpenAIResponses,
+						Model:            "gpt-5.4",
+						EncryptedContent: "enc_foreign_model",
+						Raw:              json.RawMessage(`{"id":"rs_54","type":"reasoning","encrypted_content":"enc_foreign_model"}`),
+					}},
+					// Anthropic redacted thinking: must be dropped.
+					{Kind: PartReasoning, Reasoning: &ReasoningBlock{
+						Protocol: ProtocolAnthropic,
+						Raw:      json.RawMessage(`{"type":"redacted_thinking","data":"opaque"}`),
+					}},
+					// OpenAI Chat reasoning: must be dropped.
+					{Kind: PartReasoning, Reasoning: &ReasoningBlock{
+						Protocol: ProtocolOpenAIChat,
+						Text:     "chat reasoning",
+					}},
+					{Kind: PartText, Text: "prior reply", Phase: "commentary"},
+				}},
+				{Role: "assistant", Parts: []Part{
+					// Compatible reasoning for o3: must be preserved inline.
+					{Kind: PartReasoning, Reasoning: &ReasoningBlock{
+						Protocol:         ProtocolOpenAIResponses,
+						Model:            "o3",
+						EncryptedContent: "enc_o3",
+						Raw:              json.RawMessage(`{"id":"rs_o3","type":"reasoning","encrypted_content":"enc_o3"}`),
+					}},
+					{Kind: PartText, Text: "o3 reply", Phase: "final_answer"},
+				}},
+				TextMessage("user", "next"),
+			},
+		}
+		collectEvents(t, c, req)
+
+		if body["store"] != false {
+			t.Fatalf("store = %#v, want false", body["store"])
+		}
+		input := body["input"].([]any)
+		// user, assistant("prior reply" without phase), reasoning(rs_o3), assistant("o3 reply" with phase), user("next")
+		if len(input) != 5 {
+			t.Fatalf("input len = %d, want 5: %#v", len(input), input)
+		}
+		if m := input[1].(map[string]any); m["role"] != "assistant" || m["content"] != "prior reply" || m["phase"] != nil {
+			t.Fatalf("foreign turn leaked phase or wrong item: %#v", m)
+		}
+		if m := input[2].(map[string]any); m["type"] != "reasoning" || m["id"] != "rs_o3" || m["encrypted_content"] != "enc_o3" {
+			t.Fatalf("compatible o3 reasoning missing: %#v", m)
+		}
+		if m := input[3].(map[string]any); m["role"] != "assistant" || m["content"] != "o3 reply" || m["phase"] != "final_answer" {
+			t.Fatalf("compatible o3 phase missing: %#v", m)
+		}
+	})
 }
 
 func TestOpenAIResponsesIncomplete(t *testing.T) {
@@ -148,6 +552,8 @@ func TestResponsesOrdersToolFragmentsByItem(t *testing.T) {
 	const doneA = `{"type":"response.function_call_arguments.done","output_index":1,"item_id":"a","arguments":"{}"}`
 	const lateA = `{"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"a","arguments":"{}"}}`
 	const anonymous = `{"type":"response.function_call_arguments.delta","output_index":1,"delta":"{}"}`
+	const brokenDeltaA = `{"type":"response.function_call_arguments.delta","output_index":1,"item_id":"a","delta":"{\"x\":"}`
+	const brokenDoneA = `{"type":"response.function_call_arguments.done","output_index":1,"item_id":"a","arguments":"{\"x\":"}`
 	for _, tc := range []struct {
 		name   string
 		frames []string
@@ -163,6 +569,9 @@ func TestResponsesOrdersToolFragmentsByItem(t *testing.T) {
 		{"late fragments", []string{startA, doneA, deltaA, anonymous, lateA}, "start:callA end", false},
 		{"reused index", []string{startA, doneA, startB, deltaA, lateA, deltaB}, "start:callA end start:callB args:[]", false},
 		{"early reuse", []string{startA, doneA, deltaB, startB}, "start:callA end start:callB args:[]", false},
+		{"truncated open args on completed", []string{startA, brokenDeltaA}, "start:callA args:{\"x\":", true},
+		{"truncated closed args on completed", []string{startA, brokenDoneA}, "start:callA end", true},
+		{"empty open args on completed", []string{startA}, "start:callA", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -194,6 +603,99 @@ func TestResponsesOrdersToolFragmentsByItem(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("interleaved multi-tool preserves output_index item_id and call_id", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			writeSSE(w, `{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_0","call_id":"call_0","name":"read_file"}}`)
+			writeSSE(w, `{"type":"response.output_item.added","output_index":2,"item":{"type":"function_call","id":"fc_2","call_id":"call_2","name":"grep"}}`)
+			writeSSE(w, `{"type":"response.function_call_arguments.delta","output_index":2,"item_id":"fc_2","delta":"{\"q\":"}`)
+			writeSSE(w, `{"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_0","delta":"{\"path\":\"a.go\"}"}`)
+			writeSSE(w, `{"type":"response.function_call_arguments.delta","output_index":2,"item_id":"fc_2","delta":"\"needle\"}"}`)
+			writeSSE(w, `{"type":"response.function_call_arguments.done","output_index":2,"item_id":"fc_2","arguments":"{\"q\":\"needle\"}"}`)
+			writeSSE(w, `{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_0","call_id":"call_0","name":"read_file","arguments":"{\"path\":\"a.go\"}"}}`)
+			writeSSE(w, `{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":40,"output_tokens":10}}}`)
+			// Duplicate terminal event must not double-count usage.
+			writeSSE(w, `{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":40,"output_tokens":10}}}`)
+		}))
+		defer server.Close()
+		client := &Client{Provider: Provider{Protocol: ProtocolOpenAIResponses, BaseURL: server.URL}}
+		got, err := completeOnce(t.Context(), client, Request{Model: "m"})
+		if err != nil {
+			t.Fatalf("completeOnce failed: %v", err)
+		}
+		if got.ToolArgs["read_file"] != `{"path":"a.go"}` || got.ToolArgs["grep"] != `{"q":"needle"}` {
+			t.Fatalf("unexpected interleaved tool args: %+v", got.ToolArgs)
+		}
+		if want := (Usage{UncachedInput: 40, Output: 10}); got.Usage != want {
+			t.Fatalf("usage = %+v, want %+v (duplicate terminal must not double-count)", got.Usage, want)
+		}
+	})
+
+	t.Run("incomplete terminal rejects tool calls and preserves usage", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			writeSSE(w, `{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_0","call_id":"call_0","name":"read_file"}}`)
+			writeSSE(w, `{"type":"response.function_call_arguments.done","output_index":0,"item_id":"fc_0","arguments":"{\"path\":\"a.go\"}"}`)
+			writeSSE(w, `{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":90,"input_tokens_details":{"cached_tokens":30},"output_tokens":15}}}`)
+		}))
+		defer server.Close()
+		client := &Client{Provider: Provider{Protocol: ProtocolOpenAIResponses, BaseURL: server.URL}}
+		var gotUsage Usage
+		var gotErr error
+		var sawDone bool
+		for ev, err := range client.Stream(t.Context(), Request{Model: "m"}) {
+			if err != nil {
+				gotErr = err
+				break
+			}
+			if ev.Kind == EventUsage && ev.Usage != nil {
+				gotUsage.Add(*ev.Usage)
+			}
+			if ev.Kind == EventDone {
+				sawDone = true
+			}
+		}
+		var closedErr *StreamClosedError
+		if sawDone || !errors.As(gotErr, &closedErr) || !closedErr.Truncated {
+			t.Fatalf("sawDone=%v err=%T(%v), want truncated StreamClosedError", sawDone, gotErr, gotErr)
+		}
+		if want := (Usage{UncachedInput: 60, CacheRead: 30, Output: 15}); gotUsage != want {
+			t.Fatalf("usage = %+v, want %+v", gotUsage, want)
+		}
+	})
+
+	t.Run("missing usage vs explicit zero usage", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			frame     string
+			wantCount int
+		}{
+			{"missing usage", `{"type":"response.completed","response":{"status":"completed"}}`, 0},
+			{"explicit zero usage", `{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":0,"output_tokens":0}}}`, 1},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "text/event-stream")
+					writeSSE(w, tc.frame)
+				}))
+				defer server.Close()
+				client := &Client{Provider: Provider{Protocol: ProtocolOpenAIResponses, BaseURL: server.URL}}
+				usageEvents := 0
+				for _, ev := range collectEvents(t, client, Request{Model: "m"}) {
+					if ev.Kind == EventUsage {
+						usageEvents++
+						if *ev.Usage != (Usage{}) {
+							t.Fatalf("expected zero usage, got %+v", *ev.Usage)
+						}
+					}
+				}
+				if usageEvents != tc.wantCount {
+					t.Fatalf("usage events = %d, want %d", usageEvents, tc.wantCount)
+				}
+			})
+		}
+	})
 }
 
 func TestResponsesRejectsMismatchedToolItem(t *testing.T) {
@@ -272,6 +774,111 @@ func TestOpenAIResponsesStreamErrorTypedRetryability(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("event error frame with secret redaction", func(t *testing.T) {
+		const secret = "sk-responses-secret-99887766"
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprintf(w, "event: error\ndata: {\"type\":\"server_error\",\"code\":\"server_error\",\"message\":\"upstream failed for %s\"}\n\n", secret)
+		}))
+		defer server.Close()
+		client := &Client{Provider: Provider{Name: "test", Protocol: ProtocolOpenAIResponses, BaseURL: server.URL, APIKey: secret}, IdleTimeout: time.Second}
+		var gotErr error
+		for _, err := range client.Stream(t.Context(), Request{Model: "m", Messages: []Message{TextMessage("user", "x")}}) {
+			if err != nil {
+				gotErr = err
+			}
+		}
+		var streamErr *StreamError
+		if !errors.As(gotErr, &streamErr) || !streamErr.Retryable() || streamErr.Code != "server_error" {
+			t.Fatalf("expected retryable *StreamError(server_error), got %T (%v)", gotErr, gotErr)
+		}
+		if strings.Contains(streamErr.Error(), secret) || !strings.Contains(streamErr.Error(), "[REDACTED]") {
+			t.Fatalf("secret not redacted in stream error: %q", streamErr.Error())
+		}
+	})
+
+	t.Run("top-level null error does not abort stream", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			writeSSE(w, `{"type":"response.output_text.delta","delta":"hello","error":null}`)
+			writeSSE(w, `{"type":"response.completed","error":null,"response":{"status":"completed"}}`)
+		}))
+		defer server.Close()
+		client := &Client{Provider: Provider{Name: "test", Protocol: ProtocolOpenAIResponses, BaseURL: server.URL}, IdleTimeout: time.Second}
+		got, err := completeOnce(t.Context(), client, Request{Model: "m"})
+		if err != nil || got.Text != "hello" {
+			t.Fatalf("got %+v, err=%v", got, err)
+		}
+	})
+
+	t.Run("custom baseURL prefix and ambient env header isolation", func(t *testing.T) {
+		t.Setenv("OPENAI_API_KEY", "ambient-secret")
+		t.Setenv("OPENAI_ORG_ID", "ambient-org")
+		t.Setenv("OPENAI_PROJECT_ID", "ambient-proj")
+		var gotPath, gotAuth, gotOrg, gotProj string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotPath = r.URL.Path
+			gotAuth = r.Header.Get("Authorization")
+			gotOrg = r.Header.Get("Openai-Organization")
+			gotProj = r.Header.Get("Openai-Project")
+			w.Header().Set("Content-Type", "text/event-stream")
+			writeSSE(w, `{"type":"response.completed","response":{"status":"completed"}}`)
+		}))
+		defer server.Close()
+		client := &Client{
+			Provider:   Provider{Name: "custom", Protocol: ProtocolOpenAIResponses, BaseURL: server.URL + "/gateway/openai"},
+			HTTPClient: server.Client(),
+		}
+		collectEvents(t, client, Request{Model: "m"})
+		if gotPath != "/gateway/openai/v1/responses" {
+			t.Fatalf("path = %q, want /gateway/openai/v1/responses", gotPath)
+		}
+		if gotAuth != "" || gotOrg != "" || gotProj != "" {
+			t.Fatalf("ambient headers leaked: auth=%q org=%q proj=%q", gotAuth, gotOrg, gotProj)
+		}
+	})
+
+	t.Run("HTTP 429 Retry-After vs quota exhaustion", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			retryAfter string
+			body       string
+			retryable  bool
+			quota      bool
+		}{
+			{"rate limit with Retry-After", "45", `{"error":{"type":"rate_limit_error","message":"slow down"}}`, true, false},
+			{"insufficient_quota", "", `{"error":{"type":"insufficient_quota","code":"insufficient_quota","message":"billing limit"}}`, false, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if tc.retryAfter != "" {
+						w.Header().Set("Retry-After", tc.retryAfter)
+					}
+					w.WriteHeader(http.StatusTooManyRequests)
+					fmt.Fprint(w, tc.body)
+				}))
+				defer server.Close()
+				client := &Client{Provider: Provider{Name: "test", Protocol: ProtocolOpenAIResponses, BaseURL: server.URL}, IdleTimeout: time.Second}
+				var gotErr error
+				for _, err := range client.Stream(t.Context(), Request{Model: "m", Messages: []Message{TextMessage("user", "x")}}) {
+					if err != nil {
+						gotErr = err
+					}
+				}
+				var httpErr *HTTPError
+				if !errors.As(gotErr, &httpErr) || httpErr.StatusCode != http.StatusTooManyRequests {
+					t.Fatalf("expected HTTP 429 *HTTPError, got %T (%v)", gotErr, gotErr)
+				}
+				if httpErr.Retryable() != tc.retryable || httpErr.IsQuotaExhausted() != tc.quota {
+					t.Fatalf("retryable=%v quota=%v, want %v %v", httpErr.Retryable(), httpErr.IsQuotaExhausted(), tc.retryable, tc.quota)
+				}
+				if tc.retryAfter != "" && httpErr.RetryAfter != 45*time.Second {
+					t.Fatalf("RetryAfter = %v, want 45s", httpErr.RetryAfter)
+				}
+			})
+		}
+	})
 }
 
 func TestOpenAIResponsesReasoningRejectionFallbackAndCache(t *testing.T) {

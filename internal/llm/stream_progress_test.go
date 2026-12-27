@@ -10,6 +10,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"charm.land/fantasy"
 )
 
 func TestProgressBeforeToolIdentityAndRedactedReasoning(t *testing.T) {
@@ -276,26 +278,30 @@ func TestOutputIdleDeadlineTracksOnlyGeneration(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				r, w := io.Pipe()
-				defer w.Close()
 				stop := make(chan struct{})
-				defer close(stop)
-				go func() {
+				state := &fantasyHTTPState{}
+				state.register(func() { close(stop) }, nil)
+				stream := fantasy.StreamResponse(func(yield func(fantasy.StreamPart) bool) {
 					for range 5 {
 						select {
 						case <-stop:
 							return
 						case <-time.After(30 * time.Second):
 						}
-						if _, err := io.WriteString(w, ": ping\n\ndata: chunk\n\n"); err != nil {
+						if !yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextDelta, Delta: "chunk"}) {
 							return
 						}
 					}
-				}()
+					<-stop
+				})
+				consumer := testFantasyConsumer{
+					handle: func(_ fantasy.StreamPart, emit func(Event, error) bool) bool {
+						return emit(tc.event, nil)
+					},
+				}
 				start := time.Now()
 				var got error
-				for _, err := range iterateSSE(t.Context(), &http.Response{Body: r}, time.Minute, func() bool { return false },
-					func(_ sseMessage, yield func(Event, error) bool) bool { return yield(tc.event, nil) }) {
+				for _, err := range runFantasyStream(t.Context(), stream, time.Minute, state, consumer) {
 					if err != nil {
 						got = err
 					}

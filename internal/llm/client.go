@@ -190,55 +190,25 @@ func endpoint(base, path string) string {
 	return base + path
 }
 
+func firstUserText(messages []Message) string {
+	for _, m := range messages {
+		if m.Role != "user" {
+			continue
+		}
+		for _, p := range m.Parts {
+			if p.Kind == PartText {
+				return p.Text
+			}
+		}
+	}
+	return ""
+}
+
 func effectiveSessionID(req Request) string {
 	if req.SessionID != "" {
 		return req.SessionID
 	}
 	return PromptCacheKey(req.System, firstUserText(req.Messages))
-}
-
-func (c *Client) newRequest(ctx context.Context, protocol string, payload any, sessionID string) (*http.Request, error) {
-	var path string
-	switch protocol {
-	case ProtocolOpenAIChat:
-		path = "/v1/chat/completions"
-	case ProtocolOpenAIResponses:
-		path = "/v1/responses"
-	case ProtocolAnthropic:
-		path = "/v1/messages"
-	default:
-		return nil, fmt.Errorf("unknown protocol %q", protocol)
-	}
-	if _, err := ValidateBaseURL(c.Provider.BaseURL); err != nil {
-		return nil, fmt.Errorf("provider %q: %w", c.Provider.Name, err)
-	}
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return nil, err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint(c.Provider.BaseURL, path), bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "text/event-stream")
-	if c.UserAgent != "" {
-		req.Header.Set("User-Agent", c.UserAgent)
-	}
-	if key := apiKey(c.Provider); key != "" {
-		req.Header.Set("Authorization", "Bearer "+key)
-		if protocol == ProtocolAnthropic {
-			req.Header.Set("x-api-key", key)
-		}
-	}
-	if sessionID != "" {
-		req.Header.Set("session_id", sessionID)
-		req.Header.Set("X-Session-Id", sessionID)
-	}
-	if protocol == ProtocolAnthropic {
-		req.Header.Set("anthropic-version", "2023-06-01")
-	}
-	return req, nil
 }
 
 type streamBody struct {
@@ -266,7 +236,7 @@ func notifyUnauthorized(ctx context.Context) {
 	}
 }
 
-// ObserveStreamResult also covers streamers that do not use Client.post.
+// ObserveStreamResult also covers streamers that do not use Client.doModelRequest.
 // A late completion is billed by the caller but cannot signal recovery.
 func ObserveStreamResult(ctx context.Context, err error) {
 	if err != nil {
@@ -279,20 +249,6 @@ func ObserveStreamResult(ctx context.Context, err error) {
 	if auth, ok := ctx.Value(streamAuthKey{}).(streamAuth); ok && auth.accepted != nil && ctx.Err() == nil {
 		auth.accepted()
 	}
-}
-
-func (c *Client) post(ctx context.Context, protocol string, payload any, sessionID string, idle time.Duration) (*http.Response, error) {
-	req, err := c.newRequest(ctx, protocol, payload, sessionID)
-	if err != nil {
-		return nil, &RequestError{Err: err}
-	}
-	if c.Provider.InstanceID != "" {
-		if err := verifyMagpieIdentity(ctx, c.Provider.BaseURL, c.Provider.InstanceID, c.httpClient()); err != nil {
-			return nil, fmt.Errorf("provider %q: %w", c.Provider.Name, err)
-		}
-	}
-	resp, _, err := c.doModelRequest(ctx, protocol, req, idle)
-	return resp, err
 }
 
 func (c *Client) doModelRequest(ctx context.Context, protocol string, req *http.Request, idle time.Duration) (*http.Response, context.CancelFunc, error) {

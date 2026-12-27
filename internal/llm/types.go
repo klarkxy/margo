@@ -55,6 +55,7 @@ func (u Usage) ReasoningShare() float64 {
 type ReasoningBlock struct {
 	Index            int             `json:"index,omitempty"`
 	Protocol         string          `json:"protocol,omitempty"`
+	Model            string          `json:"model,omitempty"`
 	Text             string          `json:"text,omitempty"`
 	Signature        string          `json:"signature,omitempty"`
 	EncryptedContent string          `json:"encrypted_content,omitempty"`
@@ -89,6 +90,7 @@ const (
 type Part struct {
 	Kind        PartKind        `json:"kind"`
 	Text        string          `json:"text,omitempty"`
+	Phase       string          `json:"phase,omitempty"`
 	ToolUse     *ToolUse        `json:"tool_use,omitempty"`
 	ToolResult  *ToolResult     `json:"tool_result,omitempty"`
 	Reasoning   *ReasoningBlock `json:"reasoning,omitempty"`
@@ -149,6 +151,7 @@ type ToolCallDelta struct {
 type Event struct {
 	Kind       EventKind       `json:"kind"`
 	Text       string          `json:"text,omitempty"`
+	Phase      string          `json:"phase,omitempty"`
 	Reasoning  *ReasoningBlock `json:"reasoning,omitempty"`
 	ToolCall   *ToolCallDelta  `json:"tool_call,omitempty"`
 	Usage      *Usage          `json:"usage,omitempty"`

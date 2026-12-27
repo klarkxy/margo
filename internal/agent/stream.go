@@ -128,11 +128,24 @@ func consumeStream(ctx context.Context, client Streamer, req llm.Request, onFirs
 		switch ev.Kind {
 		case llm.EventTextDelta:
 			if ev.Text == "" {
+				if ev.Phase != "" {
+					for i := len(msg.Parts) - 1; i >= 0; i-- {
+						if msg.Parts[i].Kind == llm.PartText {
+							if msg.Parts[i].Phase == "" {
+								msg.Parts[i].Phase = ev.Phase
+							}
+							break
+						}
+					}
+				}
 				continue
 			}
-			if len(msg.Parts) == 0 || msg.Parts[len(msg.Parts)-1].Kind != llm.PartText {
+			if len(msg.Parts) == 0 || msg.Parts[len(msg.Parts)-1].Kind != llm.PartText ||
+				(ev.Phase != "" && msg.Parts[len(msg.Parts)-1].Phase != "" && msg.Parts[len(msg.Parts)-1].Phase != ev.Phase) {
 				text.Reset()
-				msg.Parts = append(msg.Parts, llm.Part{Kind: llm.PartText})
+				msg.Parts = append(msg.Parts, llm.Part{Kind: llm.PartText, Phase: ev.Phase})
+			} else if ev.Phase != "" && msg.Parts[len(msg.Parts)-1].Phase == "" {
+				msg.Parts[len(msg.Parts)-1].Phase = ev.Phase
 			}
 			text.WriteString(ev.Text)
 			msg.Parts[len(msg.Parts)-1].Text = text.String()
@@ -143,9 +156,11 @@ func consumeStream(ctx context.Context, client Streamer, req llm.Request, onFirs
 			}
 			d := reasoning[r.Index]
 			if d == nil {
-				d = &reasoningDelta{block: &llm.ReasoningBlock{Index: r.Index, Protocol: r.Protocol}}
+				d = &reasoningDelta{block: &llm.ReasoningBlock{Index: r.Index, Protocol: r.Protocol, Model: r.Model}}
 				reasoning[r.Index] = d
 				msg.Parts = append(msg.Parts, llm.Part{Kind: llm.PartReasoning, Reasoning: d.block})
+			} else if r.Model != "" && d.block.Model == "" {
+				d.block.Model = r.Model
 			}
 			if r.Complete && r.Text != "" {
 				d.text.Reset()
