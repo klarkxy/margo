@@ -123,8 +123,13 @@ func TestFlashLengthRetryKeepsEvidenceAndRejectsDrafts(t *testing.T) {
 				res.Stats.ToolCalls["read_file"] != 1 || len(s.requests) != 4 || structured && validated != 1 {
 				t.Fatalf("stats=%+v usage=%+v validated=%d err=%v", res.Stats, res.Usage, validated, err)
 			}
-			if cp.FormatRetries != 2 || cp.PriorUsage.Output != 4098 || !reflect.DeepEqual(cp.Messages, s.requests[3].Messages) {
-				t.Fatal("repair checkpoint did not preserve usage and history")
+			// The live result includes corrections. The persisted turn ends
+			// at the tool result, with both failed drafts charged exactly once.
+			if len(res.Messages) != 8 || !reflect.DeepEqual(res.Messages[:7], s.requests[3].Messages) ||
+				cp.FormatRetries != 0 || cp.RepairPromptTokens != 0 || cp.CompletedTurns != 1 || cp.PriorBudgetOutput() != 4098 ||
+				cp.PriorUsage != (llm.Usage{UncachedInput: 320010, Output: 4098, Reasoning: 3000}) ||
+				!reflect.DeepEqual(cp.Messages, s.requests[1].Messages) || !reflect.DeepEqual(cp.CacheMarks, [][2]int{{0, 0}, {0, 1}}) {
+				t.Fatalf("live corrections or saved evidence lost: usage=%+v turns=%d marks=%v", cp.PriorUsage, cp.CompletedTurns, cp.CacheMarks)
 			}
 			for _, req := range s.requests[2:] {
 				if req.ToolChoice != llm.ToolChoiceNone || req.Effort != "low" || !reflect.DeepEqual(req.Messages[:3], s.requests[1].Messages) {
@@ -184,39 +189,59 @@ func TestFlashRepairRespectsResumeAndLimits(t *testing.T) {
 		len(s.requests) != 3 || s.requests[0].MaxTokens != 100 || s.requests[1].MaxTokens != 88 || s.requests[2].MaxTokens != 76 {
 		t.Fatalf("retries=%d usage=%+v err=%v", len(s.requests), res.Usage, err)
 	}
-	// The final invalid answer was billed too, but is not a completed turn.
-	if cp.PriorUsage != res.Usage || cp.PriorBudgetOutput() != 6 || cp.CompletedTurns != 2 || !reflect.DeepEqual(cp.Messages, s.requests[2].Messages) {
-		t.Fatalf("terminal validation changed the committed transcript or lost charges: %+v", cp)
+	// Both format repairs are live, but the only reusable message is
+	// the task. Every attempt, including the terminal error, was billed.
+	if res.Stats.FormatRetries != 2 || res.Usage.Total() != 36 || cp.PriorUsage != res.Usage || cp.PriorBudgetOutput() != 6 ||
+		cp.CompletedTurns != 0 || cp.FormatRetries != 0 || cp.RepairPromptTokens != 0 ||
+		!reflect.DeepEqual(cp.Messages, s.requests[0].Messages) {
+		t.Fatalf("unexpected task-only accounting: %+v", cp)
 	}
-	cfg.Resume = &cp
-	cfg.OnCheckpoint = nil
+	cfg.Resume, cfg.OnCheckpoint = &cp, nil
 	s.requests = nil
 	res, err = Run(t.Context(), s, cfg, nil)
-	if err == nil || len(s.requests) != 1 || s.requests[0].MaxTokens != 64 || res.Stats.FormatRetries != 2 || res.Usage.Total() != 12 {
-		t.Fatalf("resume reset the retry or token budget: requests=%d stats=%+v err=%v", len(s.requests), res.Stats, err)
+	if err == nil || !strings.Contains(err.Error(), "cut off") || res.Stats.FormatRetries != 2 || len(s.requests) != 3 ||
+		s.requests[0].MaxTokens != 64 || s.requests[1].MaxTokens != 52 || s.requests[2].MaxTokens != 40 ||
+		res.Usage.Total() != 36 || !reflect.DeepEqual(s.requests[0].Messages, cp.Messages) {
+		t.Fatalf("fresh repairs must spend the remaining budget: calls=%d stats=%+v err=%v", len(s.requests), res.Stats, err)
 	}
-	s.requests = nil
+	// An old reminder cannot grant a new attempt another grace turn.
 	cfg.MaxTokens = cp.PriorUsage.Total()
-	res, err = Run(t.Context(), s, cfg, nil)
-	if err == nil || res.Stats.StopReason != StopReasonTokens || len(s.requests) != 0 {
-		t.Fatalf("exhausted resume: requests=%d stats=%+v err=%v", len(s.requests), res.Stats, err)
+	for _, active := range []bool{false, true} {
+		cp.LimitReminderActive = active
+		s.requests = nil
+		res, err = Run(t.Context(), s, cfg, nil)
+		if err != errTokenLimit || res.Stats.StopReason != StopReasonTokens || len(s.requests) != 0 {
+			t.Fatalf("exhausted resume with reminder=%v: calls=%d stats=%+v err=%v", active, len(s.requests), res.Stats, err)
+		}
 	}
-	// A hard reminder already in the checkpoint permits the existing
-	// grace turn, but cannot restore the much larger provider default.
-	cp.LimitReminderActive = true
-	cfg.Effort = "none"
-	s.responses = [][]llm.Event{textEvents("done", "stop")}
-	res, err = Run(t.Context(), s, cfg, nil)
-	if err != nil || len(s.requests) != 1 || s.requests[0].MaxTokens > cfg.MaxTokens || s.requests[0].MaxTokens <= 0 ||
-		s.requests[0].Effort != "none" || s.requests[0].ToolChoice != llm.ToolChoiceNone {
-		t.Fatalf("grace turn: requests=%d stats=%+v err=%v", len(s.requests), res.Stats, err)
-	}
-	s.requests = nil
-	cfg.MaxTokens, cfg.Effort = 0, "high"
-	cp.ContextFuseActive = true
-	res, err = Run(t.Context(), s, cfg, nil)
-	if err != nil || res.Text != "done" || len(s.requests) != 1 || s.requests[0].MaxTokens != wrapUpMaxTokens(cfg.ContextWindow) ||
-		s.requests[0].Effort != "low" || s.requests[0].ToolChoice != llm.ToolChoiceNone {
-		t.Fatalf("context wrap-up: requests=%d stats=%+v err=%v", len(s.requests), res.Stats, err)
+}
+
+func TestFlashLiveWrapUpKeepsOutputAndEffortLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name, effort, wantEffort string
+		input, limit             int
+		stop                     StopReason
+	}{
+		{"token", "none", "none", 34, 36, StopReasonTokens},
+		{"context", "high", "low", 30000, 0, StopReasonContextWindow},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			turn := toolEvents("noop", "{}")
+			turn[len(turn)-2].Usage = &llm.Usage{UncachedInput: tc.input, Output: 2}
+			s := flashStreamer{&fakeStreamer{responses: [][]llm.Event{turn, textEvents("done", "stop")}}}
+			cfg := RunConfig{Model: flashModel, Effort: tc.effort, Tools: []Tool{dummyTool{}}, MaxTurns: 8, MaxTokens: tc.limit, ContextWindow: 32000}
+			res, err := Run(t.Context(), s, cfg, []llm.Part{{Text: "task"}})
+			if err != nil || res.Stats.StopReason != tc.stop || res.Text != "done" || len(s.requests) != 2 {
+				t.Fatalf("live wrap-up: calls=%d stats=%+v err=%v", len(s.requests), res.Stats, err)
+			}
+			last := s.requests[1]
+			wantLimit := tc.limit
+			if wantLimit == 0 {
+				wantLimit = wrapUpMaxTokens(cfg.ContextWindow)
+			}
+			if last.ToolChoice != llm.ToolChoiceNone || last.Effort != tc.wantEffort || last.MaxTokens != wantLimit {
+				t.Fatalf("wrap-up effort=%s choice=%s limit=%d want %d", last.Effort, last.ToolChoice, last.MaxTokens, wantLimit)
+			}
+		})
 	}
 }
