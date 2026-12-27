@@ -44,6 +44,8 @@ var ErrStopped = errors.New("engine stopped")
 var ErrHandoffBusy = errors.New("engine is completing a publish or reply write")
 
 type Attempt struct {
+	retryBinding       *gh.ReadBinding
+	cliRetry           bool
 	replyLogin         string
 	replyViewer        int64
 	RefreshPending     func(context.Context) ([]followup.Recheck, error)

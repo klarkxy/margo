@@ -198,6 +198,27 @@ func TestInvitationEndpointFailureRetryPolicy(t *testing.T) {
 	}
 }
 
+func TestBoundInvitationRefusesChangedCredential(t *testing.T) {
+	var patches atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPatch {
+			patches.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		fmt.Fprint(w, `[{"id":12,"repository":{"full_name":"o/r"}}]`)
+	}))
+	defer server.Close()
+	c := &Client{BaseURL: server.URL, HTTP: server.Client(), Token: "first"}
+	ctx := c.BindWrite(t.Context())
+	// A default client can rotate after identity verification but before the
+	// lookup starts. The lookup's own token check cannot detect that interval.
+	c.setToken("second")
+	if _, err := c.AcceptRepositoryInvitation(ctx, "o/r"); err == nil || patches.Load() != 0 {
+		t.Fatalf("credential change allowed PATCH: err=%v writes=%d", err, patches.Load())
+	}
+}
+
 func TestAcceptRepositoryInvitation(t *testing.T) {
 	var patched atomic.Int32
 	var listCalls atomic.Int32

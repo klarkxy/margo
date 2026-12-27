@@ -100,10 +100,18 @@ func (x RunnerExecutor) prepare(ctx context.Context, cfg store.Config, a Attempt
 		// failing with IncompleteRetryableError when no follow-up batch retry exists.
 		retriesRemaining = 0
 	}
+	client := x.githubClient()
+	if a.retryBinding != nil {
+		var err error
+		ctx, err = a.retryBinding.Bind(ctx, client, a.Me)
+		if err != nil {
+			return ExecResult{Err: err}
+		}
+	}
 	deps := runner.Deps{
 		Config:           cfg,
 		Ledger:           x.Book,
-		GitHub:           x.githubClient(),
+		GitHub:           client,
 		NewGitHub:        x.NewGitHub,
 		Pool:             x.Pool,
 		Live:             x.Live,
@@ -179,11 +187,11 @@ func (x RunnerExecutor) prepare(ctx context.Context, cfg store.Config, a Attempt
 	return out
 }
 
-// requestMaxLines resolves the review-scope line limit for one attempt. Only
-// automatic reviews carry a limit; the runner never decides how a review was
-// triggered.
+// Watch and retry attempts honor the current repository limit, even if the
+// limit changed after a different failure. A new manual review is unpinned.
 func requestMaxLines(cfg store.Config, a Attempt) int {
-	if a.Trigger != policy.TriggerWatch {
+	if a.Trigger != policy.TriggerWatch && a.Trigger != policy.TriggerBatchRetry &&
+		!(a.Trigger == policy.TriggerManual && (a.ExpectedHead != "" || a.cliRetry)) {
 		return 0
 	}
 	return store.MaxLinesFor(cfg, store.FindRepo(cfg, a.PR.FullName()))

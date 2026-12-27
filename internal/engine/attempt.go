@@ -60,6 +60,15 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 	}
 	if req := e.book.Request(pr.key); req != nil && req.ID == d.RequestID {
 		attempt.ExpectedHead = req.Head
+		attempt.cliRetry = req.Via == ViaCLIRetry
+		if req.RetryAccount != "" {
+			// Capture before rechecking the watcher. A client swap can occur
+			// independently of the actor, even before the executor starts.
+			attempt.retryBinding = e.readClient().PinReads(req.RetryAccount)
+			if !strings.EqualFold(req.RetryAccount, e.retryLogin()) {
+				return false
+			}
+		}
 	}
 	if target != nil {
 		attempt.ExpectedHead = head

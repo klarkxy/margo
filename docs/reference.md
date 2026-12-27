@@ -108,7 +108,7 @@ margo config explain --repo my-org/service
 margo serve status
 ```
 
-`max_lines` caps the review scope by changed lines. Set it globally in `config.json` or per repository in `repos[]`; the repository value overrides the global one. The two scopes read `0` differently: a global `0` or an omitted global value means no limit, while a repository `0`, `default` or `unlimited` clears the repository override so the repository follows the global value. A negative value is rejected in either scope. The limit applies to automatic watch reviews only, so a manual review from the tray or the CLI is never limited. The count comes from the diff Margo will actually review (added plus deleted lines), so lockfiles, generated files, binaries and other excluded files do not count. An oversized pull request is skipped before any model call and recorded as `too_large`, which is not retried on the same head and is judged again after a new commit:
+`max_lines` caps the review scope by changed lines. Set it globally in `config.json` or per repository in `repos[]`; the repository value overrides the global one. The two scopes read `0` differently: a global `0` or an omitted global value means no limit, while a repository `0`, `default` or `unlimited` clears the repository override so the repository follows the global value. A negative value is rejected in either scope. The limit applies to watch reviews, single retries in the tray, batch retries and `margo jobs retry`. Starting a new manual review in the tray or with `margo pr` bypasses the limit. The count comes from the diff Margo will actually review (added plus deleted lines), so lockfiles, generated files, binaries and other excluded files do not count. An oversized pull request is skipped before any model call and recorded as `too_large`, which is not retried on the same head and is judged again after a new commit:
 
 ```sh
 # Skip automatic reviews of pull requests above 5000 changed lines
@@ -118,6 +118,8 @@ margo repos set my-org/service --max-lines 5000
 margo repos set my-org/service --max-lines unlimited
 margo config explain --repo my-org/service
 ```
+
+A `too_large` attempt ID stays ineligible for `margo jobs retry` after a new commit or a limit change. Watch reviews reassess the new commit. To explicitly review the current head without the line limit, start a new manual review with `margo pr`.
 
 `--max-lines unlimited`, `--max-lines default` and `--max-lines 0` all clear the repository override so the repository follows the global `max_lines`; none of them exempts the repository from a global limit. With a global limit of 100 and a repository override of 5000, clearing the override brings that repository back to 100, and `margo config explain --repo` reports `source=config`.
 
