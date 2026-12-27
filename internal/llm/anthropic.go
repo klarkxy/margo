@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"iter"
 	"strings"
 )
@@ -233,7 +232,7 @@ func (c *Client) streamAnthropic(ctx context.Context, req Request) iter.Seq2[Eve
 			} `json:"error"`
 		}
 		if err := json.Unmarshal([]byte(msg.Data), &ev); err != nil {
-			yield(Event{}, fmt.Errorf("decode anthropic stream event: %w", err))
+			yield(Event{}, streamProtocolErrorf("decode anthropic stream event: %w", err))
 			return false
 		}
 		// message_start and message_delta report cumulative counts. A
@@ -274,9 +273,12 @@ func (c *Client) streamAnthropic(ctx context.Context, req Request) iter.Seq2[Eve
 				ID   string `json:"id"`
 				Name string `json:"name"`
 			}
-			_ = json.Unmarshal(ev.ContentBlock, &block)
+			if err := json.Unmarshal(ev.ContentBlock, &block); err != nil {
+				yield(Event{}, streamProtocolErrorf("decode anthropic content block: %w", err))
+				return false
+			}
 			if prev := blocks[ev.Index]; prev != nil && (prev.typeName == "tool_use" || block.Type == "tool_use") {
-				yield(Event{}, errors.New("anthropic: overlapping tool blocks"))
+				yield(Event{}, streamProtocolErrorf("anthropic: overlapping tool blocks"))
 				return false
 			}
 			st := &anthropicBlockState{typeName: block.Type}
@@ -296,7 +298,10 @@ func (c *Client) streamAnthropic(ctx context.Context, req Request) iter.Seq2[Eve
 				Signature   string `json:"signature"`
 				PartialJSON string `json:"partial_json"`
 			}
-			_ = json.Unmarshal(ev.Delta, &delta)
+			if err := json.Unmarshal(ev.Delta, &delta); err != nil {
+				yield(Event{}, streamProtocolErrorf("decode anthropic content delta: %w", err))
+				return false
+			}
 			st := blocks[ev.Index]
 			switch delta.Type {
 			case "text_delta":
@@ -313,7 +318,7 @@ func (c *Client) streamAnthropic(ctx context.Context, req Request) iter.Seq2[Eve
 				return yield(Event{Kind: EventReasoningDelta, Reasoning: &ReasoningBlock{Index: ev.Index, Protocol: ProtocolAnthropic, SignatureDelta: delta.Signature}}, nil)
 			case "input_json_delta":
 				if st == nil || st.typeName != "tool_use" {
-					yield(Event{}, errors.New("anthropic: tool arguments outside a tool block"))
+					yield(Event{}, streamProtocolErrorf("anthropic: tool arguments outside a tool block"))
 					return false
 				}
 				return yield(Event{Kind: EventToolCallArgsDelta, ToolCall: &ToolCallDelta{Index: ev.Index, Args: delta.PartialJSON}}, nil)
@@ -335,7 +340,13 @@ func (c *Client) streamAnthropic(ctx context.Context, req Request) iter.Seq2[Eve
 			var delta struct {
 				StopReason string `json:"stop_reason"`
 			}
-			_ = json.Unmarshal(ev.Delta, &delta)
+			if len(ev.Delta) == 0 {
+				return true // Usage-only message delta.
+			}
+			if err := json.Unmarshal(ev.Delta, &delta); err != nil {
+				yield(Event{}, streamProtocolErrorf("decode anthropic message delta: %w", err))
+				return false
+			}
 			if delta.StopReason != "" {
 				finished = true
 				return yield(Event{Kind: EventDone, StopReason: delta.StopReason}, nil)

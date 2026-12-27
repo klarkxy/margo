@@ -116,6 +116,7 @@ func (e *Engine) indexPreflightFailure(pr *prState, ev state.AttemptEvent) {
 	pr.summaries = append(pr.summaries, policy.AttemptSummary{
 		ID: v.ID, Head: v.Head, Trigger: v.Trigger, Retry: v.Retry, RequestID: ev.RequestID,
 		Outcome: v.Outcome, ErrorClass: v.ErrorClass, StartedAt: ev.At, FinishedAt: ev.At,
+		PreflightOnly: true,
 	})
 	pr.dirty = true
 }

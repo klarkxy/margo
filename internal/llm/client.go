@@ -210,7 +210,7 @@ func (b *streamBody) Close() error {
 func (c *Client) post(ctx context.Context, protocol string, payload any, sessionID string, idle time.Duration) (*http.Response, error) {
 	req, err := c.newRequest(ctx, protocol, payload, sessionID)
 	if err != nil {
-		return nil, err
+		return nil, &RequestError{Err: err}
 	}
 	httpClient := c.httpClient()
 	if c.Provider.InstanceID != "" {
@@ -239,7 +239,7 @@ func (c *Client) post(ctx context.Context, protocol string, payload any, session
 		if isTransientTransportError(err) {
 			return nil, &TransportError{Err: err}
 		}
-		return nil, err
+		return nil, &RequestError{Err: err}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		// A stalled error body must not conceal an explicit rejection or

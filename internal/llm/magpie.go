@@ -145,6 +145,13 @@ func DetectMagpie(ctx context.Context) (Provider, bool) {
 
 var magpieProbeTimeout = 2 * time.Second
 
+// MagpieIdentityError is a terminal refusal before the model request.
+// An unverified gateway must not receive a prompt or supply its diagnostic.
+type MagpieIdentityError struct{ Err error }
+
+func (e *MagpieIdentityError) Error() string { return "verify local magpie identity: " + e.Err.Error() }
+func (e *MagpieIdentityError) Unwrap() error { return e.Err }
+
 type magpieProbeTimeoutError struct{ timeout time.Duration }
 
 func (e magpieProbeTimeoutError) Error() string {
@@ -160,7 +167,7 @@ func verifyMagpieIdentity(ctx context.Context, baseURL, expectedInstanceID strin
 func verifyMagpieIdentityWithTimeout(ctx context.Context, baseURL, expectedInstanceID string, httpClient *http.Client, timeout time.Duration) error {
 	expected := strings.TrimSpace(expectedInstanceID)
 	if expected == "" {
-		return errors.New("local magpie instance_id is required")
+		return &MagpieIdentityError{Err: errors.New("local magpie instance_id is required")}
 	}
 	if httpClient == nil {
 		httpClient = defaultHTTPClient
@@ -172,7 +179,7 @@ func verifyMagpieIdentityWithTimeout(ctx context.Context, baseURL, expectedInsta
 	defer cancel()
 	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, strings.TrimRight(baseURL, "/")+"/api/hello", nil)
 	if err != nil {
-		return err
+		return &MagpieIdentityError{Err: err}
 	}
 	req.Header.Set("User-Agent", "Margo/"+Version)
 	resp, err := httpClient.Do(req)
@@ -183,35 +190,43 @@ func verifyMagpieIdentityWithTimeout(ctx context.Context, baseURL, expectedInsta
 		if errors.Is(err, context.DeadlineExceeded) || probeCtx.Err() == context.DeadlineExceeded {
 			return &TransportError{Err: magpieProbeTimeoutError{timeout: timeout}}
 		}
-		wrapped := fmt.Errorf("verify local magpie identity: %w", err)
 		if isTransientTransportError(err) {
-			return &TransportError{Err: wrapped}
+			return &TransportError{Err: fmt.Errorf("verify local magpie identity: %w", err)}
 		}
-		return wrapped
+		return &MagpieIdentityError{Err: err}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("verify local magpie identity: unexpected status %d", resp.StatusCode)
+		// Keep status and backoff, but never use an unverified response
+		// body for diagnostics, credentials or billing classification.
+		status := newProviderHTTPError(resp.StatusCode, resp.Header, time.Now(), "", "")
+		return fmt.Errorf("verify local magpie identity: %w", status)
 	}
-	var hello struct {
-		Name       string `json:"name"`
-		InstanceID string `json:"instance_id"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&hello); err != nil {
+	// Separate transport truncation from a fully delivered but invalid
+	// identity document. A JSON decoder can report unexpected EOF for both.
+	const maxHello = 64 << 10
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxHello+1))
+	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		if errors.Is(err, context.DeadlineExceeded) || probeCtx.Err() == context.DeadlineExceeded {
 			return &TransportError{Err: magpieProbeTimeoutError{timeout: timeout}}
 		}
-		return errors.New("verify local magpie identity: endpoint is not a trusted magpie gateway")
+		if isTransientTransportError(err) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return &TransportError{Err: fmt.Errorf("verify local magpie identity: %w", err)}
+		}
 	}
-	if hello.Name != "magpie" {
-		return errors.New("verify local magpie identity: endpoint is not a trusted magpie gateway")
+	var hello struct {
+		Name       string `json:"name"`
+		InstanceID string `json:"instance_id"`
+	}
+	if err != nil || len(body) > maxHello || json.Unmarshal(body, &hello) != nil || hello.Name != "magpie" {
+		return &MagpieIdentityError{Err: errors.New("endpoint is not a trusted magpie gateway")}
 	}
 	actual := strings.TrimSpace(hello.InstanceID)
 	if subtle.ConstantTimeCompare([]byte(actual), []byte(expected)) != 1 {
-		return errors.New("verify local magpie identity: instance_id mismatch")
+		return &MagpieIdentityError{Err: errors.New("instance_id mismatch")}
 	}
 	return nil
 }
@@ -346,6 +361,9 @@ func fetchMagpieModelsWithRetry(ctx context.Context, provider Provider) ([]Magpi
 		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
+		}
+		if errors.As(err, new(*MagpieIdentityError)) {
+			return nil, err
 		}
 		// A catalog retry cannot resolve an account rejection or a long
 		// provider cooldown. Keep the short retry for transient failures.

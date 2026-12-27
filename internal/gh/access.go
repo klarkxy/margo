@@ -297,6 +297,12 @@ type accessInvite struct {
 // for fullName ("owner/repo") using this client's authenticated account and
 // accepts it via PATCH /user/repository_invitations/{id}.
 func (c *Client) AcceptRepositoryInvitation(ctx context.Context, fullName string) (string, error) {
+	return c.AcceptRepositoryInvitationGuarded(ctx, fullName, nil)
+}
+
+// AcceptRepositoryInvitationGuarded resolves the invitation before taking
+// the caller's account lock. A successful guard returns its release function.
+func (c *Client) AcceptRepositoryInvitationGuarded(ctx context.Context, fullName string, guard func() (func(), error)) (string, error) {
 	fullName = strings.TrimSpace(fullName)
 	owner, repo, ok := strings.Cut(fullName, "/")
 	if !ok || owner == "" || repo == "" || strings.Contains(repo, "/") || strings.ContainsAny(fullName, " \t\r\n") {
@@ -343,6 +349,13 @@ func (c *Client) AcceptRepositoryInvitation(ctx context.Context, fullName string
 	}
 	if found.ID <= 0 {
 		return "", fmt.Errorf("repository invitation for %s has invalid id %d", fullName, found.ID)
+	}
+	if guard != nil {
+		release, err := guard()
+		if err != nil {
+			return "", err
+		}
+		defer release()
 	}
 	if c.currentToken() != token {
 		return "", fmt.Errorf("GitHub credentials changed while resolving invitation for %s; retry the request", fullName)

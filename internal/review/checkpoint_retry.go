@@ -13,6 +13,13 @@ import (
 // crediting read evidence. In particular, an in-flight request timing out says
 // nothing about the health of the preceding completed tool round.
 func (c *checkpointCoordinator) runAgent(ctx context.Context, name string, client agent.Streamer, cfg agent.RunConfig, initial []llm.Part, seed func(*agent.TurnCheckpoint)) (agent.Result, error) {
+	res, _, err := c.runAgentWithOwnership(ctx, name, client, cfg, initial, seed)
+	return res, err
+}
+
+// Recheck validation continues after the stream returns. Use the same
+// ownership decision for validation failures and stream failures.
+func (c *checkpointCoordinator) runAgentWithOwnership(ctx context.Context, name string, client agent.Streamer, cfg agent.RunConfig, initial []llm.Part, seed func(*agent.TurnCheckpoint)) (agent.Result, bool, error) {
 	cfg.Resume, cfg.OnCheckpoint = c.agentHooks(name, cfg)
 	// A fallback endpoint can hit its own fuse before it has produced any
 	// checkpoint. It must not erase another endpoint's resumable history.
@@ -61,7 +68,7 @@ func (c *checkpointCoordinator) runAgent(ctx context.Context, name string, clien
 			}
 		}
 	}
-	return res, err
+	return res, ownsTurn, err
 }
 
 func (c *checkpointCoordinator) agentHooks(name string, cfg agent.RunConfig) (*agent.TurnCheckpoint, func(agent.TurnCheckpoint)) {
@@ -73,7 +80,11 @@ func (c *checkpointCoordinator) agentHooks(name string, cfg agent.RunConfig) (*a
 	c.mu.Unlock()
 	var resume *agent.TurnCheckpoint
 	if model := workerCheckpointModel(cfg); ok && (existing.Model == "" || model == "" || existing.Model == model) {
-		clean := existing.ForRetry(cfg.MaxTurns, cfg.MaxTokens)
+		// Never seed recheck evidence from a legacy forced final turn.
+		var clean *agent.TurnCheckpoint
+		if name != "recheck" || !existing.LimitReminderFired {
+			clean = existing.ForRetry(cfg.MaxTurns, cfg.MaxTokens)
+		}
 		resume = workerHistoryForRetry(clean, cfg)
 		// An incompatible planner tail cannot be replayed on the current
 		// survey. Keep an otherwise valid turn rejected only by the window

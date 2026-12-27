@@ -734,6 +734,10 @@ func TestEarlyValidationClearsStaleManifestAndKeepsLogDir(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer artifacts.Close()
+	staleAssessment := filepath.Join(artifacts.Dir, "assessment.json")
+	if err := os.WriteFile(staleAssessment, []byte(`{"verdict":"approved"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	stalePath := filepath.Join(artifacts.Dir, "manifest.json")
 	if err := os.WriteFile(stalePath, []byte(`{"status":"complete"}`), 0o600); err != nil {
 		t.Fatal(err)
@@ -751,6 +755,9 @@ func TestEarlyValidationClearsStaleManifestAndKeepsLogDir(t *testing.T) {
 	}
 	if strings.Contains(string(raw), `"complete"`) || !strings.Contains(string(raw), `"failed"`) {
 		t.Fatalf("stale manifest.json was not overwritten: %s", raw)
+	}
+	if _, err := os.Stat(staleAssessment); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed run without a planner left a stale assessment: %v", err)
 	}
 }
 

@@ -123,6 +123,7 @@ type ReviewParams struct {
 }
 
 type Request struct {
+	RetryAccount   string       `json:"retry_account,omitempty"`
 	BatchAccount   string       `json:"batch_account,omitempty"`
 	BatchAttemptID string       `json:"batch_attempt_id,omitempty"`
 	Head           string       `json:"head,omitempty"`

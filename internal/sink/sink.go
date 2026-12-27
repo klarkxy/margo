@@ -1,6 +1,7 @@
 package sink
 
 import (
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -22,6 +23,13 @@ type Metadata struct {
 	Warnings             []string               `json:"warnings,omitempty"`
 	LogDir               string                 `json:"log_dir,omitempty"`
 	LiveInput            bool                   `json:"live_input,omitempty"`
+}
+
+// Older drafts can still carry the planner's original approval.
+func (m Metadata) MarshalJSON() ([]byte, error) {
+	type wire Metadata
+	m.Assessment = m.Coverage.ReportAssessment(m.Assessment)
+	return json.Marshal(wire(m))
 }
 
 type ExcludedFile struct {
@@ -255,6 +263,7 @@ func Markdown(findings []finding.Finding, meta Metadata) string {
 }
 
 func (l ReportLanguage) Markdown(findings []finding.Finding, meta Metadata) string {
+	meta.Assessment = meta.Coverage.ReportAssessment(meta.Assessment)
 	labels := labelsFor(string(l))
 	SortFindings(findings)
 	var b strings.Builder

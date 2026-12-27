@@ -355,6 +355,10 @@ func (b *ManifestBuilder) SealDirections() error {
 // a fatal invariant error). Its presence forces Status to CoverageFailed while
 // leaving already-completed outcomes intact. First recorded cause wins.
 func (b *ManifestBuilder) SetRunFailure(class store.FailureClass, reason string) error {
+	return b.setRunFailure(class, reason, false)
+}
+
+func (b *ManifestBuilder) setRunFailure(class store.FailureClass, reason string, recheckOnly bool) error {
 	if b == nil {
 		return errNilManifest
 	}
@@ -373,6 +377,7 @@ func (b *ManifestBuilder) SetRunFailure(class store.FailureClass, reason string)
 		return fmt.Errorf("manifest: run_failure already set to %q, cannot change to %q", b.runFailure.Classification, class)
 	}
 	b.runFailure = &store.RunFailure{
+		RecheckOnly:    recheckOnly,
 		Classification: class,
 		Reason:         sanitizeManifestReason(reason),
 	}
@@ -1013,14 +1018,7 @@ func classifyFailure(err error) store.FailureClass {
 	if errors.Is(err, llm.ErrMissingAPIKey) || missingModelEndpoint(err) {
 		return store.FailureConfiguration
 	}
-	var httpErr *llm.HTTPError
-	var transportErr *llm.TransportError
-	var closed *llm.StreamClosedError
-	var streamErr *llm.StreamError
-	// A non-retryable stream rejection can mention a provider setting
-	// such as budget_tokens. It says nothing about the agent's local limits.
-	if errors.As(err, &httpErr) || errors.As(err, &transportErr) || errors.As(err, &closed) ||
-		errors.As(err, &streamErr) || llm.IsFailoverEligibleError(err) {
+	if providerFailure(err) {
 		return store.FailureProvider
 	}
 	var disabled *agent.DisabledToolsError
