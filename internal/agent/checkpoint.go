@@ -22,10 +22,19 @@ type TurnCheckpoint struct {
 	StopReason             StopReason     `json:"stop_reason,omitempty"`
 	ToolFailureStreaks     map[string]int `json:"tool_failure_streaks,omitempty"`
 	FormatRetries          int            `json:"format_retries,omitempty"`
+	DisabledToolTurns      int            `json:"disabled_tool_turns,omitempty"`
+	BudgetOutputTokens     int            `json:"budget_output_tokens,omitempty"`
+	WrapUpCauses           []string       `json:"wrap_up_causes,omitempty"`
 	SearchCheckpointRounds int            `json:"search_checkpoint_rounds,omitempty"`
 	SearchCheckpointFired  bool           `json:"search_checkpoint_fired,omitempty"`
 	DegradedEffortCap      string         `json:"degraded_effort_cap,omitempty"`
 	StreamDrops            int            `json:"stream_drops,omitempty"`
+}
+
+// PriorBudgetOutput returns the exact per-request sum for new checkpoints.
+// Legacy checkpoints only have aggregate usage, which gives a lower bound.
+func (cp *TurnCheckpoint) PriorBudgetOutput() int {
+	return max(cp.BudgetOutputTokens, cp.PriorUsage.BudgetOutputTokens())
 }
 
 func (cp *TurnCheckpoint) ValidFor(model string, baseHistoryLen int) bool {

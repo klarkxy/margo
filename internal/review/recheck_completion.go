@@ -57,7 +57,7 @@ func recheckFailureClass(err error, stats agent.Stats) store.FailureClass {
 		return store.FailureFormat
 	}
 	if errors.Is(err, errTruncatedRecheck) {
-		return classifyStopReason(stats)
+		return classifyStopReason(stats.StopReason)
 	}
 	return classifyFailure(err)
 }

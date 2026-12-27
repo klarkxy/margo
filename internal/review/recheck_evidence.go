@@ -376,8 +376,7 @@ func runTargetOnlyRecheck(
 		_ = artifacts.WriteJSON("failures.json", result.Failures)
 	}
 	_ = artifacts.WriteDebugJSON("agents.json", result.Agents)
-	metrics.Finalize(result.Duration)
-	_ = metrics.WriteTo(artifacts)
+	result.finalizeMetrics(metrics, artifacts)
 	return result, retErr
 }
 
@@ -468,8 +467,8 @@ func runRecheckWithCheckpoint(
 		resume = nil
 	}
 	fileReader.head = opts.Input.Head
-	fileReader.seedFromResumedTurnCheckpoint(resume)
 	cfg := agent.RunConfig{
+		OnStart:         fileReader.seedFromResumedTurnCheckpoint,
 		Model:           slot.Model,
 		CheckpointModel: slot.Name,
 		Effort:          effort,
@@ -505,6 +504,7 @@ func runRecheckWithCheckpoint(
 	report.Stats = res.Stats
 	addUsage("recheck", res.Usage)
 	if err != nil {
+		cp.clearExhaustedProgress("recheck", err)
 		finish(err)
 		return out
 	}

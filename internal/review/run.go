@@ -106,6 +106,7 @@ type Result struct {
 	Excluded             []sink.ExcludedFile
 	Usage                llm.Usage
 	UsageByAgent         map[string]llm.Usage
+	ZeroUsageTurns       int `json:"-"` // Completed turns without reported input usage.
 	LogDir               string
 	Duration             time.Duration
 	IncompleteDirections []string
@@ -116,6 +117,13 @@ type Result struct {
 	FilterReport         *ConservativeFilterReport
 	Manifest             *CoverageManifest
 	Coverage             *store.CoverageSummary
+}
+
+func (r *Result) finalizeMetrics(metrics *MetricsCollector, artifacts *Artifacts) {
+	for _, a := range metrics.Finalize(r.Duration).Agents {
+		r.ZeroUsageTurns += a.ZeroUsageTurns
+	}
+	_ = metrics.WriteTo(artifacts)
 }
 
 func normalizePlan(plan string) string {
@@ -385,8 +393,8 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	opts.scaleBudget = reviewScaleBudgetFor(opts.Input, opts.Intensity)
 	if opts.SoftOutputTokenBudget > 0 {
 		opts.scaleBudget.SoftOutputTokenLimit = opts.SoftOutputTokenBudget
+		opts.budgetTracker = newSoftBudgetTracker()
 	}
-	opts.budgetTracker = newSoftBudgetTracker()
 	if opts.TargetOnly {
 		return runTargetOnlyRecheck(ctx, opts, artifacts, started, budgetFired, snapshotErr, earlyFailResult, progress)
 	}
@@ -527,8 +535,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 				result.Coverage = &summary
 				_ = artifacts.WriteJSON("manifest.json", result.Manifest)
 			}
-			metrics.Finalize(result.Duration)
-			_ = metrics.WriteTo(artifacts)
+			result.finalizeMetrics(metrics, artifacts)
 		})
 	}
 	defer finalize()
@@ -1276,21 +1283,26 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 	}
 	surveyEndpoint := opts.checkpointEndpoint()
 	resume, onCheckpoint := cp.agentHooks("survey", nil, surveyEndpoint)
-	var wrapUp *peerWrapUpCoordinator
-	if budget, _ := ctx.Value(budgetKey{}).(*timeBudget); budget != nil {
-		wrapUp = newPeerWrapUpCoordinator(ctx, peerWrapUpConfig{
-			Total:            1,
-			RemainingTime:    budget.remaining,
-			SoftTimeFraction: surveyTimeFraction,
-			TimeMessage:      surveyTimeMessage,
-		})
-		defer wrapUp.Close()
-		wrapUp.MarkStarted(0)
+	// A fast model can exhaust every survey turn before a time-based hint.
+	// Keep enough turns for a concise handoff even without a wall-clock limit.
+	wrapUpCfg := peerWrapUpConfig{
+		Total:            1,
+		SoftTurnBudget:   scaleBudget.SurveyMaxTurns,
+		SoftTurnFraction: 0.5,
+		TurnMessage:      surveyTurnMessage,
+		SoftTimeFraction: surveyTimeFraction,
+		TimeMessage:      surveyTimeMessage,
 	}
+	if budget, _ := ctx.Value(budgetKey{}).(*timeBudget); budget != nil {
+		wrapUpCfg.RemainingTime = budget.remaining
+	}
+	wrapUp := newPeerWrapUpCoordinator(ctx, wrapUpCfg)
+	defer wrapUp.Close()
 	cfg := agent.RunConfig{
 		Model:           opts.Model,
 		CheckpointModel: surveyEndpoint,
 		WrapUpSignal:    wrapUp.Signal(0),
+		OnStart:         func(cp *agent.TurnCheckpoint) { wrapUp.start(0, cp) },
 		Effort:          effort,
 		SessionID:       opts.sessionID,
 		System:          common.System,
@@ -1301,7 +1313,7 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 		CanFailover:     opts.canFailover,
 		Logger:          logger,
 		Observer:        agentObserverInterface(obs),
-		OnLiveEvent:     wrapLiveEventWithBudget(liveWorker.OnAgentEvent, opts.budgetTracker),
+		OnLiveEvent:     wrapUp.observe(0, wrapLiveEventWithBudget(liveWorker.OnAgentEvent, opts.budgetTracker)),
 		Resume:          resume,
 		OnCheckpoint:    onCheckpoint,
 	}
@@ -1315,6 +1327,7 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 	report.Stats = res.Stats
 	addUsage("survey", res.Usage)
 	if err != nil {
+		cp.clearExhaustedProgress("survey", err)
 		err = timeoutError(ctx, err, opts.Timeout)
 		report.fail(err)
 	}
@@ -1388,6 +1401,7 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 	report.Stats = res.Stats
 	addUsage("planner", res.Usage)
 	if runErr != nil {
+		cp.clearExhaustedProgress("planner", runErr)
 		err = timeoutError(ctx, runErr, opts.Timeout)
 		report.fail(err)
 		return nil, nil, report, res.Usage, err
@@ -1450,8 +1464,9 @@ func runDirectionReviewersWithCheckpoint(
 
 	scaleBudget := opts.effectiveScaleBudget()
 	wrapUpCfg := peerWrapUpConfig{
-		Total:          liveCount,
-		SoftTurnBudget: scaleBudget.DirectionMaxTurns,
+		Total:                 liveCount,
+		SoftTurnBudget:        scaleBudget.DirectionMaxTurns,
+		DirectionOutputBudget: scaleBudget.DirectionOutputBudget(),
 	}
 	if opts.budgetTracker != nil && scaleBudget.SoftOutputTokenLimit > 0 {
 		wrapUpCfg.SoftOutputTokenBudget = scaleBudget.SoftOutputTokenLimit
@@ -1588,7 +1603,6 @@ func runDirectionReviewersWithCheckpoint(
 			effort := opts.stageEffort(slot.Effort, stageReviewer)
 			obs.SetModel(slotMetricsModel(slot), effort, slot.spilled)
 
-			wrapUp.MarkStarted(liveIdx)
 			defer wrapUp.MarkFinished(liveIdx)
 
 			var history []llm.Message
@@ -1604,18 +1618,7 @@ func runDirectionReviewersWithCheckpoint(
 			if opts.Experiments.SearchCheckpointRounds > 0 && len(reviewed) > 1 {
 				searchCheckpointAfter = opts.Experiments.SearchCheckpointRounds
 			}
-			onDirLiveEvent := wrapLiveEventWithBudget(liveWorker.OnAgentEvent, opts.budgetTracker)
-			if wrapUp != nil {
-				baseLive := onDirLiveEvent
-				onDirLiveEvent = func(ev agent.LiveEvent) {
-					if baseLive != nil {
-						baseLive(ev)
-					}
-					if ev.Kind == agent.LiveEventTurnDone && ev.Turn > 0 {
-						wrapUp.RecordTurn(liveIdx, ev.Turn)
-					}
-				}
-			}
+			onDirLiveEvent := wrapUp.observe(liveIdx, wrapLiveEventWithBudget(liveWorker.OnAgentEvent, opts.budgetTracker))
 			cfg := agent.RunConfig{
 				Model:                 slot.Model,
 				CheckpointModel:       slot.Name,
@@ -1628,6 +1631,7 @@ func runDirectionReviewersWithCheckpoint(
 				ContextWindow:         slot.ContextWindow,
 				SearchCheckpointAfter: searchCheckpointAfter,
 				WrapUpSignal:          wrapUp.Signal(liveIdx),
+				OnStart:               func(cp *agent.TurnCheckpoint) { wrapUp.start(liveIdx, cp) },
 				IdleTimeout:           slot.IdleTimeout,
 				CanFailover:           opts.canFailover,
 				Logger:                logger,
