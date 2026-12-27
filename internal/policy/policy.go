@@ -954,7 +954,7 @@ func Backoff(retry int) time.Duration {
 }
 
 const (
-	DefaultQuotaCooldown     = 20 * time.Minute
+	DefaultQuotaCooldown     = llm.DefaultQuotaCooldown
 	DefaultAuthCooldown      = 2 * time.Minute
 	DefaultRateLimitCooldown = 2 * time.Minute
 	MinRateLimitCooldown     = 30 * time.Second

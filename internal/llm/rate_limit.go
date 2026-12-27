@@ -40,9 +40,13 @@ func (e *HTTPError) setLimits(header http.Header, received time.Time, raw string
 		if !allowanceSummary(raw) {
 			return // Preserve the existing cooldown for billing rejections.
 		}
-		// A gateway's generic Retry-After cannot override a later explicit
-		// not-before time. This deadline only informs the endpoint breaker.
-		delay = max(delay, allowanceResetDelay(raw, received))
+		// A generic header may extend a wait, but only an explicit
+		// allowance reset can justify a shorter wait than the fallback.
+		reset := allowanceResetDelay(raw, received)
+		if reset == 0 && delay < DefaultQuotaCooldown {
+			return
+		}
+		delay = max(delay, reset)
 	} else if delay == 0 && e.StatusCode == http.StatusTooManyRequests {
 		delay = usageResetDelay(raw, received)
 	}
@@ -86,6 +90,9 @@ func newStreamError(prefix, typ, code, summary, key, raw string) *StreamError {
 	}
 	return e
 }
+
+// DefaultQuotaCooldown is the breaker's fallback for undated quota errors.
+const DefaultQuotaCooldown = 20 * time.Minute
 
 // A gateway may forward a provider's dated usage reset without Retry-After.
 // Require a labeled timestamp and explicit zone. A bare date in a diagnostic
@@ -138,8 +145,9 @@ func usageResetDelay(body string, now time.Time) time.Duration {
 	return reset.Sub(now)
 }
 
-// The gateway omits the year. Only infer a nearby future date in its
-// timezone, including a January reset observed in December.
+// The gateway omits the year. Resolve the December/January boundary
+// in its zone before capping the delay. Treat December dates seen in
+// January as expired.
 func allowanceResetDelay(body string, now time.Time) time.Duration {
 	m := allowanceReset.FindStringSubmatch(body)
 	loc := resetLocation(m)
@@ -148,14 +156,17 @@ func allowanceResetDelay(body string, now time.Time) time.Duration {
 	}
 	local := now.In(loc)
 	year := local.Year()
-	if local.Month() == time.December && strings.EqualFold(m[1][:3], "Jan") {
+	switch {
+	case local.Month() == time.December && strings.EqualFold(m[1][:3], "Jan"):
 		year++
-	}
-	reset, err := time.ParseInLocation("2006 Jan 2 15:04", strconv.Itoa(year)+" "+m[1], loc)
-	if err != nil || !reset.After(now) || reset.Sub(now) > maxAllowanceDelay {
+	case local.Month() == time.January && strings.EqualFold(m[1][:3], "Dec"):
 		return 0
 	}
-	return reset.Sub(now)
+	reset, err := time.ParseInLocation("2006 Jan 2 15:04", strconv.Itoa(year)+" "+m[1], loc)
+	if err != nil || !reset.After(now) {
+		return 0
+	}
+	return min(reset.Sub(now), maxAllowanceDelay)
 }
 
 // QuotaResetAt bounds even very large Retry-After headers at the time

@@ -3,7 +3,11 @@ package policy
 import (
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/klarkxy/margo/internal/llm"
@@ -67,4 +71,59 @@ func TestAllowanceDoesNotShortenOrSpreadAcrossPool(t *testing.T) {
 	if !set.IsHealthy(pool[0], at.Add(4*time.Minute)) {
 		t.Fatal("new successful request should clear cooldown")
 	}
+}
+
+func TestAllowanceBreakerFromProviderResponse(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		now := time.Now().UTC()
+		const label = "out of its allowance: not asked again before "
+		reset := func(d time.Duration) string { return label + now.Add(d).Format("Jan 2 15:04 UTC") }
+		for _, tc := range []struct {
+			name, message, header string
+			want                  time.Duration // measured from receipt, including delayed reporting
+		}{
+			{"no date", "ChatGPT: The usage limit has been reached", "30", 2*time.Minute + DefaultQuotaCooldown},
+			{"invalid date", label + "Feb 30 10:52 UTC", "1", 2*time.Minute + DefaultQuotaCooldown},
+			{"expired date", reset(-time.Minute), "30", 2*time.Minute + DefaultQuotaCooldown},
+			{"short reset", reset(3 * time.Minute), "30", 3 * time.Minute},
+			{"elapsed reset", reset(time.Minute), "30", 0},
+			{"long reset", reset(10 * 24 * time.Hour), "30", 7 * 24 * time.Hour},
+			{"long reset without header", reset(10 * 24 * time.Hour), "", 7 * 24 * time.Hour},
+			{"below fallback", "Usage limit reached", "1199", 2*time.Minute + DefaultQuotaCooldown},
+			{"longer header", "Usage limit reached", "3600", time.Hour},
+			{"long header", "Usage limit reached", "864000", 7 * 24 * time.Hour},
+		} {
+			client := llm.Client{
+				Provider:   llm.Provider{Protocol: llm.ProtocolOpenAIChat, BaseURL: "https://provider.invalid", APIKey: "test-key"},
+				HTTPClient: &http.Client{Transport: allowanceResponse{header: tc.header, message: tc.message}},
+			}
+			var failure error
+			for _, err := range client.Stream(t.Context(), llm.Request{Model: "test", Messages: []llm.Message{llm.TextMessage("user", "test")}}) {
+				if err != nil {
+					failure = err
+				}
+			}
+			class := ClassifyError(failure)
+			if class != ErrClassProviderQuota || llm.IsTransientError(failure) {
+				t.Fatalf("%s: wrong classification: %v", tc.name, failure)
+			}
+			set := NewBreakerSet()
+			at := now.Add(2 * time.Minute)
+			set.RecordError("p/model", failure, class, at)
+			var want time.Time
+			if tc.want > 0 {
+				want = now.Add(tc.want)
+			}
+			if got := set.OpenUntil("p/model", at); !got.Equal(want) {
+				t.Errorf("%s: open until %v, want %v", tc.name, got, want)
+			}
+		}
+	})
+}
+
+type allowanceResponse struct{ header, message string }
+
+func (r allowanceResponse) RoundTrip(*http.Request) (*http.Response, error) {
+	body := fmt.Sprintf(`{"error":{"type":"usage_limit_reached","message":%q}}`, r.message)
+	return &http.Response{StatusCode: 429, Header: http.Header{"Retry-After": {r.header}}, Body: io.NopCloser(strings.NewReader(body))}, nil
 }

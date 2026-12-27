@@ -67,7 +67,12 @@ func TestAllowanceResetRequiresPlausibleZonedTime(t *testing.T) {
 		{"Jan 1 25:00 UTC+8", 0},
 		{"Feb 30 10:00 UTC", 0},
 		{"Dec 30 10:00 UTC", 0},
-		{"Jan 20 08:00 UTC+8", 0},
+		{"Jan 20 08:00 UTC+8", 7 * 24 * time.Hour},
+		{"Jan 10 00:05 UTC", 7 * 24 * time.Hour},
+		{"Jan 7 23:00 UTC", 7 * 24 * time.Hour},
+		{"Dec 31 23:59 UTC+8", 0}, // already January in the gateway's zone
+		{"Jan 1 07:00 UTC+8", 0},  // exactly now
+		{"Jan 1 06:59 UTC+8", 0},
 	} {
 		t.Run(tc.date, func(t *testing.T) {
 			body := "usage_limit_reached: (out of its allowance: not asked again before " + tc.date + ")"
@@ -85,6 +90,16 @@ func TestAllowanceDeadlineWithRetryAfter(t *testing.T) {
 	e := newProviderHTTPError(429, header, now, allowanceMessage, "")
 	if want := time.Date(2027, 1, 2, 2, 52, 0, 0, time.UTC); !e.QuotaResetAt(now).Equal(want) || e.Retryable() {
 		t.Fatalf("short header hid explicit reset: %v", e.QuotaResetAt(now))
+	}
+	for _, body := range []string{
+		`{"error":{"type":"usage_limit_reached","message":"ChatGPT: The usage limit has been reached"}}`,
+		"usage_limit_reached: out of its allowance: not asked again before Dec 26 21:09 UTC",
+		"usage_limit_reached: out of its allowance: not asked again before Jan 2 10:52 UTC+88",
+	} {
+		undated := newProviderHTTPError(429, header, now, body, "")
+		if !undated.IsQuotaExhausted() || !undated.QuotaResetAt(now).IsZero() {
+			t.Errorf("short header replaced quota fallback for %q: %v", body, undated.QuotaResetAt(now))
+		}
 	}
 	billing := newProviderHTTPError(429, header, now, "insufficient_quota: out of credits", "")
 	if !billing.IsQuotaExhausted() || !billing.QuotaResetAt(now).IsZero() {
