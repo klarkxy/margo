@@ -24,6 +24,8 @@ type deliveryClient struct {
 	*fakeClient
 	takeoverErr error
 	digest      string
+	shortened   bool
+	oldMetadata bool
 	sent        []string
 }
 
@@ -53,6 +55,16 @@ func (f *deliveryClient) DraftReview(ctx context.Context, id string, drops []str
 	p.Rechecks = d.ReviewRechecks()
 	p.Incomplete = coverageIncomplete(d)
 	p.PendingRechecks = len(d.PendingRechecks)
+	if !f.oldMetadata {
+		p.PendingRecheckIDs = append([]string{}, d.PendingRechecks...)
+	}
+	if f.shortened {
+		p.BodyTruncated = true
+		p.ResolutionReplies = 1
+	}
+	if d.Posted != nil && d.Posted.Partial {
+		p.Partial, p.PlannedVerdict = true, d.Posted.Verdict
+	}
 	return p, err
 }
 
@@ -61,7 +73,10 @@ func (f *deliveryClient) PostDraftConfirmed(ctx context.Context, id string, drop
 	return f.fakeClient.PostDraftConfirmed(ctx, id, drops, login, head, digest)
 }
 
-func (f *deliveryClient) ReconcileDraft(_ context.Context, id, intent string) (runner.PostResult, error) {
+func (f *deliveryClient) ReconcileDraftAs(_ context.Context, id, intent, login string) (runner.PostResult, error) {
+	if login != f.auth.VerifiedLogin {
+		return runner.PostResult{}, errors.New("wrong account")
+	}
 	f.record("reconcile " + id + " " + intent)
 	return runner.PostResult{ReviewID: 42, Reconciled: true}, nil
 }
@@ -71,24 +86,48 @@ func deliveryFixture(mode string) *deliveryClient {
 	s := &f.drafts[0]
 	d := f.full[s.ID]
 	switch mode {
-	case "deferred", "legacy", "takeover":
+	case "deferred", "legacy", "takeover", "unavailable", "previous":
 		s.PublishStatus, s.PublishReason, s.Trigger = engine.PublicationDeferred, "github_read_rate_limit", "watch"
 		s.CanTakeOver = mode != "legacy"
+		s.TakeoverSupported = mode != "legacy"
 		s.PublishRetryAt = time.Date(2026, 12, 27, 16, 30, 0, 0, time.Local)
-		if mode == "legacy" {
+		switch mode {
+		case "legacy":
 			f.digest = ""
+		case "unavailable":
+			s.CanTakeOver = false
+		case "previous":
+			d.Findings = []finding.Finding{{ID: "old", Kind: finding.KindBug, Severity: finding.SeverityInfo, Path: "pkg/store.go", StartLine: 61, Title: "重复发送通知"}}
+			d.PreviouslyPosted = []string{"old"}
+			d.RetryDrops = []string{"old"}
 		}
 	case "reconcile":
 		d.HeadSHA = "bb22ee33"
 		d.PublishIntent = &store.PublishIntent{ID: "intent", Verdict: "changes_requested"}
 		s.HeadSHA, s.PublishIntentID, s.HasPublishIntent = d.HeadSHA, "intent", true
-	case "history":
+	case "shortened":
+		f.shortened = true
+	case "partial":
+		d.Status = store.DraftPosted
+		d.Posted = &store.PostRecord{ReviewID: 23, Partial: true, Verdict: "approved"}
+		d.Rechecks = []finding.Recheck{{ID: "fixed", Title: "重复发送通知", Status: finding.RecheckResolved}}
+		*s = store.SummarizeDraft(d, false)
+	case "history", "history-pending", "history-partial":
 		old := store.Draft{ID: "older-review", Owner: s.Owner, Repo: s.Repo, Number: s.Number, HeadSHA: "bb22ee33", Status: store.DraftPosted,
 			Rechecks: []finding.Recheck{{ID: "previous", Status: finding.RecheckResolved, Title: "superseded status"}},
 			Posted: &store.PostRecord{ReviewID: 23, Rechecks: []finding.Recheck{
 				{ID: "previous", Title: "并发写入时丢失更新", Status: finding.RecheckOpen, Path: "pkg/store.go", StartLine: 61},
 				{ID: "other", Title: "未能完成超时复核", Status: finding.RecheckUnclear, ExecutionFailed: true},
 			}},
+		}
+		if mode == "history-pending" {
+			old.Posted, old.Status = nil, store.DraftOpen
+			old.PendingRechecks = []string{"waiting", "without-row"}
+			old.Rechecks = []finding.Recheck{{ID: "waiting", Title: "等待重新检查的意见", ExecutionFailed: true}}
+		} else if mode == "history-partial" {
+			old.Posted.Partial = true
+			old.Posted.Verdict = "approved"
+			old.Posted.Rechecks = nil
 		}
 		f.full[old.ID] = old
 	case "coverage", "preview", "pending":
@@ -329,22 +368,22 @@ func TestWorkbenchShotsDelivery(t *testing.T) {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		t.Fatal(err)
 	}
-	for _, mode := range []string{"deferred", "legacy", "coverage", "pending", "reconcile", "takeover", "local", "preview", "history"} {
+	for _, mode := range []string{"deferred", "legacy", "coverage", "pending", "reconcile", "takeover", "local", "preview", "history", "partial", "history-pending", "history-partial", "unavailable", "previous", "shortened"} {
 		for _, dark := range []bool{false, true} {
 			width, height := 1180, 760
-			if mode == "deferred" || mode == "reconcile" || mode == "preview" || mode == "legacy" {
+			if mode == "deferred" || mode == "reconcile" || mode == "preview" || mode == "legacy" || mode == "shortened" || mode == "partial" {
 				width, height = 800, 560
 			}
 			a, tt := deliveryWindow(t, deliveryFixture(mode), width, height, dark)
 			switch mode {
-			case "history":
+			case "history", "history-pending", "history-partial":
 				a.openHistorical("older-review", a.prs.selected)
 				framesUntil(t, tt, func() bool { return a.prs.dialog.open })
-			case "local":
+			case "local", "previous":
 				click(t, tt, a.T("severity.info")+"   1")
 			case "reconcile", "takeover":
 				click(t, tt, a.T("pr."+mode))
-			case "preview":
+			case "preview", "shortened":
 				click(t, tt, a.T("pr.publish"))
 				framesUntil(t, tt, func() bool { return a.prs.dialog.open })
 			}

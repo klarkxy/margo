@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -12,46 +13,61 @@ import (
 
 const ReasonManualTakeover = "manual_takeover"
 
+// Journal files are scanned by UTC month. If the clock moved backwards
+// across a month boundary, the withdrawal can be read before its old hold.
+// A later manual receipt still supersedes the withdrawal.
+func replayPublication(prev, next *state.Publication) *state.Publication {
+	if prev != nil && prev.Reason == ReasonManualTakeover && next != nil && next.Status == PublicationDeferred {
+		return prev
+	}
+	return next
+}
+
+// A draft with more than one owner cannot be withdrawn as a single item.
+func (e *Engine) deferredOwners() map[string]string {
+	owners := make(map[string]string, len(e.deferred))
+	for attemptID, d := range e.deferred {
+		if _, exists := owners[d.draftID]; exists || attemptID == d.draftID {
+			owners[d.draftID] = ""
+		} else {
+			owners[d.draftID] = attemptID
+		}
+	}
+	return owners
+}
+
+// Actor only. Both the draft list and the action use the current queue,
+// account and PR, even when the last journal entry still says deferred.
+func (e *Engine) takeoverCandidate(id, attemptID string) (deferredPublication, bool) {
+	d, found := e.deferred[attemptID]
+	pr := e.prs[d.key]
+	return d, found && id != "" && attemptID != "" && attemptID == e.lastByDraft[id] &&
+		!e.shutdown && !e.recoveryFailed && pr != nil && !pr.publishing && d.head != "" &&
+		d.account != "" && strings.EqualFold(d.account, e.publishAccount()) &&
+		(pr.obs == nil || strings.EqualFold(pr.obs.HeadSHA, d.head))
+}
+
 // TakeOverDraft only withdraws this deferred review. Dispatch and withdrawal
 // share the engine actor. Once dispatch wins, the UI must refresh instead of
 // promising that a local selection can change an in-flight publication.
 func (e *Engine) TakeOverDraft(ctx context.Context, id, head, login string) error {
 	return e.call(ctx, func() error {
 		changed := fmt.Errorf("%w: deferred publication changed; refresh the draft", runner.ErrRefused)
-		if id == "" || head == "" || login == "" || e.shutdown || e.recoveryFailed || !strings.EqualFold(e.publishAccount(), login) {
+		attemptID := e.deferredOwners()[id]
+		pending, ok := e.takeoverCandidate(id, attemptID)
+		if !ok || !strings.EqualFold(pending.head, head) || !strings.EqualFold(pending.account, login) {
 			return changed
 		}
-		var attemptID string
-		var pending deferredPublication
-		for key, item := range e.deferred {
-			if item.draftID == id {
-				if attemptID != "" || key == id {
-					return changed
-				}
-				attemptID, pending = key, item
-			}
-		}
-		pr := e.prs[pending.key]
-		if attemptID == "" || pr == nil || pr.publishing || !strings.EqualFold(pending.head, head) ||
-			!strings.EqualFold(pending.account, login) || pr.obs != nil && !strings.EqualFold(pr.obs.HeadSHA, head) {
-			return changed
-		}
-		draft, err := e.book.LoadDraft(id)
-		if err != nil {
-			return err
-		}
-		if draft.Status != store.DraftOpen || draft.Posting || draft.PublishIntent != nil || draft.Posted != nil || draft.Reply != nil ||
-			!strings.EqualFold(draft.HeadSHA, head) || state.NewPRKey(draft.Owner, draft.Repo, draft.Number) != pending.key {
-			return changed
-		}
-		// Replay restores only deferred records. Never acknowledge the transfer
-		// before the terminal event is durable, even if the process exits now.
 		pub := state.Publication{Status: "skipped", Reason: ReasonManualTakeover}
-		if err := e.appendPublication(attemptID, id, pub); err != nil {
+		ev := state.AttemptEvent{Ev: state.EvPublished, ID: attemptID, At: e.clock.Now(), DraftID: id, Publish: &pub}
+		if err := e.book.RecordDraftTakeover(pending.key, head, ev); err != nil {
+			if errors.Is(err, store.ErrDraftBusy) {
+				return changed
+			}
 			return err
 		}
 		delete(e.deferred, attemptID)
-		e.applyPublication(pr, attemptID, pub)
+		e.applyPublication(e.prs[pending.key], attemptID, pub)
 		e.publishSnapshot("")
 		return nil
 	})

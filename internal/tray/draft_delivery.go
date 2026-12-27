@@ -44,6 +44,10 @@ func (a *App) findingChoice(c *ui.Context, it PRItem, d *prDetails, f finding.Fi
 	if f.ID == "" {
 		return
 	}
+	if slices.Contains(d.draft.PreviouslyPosted, f.ID) && d.draft.Status == store.DraftOpen && d.draft.PublishIntent == nil {
+		chip(c, a.T("delivery.previous"), toneNeutral).AlignSelf(ui.Start)
+		return
+	}
 	if d.draft.Posted != nil || d.draft.PublishIntent != nil || d.draft.Status != store.DraftOpen {
 		var dropped []string
 		if r := d.draft.Posted; r != nil {
@@ -61,11 +65,13 @@ func (a *App) findingChoice(c *ui.Context, it PRItem, d *prDetails, f finding.Fi
 		return
 	}
 	include := !d.dropped[f.ID]
-	locked := s.Posting || d.draft.Posting || it.View.Publishing || a.isBusy("pr.action") || a.isBusy("pr.preview")
+	deferred := draftPublication(it, d).Status == engine.PublicationDeferred
+	locked := !a.canAct() || s.Posting || d.draft.Posting || it.View.Publishing || a.isBusy("pr.action") || a.isBusy("pr.preview") ||
+		deferred && s.TakeoverSupported && !s.CanTakeOver
 	if ui.Checkbox(c, &include, a.T("pr.include")).Disabled(locked).Changed() {
 		// The first edit is applied only after the actor has withdrawn the
 		// scheduled post. Canceling or losing the race leaves the choice intact.
-		if s.CanTakeOver && s.PublishStatus == engine.PublicationDeferred {
+		if s.CanTakeOver && deferred {
 			a.askReview(it, "takeover")
 			q := &a.prs.dialog
 			q.detail, q.findingID, q.exclude = d, f.ID, !include
@@ -89,7 +95,7 @@ func draftPublication(it PRItem, d *prDetails) state.Publication {
 		}
 		if pub.Status == "" {
 			pub = *at.Publish
-		} else if pub.Status == at.Publish.Status && pub.Reason == at.Publish.Reason && pub.RetryAt.IsZero() && !s.CanTakeOver {
+		} else if pub.Status == at.Publish.Status && pub.Reason == at.Publish.Reason && pub.RetryAt.IsZero() && !s.TakeoverSupported && !s.CanTakeOver {
 			pub.RetryAt = at.Publish.RetryAt
 		}
 		return true
@@ -158,6 +164,10 @@ func (a *App) publicationStatus(c *ui.Context, it PRItem, d *prDetails) {
 	case s.Status != store.DraftOpen:
 		return
 	case pub.Status == engine.PublicationDeferred:
+		if pub.Reason == engine.ReasonRecheckPending && s.PendingRecheckCount == 0 &&
+			d.draft.ID == s.ID && len(d.draft.PendingRechecks) == 0 {
+			pub.Reason = ""
+		}
 		card(c).Children(func() {
 			ui.Text(c, a.T("delivery.deferred")).FontWeight(600).TextColor(pal(c).Warning).FillWidth()
 			ui.Text(c, a.publicationPlan(pub)).FillWidth().Selectable()
@@ -168,6 +178,8 @@ func (a *App) publicationStatus(c *ui.Context, it PRItem, d *prDetails) {
 				if ui.Button(c, a.T("pr.takeover")).Disabled(!a.canAct() || a.isBusy("pr.action") || a.isBusy("pr.preview")).Clicked() {
 					a.askReview(it, "takeover")
 				}
+			} else if s.TakeoverSupported {
+				muted(c, a.T("delivery.unavailable")).FillWidth()
 			} else {
 				ui.Text(c, a.T("delivery.legacy")).FillWidth().TextColor(pal(c).Warning)
 			}
@@ -186,9 +198,8 @@ func (a *App) publicationStatus(c *ui.Context, it PRItem, d *prDetails) {
 
 func coverageIncomplete(d store.Draft) bool {
 	// Waiting for a new recheck is a separate state from failed work.
-	d.PendingRechecks = nil
 	return d.IsIncomplete() || d.Coverage.IsIncomplete() ||
-		slices.ContainsFunc(d.Rechecks, func(r finding.Recheck) bool { return r.ExecutionFailed })
+		slices.ContainsFunc(d.Rechecks, func(r finding.Recheck) bool { return r.ExecutionFailed && !slices.Contains(d.PendingRechecks, r.ID) })
 }
 
 func (a *App) coverageDetails(c *ui.Context, d store.Draft) {
@@ -240,11 +251,30 @@ func (a *App) coverageDetails(c *ui.Context, d store.Draft) {
 	show("delivery.timeoutFiles", timedOut)
 }
 
-func (a *App) recheckDetails(c *ui.Context, rows []finding.Recheck, pending []string) {
+func (a *App) partialPublication(c *ui.Context, verdict string) {
+	ui.Text(c, a.T("delivery.partial")).TextColor(pal(c).Warning).FillWidth()
+	if verdict != "" {
+		ui.Text(c, a.Tf("delivery.originalVerdict", a.stage(verdict))).FontWeight(600).FillWidth()
+	}
+}
+
+func (a *App) recheckDetails(c *ui.Context, rows []finding.Recheck, pending []string, local bool) {
+	if len(pending) > 0 {
+		rows = slices.Clone(rows)
+		for _, id := range pending {
+			if !slices.ContainsFunc(rows, func(r finding.Recheck) bool { return r.ID == id }) {
+				rows = append(rows, finding.Recheck{ID: id})
+			}
+		}
+	}
 	if len(rows) == 0 {
 		return
 	}
-	sectionTitle(c, a.Tf("delivery.rechecks", len(rows)), nil)
+	title := "delivery.rechecks"
+	if local {
+		title = "delivery.localRechecks"
+	}
+	sectionTitle(c, a.Tf(title, len(rows)), nil)
 	for i, r := range rows {
 		key := "delivery.recheck." + r.Status
 		t := toneWarning

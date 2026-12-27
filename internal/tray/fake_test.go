@@ -190,7 +190,7 @@ func (f *fakeClient) TakeOverDraft(_ context.Context, id, head, login string) er
 	return nil
 }
 
-func (f *fakeClient) ReconcileDraft(_ context.Context, id, _ string) (runner.PostResult, error) {
+func (f *fakeClient) ReconcileDraftAs(_ context.Context, id, _, _ string) (runner.PostResult, error) {
 	f.record("reconcile " + id)
 	return runner.PostResult{Reconciled: true}, nil
 }

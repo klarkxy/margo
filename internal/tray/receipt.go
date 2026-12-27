@@ -7,12 +7,20 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/runner"
+	"github.com/klarkxy/margo/internal/store"
 )
 
 type postReceipt struct {
 	id, head, identity string
 	result             runner.PostResult
 	err                error
+}
+
+func (a *App) postedLabel(d *store.DraftSummary) string {
+	if d.PostedPartial {
+		return a.T("delivery.partialLabel")
+	}
+	return a.T("pr.posted")
 }
 
 func reviewLink(target, ref string) bool {
@@ -63,7 +71,11 @@ func (a *App) showReceipt(c *ui.Context, it PRItem) {
 	if id == 0 {
 		return
 	}
-	label := fmt.Sprintf("%s #%d", a.T("pr.receipt"), id)
+	title := a.T("pr.receipt")
+	if it.Draft != nil && it.Draft.PostedPartial {
+		title = a.T("delivery.partialLabel")
+	}
+	label := fmt.Sprintf("%s #%d", title, id)
 	if d := it.Draft; d != nil && d.HeadSHA != "" {
 		label += " · " + shortHead(d.HeadSHA)
 	}

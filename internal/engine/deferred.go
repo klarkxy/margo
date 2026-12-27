@@ -200,6 +200,24 @@ func (e *Engine) queueDeferred(pr *prState, attemptID, draftID, head string, tri
 	e.logf("attempt %s: auto-post deferred (%s)", attemptID, pub.Reason)
 }
 
+// Keep the displayed hold in step with policy without shortening a
+// previously scheduled backoff or journaling the same decision every tick.
+func (e *Engine) updateDeferredHold(pr *prState, id, reason string, retryAt time.Time) {
+	view := e.attempts[id]
+	if view == nil || view.Publish == nil || view.Publish.Status != PublicationDeferred {
+		return
+	}
+	pub := *view.Publish
+	if pub.RetryAt.After(e.clock.Now()) && pub.RetryAt.After(retryAt) {
+		return
+	}
+	if pub.Reason == reason && pub.RetryAt.Equal(retryAt) {
+		return
+	}
+	pub.Reason, pub.RetryAt = reason, retryAt
+	e.recordPublication(pr, id, view.DraftID, pub)
+}
+
 // retryDeferredPublications re-evaluates every deferred auto-post. A cleared
 // hold publishes through the normal publisher; a terminal change ends the
 // deferral with a skipped publication that records the reason.
@@ -295,6 +313,9 @@ func (e *Engine) retryDeferredPublications(now time.Time) {
 		ok, reason := policy.ShouldAutoPost(e.input(pr, now), d.trigger)
 		if !ok {
 			if deferrableAutoPostReason(reason) {
+				if len(draft.PendingRechecks) == 0 {
+					e.updateDeferredHold(pr, id, string(reason), time.Time{})
+				}
 				continue
 			}
 			abandonReason := string(reason)
@@ -305,6 +326,7 @@ func (e *Engine) retryDeferredPublications(now time.Time) {
 			continue
 		}
 		if len(draft.PendingRechecks) > 0 {
+			e.updateDeferredHold(pr, id, ReasonRecheckPending, time.Time{})
 			continue
 		}
 		if id == d.draftID && draft.Reply != nil {

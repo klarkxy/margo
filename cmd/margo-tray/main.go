@@ -172,12 +172,12 @@ func (h *clientHolder) TakeOverDraft(ctx context.Context, id, head, login string
 	return c.TakeOverDraft(ctx, id, head, login)
 }
 
-func (h *clientHolder) ReconcileDraft(ctx context.Context, id, intentID string) (runner.PostResult, error) {
+func (h *clientHolder) ReconcileDraftAs(ctx context.Context, id, intentID, login string) (runner.PostResult, error) {
 	c, e := h.get()
 	if e != nil {
 		return runner.PostResult{}, e
 	}
-	return c.ReconcileDraft(ctx, id, intentID)
+	return c.ReconcileDraftAs(ctx, id, intentID, login)
 }
 func (h *clientHolder) DiscardDraft(ctx context.Context, id string) error {
 	c, e := h.get()

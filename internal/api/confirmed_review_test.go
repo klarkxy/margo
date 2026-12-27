@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/engine/enginetest"
@@ -21,7 +23,7 @@ import (
 )
 
 func TestWorkbenchConfirmedPublication(t *testing.T) {
-	for _, mode := range []string{"unchanged", "legacy", "comment", "body", "different selection", "new intent", "wrong account", "wrong head"} {
+	for _, mode := range []string{"unchanged", "legacy", "comment", "body", "different selection", "new intent", "wrong account", "wrong head", "thread changed", "truncated", "tail changed"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newAPIFixtureOpts(t, enginetest.Options{Config: func(cfg *store.Config) {
 				cfg.Watch.AutoPost = false
@@ -31,10 +33,23 @@ func TestWorkbenchConfirmedPublication(t *testing.T) {
 				d.Findings = inlineSeverityDraft(d.ID, "r").Findings[:1]
 			}
 			book := f.harness.Book
+			entry := store.PRFinding{Repo: "o/r", Number: 7, Finding: inlineSeverityDraft(d.ID, "r").Findings[0], Status: store.PRFindingOpen, CommentID: 42}
+			switch mode {
+			case "thread changed":
+				d.Rechecks = []finding.Recheck{{ID: entry.Finding.ID, Status: finding.RecheckResolved}}
+				if err := book.UpsertPRFindings([]store.PRFinding{entry}); err != nil {
+					t.Fatal(err)
+				}
+			case "truncated", "tail changed":
+				d.Findings = []finding.Finding{entry.Finding}
+				d.Findings[0].Inline = false
+				d.Findings[0].Scenario = strings.Repeat("界", 70000) + "omitted-end"
+			}
 			if err := book.SaveDraft(&d); err != nil {
 				t.Fatal(err)
 			}
 			var writes atomic.Int32
+			var sentBody atomic.Value
 			remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method != http.MethodGet {
 					writes.Add(1)
@@ -52,6 +67,7 @@ func TestWorkbenchConfirmedPublication(t *testing.T) {
 					if err := json.NewDecoder(r.Body).Decode(&sent); err != nil || sent.Commit != d.HeadSHA || !strings.Contains(sent.Body, "Review:") {
 						t.Errorf("payload: %+v %v", sent, err)
 					}
+					sentBody.Store(sent.Body)
 					fmt.Fprint(w, `{"id":41,"html_url":"https://example.test/reviews/41","submitted_at":"2026-01-03T03:04:05Z"}`)
 				default:
 					t.Errorf("unexpected remote operation %s %s", r.Method, r.URL.Path)
@@ -88,6 +104,25 @@ func TestWorkbenchConfirmedPublication(t *testing.T) {
 				if err != nil || preview.Digest == after.Digest || (mode == "comment" && preview.Body != after.Body) {
 					t.Fatalf("incorrect change detection: %+v %v", after, err)
 				}
+			case "tail changed":
+				d.Findings[0].Scenario += " changed"
+				if err := book.SaveDraft(&d); err != nil {
+					t.Fatal(err)
+				}
+				after, err := client.DraftReview(ctx, d.ID, drops)
+				if err != nil || !preview.BodyTruncated || after.Body != preview.Body || after.Digest == preview.Digest {
+					t.Fatalf("edits beyond the body limit must invalidate confirmation: %v", err)
+				}
+			case "thread changed":
+				entry.CommentID = 99
+				entry.LastCheckedHead = "abc456"
+				if err := book.UpsertPRFindings([]store.PRFinding{entry}); err != nil {
+					t.Fatal(err)
+				}
+				after, err := client.DraftReview(ctx, d.ID, drops)
+				if err != nil || preview.ResolutionReplies != 1 || after.Body != preview.Body || after.Digest == preview.Digest {
+					t.Fatalf("reply retargeting not bound independently of body: %v", err)
+				}
 			case "different selection":
 				drops = []string{"fhigh"}
 			case "new intent":
@@ -115,6 +150,14 @@ func TestWorkbenchConfirmedPublication(t *testing.T) {
 			if loadErr != nil || saved.Posting {
 				t.Fatalf("draft not released: %+v %v", saved, loadErr)
 			}
+			if mode == "truncated" {
+				body, _ := sentBody.Load().(string)
+				if err != nil || !preview.BodyTruncated || strings.Contains(preview.Body, "omitted-end") ||
+					!strings.HasPrefix(body, preview.Body+"\n\n<!-- margo-publish:") || utf8.RuneCountInString(body) > 65535 || writes.Load() != 1 {
+					t.Fatalf("preview and final review differ: %v, preview=%d sent=%d", err, utf8.RuneCountInString(preview.Body), utf8.RuneCountInString(body))
+				}
+				return
+			}
 			if mode == "unchanged" || mode == "legacy" {
 				if err != nil || writes.Load() != 1 || saved.Posted == nil || saved.Posted.ReviewID != 41 {
 					t.Fatalf("valid publication: %v, writes=%d, posted=%+v", err, writes.Load(), saved.Posted)
@@ -126,6 +169,97 @@ func TestWorkbenchConfirmedPublication(t *testing.T) {
 				t.Fatalf("stale publication: %v, writes=%d, draft=%+v", err, writes.Load(), saved)
 			}
 		})
+	}
+}
+
+func TestConfirmedReconciliationRechecksIdentityWithSavedReceipt(t *testing.T) {
+	f := newAPIFixture(t)
+	book := f.harness.Book
+	d := store.Draft{Owner: "o", Repo: "r", Number: 7, HeadSHA: "h"}
+	if err := book.SaveDraft(&d); err != nil {
+		t.Fatal(err)
+	}
+	_, token, err := book.ClaimDraft(d.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	intent, err := book.BeginPublish(d.ID, token, store.PublishIntent{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := store.PostRecord{PublishID: intent.ID, ReviewID: 123, PostedAt: time.Now()}
+	if err := book.FinishPublish(d.ID, token, rec, nil, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := book.ReleaseDraft(d.ID, token); err != nil {
+		t.Fatal(err)
+	}
+	var checks atomic.Int32
+	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" && r.URL.Path == "/user" {
+			checks.Add(1)
+			fmt.Fprint(w, `{"login":"bob","id":123}`)
+			return
+		}
+		t.Errorf("unexpected remote operation %s %s", r.Method, r.URL.Path)
+		http.NotFound(w, r)
+	}))
+	defer remote.Close()
+	backend := f.backend
+	backend.GitHub = &gh.Client{BaseURL: remote.URL, HTTP: remote.Client()}
+	server := httptest.NewServer(NewServer(backend).mux)
+	defer server.Close()
+	client := &Client{base: server.URL, http: server.Client()}
+	_, err = client.ReconcileDraftAs(t.Context(), d.ID, intent.ID, "alice")
+	var conflict *Error
+	got, readErr := book.LoadDraft(d.ID)
+	if !errors.As(err, &conflict) || conflict.Status != http.StatusConflict || checks.Load() != 1 ||
+		readErr != nil || got.Posting || got.PublishIntent == nil || got.PublishIntent.ID != intent.ID {
+		t.Fatalf("wrong account could repair saved review: %v %v", err, readErr)
+	}
+	result, err := client.ReconcileDraftAs(t.Context(), d.ID, intent.ID, "BOB")
+	if err != nil || !result.Reconciled || result.ReviewID != 123 || checks.Load() != 2 {
+		t.Fatalf("correctly confirmed repair: %+v %v", result, err)
+	}
+}
+
+func TestDraftPreviewPreviouslyPostedAndHistoricalMetadata(t *testing.T) {
+	f := newAPIFixtureOpts(t, enginetest.Options{Config: func(c *store.Config) { c.InlineMinSeverity = store.InlineMinSeverityWarning }}, stubRepoInfo{})
+	d := inlineSeverityDraft("preview-metadata", "r")
+	d.PendingRechecks = []string{"waiting", "absent"}
+	d.Rechecks = []finding.Recheck{{ID: "waiting", ExecutionFailed: true}}
+	book := f.harness.Book
+	if err := book.SaveDraft(&d); err != nil {
+		t.Fatal(err)
+	}
+	for i, finding := range d.Findings {
+		entry := store.PRFinding{Repo: "o/r", Number: 7, Finding: finding, Status: store.PRFindingOpen, CommentID: int64(i + 42)}
+		if err := book.UpsertPRFindings([]store.PRFinding{entry}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c, err := DiscoverIn(f.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := c.DraftPreview(t.Context(), d.ID, nil)
+	if err != nil || !slices.Equal(got.PreviouslyPosted, []string{"finfo"}) {
+		t.Fatalf("folded existing comments = %v, %v", got.PreviouslyPosted, err)
+	}
+	p, err := c.DraftReview(t.Context(), d.ID, nil)
+	if err != nil || p.PendingRechecks != 2 || !slices.Equal(p.PendingRecheckIDs, d.PendingRechecks) || len(p.Comments) != 2 {
+		t.Fatalf("historical metadata: %+v, %v", p, err)
+	}
+	d.PendingRechecks = nil
+	if err := book.SaveDraft(&d); err != nil {
+		t.Fatal(err)
+	}
+	if err := book.MarkDraftPosted(d.ID, store.PostRecord{ReviewID: 123, Partial: true, Verdict: "changes_requested"}); err != nil {
+		t.Fatal(err)
+	}
+	p, err = c.DraftReview(t.Context(), d.ID, nil)
+	if err != nil || !p.Partial || p.PlannedVerdict != "changes_requested" || p.PendingRecheckIDs == nil || p.PendingRechecks != 0 {
+		t.Fatalf("partial receipt metadata: %+v, %v", p, err)
 	}
 }
 
@@ -167,7 +301,7 @@ func TestDraftTakeoverUpdatesWarmSummaryAndClearsRetry(t *testing.T) {
 		return items[0]
 	}
 	before := fetch()
-	if before.PublishStatus != engine.PublicationDeferred || !before.CanTakeOver || !before.PublishRetryAt.Equal(retry) {
+	if before.PublishStatus != engine.PublicationDeferred || !before.TakeoverSupported || !before.CanTakeOver || !before.PublishRetryAt.Equal(retry) {
 		t.Fatalf("missing plan: %+v", before)
 	}
 	if err := client.TakeOverDraft(t.Context(), d.ID, d.HeadSHA, "me"); err != nil {

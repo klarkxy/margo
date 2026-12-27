@@ -521,11 +521,14 @@ func (e *Engine) startAutoPost(pr *prState, attemptID, draftID, head string, tri
 		}
 		if _, waiting := e.deferred[attemptID]; !waiting {
 			e.deferAutoPost(pr, attemptID, draftID, head, trigger, "github_read_"+status.Reason)
+		} else {
+			e.updateDeferredHold(pr, attemptID, "github_read_"+status.Reason, status.Until)
 		}
 		return
 	}
 	delete(e.deferred, attemptID)
 	pr.publishing = true
+	e.draftMetaRev.Add(1) // withdrawal is no longer possible before the publisher claims the draft
 	pr.dirty = true
 	version := e.pullVersion(key)
 	e.inFlightPubs++
@@ -576,6 +579,7 @@ func (e *Engine) startAutoPost(pr *prState, attemptID, draftID, head string, tri
 			}
 			if p, ok := e.prs[key]; ok {
 				p.publishing = false
+				e.draftMetaRev.Add(1)
 				p.dirty = true
 			}
 			switch {

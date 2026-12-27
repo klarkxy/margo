@@ -140,20 +140,33 @@ func (a *App) openHistorical(id, key string) {
 	var result api.DraftReview
 	legacy, account := !a.snap.Status.Workbench, a.identity()
 	a.query("pr.preview", func(ctx context.Context) error {
-		if legacy {
-			d, body, err := a.client.DraftPreview(ctx, id, nil)
-			if err != nil {
+		if !legacy {
+			var err error
+			result, err = a.client.DraftReview(ctx, id, nil)
+			// A non-nil list, including [], identifies reviews with complete
+			// recheck and partial-receipt metadata.
+			if err != nil || result.PendingRecheckIDs != nil {
 				return err
 			}
-			if d.ID != id {
-				return store.ErrDraftNotFound
-			}
-			result = api.DraftReview{Owner: d.Owner, Repo: d.Repo, Number: d.Number, HeadSHA: d.HeadSHA, Body: body, Rechecks: d.ReviewRechecks(), Incomplete: coverageIncomplete(d)}
-			return nil
 		}
-		var err error
-		result, err = a.client.DraftReview(ctx, id, nil)
-		return err
+		d, body, err := a.client.DraftPreview(ctx, id, nil)
+		if err != nil {
+			return err
+		}
+		if d.ID != id {
+			return store.ErrDraftNotFound
+		}
+		if legacy {
+			result = api.DraftReview{Owner: d.Owner, Repo: d.Repo, Number: d.Number, HeadSHA: d.HeadSHA, Body: body}
+		} else if result.HeadSHA != d.HeadSHA || prKey(result.Owner+"/"+result.Repo, result.Number) != prKey(d.Owner+"/"+d.Repo, d.Number) {
+			return store.ErrDraftNotFound
+		}
+		result.Rechecks, result.Incomplete = d.ReviewRechecks(), coverageIncomplete(d)
+		result.PendingRechecks, result.PendingRecheckIDs = len(d.PendingRechecks), d.PendingRechecks
+		if d.Posted != nil && d.Posted.Partial {
+			result.Partial, result.PlannedVerdict = true, d.Posted.Verdict
+		}
+		return nil
 	}, func(err error) {
 		if err != nil {
 			a.toastErr(err)
@@ -208,7 +221,7 @@ func (a *App) reviewValid(q reviewDialog) bool {
 		return false
 	}
 	if q.action == "reconcile" {
-		return q.intent != "" && d.HasPublishIntent
+		return q.intent != "" && d.HasPublishIntent && q.identity != ""
 	}
 	if d.HasPublishIntent || d.Status != store.DraftOpen || it.Kind == kindClosed {
 		return false
@@ -247,9 +260,21 @@ func (a *App) prDialogs(c *ui.Context) {
 							if q.preview.Incomplete {
 								chip(c, a.T("pr.partial"), toneWarning).AlignSelf(ui.Start)
 							}
-							a.recheckDetails(c, q.preview.Rechecks, nil)
+							if q.preview.Partial {
+								a.partialPublication(c, q.preview.PlannedVerdict)
+							}
+							if q.preview.PendingRechecks > 0 {
+								ui.Text(c, a.Tf("delivery.pending", q.preview.PendingRechecks)).TextColor(pal(c).Warning).FillWidth()
+							}
+							a.recheckDetails(c, q.preview.Rechecks, q.preview.PendingRecheckIDs, q.preview.Partial)
 						} else if q.preview.Incomplete || q.detail != nil && coverageIncomplete(q.detail.draft) {
 							ui.Text(c, a.T("delivery.confirmPartial")).TextColor(pal(c).Warning).FillWidth()
+						}
+						if q.action == "publish" && q.preview.ResolutionReplies > 0 {
+							muted(c, a.Tf("delivery.resolutions", q.preview.ResolutionReplies)).FillWidth()
+						}
+						if q.preview.BodyTruncated {
+							ui.Text(c, a.T("delivery.truncated")).TextColor(pal(c).Warning).FillWidth()
 						}
 						renderMD(c, q.preview.Body)
 						for _, line := range q.preview.Comments {
@@ -295,8 +320,7 @@ func (a *App) executeReview(q reviewDialog) {
 	changed := errors.New(a.T("pr.changed"))
 	a.do("pr.action", func(ctx context.Context) error {
 		var err error
-		switch q.action {
-		case "publish":
+		if q.action == "publish" || q.action == "reconcile" {
 			auth, e := a.client.GitHubAuth(ctx, true, false)
 			if e != nil {
 				return e
@@ -304,6 +328,9 @@ func (a *App) executeReview(q reviewDialog) {
 			if auth.IdentityError != "" || !strings.EqualFold(auth.VerifiedLogin, q.identity) {
 				return changed
 			}
+		}
+		switch q.action {
+		case "publish":
 			latest, e := a.client.DraftReview(ctx, q.id, q.drops)
 			if e != nil {
 				return e
@@ -320,7 +347,7 @@ func (a *App) executeReview(q reviewDialog) {
 		case "takeover":
 			err = a.client.TakeOverDraft(ctx, q.id, q.draftHead, q.identity)
 		case "reconcile":
-			result, err = a.client.ReconcileDraft(ctx, q.id, q.intent)
+			result, err = a.client.ReconcileDraftAs(ctx, q.id, q.intent, q.identity)
 		case "discard":
 			err = a.client.DiscardDraft(ctx, q.id)
 		case "stop":

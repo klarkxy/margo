@@ -2,6 +2,15 @@ package tray
 
 func init() {
 	register(map[string]msg{
+		"notify.partial":                         {"%s 仅发布了部分行内评论，最终结论未发送。", "Only some inline comments were posted for %s. The final verdict was not sent.", "%s の行内コメントは一部のみ公開され、最終判定は未送信です。"},
+		"delivery.partialLabel":                  {"部分发布", "Partially posted", "一部公開"},
+		"delivery.partial":                       {"仅部分行内评论已发布。最终结论未发送，复核决定未生效。", "Only some inline comments were posted. The final verdict was not sent and recheck decisions were not applied.", "一部の行内コメントのみ公開されました。最終判定は未送信で、再確認の結果は反映されていません。"},
+		"delivery.originalVerdict":               {"原计划结论　%s", "Planned verdict · %s", "予定していた判定　%s"},
+		"delivery.localRechecks":                 {"本地复核结果　%d", "Local recheck results · %d", "ローカルの再確認結果　%d 件"},
+		"delivery.previous":                      {"此前已评论，本次不重复发布", "Previously commented on. Won't be posted again.", "以前コメント済みのため再投稿しません"},
+		"delivery.unavailable":                   {"暂时无法接管，请刷新后重试。", "Can't switch to manual right now. Refresh and try again.", "現在は手動に切り替えられません。更新して再試行してください。"},
+		"delivery.truncated":                     {"正文超出 GitHub 长度限制。下方预览已截短，超出部分不会发送。", "The body exceeds GitHub’s length limit. Only the shortened text below will be sent.", "本文が GitHub の上限を超えています。以下の短縮された内容のみ送信されます。"},
+		"delivery.resolutions":                   {"还将向最多 %d 个历史讨论串发送解决回复。", "May also send resolution replies to up to %d earlier threads.", "過去のスレッド最大 %d 件にも解決の返信を送る場合があります。"},
 		"delivery.recheck.pending":               {"等待复核", "Recheck pending", "再確認待ち"},
 		"delivery.confirm.takeover":              {"确认改为手动", "Confirm manual posting", "手動公開に変更"},
 		"delivery.confirm.publish":               {"确认发布", "Confirm publication", "公開を確定"},

@@ -49,6 +49,10 @@ type PostRecord struct {
 	InlineMinSeverity string            `json:"inline_min_severity,omitempty"`
 }
 
+// PublishIDLength is the number of hex characters in a new ledger intent ID.
+// Review previews reserve this space for the reconciliation marker.
+const PublishIDLength = 32
+
 type PublishIntent struct {
 	AutoReplies           bool              `json:"auto_replies,omitempty"`
 	ID                    string            `json:"id"`
@@ -118,6 +122,9 @@ type Draft struct {
 	// InlineMinSeverity is the resolved threshold used when rendering this
 	// draft. It is derived per read and is not persisted on the draft itself.
 	InlineMinSeverity string `json:"-"`
+	// PreviouslyPosted identifies findings the publisher will skip because
+	// they already have inline comments. Derived only for draft previews.
+	PreviouslyPosted []string `json:"-"`
 }
 
 func (d Draft) IsIncomplete() bool {
@@ -191,6 +198,7 @@ type DraftSummary struct {
 	Coverage         *CoverageSummary `json:"coverage,omitempty"`
 	Warnings         []string         `json:"warnings,omitempty"`
 	PostedReviewID   int64            `json:"posted_review_id,omitempty"`
+	PostedPartial    bool             `json:"posted_partial,omitempty"`
 	PostedHTMLURL    string           `json:"posted_html_url,omitempty"`
 	PostedAt         time.Time        `json:"posted_at,omitempty,omitzero"`
 	PublishIntentID  string           `json:"publish_intent_id,omitempty"`
@@ -205,6 +213,7 @@ type DraftSummary struct {
 
 	PublishRetryAt      time.Time `json:"publish_retry_at,omitzero"`
 	CanTakeOver         bool      `json:"can_take_over,omitempty"`
+	TakeoverSupported   bool      `json:"takeover_supported,omitempty"`
 	PendingRecheckCount int       `json:"pending_recheck_count,omitempty"`
 }
 
@@ -254,6 +263,7 @@ func SummarizeDraft(draft Draft, posting bool) DraftSummary {
 	}
 	if draft.Posted != nil {
 		sum.PostedReviewID = draft.Posted.ReviewID
+		sum.PostedPartial = draft.Posted.Partial
 		sum.PostedHTMLURL = draft.Posted.HTMLURL
 		sum.PostedAt = draft.Posted.PostedAt
 	}

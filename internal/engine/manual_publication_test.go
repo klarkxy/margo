@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
@@ -29,6 +30,14 @@ func TestTakeOverDeferredReviewSurvivesRestart(t *testing.T) {
 	if d, err := h.book.LoadDraft(draftID); err != nil || d.Status != store.DraftOpen || d.Posting || d.PublishIntent != nil {
 		t.Fatalf("manual draft is unavailable: %+v, %v", d, err)
 	}
+	// A previous deferred entry can sort after the withdrawal if the
+	// wall clock moved back across a journal month before takeover.
+	if err := h.store.AppendAttempt(state.AttemptEvent{
+		Ev: state.EvPublished, ID: id, DraftID: draftID, At: h.clock.Now().AddDate(0, 1, 0),
+		Publish: &state.Publication{Status: PublicationDeferred, Account: "me", Reason: string(policy.ReasonScanUnverified)},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	h.stop()
 	again := newHarness(t)
 	again.engine.store = h.store
@@ -45,6 +54,133 @@ func TestTakeOverDeferredReviewSurvivesRestart(t *testing.T) {
 	again.releasePoll()
 	again.advance(time.Minute)
 	assertAbandoned(t, again, id, ReasonManualTakeover)
+}
+
+func TestTakeoverMetadataFollowsDispatchAndClaim(t *testing.T) {
+	h := deferredAttempt(t)
+	id := h.engine.Snapshot().PRs[0].Last.DraftID
+	eligible := func() bool { return h.engine.AttemptsByDraftIDs(h.ctx, []string{id})[id].CanTakeOver }
+	if !eligible() {
+		t.Fatal("deferred review unavailable")
+	}
+	_, token, err := h.book.ClaimDraft(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if eligible() {
+		t.Fatal("claimed draft advertised for takeover")
+	}
+	if err := h.book.ReleaseDraft(id, token); err != nil {
+		t.Fatal(err)
+	}
+	if !eligible() {
+		t.Fatal("released draft remains blocked")
+	}
+	gate := make(chan struct{})
+	defer close(gate)
+	h.publisher.mu.Lock()
+	h.publisher.postGate = gate
+	h.publisher.mu.Unlock()
+	before := h.engine.DraftMetaVersion()
+	setAutoHold(h, "")
+	decideAll(h)
+	select {
+	case <-h.publisher.posts:
+	case <-time.After(3 * time.Second):
+		t.Fatal("auto-post did not start")
+	}
+	if eligible() || h.engine.DraftMetaVersion() == before {
+		t.Fatal("cached eligibility survived dispatch")
+	}
+	if err := h.engine.TakeOverDraft(h.ctx, id, "aaa111", "me"); !errors.Is(err, runner.ErrRefused) {
+		t.Fatalf("withdrew in-flight post: %v", err)
+	}
+}
+
+func TestTakeoverMetadataRejectsDuplicateAndReply(t *testing.T) {
+	h := deferredAttempt(t)
+	id := h.engine.Snapshot().PRs[0].Last.DraftID
+	attempt := lastAttemptID(h)
+	if err := h.engine.call(h.ctx, func() error {
+		h.engine.deferred["duplicate"] = h.engine.deferred[attempt]
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	check := func() {
+		t.Helper()
+		if h.engine.AttemptsByDraftIDs(h.ctx, []string{id})[id].CanTakeOver {
+			t.Fatal("ineligible draft advertised")
+		}
+		if err := h.engine.TakeOverDraft(h.ctx, id, "aaa111", "me"); !errors.Is(err, runner.ErrRefused) {
+			t.Fatalf("unexpected takeover: %v", err)
+		}
+	}
+	check()
+	if err := h.engine.call(h.ctx, func() error { delete(h.engine.deferred, "duplicate"); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	d, err := h.book.LoadDraft(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Reply = &store.ReplyDraft{RootID: 42}
+	if err := h.book.SaveDraft(&d); err != nil {
+		t.Fatal(err)
+	}
+	check()
+}
+
+func TestDeferredHoldAfterRecheckUpdatesOnce(t *testing.T) {
+	h := deferredAttempt(t)
+	id := lastAttemptID(h)
+	view := h.engine.Snapshot().PRs[0].Last
+	if err := h.engine.call(h.ctx, func() error {
+		p := h.engine.deferred[id]
+		h.engine.recordPublication(h.engine.prs[p.key], id, p.draftID, state.Publication{
+			Status: PublicationDeferred, Reason: ReasonRecheckPending, Account: p.account, RetryAt: h.clock.Now().Add(-time.Second),
+		})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before := h.engine.DraftMetaVersion()
+	if err := h.engine.SetPaused(h.ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	setAutoHold(h, "")
+	decideAll(h)
+	current := h.engine.AttemptsByDraftIDs(h.ctx, []string{view.DraftID})[view.DraftID]
+	if current.Publish == nil || current.Publish.Reason != string(policy.ReasonPaused) || !current.Publish.RetryAt.IsZero() || !current.CanTakeOver || before == h.engine.DraftMetaVersion() {
+		t.Fatalf("stale recheck hold: %+v", current.Publish)
+	}
+	stable := h.engine.DraftMetaVersion()
+	decideAll(h)
+	if stable != h.engine.DraftMetaVersion() {
+		t.Fatal("duplicate hold invalidated unchanged draft list")
+	}
+}
+
+func TestTakeOverPendingRecheckDoesNotPublish(t *testing.T) {
+	h := deferredAttempt(t)
+	id := h.engine.Snapshot().PRs[0].Last.DraftID
+	d, err := h.book.LoadDraft(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.PendingRechecks = []string{"waiting"}
+	if err := h.book.SaveDraft(&d); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.engine.TakeOverDraft(h.ctx, id, d.HeadSHA, "me"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.book.ClaimDraft(id); !errors.Is(err, store.ErrRecheckPending) {
+		t.Fatalf("manual takeover bypassed recheck: %v", err)
+	}
+	setAutoHold(h, "")
+	decideAll(h)
+	expectNoPost(h)
 }
 
 func TestTakeOverLosesToClaimedDraft(t *testing.T) {

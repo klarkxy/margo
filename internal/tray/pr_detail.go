@@ -87,7 +87,9 @@ func (a *App) loadDraft(d *prDetails) {
 				}
 			}
 			for key := range d.dropped {
-				if !slices.ContainsFunc(draft.Findings, func(f finding.Finding) bool { return f.ID == key && postableFinding(f) }) {
+				if !slices.ContainsFunc(draft.Findings, func(f finding.Finding) bool {
+					return f.ID == key && postableFinding(f) && !slices.Contains(draft.PreviouslyPosted, key)
+				}) {
 					delete(d.dropped, key)
 				}
 			}
@@ -100,7 +102,8 @@ func (a *App) details(it PRItem) *prDetails {
 	if it.Draft != nil {
 		id = it.Draft.ID
 		sig += fmt.Sprint(it.Draft.Status, it.Draft.Posting, it.Draft.PublishIntentID, it.Draft.RetryDrops,
-			it.Draft.HeadSHA, it.Draft.PublishStatus, it.Draft.PendingRecheckCount, it.Draft.Incomplete, it.Draft.CoverageStatus, it.View.AttemptsRevision)
+			it.Draft.HeadSHA, it.Draft.PublishStatus, it.Draft.PendingRecheckCount, it.Draft.Incomplete, it.Draft.CoverageStatus, it.View.AttemptsRevision,
+			it.Draft.PostedPartial, a.snap.Config.Revision)
 	} else if it.View.Last != nil && it.View.Last.Head == it.View.Head && !isReplyDraft(it.View.Last.DraftID) && it.Kind == kindDone {
 		id = it.View.Last.DraftID
 	}
@@ -144,11 +147,14 @@ func (a *App) prDetail(c *ui.Context, it PRItem) {
 			}
 			muted(c, ref).Selectable().FillWidth()
 			ui.Row(c).FillWidth().Gap(sp2).AlignItems(ui.Center).Margin(sp2, 0, sp1, 0).Children(func() {
-				label := a.T(kindKey(it.Kind))
+				label, statusTone := a.T(kindKey(it.Kind)), kindTone(it.Kind)
 				if it.Kind == kindDone && it.Draft != nil && it.Draft.Status == store.DraftPosted {
-					label = a.T("pr.posted")
+					label = a.postedLabel(it.Draft)
+					if it.Draft.PostedPartial {
+						statusTone = toneWarning
+					}
 				}
-				chip(c, label, kindTone(it.Kind)).Shrink(0)
+				chip(c, label, statusTone).Shrink(0)
 				if reason := a.reason(it); reason != "" && reason != label {
 					ui.Text(c, reason).Grow(1).Selectable().MaxLines(3).Tooltip(reason)
 				}
@@ -231,7 +237,10 @@ func (a *App) conclusion(c *ui.Context, d *prDetails, it PRItem) {
 	}
 	draft := &d.draft
 	a.coverageDetails(c, *draft)
-	if draft.Posted != nil && draft.Posted.Verdict != "" {
+	partial := draft.Posted != nil && draft.Posted.Partial
+	if partial {
+		a.partialPublication(c, draft.Posted.Verdict)
+	} else if draft.Posted != nil && draft.Posted.Verdict != "" {
 		ui.Text(c, a.Tf("delivery.publishedVerdict", a.stage(draft.Posted.Verdict))).FontWeight(600).FillWidth()
 	} else if draft.PublishIntent != nil && draft.PublishIntent.Verdict != "" {
 		ui.Text(c, a.Tf("delivery.plannedVerdict", a.stage(draft.PublishIntent.Verdict))).FontWeight(600).FillWidth()
@@ -248,7 +257,7 @@ func (a *App) conclusion(c *ui.Context, d *prDetails, it PRItem) {
 		chip(c, a.T("pr.older")+" "+shortHead(draft.HeadSHA), toneWarning)
 	}
 	rechecks := draft.ReviewRechecks()
-	a.recheckDetails(c, rechecks, draft.PendingRechecks)
+	a.recheckDetails(c, rechecks, draft.PendingRechecks, partial)
 	if len(draft.Findings) == 0 {
 		if len(rechecks) == 0 && len(draft.PendingRechecks) == 0 && !coverageIncomplete(*draft) {
 			muted(c, a.T("pr.clear"))
