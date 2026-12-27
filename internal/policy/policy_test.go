@@ -997,7 +997,7 @@ func TestDecideClearsFreshAfterFirstAttemptAndClassifiesIncompleteError(t *testi
 		t.Fatalf("initial manual decision = %+v, want ActionRun with Fresh=true", d0)
 	}
 
-	// Interrupted attempt (Retry=0) must drop Fresh to false on restart so checkpoint is preserved.
+	// A plain interruption without a pending marker must preserve progress.
 	dInterrupted := decideCase(t, func(in *Input) {
 		in.Request = &state.Request{ID: "req-fresh", RequestedAt: testNow.Add(-time.Minute), Params: state.ReviewParams{Fresh: true}}
 		in.Attempts = []AttemptSummary{
@@ -1034,10 +1034,47 @@ func TestFreshSurvivesOnlyPreflightFailures(t *testing.T) {
 	if d := Decide(in); d.Action != ActionRun || d.Retry != 2 || !d.Params.Fresh {
 		t.Fatalf("preflight consumed fresh request: %+v", d)
 	}
+	// A handoff after two failed preflights still precedes the first save.
+	handoff := AttemptSummary{Trigger: TriggerManual, RequestID: in.Request.ID, Retry: 2,
+		Outcome: state.OutcomeInterrupted, ErrorClass: ErrClassHandoff, FreshPending: true}
+	in.Attempts = append(in.Attempts, handoff)
+	if d := Decide(in); d.Action != ActionRun || !d.Params.Fresh {
+		t.Fatalf("handoff lost pending fresh request: %+v", d)
+	}
+	in.Attempts[2].FreshPending = false
+	if d := Decide(in); d.Action != ActionRun || d.Params.Fresh {
+		t.Fatalf("handoff discarded saved progress: %+v", d)
+	}
+	in.Attempts = in.Attempts[:2]
 	// A later preflight failure must not discard an earlier review's checkpoint.
 	in.Attempts[0].PreflightOnly = false
 	if d := Decide(in); d.Action != ActionRun || d.Retry != 2 || d.Params.Fresh {
 		t.Fatalf("preflight reset review progress: %+v", d)
+	}
+}
+
+func TestFreshHandoffRequiresMatchingUnusedRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*state.Request, *AttemptSummary)
+	}{
+		{"old journal", func(_ *state.Request, a *AttemptSummary) { a.FreshPending = false }},
+		{"ordinary interruption", func(_ *state.Request, a *AttemptSummary) { a.ErrorClass = "" }},
+		{"already retrying", func(_ *state.Request, a *AttemptSummary) { a.Retry = 1 }},
+		{"legacy request without ID", func(r *state.Request, _ *AttemptSummary) { r.ID = "" }},
+		{"resume requested", func(r *state.Request, _ *AttemptSummary) { r.Params.Fresh = false }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := baseInput()
+			in.Request = &state.Request{ID: "req", RequestedAt: testNow, Params: state.ReviewParams{Fresh: true}}
+			a := AttemptSummary{Trigger: TriggerManual, RequestID: "req", StartedAt: testNow,
+				Outcome: state.OutcomeInterrupted, ErrorClass: ErrClassHandoff, FreshPending: true}
+			in.Attempts = []AttemptSummary{a, a}
+			tc.change(in.Request, &in.Attempts[1])
+			if d := Decide(in); d.Action != ActionRun || d.Trigger != TriggerManual || d.Params.Fresh {
+				t.Fatalf("unexpected fresh replay: %+v", d)
+			}
+		})
 	}
 }
 

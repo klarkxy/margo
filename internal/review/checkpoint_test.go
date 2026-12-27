@@ -592,6 +592,38 @@ func TestSingleModelRetryIncompletePreservesFindingsOnNonTransient4xx(t *testing
 	}
 }
 
+func TestFreshCheckpointRequiresSuccessfulSave(t *testing.T) {
+	parent := t.Context()
+	attempt := TrackFreshCheckpoint(parent)
+	other := TrackFreshCheckpoint(parent)
+	candidate := TrackFreshCheckpoint(attempt)
+	key := strings.Repeat("c", 64)
+	blocked := filepath.Join(t.TempDir(), "not-a-directory")
+	if err := os.WriteFile(blocked, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	save := func(ctx context.Context, s *CheckpointStore) {
+		cp := newCheckpointCoordinator(s, key, "p/m", true)
+		cp.freshSaved = freshCheckpointSaved(ctx)
+		cp.recordSurveyDone(agent.Result{Text: "new survey"}, AgentReport{}, "survey")
+	}
+	save(candidate, NewCheckpointStore(blocked))
+	if !FreshCheckpointPending(candidate) || !FreshCheckpointPending(attempt) {
+		t.Fatal("failed save consumed --fresh")
+	}
+	store := NewCheckpointStore(t.TempDir())
+	save(TrackFreshCheckpoint(attempt), store)
+	if loaded, err := store.Load(key); err != nil || loaded == nil || !loaded.SurveyDone {
+		t.Fatalf("missing new survey: checkpoint=%+v err=%v", loaded, err)
+	}
+	if FreshCheckpointPending(attempt) || FreshCheckpointPending(candidate) {
+		t.Fatal("later candidate did not share the first successful save")
+	}
+	if FreshCheckpointPending(parent) || !FreshCheckpointPending(other) {
+		t.Fatal("checkpoint state leaked outside the attempt")
+	}
+}
+
 func TestCheckpointCoordinatorConcurrentPersistAndErrorLogging(t *testing.T) {
 	cpDir := t.TempDir()
 	cpStore := NewCheckpointStore(cpDir)

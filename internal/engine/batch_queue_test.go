@@ -76,7 +76,23 @@ func TestBatchRetryCooldown248(t *testing.T) {
 	if _, err = q.engine.StopBatchRetry(q.ctx, c.BatchID); err != nil {
 		t.Fatal(err)
 	}
+	if err := q.engine.call(q.ctx, func() error { q.engine.me = "other"; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if other, err := q.engine.ActiveBatchRetries(q.ctx); err != nil || other.Account != "other" || len(other.IDs) != 0 {
+		t.Fatalf("cross-account discovery: %+v, %v", other, err)
+	}
+	if err := q.engine.call(q.ctx, func() error { q.engine.me = c.Account; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	index, err := q.engine.ActiveBatchRetries(q.ctx)
+	if err != nil || len(index.IDs) != 1 || index.IDs[0] != c.BatchID {
+		t.Fatalf("stop hid a running job: %+v, %v", index, err)
+	}
 	q.finishAndWait(a.ID, ExecResult{Draft: draftFor("o", "bad", a.PR.Number, "abc")})
+	if index, err = q.engine.ActiveBatchRetries(q.ctx); err != nil || len(index.IDs) != 0 {
+		t.Fatalf("finished batch still active: %+v, %v", index, err)
+	}
 	p, err = q.engine.BatchRetryProgress(q.ctx, c.BatchID)
 	if err != nil || !p.Done || p.Items[0].Status != "finished" || p.Items[1].Status != "stopped" {
 		t.Fatalf("after stop: %v %+v", err, p.Items[:2])
@@ -114,6 +130,10 @@ func TestBatchRetryRestartAndPartialFailure(t *testing.T) {
 	h2.start()
 	defer h2.stop()
 	h2.releasePoll()
+	index, err := h2.engine.ActiveBatchRetries(h2.ctx)
+	if err != nil || index.Account != c.Account || len(index.IDs) != 1 || index.IDs[0] != c.BatchID {
+		t.Fatalf("recovered batch not discoverable: %+v, %v", index, err)
+	}
 	replay, err := h2.engine.CommitBatchRetry(h2.ctx, c)
 	if err != nil || replay.Items[0].Status != "error" || replay.Items[1].RequestID != i.RequestID {
 		t.Fatalf("restart: %+v %v", replay, err)

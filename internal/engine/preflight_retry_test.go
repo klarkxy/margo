@@ -10,6 +10,7 @@ import (
 
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/policy"
+	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/watch"
 )
@@ -178,6 +179,15 @@ func TestPreflightUnverifiedManualWaitsForConfirmation(t *testing.T) {
 				a := h.awaitStarted()
 				if a.Trigger != policy.TriggerManual || a.RequestID != req.ID || a.Head != "abc" || a.Retry != 1 || !a.Params.Fresh {
 					t.Fatalf("resumed attempt=%+v", a)
+				}
+				if err := h.engine.call(h.ctx, func() error {
+					running := h.engine.prs[key].running
+					if running == nil || !review.FreshCheckpointPending(running.causeCtx) {
+						return fmt.Errorf("fresh intent missing before first checkpoint after preflight")
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
 				}
 				h.finishAndWait(a.ID, successResult("abc"))
 			})

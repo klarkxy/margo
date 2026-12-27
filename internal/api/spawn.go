@@ -33,7 +33,7 @@ func StartService(exe string) error {
 	return cmd.Process.Release()
 }
 
-func startServiceProcess(exe string) (*exec.Cmd, error) {
+func startServiceProcess(exe string, args ...string) (*exec.Cmd, error) {
 	if isTestBinary(exe) {
 		return nil, fmt.Errorf("refusing to start the service from test binary %q", exe)
 	}
@@ -49,12 +49,23 @@ func startServiceProcess(exe string) (*exec.Cmd, error) {
 		return nil, err
 	}
 	defer logFile.Close()
-	cmd, fellBack, err := startDetachedService(func() *exec.Cmd {
-		cmd := exec.Command(exe, "serve")
+	makeCmd := func() *exec.Cmd {
+		cmd := exec.Command(exe, append([]string{"serve"}, args...)...)
 		cmd.Stdout = logFile
 		cmd.Stderr = logFile
 		return cmd
-	})
+	}
+	if len(args) > 0 {
+		// An upgrade must not retire a healthy daemon in favor of a child
+		// which might be killed with a Windows job when the CLI exits.
+		cmd := makeCmd()
+		configureServiceProcess(cmd)
+		if err := cmd.Start(); err != nil {
+			return nil, fmt.Errorf("start independent replacement: %w", err)
+		}
+		return cmd, nil
+	}
+	cmd, fellBack, err := startDetachedService(makeCmd)
 	if err != nil {
 		return nil, err
 	}

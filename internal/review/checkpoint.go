@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/klarkxy/margo/internal/agent"
@@ -339,7 +340,31 @@ func writeCheckpointDiff(writePart func(string), set *diff.Set) {
 	}
 }
 
+type freshCheckpointKey struct{}
+
+func freshCheckpointSaved(ctx context.Context) *atomic.Bool {
+	saved, _ := ctx.Value(freshCheckpointKey{}).(*atomic.Bool)
+	return saved
+}
+
+// TrackFreshCheckpoint shares the first successful save across the model
+// candidates of one attempt. Never share this state via a CheckpointStore.
+func TrackFreshCheckpoint(ctx context.Context) context.Context {
+	if freshCheckpointSaved(ctx) != nil {
+		return ctx
+	}
+	return context.WithValue(ctx, freshCheckpointKey{}, new(atomic.Bool))
+}
+
+// FreshCheckpointPending is false for ordinary attempts. A skipped store,
+// failed save or interruption during preparation cannot consume --fresh.
+func FreshCheckpointPending(ctx context.Context) bool {
+	saved := freshCheckpointSaved(ctx)
+	return saved != nil && !saved.Load()
+}
+
 type checkpointCoordinator struct {
+	freshSaved           *atomic.Bool
 	outputs              *agent.OutputStore
 	retained             map[string]agent.ResultSource
 	discussionIncomplete func() bool
@@ -441,6 +466,9 @@ func (c *checkpointCoordinator) persist(targetSeq uint64) {
 		return
 	}
 
+	if c.freshSaved != nil {
+		c.freshSaved.Store(true)
+	}
 	c.mu.Lock()
 	if seq > c.persistedSeq {
 		c.persistedSeq = seq

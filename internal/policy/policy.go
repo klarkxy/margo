@@ -96,6 +96,7 @@ const (
 	ErrClassRefused               ErrorClass = "refused"
 	ErrClassTooLarge              ErrorClass = "too_large"
 	ErrClassCanceled              ErrorClass = "canceled"
+	ErrClassHandoff               ErrorClass = "handoff"
 	ErrClassInternal              ErrorClass = "internal"
 )
 
@@ -143,6 +144,7 @@ type AttemptSummary struct {
 	RequestID    string
 	Outcome      string
 	UserCanceled bool
+	FreshPending bool
 	ErrorClass   ErrorClass
 	StartedAt    time.Time
 	FinishedAt   time.Time
@@ -412,6 +414,24 @@ func manualAttempts(attempts []AttemptSummary, req *state.Request) []AttemptSumm
 	return out
 }
 
+// A failed preflight consumes a retry without opening a checkpoint. Only
+// those retries and explicit handoffs before the first save preserve Fresh.
+// A regular review or a missing journal marker permanently ends that chain.
+func manualFreshPending(seq []AttemptSummary, requestID string) bool {
+	preflights := 0
+	for _, a := range seq {
+		if a.PreflightOnly {
+			preflights++
+			continue
+		}
+		if requestID == "" || a.Retry != preflights || !a.FreshPending ||
+			a.Outcome != state.OutcomeInterrupted || a.ErrorClass != ErrClassHandoff {
+			return false
+		}
+	}
+	return true
+}
+
 func awaitingAccess(attempts []AttemptSummary, req *state.Request) bool {
 	for i := len(attempts) - 1; i >= 0; i-- {
 		a := attempts[i]
@@ -454,7 +474,7 @@ func Decide(in Input) Decision {
 		return d
 	}
 	if req := in.Request; req != nil && req.Via == string(TriggerBatchRetry) {
-		if req.BatchAttemptID == in.LastFinishedID {
+		if req.BatchAttemptID == in.LastFinishedID || resumesBatchHandoff(in, req) {
 			return batchRetry(in, d)
 		}
 		// A completed retry or newer attempt consumes the pinned request.
@@ -482,11 +502,7 @@ func Decide(in Input) Decision {
 		manualSeq := manualAttempts(in.Attempts, in.Request)
 		seq := analyzeSequence(manualSeq, maxRetries)
 		params := in.Request.Params
-		// Preflight failures count toward backoff. Consume Fresh only
-		// after this request has started a review with its own checkpoint.
-		if params.Fresh && slices.ContainsFunc(manualSeq, func(a AttemptSummary) bool { return !a.PreflightOnly }) {
-			params.Fresh = false
-		}
+		params.Fresh = params.Fresh && manualFreshPending(manualSeq, in.Request.ID)
 		switch {
 		case seq.terminal:
 			d.ClearRequest = true
@@ -696,6 +712,19 @@ func RecheckGate(in Input) (Reason, time.Time) {
 		}
 	})
 	return reason, at
+}
+
+// A batch is one-shot. Only an explicit handoff of this exact request can
+// continue it after a started attempt. A crash still consumes the attempt.
+func resumesBatchHandoff(in Input, req *state.Request) bool {
+	for i := len(in.Attempts) - 1; i >= 0; i-- {
+		a := in.Attempts[i]
+		if a.ID == in.LastFinishedID {
+			return a.Trigger == TriggerBatchRetry && a.RequestID == req.ID && strings.EqualFold(a.Head, req.Head) &&
+				a.Outcome == state.OutcomeInterrupted && a.ErrorClass == ErrClassHandoff
+		}
+	}
+	return false
 }
 
 func batchRetry(in Input, d Decision) Decision {
