@@ -150,6 +150,18 @@ For each agent, `metrics.json` records `prompt_reuse` for completed model turns 
 
 Planner and direction tasks can refer to change hints and matching checklists already present in the inherited survey. Different or missing instructions are included in full.
 
+## Review scope and planning
+
+Margo counts added and deleted lines together. It excludes files over 3,000 changed lines. When the remaining changes exceed 20,000 lines, it prioritizes implementation code over tests, documentation, data and bulk removals. A deletion in a surviving implementation file keeps its priority unless it removes more than 400 lines and adds at most one line per ten removed. These limits apply to manual and automatic reviews. The separate `max_lines` setting controls automatic screening.
+
+After a rebase, a new or changed size exclusion prevents Margo from skipping the review as unchanged. An identical excluded patch alone does not trigger a review. On either a regular push or a rebase, Margo runs a full review if a file that the last published review excluded for size now fits. An incremental review can cover a small edit while the full PR patch still exceeds the limit. Margo tracks the pending patch across published drafts, Git renames and temporary exclusions such as a generated-file label. The next eligible review includes the entire patch. If an older draft lacks reliable coverage information, Margo reviews the full PR to establish coverage. Incremental reviews resume after that review is published.
+
+If the survey ends with an empty **Open questions** section or appears cut off, Margo allows one tool-free correction within the remaining turn and context limits. The last such heading must have content. An explicit `N/A` is valid. The correction reserves space for the provider’s actual output limit, including any required reasoning budget. When the prompt cache depends on reasoning effort, stream retries during correction keep that effort. If the correction cannot fit or the result is still incomplete, the review returns a retryable error before planning.
+
+The planner normally uses `medium` reasoning effort, subject to explicit overrides and model-specific cache rules. It lists directions before the assessment and aims for 1–2, 2–4, 4–8 or 6–10 directions for small, medium, large or extra-large changes, respectively. The intensity setting caps these targets. Each direction should cover one risk with up to three focused questions.
+
+Above 1,200 changed lines or 25 reviewed files, the plan must contain at least two distinct directions. Blank or repeated work does not count. An explicit `files` list takes priority over paths mentioned in the questions when at least one entry resolves. A unique filename, a rename alias and the full path to the same file identify one scope. Margo replans if a saved plan would need to drop or renumber directions. Only small and medium changes can fall back to a single **Full Change Review** after an invalid planner response. Cancellation, timeouts and provider errors never trigger this fallback.
+
 ## Inline Recheck Commands and Requirement Discussions
 
 When `margo serve` publishes inline findings on a monitored open PR, authorized participants can ask Margo to verify a single finding on the current commit without pushing an empty commit. Reply in Margo's original inline thread with `/margo recheck` on its own line, optionally followed by counter-evidence or a code pointer on the next line:

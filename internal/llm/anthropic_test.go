@@ -351,3 +351,27 @@ func TestAnthropicCombinationErrorDoesNotPoisonThinkingCache(t *testing.T) {
 		})
 	}
 }
+
+func TestEffectiveMaxTokensFollowsThinkingAndRejection(t *testing.T) {
+	client := &Client{Provider: Provider{Protocol: ProtocolAnthropic}}
+	for _, tc := range []struct {
+		effort string
+		limit  int
+	}{
+		{"low", 2048}, {"medium", 8193}, {"high", 4096}, {"high", 26000}, {"", 3000},
+	} {
+		req := Request{Model: "fake", Effort: tc.effort, MaxTokens: tc.limit}
+		got := client.EffectiveMaxTokens(req.Model, req.Effort, req.MaxTokens)
+		if want := anthropicPayload(req)["max_tokens"].(int); got != want {
+			t.Errorf("effort=%s limit=%d reserve=%d payload=%d", tc.effort, tc.limit, got, want)
+		}
+	}
+	client.markFieldRejected(ProtocolAnthropic, "thinking", "fake")
+	if got := client.EffectiveMaxTokens("fake", "high", 3072); got != 3072 {
+		t.Fatalf("rejected thinking inflated reservation to %d", got)
+	}
+	client.Provider.Protocol = ProtocolOpenAIChat
+	if got := client.EffectiveMaxTokens("other", "high", 3072); got != 3072 {
+		t.Fatalf("chat reservation=%d", got)
+	}
+}

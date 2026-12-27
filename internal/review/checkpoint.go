@@ -792,12 +792,19 @@ func (c *checkpointCoordinator) recordReviewerDone(key, agentName string, candid
 	c.persist(seq)
 }
 
-// A short task can exhaust its turns before the final refusal. Retire
-// both terminal states, but keep a near-limit turn on stream interruption.
+// Retire terminal attempts, but preserve a near-limit turn on provider
+// interruption so a retry can reuse its evidence and billed usage.
 func (c *checkpointCoordinator) clearExhaustedProgress(agentName string, err error) {
 	var disabled *agent.DisabledToolsError
-	if errors.Is(err, agent.ErrTurnLimit) || errors.As(err, &disabled) {
+	if errors.Is(err, agent.ErrTurnLimit) || errors.As(err, &disabled) || errors.Is(err, errIncompleteSurvey) {
 		c.clearInProgressAgent(agentName)
+		return
+	}
+	if agentName == "planner" {
+		switch classifyFailure(err) {
+		case store.FailureFormat, store.FailureTurnLimit, store.FailureBudget:
+			c.clearInProgressAgent(agentName)
+		}
 	}
 }
 

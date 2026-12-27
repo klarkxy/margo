@@ -46,6 +46,7 @@ type RunConfig struct {
 	ToolChoice                string
 	Finish                    func(text string) (json.RawMessage, error)
 	RetryFinish               func(json.RawMessage) error
+	TextCompletion            *TextCompletion
 	MaxTurns                  int
 	MaxTokens                 int
 	ContextWindow             int
@@ -291,6 +292,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		streamClient = flash
 	}
 	var slowest time.Duration
+	completingText := false
 	for turn := startTurn; ; turn++ {
 		if turn > cfg.MaxTurns {
 			if stats.StopReason == StopReasonNone {
@@ -322,6 +324,8 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			} else if !EffortScopedCache(client, cfg.Model) {
 				turnEffort = ""
 			}
+		}
+		if contextFuseActive || completingText {
 			turnMaxTokens = wrapUpMaxTokens(cfg.ContextWindow)
 		}
 		req := llm.Request{
@@ -421,6 +425,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			canFailover: cfg.CanFailover, first: fireFirstResp, event: onStreamEvent, retry: onStreamRetry,
 			failedUsage: onFailedUsage, logger: cfg.Logger, totalDrops: &stats.StreamDrops,
 			maxConsecutiveDrops: cfg.MaxConsecutiveStreamDrops, degradedEffortCap: &degradedEffortCap,
+			keepEffort: completingText && EffortScopedCache(client, req.Model),
 		})
 		deltaUsage.Add(retryUsage)
 
@@ -465,37 +470,21 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		if len(calls) == 0 {
 			text := strings.TrimSpace(assistantText(assistant))
 			log(cfg.Logger, "final", map[string]any{"turn": turn, "text": text})
-			var raw json.RawMessage
-			var finishErr error
-			var feedback string
+			raw, feedback, finishErr := cfg.finishReply(text, reply, stats.FormatRetries)
 			useRecovery := false
-			switch {
-			case truncatedStop(stopReason):
-				finishErr = errors.New("final reply was cut off at the output length limit")
-				if outputLimit > 0 {
-					// Omit only the failed draft and its reasoning. Keep the
-					// role pair, tool evidence and billed usage on resume.
-					messages[len(messages)-1] = llm.TextMessage("assistant", "[Incomplete reply omitted at the output limit.]")
-					feedback = compactReplyFeedback(cfg.Finish != nil, stats.FormatRetries+1)
-					if flash.low && !flash.used && stats.FormatRetries < maxFormatRetries && (stopReason == "length" || stopReason == "max_tokens") {
-						feedback = flash.feedback(false)
-						useRecovery = true
-					}
-				} else if cfg.Finish == nil {
-					feedback = "Your final reply was cut off at the output length limit. Reply again with the complete text, written more briefly so it fits."
+			if outputLimit > 0 && truncatedStop(stopReason) {
+				// Keep the role pair and evidence, but never replay the
+				// truncated draft or its reasoning on a bounded request.
+				messages[len(messages)-1] = llm.TextMessage("assistant", "[Incomplete reply omitted at the output limit.]")
+				compact := compactReplyFeedback(cfg.Finish != nil, stats.FormatRetries+1)
+				if flash.low && !flash.used && !completingText && stats.FormatRetries < maxFormatRetries && (stopReason == "length" || stopReason == "max_tokens") {
+					compact = flash.feedback(false)
+					useRecovery = true
+				}
+				if cfg.TextCompletion != nil {
+					feedback += " " + compact
 				} else {
-					feedback = "Your final reply was cut off at the output length limit. Reply again with the complete JSON, and keep the text fields short so it fits."
-				}
-			case text == "":
-				finishErr = errors.New("final reply was empty")
-				feedback = "Your reply was empty. Give your final reply as your task describes."
-			case cfg.Finish != nil:
-				raw, finishErr = cfg.Finish(text)
-				if finishErr == nil && cfg.RetryFinish != nil && stats.FormatRetries < maxFormatRetries {
-					finishErr = cfg.RetryFinish(raw)
-				}
-				if finishErr != nil {
-					feedback = fmt.Sprintf("Your final reply could not be used: %v. Reply again with only the JSON, in the format your task asks for.", finishErr)
+					feedback = compact
 				}
 			}
 			observeFinal := func(injected string) {
@@ -515,9 +504,18 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			}
 			if finishErr == nil {
 				observeFinal("")
+				if completingText {
+					// Keep the evidence but omit the partial answer and repair
+					// request from the history inherited by later agents.
+					messages = append(messages[:len(messages)-3], assistant)
+				}
 				return Result{Text: text, Raw: append(json.RawMessage(nil), raw...), Usage: deltaUsage, Messages: messages, Stats: resultStats()}, nil
 			}
-			if stats.FormatRetries >= maxFormatRetries {
+			if cfg.TextCompletion != nil && ctx.Err() != nil {
+				observeFinal("")
+				return Result{Messages: messages, Stats: resultStats()}, ctx.Err()
+			}
+			if cfg.TextCompletion == nil && stats.FormatRetries >= maxFormatRetries {
 				observeFinal("")
 				return Result{Usage: deltaUsage, Messages: messages, Stats: resultStats()}, fmt.Errorf("final reply unusable after %d retries: %v", maxFormatRetries, finishErr)
 			}
@@ -525,7 +523,24 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			if outputLimit > 0 && !flash.prepareRepair(req, next, usage, truncatedStop(stopReason)) {
 				stats.StopReason = StopReasonContextWindow
 				observeFinal("")
+				if cfg.TextCompletion != nil {
+					return Result{Messages: messages, Stats: resultStats()}, ErrIncompleteText
+				}
 				return Result{Messages: messages, Stats: resultStats()}, errRepairWindow
+			}
+			if cfg.TextCompletion != nil {
+				if degradedEffortCap != "" {
+					req.Effort = capEffortToLow(req.Effort)
+				}
+				if reason := prepareTextCompletion(client, &cfg, turn, cumulativeUsage().Total(), lastPromptTokens, req, next); reason != StopReasonNone {
+					if stats.StopReason == StopReasonNone {
+						stats.StopReason = reason
+					}
+					observeFinal("")
+					return Result{Messages: messages, Stats: resultStats()}, ErrIncompleteText
+				}
+				cfg.MaxTurns = turn + 1
+				completingText = true
 			}
 			flash.used = flash.used || useRecovery
 			// Persist accounting and the one-shot recovery decision together.
@@ -662,6 +677,11 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 				InjectedCause:         injectedCause,
 				Timestamp:             time.Now(),
 			})
+		}
+		// A tool call consumed the only text correction. Its paired error
+		// belongs in this result, never in a resumable transcript.
+		if completingText {
+			return Result{Usage: deltaUsage, Messages: messages, Stats: resultStats()}, ErrIncompleteText
 		}
 		// Keep a hard limit latched until the agent exits. Give a provider
 		// that ignored tool_choice a bounded chance to submit final text.

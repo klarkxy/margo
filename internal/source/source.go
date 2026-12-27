@@ -118,6 +118,8 @@ type ReviewInput struct {
 	Anchor            *diff.Set
 	FullReason        string
 	IncrementalReason string
+	// Previously oversized patches currently excluded for another reason.
+	DeferredSizePaths []string
 }
 
 // IsFrozen reports whether the review input is backed by an immutable snapshot
@@ -162,7 +164,7 @@ type Options struct {
 }
 
 type PROptions struct {
-	OriginalHead   string // Published commit required by a targeted recheck.
+	OriginalHead   string // Previous published head for a targeted recheck or forced full review.
 	TargetOnly     bool
 	FSBackend      string
 	LayerFS        layerfs.Config
@@ -175,6 +177,9 @@ type PROptions struct {
 	BaseSHA        string
 	BaseRef        string
 	GeneratedGlobs []string
+
+	// Full patches awaiting review at the last published head. Nil means unknown.
+	SinceSizeExcluded SizeExclusions
 }
 
 const emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
@@ -462,6 +467,7 @@ func prepareRecheckHead(ctx context.Context, dir, remote, sha string) error {
 }
 
 func prepareSince(ctx context.Context, abs, remote string, opts PROptions, input *ReviewInput) error {
+	const recoveredSize = "a file skipped by the last published review now fits the size limits"
 	reason := ""
 	rebased := false
 	switch {
@@ -499,8 +505,13 @@ func prepareSince(ctx context.Context, abs, remote string, opts PROptions, input
 		}
 	}
 	if reason != "" {
+		restored := input.trackSizeExclusions(ctx, opts.Since, opts.SinceSizeExcluded, nil)
 		if rebased {
-			if incremental, incErr := interdiffAfterRebase(ctx, abs, remote, opts, input.Diff); incErr == nil && incremental != nil {
+			if restored {
+				input.FullReason = recoveredSize
+				return nil
+			}
+			if incremental, incErr := interdiffAfterRebase(ctx, input, opts); incErr == nil && incremental != nil {
 				propagateSensitiveExclusions(incremental, input.Diff, false)
 				propagateSensitiveExclusions(input.Diff, incremental, true)
 				input.Anchor = input.Diff
@@ -523,6 +534,10 @@ func prepareSince(ctx context.Context, abs, remote string, opts PROptions, input
 	}
 	propagateSensitiveExclusions(set, input.Diff, false)
 	propagateSensitiveExclusions(input.Diff, set, true)
+	if input.trackSizeExclusions(ctx, opts.Since, opts.SinceSizeExcluded, set) {
+		input.FullReason = recoveredSize
+		return nil
+	}
 	input.Anchor = input.Diff
 	input.Diff = set
 	input.Base = opts.Since
@@ -560,7 +575,8 @@ func propagateSensitiveExclusions(dst, src *diff.Set, includeMissing bool) {
 	}
 }
 
-func interdiffAfterRebase(ctx context.Context, dir, remote string, opts PROptions, newSet *diff.Set) (*diff.Set, error) {
+func interdiffAfterRebase(ctx context.Context, input *ReviewInput, opts PROptions) (*diff.Set, error) {
+	dir, remote := input.MainDir, opts.Remote
 	if opts.SinceMergeBase == "" {
 		return nil, fmt.Errorf("last review merge base is not recorded")
 	}
@@ -592,31 +608,25 @@ func interdiffAfterRebase(ctx context.Context, dir, remote string, opts PROption
 		oldByPath[f.Path] = f
 	}
 	changed := &diff.Set{}
-	for _, f := range newSet.Reviewed() {
-		old, ok := oldByPath[f.Path]
-		if !ok || old.ExcludedReason != "" || normalizedPatch(old) != normalizedPatch(f) {
+	for _, f := range input.Diff.Files {
+		// Keep changed approval blockers visible to incremental no-op detection.
+		// A pure rebase with the same excluded patch still has no new work.
+		if f.ExcludedReason != "" && !f.ExcludedReason.BlocksApproval() {
+			continue
+		}
+		old := oldByPath[f.Path]
+		sameScope := old != nil && old.ExcludedReason == f.ExcludedReason
+		// Reapplying today's policy to both patches can hide a newly
+		// blocking exclusion. Prefer the scope actually published.
+		if f.ExcludedReason == diff.ExclusionSizeLimit && opts.SinceSizeExcluded != nil {
+			sameScope = sameScope && opts.SinceSizeExcluded[f.Path]
+		}
+		if old == nil || !sameScope || !input.sameRebasedPatch(ctx, opts.SinceMergeBase, old, f) {
 			changed.Files = append(changed.Files, f)
 		}
 	}
 	changed.Sort()
 	return changed, nil
-}
-
-func normalizedPatch(f *diff.File) string {
-	var b strings.Builder
-	b.WriteString(string(f.Status))
-	b.WriteByte(0)
-	b.WriteString(f.OldPath)
-	b.WriteByte(0)
-	b.WriteString(f.Path)
-	for _, h := range f.Hunks {
-		for _, line := range h.Lines {
-			b.WriteByte(0)
-			b.WriteByte(byte(line.Kind))
-			b.WriteString(line.Text)
-		}
-	}
-	return b.String()
 }
 
 func commitExists(ctx context.Context, dir, sha string) bool {
@@ -834,6 +844,9 @@ func committedInput(ctx context.Context, dir, path, mergeBase string, opts PROpt
 			if err := prepareSince(ctx, dir, opts.Remote, opts, input); err != nil {
 				return nil, err
 			}
+		} else if len(opts.SinceSizeExcluded) > 0 {
+			// A forced full review still cannot cover generated files.
+			input.trackSizeExclusions(ctx, opts.OriginalHead, opts.SinceSizeExcluded, nil)
 		}
 	}
 	return input, nil
@@ -1187,6 +1200,7 @@ func ExcludeDiffSet(set *diff.Set) {
 }
 
 func excludeFiles(set *diff.Set, generated map[string]bool) error {
+	const maxFileLines, maxReviewLines = 3000, 20000
 	total := 0
 	for _, f := range set.Files {
 		switch {
@@ -1201,14 +1215,15 @@ func excludeFiles(set *diff.Set, generated map[string]bool) error {
 		case generated[f.Path] || f.Generated:
 			f.Generated = true
 			f.ExcludedReason = diff.ExclusionGenerated
-		case f.Added > 3000:
-			f.ExcludedReason = diff.ExclusionSizeLimit
-		case total+f.ChangedLines() > 20000:
+		case f.ChangedLines() > maxFileLines:
 			f.ExcludedReason = diff.ExclusionSizeLimit
 		}
 		if f.ExcludedReason == "" {
 			total += f.ChangedLines()
 		}
+	}
+	if total > maxReviewLines {
+		limitReviewLines(set, maxReviewLines)
 	}
 	return nil
 }
