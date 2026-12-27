@@ -15,8 +15,10 @@ import (
 // instruction once, on a stream replay or a final-answer repair.
 type flashRecovery struct {
 	Streamer
-	structured         bool
-	low, pending, used bool
+	window, repairInput int
+	input, balance      int // Current turn, shared across stream attempts.
+	structured          bool
+	low, pending, used  bool
 }
 
 func (f *flashRecovery) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
@@ -30,7 +32,12 @@ func (f *flashRecovery) Stream(ctx context.Context, req llm.Request) iter.Seq2[l
 		req.Messages = slices.Clone(req.Messages)
 		// Chat appends a new text part after the existing user content or
 		// inlines it in the last tool result. Never change the transcript.
-		appendInlineReminder(&req.Messages, 0, f.feedback(len(req.Tools) != 0 && req.ToolChoice != llm.ToolChoiceNone))
+		hint := f.feedback(len(req.Tools) != 0 && req.ToolChoice != llm.ToolChoiceNone)
+		room := f.window - f.input - EstimateTextTokens(hint) - retryWindowMargin
+		if room > 0 && appendInlineReminder(&req.Messages, 0, hint) {
+			req.MaxTokens = min(req.MaxTokens, room)
+			f.used = true
+		}
 	}
 	return f.Streamer.Stream(ctx, req)
 }
@@ -51,7 +58,6 @@ func (f *flashRecovery) failed(ctx context.Context, err error, usage llm.Usage) 
 }
 
 func (f *flashRecovery) feedback(tools bool) string {
-	f.used = true
 	s := "Output limit reached. Use the evidence already collected. Skip repeated analysis and preambles. "
 	if tools {
 		s += "If a critical fact is missing, issue only the necessary tool call now. Otherwise answer directly. "

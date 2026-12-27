@@ -184,11 +184,15 @@ func TestFlashRepairRespectsResumeAndLimits(t *testing.T) {
 		len(s.requests) != 3 || s.requests[0].MaxTokens != 100 || s.requests[1].MaxTokens != 88 || s.requests[2].MaxTokens != 76 {
 		t.Fatalf("retries=%d usage=%+v err=%v", len(s.requests), res.Usage, err)
 	}
+	// The final invalid answer was billed too, but is not a completed turn.
+	if cp.PriorUsage != res.Usage || cp.PriorBudgetOutput() != 6 || cp.CompletedTurns != 2 || !reflect.DeepEqual(cp.Messages, s.requests[2].Messages) {
+		t.Fatalf("terminal validation changed the committed transcript or lost charges: %+v", cp)
+	}
 	cfg.Resume = &cp
 	cfg.OnCheckpoint = nil
 	s.requests = nil
 	res, err = Run(t.Context(), s, cfg, nil)
-	if err == nil || len(s.requests) != 1 || s.requests[0].MaxTokens != 76 || res.Stats.FormatRetries != 2 || res.Usage.Total() != 12 {
+	if err == nil || len(s.requests) != 1 || s.requests[0].MaxTokens != 64 || res.Stats.FormatRetries != 2 || res.Usage.Total() != 12 {
 		t.Fatalf("resume reset the retry or token budget: requests=%d stats=%+v err=%v", len(s.requests), res.Stats, err)
 	}
 	s.requests = nil

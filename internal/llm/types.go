@@ -322,11 +322,12 @@ func (e *StreamIdleError) Error() string {
 }
 
 type StreamError struct {
-	Prefix  string
-	Type    string
-	Code    string
-	Summary string
-	status  *HTTPError
+	Prefix        string
+	Type          string
+	Code          string
+	Summary       string
+	status        *HTTPError
+	answerStarted bool // Includes buffered Chat tool deltas not yet safe to emit.
 }
 
 // Preserve the original stream diagnostic while letting the existing retry,
@@ -354,7 +355,7 @@ func (e *StreamError) Error() string {
 // Keep ordinary length finishes, validation errors and endpoint limits on
 // their existing paths. Only the sanitized provider summary is needed.
 func (e *StreamError) ReasoningOnlyTruncation() bool {
-	if e == nil || e.status != nil || !strings.EqualFold(e.Type, "api_error") ||
+	if e == nil || e.answerStarted || e.status != nil || !strings.EqualFold(e.Type, "api_error") ||
 		(e.Code != "" && !strings.EqualFold(e.Code, "api_error")) {
 		return false
 	}

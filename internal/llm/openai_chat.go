@@ -394,11 +394,19 @@ func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Ev
 	var openCalls chatToolStream
 	finishReason := ""
 	finished := false
-	var hasContent, hasReasoning bool
+	var hasContent, hasReasoning, answerStarted bool
+	// A partially identified call is output, but is not a callable tool.
+	// Carry that fact on the diagnostic without flushing arguments or
+	// emitting a synthetic event to stream consumers.
+	failure := func(data string) *StreamError {
+		err := chatStreamError(data, apiKey(c.Provider))
+		err.answerStarted = answerStarted
+		return err
+	}
 	var usage chatUsageAccumulator
 	return iterateSSE(ctx, resp, idle, func() bool { return finished }, func(msg sseMessage, yield func(Event, error) bool) bool {
 		if msg.Event == "error" && (msg.Data == "" || msg.Data == "[DONE]") {
-			yield(Event{}, chatStreamError(msg.Data, apiKey(c.Provider)))
+			yield(Event{}, failure(msg.Data))
 			return false
 		}
 		if msg.Data == "" {
@@ -448,7 +456,7 @@ func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Ev
 		}
 		if err := json.Unmarshal([]byte(msg.Data), &chunk); err != nil {
 			if msg.Event == "error" {
-				yield(Event{}, chatStreamError(msg.Data, apiKey(c.Provider)))
+				yield(Event{}, failure(msg.Data))
 				return false
 			}
 			yield(Event{}, fmt.Errorf("decode openai chat stream event: %w", err))
@@ -464,12 +472,13 @@ func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Ev
 			}
 		}
 		if msg.Event == "error" || len(chunk.Error) > 0 && string(chunk.Error) != "null" {
-			yield(Event{}, chatStreamError(msg.Data, apiKey(c.Provider)))
+			yield(Event{}, failure(msg.Data))
 			return false
 		}
 		for _, choice := range chunk.Choices {
 			if choice.Delta.Content != "" {
 				hasContent = true
+				answerStarted = answerStarted || strings.TrimSpace(choice.Delta.Content) != ""
 				if !yield(Event{Kind: EventTextDelta, Text: choice.Delta.Content}, nil) {
 					return false
 				}
@@ -485,6 +494,7 @@ func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Ev
 				if !openCalls.delta(call.Index, call.ID, call.Function.Name, call.Function.Arguments, yield) {
 					return false
 				}
+				answerStarted = answerStarted || len(openCalls.order) > 0
 			}
 			if choice.FinishReason != "" {
 				finishReason = choice.FinishReason

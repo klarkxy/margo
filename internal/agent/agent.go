@@ -218,6 +218,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		priorSearchFired = cfg.Resume.SearchCheckpointFired
 		degradedEffortCap = cfg.Resume.DegradedEffortCap
 		flash.used = cfg.Resume.FlashRecoveryUsed
+		flash.repairInput = cfg.Resume.RepairPromptTokens
 		startTurn = cfg.Resume.CompletedTurns + 1
 	} else {
 		messages = append([]llm.Message(nil), cfg.History...)
@@ -232,14 +233,27 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 	logged := len(messages)
 	frozenEnd := frozenPrefixLen(baseHistoryLen, len(initial), messages)
 	searchCheckpoint := newSearchCheckpointTracker(cfg.SearchCheckpointAfter, cfg.SearchCheckpointText, priorSearchRounds, priorSearchFired)
-	defer func() {
-		res.Usage = deltaUsage
-	}()
 	cumulativeUsage := func() llm.Usage {
 		u := priorUsage
 		u.Add(deltaUsage)
 		return u
 	}
+	defer func() {
+		res.Usage = deltaUsage
+		// A billed attempt can fail in the stream, in backoff, or in final
+		// validation after a successful replay. Only advance counters on the
+		// last committed transcript. Never commit an invalid final answer.
+		if runErr != nil && committed != nil && cfg.OnCheckpoint != nil {
+			usage := cumulativeUsage()
+			if usage != committed.PriorUsage || flash.used != committed.FlashRecoveryUsed {
+				saved := *committed
+				saved.PriorUsage = usage
+				saved.BudgetOutputTokens = budgetOutput
+				saved.FlashRecoveryUsed = flash.used
+				cfg.OnCheckpoint(saved)
+			}
+		}
+	}()
 	resultStats := func() Stats {
 		st := stats
 		calls := map[string]int{}
@@ -268,6 +282,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		cp.SearchCheckpointRounds, cp.SearchCheckpointFired = searchCheckpoint.state()
 		cp.DegradedEffortCap = degradedEffortCap
 		cp.FlashRecoveryUsed = flash.used
+		cp.RepairPromptTokens = flash.repairInput
 		cp.DisabledToolTurns = disabledToolTurns
 		cp.BudgetOutputTokens = budgetOutput
 		cp.WrapUpCauses = slices.Clone(wrapUpCauses)
@@ -280,6 +295,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 	streamClient := client
 	if outputLimit > 0 {
 		flash.Streamer, flash.structured = client, cfg.Finish != nil
+		flash.window = effectiveSafetyContextWindow(cfg.ContextWindow)
 		streamClient = &flash
 	}
 	var slowest time.Duration
@@ -295,7 +311,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			if stats.StopReason == StopReasonNone {
 				stats.StopReason = StopReasonTokens
 			}
-			return Result{Usage: deltaUsage, Messages: messages, Stats: resultStats()}, fmt.Errorf("agent reached token limit without a final reply")
+			return Result{Usage: deltaUsage, Messages: messages, Stats: resultStats()}, errTokenLimit
 		}
 		turnToolChoice := cfg.ToolChoice
 		turnEffort := cfg.Effort
@@ -316,14 +332,6 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			}
 			turnMaxTokens = wrapUpMaxTokens(cfg.ContextWindow)
 		}
-		if outputLimit > 0 && cfg.MaxTokens > 0 {
-			// Even the existing final grace turn cannot request more
-			// output than the configured budget. Earlier turns share it.
-			turnMaxTokens = min(turnMaxTokens, cfg.MaxTokens)
-			if remaining := cfg.MaxTokens - cum.Total(); remaining > 0 {
-				turnMaxTokens = min(turnMaxTokens, remaining)
-			}
-		}
 		req := llm.Request{
 			Model:       cfg.Model,
 			System:      cfg.System,
@@ -334,6 +342,12 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			Effort:      turnEffort,
 			SessionID:   cfg.SessionID,
 			IdleTimeout: cfg.IdleTimeout,
+		}
+		if outputLimit > 0 {
+			if err := flash.beginTurn(&req, cfg.MaxTokens, cum.Total(), stats.FormatRetries > 0); err != nil {
+				stats.StopReason = StopReasonContextWindow
+				return Result{Messages: messages, Stats: resultStats()}, err
+			}
 		}
 		if logged > len(messages) {
 			logged = len(messages)
@@ -417,21 +431,15 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			maxConsecutiveDrops: cfg.MaxConsecutiveStreamDrops, degradedEffortCap: &degradedEffortCap,
 		})
 		deltaUsage.Add(retryUsage)
-		// A billed failure advances the budget but never the conversation.
-		// Cancellation during backoff still owes this usage to the last
-		// committed turn. The caller decides whether the turn is reusable.
-		if err != nil && committed != nil && cfg.OnCheckpoint != nil && (retryUsage != (llm.Usage{}) || flash.used != committed.FlashRecoveryUsed) {
-			saved := *committed
-			saved.FlashRecoveryUsed = flash.used
-			saved.PriorUsage = cumulativeUsage()
-			saved.BudgetOutputTokens = budgetOutput
-			cfg.OnCheckpoint(saved)
-		}
 		if elapsed := time.Since(reqStart); elapsed > slowest {
 			slowest = elapsed
 		}
 		if err != nil {
-			if stats.StopReason == StopReasonNone {
+			if errors.Is(err, errTokenLimit) {
+				stats.StopReason = StopReasonTokens
+			} else if errors.Is(err, errRepairWindow) {
+				stats.StopReason = StopReasonContextWindow
+			} else if stats.StopReason == StopReasonNone {
 				if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
 					stats.StopReason = StopReasonDeadline
 				} else if cfg.RemainingTime != nil {
@@ -466,6 +474,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			var raw json.RawMessage
 			var finishErr error
 			var feedback string
+			useRecovery := false
 			switch {
 			case truncatedStop(stopReason):
 				finishErr = errors.New("final reply was cut off at the output length limit")
@@ -476,6 +485,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 					feedback = compactReplyFeedback(cfg.Finish != nil, stats.FormatRetries+1)
 					if flash.low && !flash.used && stats.FormatRetries < maxFormatRetries && (stopReason == "length" || stopReason == "max_tokens") {
 						feedback = flash.feedback(false)
+						useRecovery = true
 					}
 				} else if cfg.Finish == nil {
 					feedback = "Your final reply was cut off at the output length limit. Reply again with the complete text, written more briefly so it fits."
@@ -494,7 +504,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 					feedback = fmt.Sprintf("Your final reply could not be used: %v. Reply again with only the JSON, in the format your task asks for.", finishErr)
 				}
 			}
-			if finishErr == nil {
+			observeFinal := func(injected string) {
 				if cfg.Observer != nil {
 					cfg.Observer.OnTurn(TurnEvent{
 						Turn:                  turn,
@@ -504,41 +514,29 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 						PromptTokens:          lastPromptTokens,
 						EstimatedPromptTokens: estPromptTokens,
 						StopReason:            stats.StopReason,
+						InjectedCause:         injected,
 						Timestamp:             time.Now(),
 					})
 				}
+			}
+			if finishErr == nil {
+				observeFinal("")
 				return Result{Text: text, Raw: append(json.RawMessage(nil), raw...), Usage: deltaUsage, Messages: messages, Stats: resultStats()}, nil
 			}
 			if stats.FormatRetries >= maxFormatRetries {
-				if cfg.Observer != nil {
-					cfg.Observer.OnTurn(TurnEvent{
-						Turn:                  turn,
-						TTFT:                  turnTTFT,
-						ActiveDuration:        time.Since(reqStart),
-						Usage:                 usage,
-						PromptTokens:          lastPromptTokens,
-						EstimatedPromptTokens: estPromptTokens,
-						StopReason:            stats.StopReason,
-						Timestamp:             time.Now(),
-					})
-				}
+				observeFinal("")
 				return Result{Usage: deltaUsage, Messages: messages, Stats: resultStats()}, fmt.Errorf("final reply unusable after %d retries: %v", maxFormatRetries, finishErr)
 			}
-			stats.FormatRetries++
-			messages = append(messages, llm.TextMessage("user", feedback))
-			if cfg.Observer != nil {
-				cfg.Observer.OnTurn(TurnEvent{
-					Turn:                  turn,
-					TTFT:                  turnTTFT,
-					ActiveDuration:        time.Since(reqStart),
-					Usage:                 usage,
-					PromptTokens:          lastPromptTokens,
-					EstimatedPromptTokens: estPromptTokens,
-					StopReason:            stats.StopReason,
-					InjectedCause:         "format_retry",
-					Timestamp:             time.Now(),
-				})
+			next := append(messages, llm.TextMessage("user", feedback))
+			if outputLimit > 0 && !flash.prepareRepair(req, next, usage, truncatedStop(stopReason)) {
+				stats.StopReason = StopReasonContextWindow
+				observeFinal("")
+				return Result{Messages: messages, Stats: resultStats()}, errRepairWindow
 			}
+			flash.used = flash.used || useRecovery
+			stats.FormatRetries++
+			messages = next
+			observeFinal("format_retry")
 			emitCheckpoint(turn)
 			continue
 		}
@@ -1049,6 +1047,12 @@ func callWithRetries(ctx context.Context, client Streamer, req llm.Request, opts
 		delay, ok := retryDelayFor(err, attempt+1)
 		if !ok {
 			return streamReply{}, failedUsage, err
+		}
+		if flash, ok := client.(*flashRecovery); ok {
+			flash.observeInput(req, reply.usage)
+			if limitErr := flash.boundOutput(&req, failedUsage.Total()); limitErr != nil {
+				return streamReply{}, failedUsage, limitErr
+			}
 		}
 		if opts.retry != nil {
 			info.delay = delay
