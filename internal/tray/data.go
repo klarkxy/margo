@@ -106,11 +106,20 @@ func (a *App) requestReload(apply func(*reloadFlags)) {
 	a.wake()
 }
 
-// setHints publishes what the current frame needs fetched. UI thread.
-func (a *App) setHints(apply func(*fetchHints)) {
+// publishHints runs once at the end of a frame. A concurrent poll sees
+// either complete frame, never a reset followed by individual widgets.
+func (a *App) publishHints() {
+	h := a.frameHints
+	h.page = Page(a.page)
+	h.metricsRange = metricWindows[a.usage.rangeIdx]
 	a.mu.Lock()
-	apply(&a.hints)
+	prev := a.hints
+	a.hints = h
 	a.mu.Unlock()
+	if h.live && !prev.live || h.metricsRange != prev.metricsRange || h.perf != prev.perf ||
+		h.page == PageUsage && prev.page != PageUsage {
+		a.wake()
+	}
 }
 
 // Refresh reads the service once and publishes a new snapshot. It returns
@@ -215,18 +224,9 @@ func (a *App) Refresh(ctx context.Context) ([]Event, error) {
 	if hints.page == PageUsage {
 		metricsAge = metricsMaxAge
 	}
-	if visible && (reload.metrics || prev.metricsTried.IsZero() || prev.metricsRequest != hints.metricsRange || now.Sub(prev.metricsTried) > metricsAge) {
-		window := hints.metricsRange
-		wg.Go(func() {
-			var m api.Metrics
-			var err error
-			if window == "" {
-				m, err = a.client.Metrics(ctx)
-			} else {
-				m, err = a.client.MetricsRange(ctx, window)
-			}
-			next.recordMetrics(window, m, err, time.Now())
-		})
+	if visible && (reload.metrics || prev.metricsRequest != hints.metricsRange || prev.metricsTried.IsZero() ||
+		now.Sub(prev.metricsTried) > metricsAge || hints.metricsRange == api.MetricsRangeToday && !sameMetricsDay(prev.metricsTried, now)) {
+		wg.Go(func() { next.readMetrics(ctx, a.client, hints.metricsRange) })
 	}
 	if visible && hints.perf {
 		wg.Go(func() {
@@ -270,24 +270,59 @@ func (a *App) Refresh(ctx context.Context) ([]Event, error) {
 	return events, nil
 }
 
-// A failed refresh can leave the last matching sample visible. Keep the
-// request clock separate so a failure neither re-dates it nor floods the API.
-func (s *Snapshot) recordMetrics(window string, m api.Metrics, err error, at time.Time) {
-	s.metricsTried, s.metricsRequest, s.MetricsErr = at, window, err
-	s.metricsUnsupported = false
-	if err != nil {
+func sameMetricsDay(t, now time.Time) bool {
+	t = t.In(now.Location())
+	return t.Year() == now.Year() && t.YearDay() == now.YearDay()
+}
+
+func (s *Snapshot) unsupportedMetrics(window string) bool {
+	return s.metricsRequest == window && s.metricsUnsupported
+}
+
+func (s *Snapshot) showMetrics(window string, now time.Time) bool {
+	return s.MetricsLoaded && s.MetricsRange == window && !s.unsupportedMetrics(window) &&
+		(window != api.MetricsRangeToday || sameMetricsDay(s.metricsAt, now))
+}
+
+// The server fixes the range before it reads the data. Retry a previous
+// day's reply once within the same deadline, without re-dating the cache
+// or bypassing normal failure throttling on the following poll.
+func (s *Snapshot) readMetrics(ctx context.Context, client Client, window string) {
+	for range 2 {
+		started := time.Now()
+		var m api.Metrics
+		var err error
+		if window == "" {
+			m, err = client.Metrics(ctx)
+		} else {
+			m, err = client.MetricsRange(ctx, window)
+		}
+		s.metricsTried, s.metricsRequest, s.MetricsErr = time.Now(), window, err
+		s.metricsUnsupported = false
+		if err != nil {
+			return
+		}
+		// Services predating range support return an unlabelled all-time set.
+		got := m.Range
+		if got == "" {
+			got = api.MetricsRangeAll
+		}
+		if window != "" && window != got {
+			s.metricsUnsupported = true
+			return
+		}
+		at := started
+		if m.RangeUntil != nil {
+			at = *m.RangeUntil
+		}
+		if got == api.MetricsRangeToday && (!sameMetricsDay(at, s.metricsTried) ||
+			m.RangeSince != nil && !sameMetricsDay(*m.RangeSince, s.metricsTried)) {
+			continue
+		}
+		s.Metrics, s.MetricsRange, s.MetricsLoaded, s.metricsAt = m, got, true, at
 		return
 	}
-	// Services predating range support return an unlabelled all-time set.
-	got := m.Range
-	if got == "" {
-		got = api.MetricsRangeAll
-	}
-	if window != "" && window != got {
-		s.metricsUnsupported = true
-		return
-	}
-	s.Metrics, s.MetricsRange, s.MetricsLoaded, s.metricsAt = m, got, true, at
+	s.metricsUnsupported = true
 }
 
 // publish stores the snapshot for the next refresh and hands it to the UI.

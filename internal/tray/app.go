@@ -117,6 +117,8 @@ type App struct {
 	prefs     prefsBinding
 
 	// Main-thread state.
+	frameHints fetchHints
+
 	snap     *Snapshot
 	page     string
 	theme    int // 0 system, 1 light, 2 dark
@@ -384,9 +386,6 @@ func (a *App) openPR(repo string, number int) {
 // navigate switches the sidebar page. UI thread only.
 func (a *App) navigate(p Page) {
 	a.page = string(p)
-	a.mu.Lock()
-	a.hints.page = p
-	a.mu.Unlock()
 }
 
 // View builds the window. It is the window's content function.

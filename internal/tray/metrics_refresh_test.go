@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/egoist/mygo/ui"
@@ -81,6 +82,13 @@ func TestMetricsRefreshKeepsSuccessfulTimeAndRespectsRange(t *testing.T) {
 	if a.snap.metricsUnsupported || !tt.HasText("90.0%") || a.snap.MetricsRange != api.MetricsRangeAll {
 		t.Fatal("old service cannot show its all-time metrics")
 	}
+	updated := a.Tf("usage.updated", fmtClock(a.snap.metricsAt))
+	click(t, tt, a.T("usage.7d"))
+	refresh()
+	click(t, tt, a.T("pr.all"))
+	if !tt.HasText("90.0%") || !tt.HasText(updated) || tt.HasText(a.T("usage.unsupported")) {
+		t.Fatal("cached all-time sample lost its timestamp while waiting for refresh")
+	}
 }
 
 func TestUnknownMetricsAreNotZero(t *testing.T) {
@@ -121,14 +129,171 @@ func TestLiveRefreshRejectsStaleWorkersAndRecovers(t *testing.T) {
 	if !tt.HasText(a.Tf("pr.progress", 1, 1)) || !tt.HasText("read_file") || tt.HasText("Unrelated job") || !tt.HasText("HTTP 429") {
 		t.Fatalf("live worker status: %v", tt.Texts())
 	}
+	at := *f.prs[0].Running
+	at.StartedAt = time.Now().Add(-4*time.Minute - 12*time.Second)
+	at.StageAt = time.Now().Add(-72 * time.Second)
+	at.Usage = nil
+	f.prs[0].Running = &at
 	f.liveErr = errors.New("no data")
 	refresh()
 	if a.snap.LiveLoaded || len(a.snap.Live.Workers) > 0 || tt.HasText("read_file") || !tt.HasText(a.T("pr.liveUnavailable")) {
 		t.Fatal("stale workers visible after an error")
 	}
+	if !tt.HasText("4m1") || !tt.HasText(a.Tf("pr.stageElapsed", "1m1")) || tt.HasText(a.Tf("pr.progress", 1, 1)) || tt.HasText(" Token") {
+		t.Fatalf("lost workbench timing or kept live counters: %v", tt.Texts())
+	}
 	f.liveErr = nil
 	refresh()
 	if !tt.HasText("read_file") || tt.HasText(a.T("pr.liveUnavailable")) {
 		t.Fatal("live view did not recover")
+	}
+}
+
+type midnightClient struct {
+	*fakeClient
+	calls int
+}
+
+func (f *midnightClient) MetricsRange(ctx context.Context, window string) (api.Metrics, error) {
+	f.calls++
+	until := time.Now()
+	since := time.Date(until.Year(), until.Month(), until.Day(), 0, 0, 0, 0, until.Location())
+	if f.calls == 1 {
+		time.Sleep(2 * time.Second)
+	} else if f.calls == 2 {
+		return api.Metrics{}, errors.New("refresh failed")
+	}
+	return api.Metrics{Range: window, RangeSince: &since, RangeUntil: &until, DoneJobs: f.calls}, nil
+}
+
+func TestTodayMidnightRetryAndThrottle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		now := time.Now()
+		midnight := time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, now.Location())
+		time.Sleep(midnight.Sub(now) - time.Second)
+		f := &midnightClient{fakeClient: sampleClient()}
+		a := NewApp(f)
+		a.SetWindowVisible(true)
+		a.navigate(PageUsage)
+		a.publishHints()
+		refresh := func() {
+			t.Helper()
+			if _, err := a.Refresh(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			a.drain()
+		}
+		refresh()
+		if f.calls != 2 || a.snap.MetricsLoaded || a.snap.MetricsErr == nil || !a.snap.metricsTried.Equal(time.Now()) {
+			t.Fatalf("cross-midnight sample accepted or not retried: calls=%d loaded=%t err=%v", f.calls, a.snap.MetricsLoaded, a.snap.MetricsErr)
+		}
+		refresh()
+		if f.calls != 2 {
+			t.Fatal("failed retry evaded throttling")
+		}
+		time.Sleep(metricsMaxAge + time.Second)
+		refresh()
+		if f.calls != 3 || a.snap.Metrics.DoneJobs != 3 || a.snap.MetricsErr != nil {
+			t.Fatal("today did not recover")
+		}
+		next := midnight.AddDate(0, 0, 1)
+		time.Sleep(next.Sub(time.Now()) - time.Second)
+		refresh()
+		time.Sleep(time.Second)
+		refresh()
+		if f.calls != 5 || !a.snap.metricsAt.Equal(next) {
+			t.Fatal("recent cache prevented refresh at the next local midnight")
+		}
+	})
+}
+
+func TestTodayValidatesBothBoundsAndKeepsSampleTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		time.Sleep(time.Hour)
+		now := time.Now()
+		day := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+		previous := day.Add(-time.Second)
+		until := day.Add(now.Sub(day) / 2)
+		f := sampleClient()
+		s := &Snapshot{}
+		for _, bounds := range [][2]*time.Time{{&previous, &until}, {nil, &previous}} {
+			f.metrics.RangeSince, f.metrics.RangeUntil = bounds[0], bounds[1]
+			s.readMetrics(t.Context(), f, api.MetricsRangeToday)
+			if s.MetricsLoaded || !s.metricsUnsupported {
+				t.Fatal("invalid range labelled as today")
+			}
+		}
+		f.metrics.RangeSince, f.metrics.RangeUntil = &day, &until
+		s.readMetrics(t.Context(), f, api.MetricsRangeToday)
+		if !s.showMetrics(api.MetricsRangeToday, now) || !s.metricsAt.Equal(until) || !s.metricsTried.Equal(now) {
+			t.Fatal("server sample time and request completion time were conflated")
+		}
+	})
+}
+
+func TestTodayHidesYesterdayWhileRefreshFails(t *testing.T) {
+	f := &metricsTestClient{fakeClient: sampleClient()}
+	a := NewApp(f)
+	a.SetWindowVisible(true)
+	a.navigate(PageUsage)
+	yesterday := time.Now().AddDate(0, 0, -1)
+	a.last = &Snapshot{Online: true, MetricsLoaded: true, Metrics: f.metrics, MetricsRange: api.MetricsRangeToday,
+		metricsAt: yesterday, metricsRequest: api.MetricsRangeToday, metricsTried: yesterday}
+	f.metricsErr = errors.New("metrics unreachable")
+	if _, err := a.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	tt := ui.NewTester(a.View, 1180, 760)
+	tt.Frame()
+	if !tt.HasText("metrics unreachable") || tt.HasText("90.0%") || tt.HasText(a.Tf("usage.updated", fmtClock(yesterday))) {
+		t.Fatal("yesterday's totals or timestamp shown after today's failure")
+	}
+}
+
+func TestLivePollDuringFrameAndOnExit(t *testing.T) {
+	f := sampleClient()
+	f.live = sampleLiveWorkers()
+	a, tt := newWindow(f)
+	a.openPR("klarkxy/margo", 414)
+	tt.Frame()
+	refresh := func() {
+		t.Helper()
+		if _, err := a.Refresh(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refresh()
+	tt.Frame()
+	// A list retry wakes the poller inside prsView, before prDetail builds.
+	s := *a.snap
+	s.PRsErr = errors.New("retry")
+	a.snap = &s
+	tt.Frame()
+	polled := false
+	a.Wake = func() {
+		polled = true
+		refresh()
+	}
+	click(t, tt, a.T("common.refresh"))
+	a.Wake = nil
+	if !polled || !a.last.LiveLoaded || !tt.HasText("read_file") {
+		t.Fatal("mid-frame refresh lost the running review")
+	}
+	a.SetWindowVisible(false)
+	refresh()
+	if a.last.LiveLoaded || a.last.LiveErr != nil || len(a.last.Live.Workers) != 0 {
+		t.Fatal("hidden window retained live data")
+	}
+	a.SetWindowVisible(true)
+	refresh()
+	tt.Frame()
+	if !tt.HasText("read_file") {
+		t.Fatal("live data did not reload on return")
+	}
+	a.openPR("fei-craft/ds-bot", 4616)
+	tt.Frame()
+	refresh()
+	if a.hints.live || a.last.LiveLoaded || len(a.last.Live.Workers) != 0 {
+		t.Fatal("stopped review kept polling workers")
 	}
 }

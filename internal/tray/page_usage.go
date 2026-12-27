@@ -62,8 +62,9 @@ func modelLabels(models []api.ModelMetrics) map[string]string {
 func (a *App) usageView(c *ui.Context) {
 	p := &a.usage
 	s := a.snap
+	now := time.Now()
 	pageHeader(c, a.T("nav.usage"), func() {
-		if !s.metricsAt.IsZero() && s.MetricsRange == metricWindows[p.rangeIdx] && !s.metricsUnsupported {
+		if !s.metricsAt.IsZero() && s.showMetrics(metricWindows[p.rangeIdx], now) {
 			muted(c, a.Tf("usage.updated", fmtClock(s.metricsAt)))
 		}
 		if ui.Button(c, a.T("common.refresh")).Disabled(!s.Online).Clicked() {
@@ -71,12 +72,9 @@ func (a *App) usageView(c *ui.Context) {
 		}
 	})
 	scrollPage(c, func() {
-		if ui.Segmented(c, &p.rangeIdx, a.T("usage.today"), a.T("usage.24h"), a.T("usage.7d"), a.T("usage.30d"), a.T("pr.all")).Label(a.T("usage.range")).Changed() {
-			a.setHints(func(h *fetchHints) { h.metricsRange = metricWindows[p.rangeIdx] })
-			a.wake()
-		}
+		ui.Segmented(c, &p.rangeIdx, a.T("usage.today"), a.T("usage.24h"), a.T("usage.7d"), a.T("usage.30d"), a.T("pr.all")).Label(a.T("usage.range"))
 		window := metricWindows[p.rangeIdx]
-		if s.metricsRequest == window && s.metricsUnsupported {
+		if s.unsupportedMetrics(window) {
 			banner(c, toneWarning, a.T("usage.unsupported"), "")
 			return
 		}
@@ -84,7 +82,7 @@ func (a *App) usageView(c *ui.Context) {
 		if failed {
 			banner(c, toneWarning, a.Tf("usage.stale", firstLine(errText(s.MetricsErr))), "")
 		}
-		if !s.MetricsLoaded || s.MetricsRange != window {
+		if !s.showMetrics(window, now) {
 			if !failed {
 				emptyState(c, a.T("common.loading"), "")
 			}
@@ -145,12 +143,9 @@ func (a *App) usageView(c *ui.Context) {
 		if m.MissingUsageJobs > 0 {
 			muted(c, a.Tf("usage.missing", m.MissingUsageJobs)).FillWidth()
 		}
-		if ui.Collapsible(c, a.T("usage.resources"), &p.perf, func() { a.resources(c) }).FillWidth().Margin(sp3, 0, 0, 0).Changed() {
-			a.setHints(func(h *fetchHints) { h.perf = p.perf })
-			a.wake()
-		}
+		ui.Collapsible(c, a.T("usage.resources"), &p.perf, func() { a.resources(c) }).FillWidth().Margin(sp3, 0, 0, 0)
 	})
-	a.setHints(func(h *fetchHints) { h.perf = p.perf; h.metricsRange = metricWindows[p.rangeIdx] })
+	a.frameHints.perf = p.perf
 }
 
 func (a *App) resources(c *ui.Context) {

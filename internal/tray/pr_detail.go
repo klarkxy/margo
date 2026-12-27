@@ -167,20 +167,24 @@ func (a *App) prDetail(c *ui.Context, it PRItem) {
 }
 
 func (a *App) liveReview(c *ui.Context, it PRItem, d *prDetails) {
-	a.setHints(func(h *fetchHints) { h.live = true })
 	at := it.View.Running
 	if at == nil {
 		return
 	}
+	a.frameHints.live = at.ID != ""
 	sectionTitle(c, a.T("pr.live"), nil)
 	if a.snap.LiveErr != nil {
 		muted(c, a.T("pr.liveUnavailable")).FillWidth().TextColor(pal(c).Warning)
-		return
+	}
+	// Attempt timing and aggregate usage come from Workbench independently.
+	var workers []review.LiveWorker
+	if a.snap.LiveLoaded && a.snap.LiveErr == nil {
+		workers = a.snap.Live.Workers
 	}
 	var tokens int64
 	active, waiting := 0, 0
 	var details []review.LiveWorker
-	for _, worker := range a.snap.Live.Workers {
+	for _, worker := range workers {
 		if at.ID == "" || worker.AttemptID != at.ID {
 			continue
 		}
@@ -199,17 +203,21 @@ func (a *App) liveReview(c *ui.Context, it PRItem, d *prDetails) {
 	if at.Usage != nil && at.Usage.Total() > 0 {
 		tokens = at.Usage.Total()
 	}
+	now := time.Now()
 	ui.Row(c).FillWidth().Gap(sp3).Children(func() {
-		if a.snap.LiveLoaded && len(details) > 0 {
+		if len(details) > 0 {
 			ui.Text(c, a.Tf("pr.progress", active, waiting))
 		}
-		if !at.StartedAt.IsZero() {
-			muted(c, fmtDuration(time.Since(at.StartedAt)))
+		if !at.StartedAt.IsZero() && !at.StartedAt.After(now) {
+			muted(c, fmtDuration(now.Sub(at.StartedAt)))
 		}
 		if tokens > 0 {
 			muted(c, fmtTokens(tokens)+" Token").Tooltip(a.T("pr.liveUsage"))
 		}
 	})
+	if at.StageAt.After(at.StartedAt) && !at.StageAt.After(now) {
+		muted(c, a.Tf("pr.stageElapsed", fmtDuration(now.Sub(at.StageAt))))
+	}
 	if len(details) > 0 {
 		open := d.opened["workers"]
 		if open == nil {
@@ -453,6 +461,7 @@ func init() {
 		"pr.live":            {"实时进度", "Live progress", "進捗"},
 		"pr.progress":        {"执行中 %d，等待中 %d", "%d active, %d waiting", "実行中 %d、待機中 %d"},
 		"pr.directions":      {"当前和最近的任务", "Active and recent tasks", "実行中と最近のタスク"},
+		"pr.stageElapsed":    {"当前阶段已用 %s", "Time in current stage: %s", "現在の段階の経過時間 %s"},
 		"pr.liveUnavailable": {"实时数据暂不可用，任务可能仍在运行。", "Live data unavailable. The review may still be running.", "進捗を取得できません。レビューが続いている可能性があります。"},
 		"pr.liveUsage":       {"实时用量可能只包含当前和最近的任务。", "Live usage may only include active and recent tasks.", "使用量は実行中と最近のタスクに限られる場合があります。"},
 		"pr.workerTurn":      {"第 %d 轮  %s", "Turn %d  %s", "%d ターン目  %s"},
