@@ -1,0 +1,197 @@
+package llm
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"charm.land/fantasy"
+)
+
+func TestFantasyBaseURLNormalization(t *testing.T) {
+	cases := []struct {
+		name     string
+		raw      string
+		protocol string
+		want     string
+		wantErr  bool
+	}{
+		{"openai bare", "https://api.openai.com", ProtocolOpenAIChat, "https://api.openai.com/v1", false},
+		{"openai trailing slash", "https://api.openai.com/", ProtocolOpenAIChat, "https://api.openai.com/v1", false},
+		{"openai with v1", "https://api.openai.com/v1", ProtocolOpenAIChat, "https://api.openai.com/v1", false},
+		{"openai with v1 slash", "https://api.openai.com/v1/", ProtocolOpenAIChat, "https://api.openai.com/v1", false},
+		{"openai custom prefix", "https://proxy.example/gateway/openai", ProtocolOpenAIChat, "https://proxy.example/gateway/openai/v1", false},
+		{"openai custom prefix with v1", "https://proxy.example/gateway/openai/v1/", ProtocolOpenAIChat, "https://proxy.example/gateway/openai/v1", false},
+		{"responses custom prefix", "https://proxy.example/custom/v1", ProtocolOpenAIResponses, "https://proxy.example/custom/v1", false},
+		{"responses bare", "https://api.openai.com", ProtocolOpenAIResponses, "https://api.openai.com/v1", false},
+		{"anthropic bare", "https://api.anthropic.com", ProtocolAnthropic, "https://api.anthropic.com", false},
+		{"anthropic trailing slash", "https://api.anthropic.com/", ProtocolAnthropic, "https://api.anthropic.com", false},
+		{"anthropic with v1", "https://api.anthropic.com/v1", ProtocolAnthropic, "https://api.anthropic.com", false},
+		{"anthropic with v1 slash", "https://api.anthropic.com/v1/", ProtocolAnthropic, "https://api.anthropic.com", false},
+		{"anthropic custom prefix", "https://proxy.example/gateway/claude", ProtocolAnthropic, "https://proxy.example/gateway/claude", false},
+		{"anthropic custom prefix with v1", "https://proxy.example/gateway/claude/v1/", ProtocolAnthropic, "https://proxy.example/gateway/claude", false},
+		{"loopback http", "http://127.0.0.1:3425/v1", ProtocolAnthropic, "http://127.0.0.1:3425", false},
+		{"non-loopback http rejected", "http://api.example.com/v1", ProtocolOpenAIChat, "", true},
+		{"unknown protocol", "https://api.example.com", "unknown", "", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := fantasyBaseURL(tc.raw, tc.protocol)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("fantasyBaseURL(%q, %q) = %q, want error", tc.raw, tc.protocol, got)
+				}
+				return
+			}
+			if err != nil || got != tc.want {
+				t.Fatalf("fantasyBaseURL(%q, %q) = (%q, %v), want (%q, nil)", tc.raw, tc.protocol, got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestToFantasyToolsNormalizesRequired(t *testing.T) {
+	tools := toFantasyTools([]ToolDef{{
+		Name:        "read_file",
+		Description: "Read a file",
+		Schema:      json.RawMessage(`{"type":"object","required":["path","start_line"],"properties":{"path":{"type":"string"},"start_line":{"type":"integer"}}}`),
+	}})
+	if len(tools) != 1 {
+		t.Fatalf("len(tools) = %d, want 1", len(tools))
+	}
+	ft, ok := tools[0].(fantasy.FunctionTool)
+	if !ok {
+		t.Fatalf("tool type = %T, want fantasy.FunctionTool", tools[0])
+	}
+	req, ok := ft.InputSchema["required"].([]string)
+	if !ok || !reflect.DeepEqual(req, []string{"path", "start_line"}) {
+		t.Fatalf("required = %#v (%T), want []string{\"path\", \"start_line\"}", ft.InputSchema["required"], ft.InputSchema["required"])
+	}
+}
+
+func TestFantasyHTTPClientIsolatesConcurrentHeadersAndEnv(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "ambient-openai-key")
+	t.Setenv("ANTHROPIC_API_KEY", "ambient-anthropic-key")
+
+	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer key-a" || r.Header.Get("X-Session-Id") != "sess-a" || r.Header.Get("session_id") != "sess-a" {
+			t.Errorf("srvA leaked/mismatched headers: auth=%q x-sess=%q sess=%q", r.Header.Get("Authorization"), r.Header.Get("X-Session-Id"), r.Header.Get("session_id"))
+		}
+		if r.Header.Get("Openai-Organization") != "" || r.Header.Get("X-Api-Key") != "" {
+			t.Errorf("srvA unexpected ambient header: org=%q x-api-key=%q", r.Header.Get("Openai-Organization"), r.Header.Get("X-Api-Key"))
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srvA.Close()
+
+	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" || r.Header.Get("X-Api-Key") != "" {
+			t.Errorf("srvB keyless client leaked credentials: auth=%q x-api-key=%q", r.Header.Get("Authorization"), r.Header.Get("X-Api-Key"))
+		}
+		if r.Header.Get("anthropic-version") != "2023-06-01" {
+			t.Errorf("srvB missing anthropic-version: %q", r.Header.Get("anthropic-version"))
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srvB.Close()
+
+	clientA := &Client{Provider: Provider{Name: "a", Protocol: ProtocolOpenAIChat, BaseURL: srvA.URL, APIKey: "key-a"}, HTTPClient: srvA.Client(), UserAgent: "Margo-A"}
+	clientB := &Client{Provider: Provider{Name: "b", Protocol: ProtocolAnthropic, BaseURL: srvB.URL}, HTTPClient: srvB.Client(), UserAgent: "Margo-B"}
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			_, _, doerA, stateA, err := clientA.prepareFantasyCall(t.Context(), ProtocolOpenAIChat, "sess-a", time.Second, nil)
+			if err != nil {
+				t.Errorf("prepare A: %v", err)
+				return
+			}
+			defer stateA.abort()
+			reqA, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, srvA.URL+"/v1/chat/completions", nil)
+			reqA.Header.Set("Openai-Organization", "ambient-org")
+			reqA.Header.Set("Authorization", "Bearer ambient-openai-key")
+			respA, err := doerA.Do(reqA)
+			if err != nil {
+				t.Errorf("do A: %v", err)
+				return
+			}
+			respA.Body.Close()
+
+			_, _, doerB, stateB, err := clientB.prepareFantasyCall(t.Context(), ProtocolAnthropic, "sess-b", time.Second, nil)
+			if err != nil {
+				t.Errorf("prepare B: %v", err)
+				return
+			}
+			defer stateB.abort()
+			reqB, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, srvB.URL+"/v1/messages", nil)
+			reqB.Header.Set("X-Api-Key", fantasyAPIKeySentinel)
+			reqB.Header.Set("Authorization", "Bearer ambient-anthropic-key")
+			respB, err := doerB.Do(reqB)
+			if err != nil {
+				t.Errorf("do B: %v", err)
+				return
+			}
+			respB.Body.Close()
+		})
+	}
+	wg.Wait()
+}
+
+func TestSSEFramePipePropagatesErrorsAndDrainsOnClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, w := io.Pipe()
+		defer w.Close()
+		sentinel := streamProtocolErrorf("boom")
+		pipe := newSSEFramePipe(r, func(event string, data []byte, emit func(string, []byte) error) error {
+			if string(data) == "bad" {
+				return sentinel
+			}
+			return emit(event, data)
+		})
+		go func() {
+			_, _ = io.WriteString(w, "data: ok\n\ndata: bad\n\n")
+		}()
+		buf, err := io.ReadAll(pipe)
+		if !errors.Is(err, sentinel) {
+			t.Fatalf("ReadAll err = %v, want %v", err, sentinel)
+		}
+		if !strings.Contains(string(buf), "data: ok\n\n") {
+			t.Fatalf("missing ok frame before error: %q", string(buf))
+		}
+		if err := pipe.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	})
+}
+
+func TestMapFantasyStreamErrorPreservesTypedErrors(t *testing.T) {
+	httpErr := &HTTPError{StatusCode: 429, RetryAfter: 5 * time.Second}
+	if got := mapFantasyStreamError(t.Context(), "openai chat", &fantasy.ProviderError{Cause: httpErr}); got != httpErr {
+		t.Fatalf("got %v, want %v", got, httpErr)
+	}
+	idleErr := &StreamIdleError{Idle: time.Second, BeforeHeaders: true}
+	if got := mapFantasyStreamError(t.Context(), "openai chat", &fantasy.ProviderError{Cause: idleErr}); got != idleErr {
+		t.Fatalf("got %v, want %v", got, idleErr)
+	}
+	incomplete := fantasy.NewIncompleteStreamError()
+	var closedErr *StreamClosedError
+	if got := mapFantasyStreamError(t.Context(), "anthropic", incomplete); !errors.As(got, &closedErr) || !closedErr.Truncated {
+		t.Fatalf("incomplete stream mapped to %T (%v), want truncated StreamClosedError", got, got)
+	}
+	var syntax *json.SyntaxError
+	if err := json.Unmarshal([]byte("{broken"), new(map[string]any)); err != nil {
+		got := mapFantasyStreamError(t.Context(), "openai chat", err)
+		var proto *StreamProtocolError
+		if !errors.As(got, &proto) || !errors.As(got, &syntax) || !strings.Contains(got.Error(), "decode") {
+			t.Fatalf("syntax error mapped to %T (%v)", got, got)
+		}
+	}
+}
