@@ -47,7 +47,15 @@ func accountChanged(prev, next *Snapshot) bool {
 	if prev.generation != next.generation || prev.Online != next.Online || configAccountChanged(prev, next) || !sameLogin(prev.login(), next.login()) {
 		return true
 	}
+	// A pending snapshot already invalidated the prior credential mode.
+	if !prev.accountPending && prev.AuthLoaded && next.AuthLoaded && credentialsChanged(prev.Auth, next.Auth) {
+		return true
+	}
 	return prev.Inventory.Login != "" && next.Inventory.Login != "" && !sameLogin(prev.Inventory.Login, next.Inventory.Login)
+}
+
+func credentialsChanged(prev, next api.GitHubAuthStatus) bool {
+	return !sameLogin(prev.ActiveUser, next.ActiveUser) || !sameLogin(prev.ConfiguredUser, next.ConfiguredUser)
 }
 
 func missingEndpoint(err error) bool {
@@ -164,13 +172,23 @@ func (s *Snapshot) reconcileAccount(prev *Snapshot, readAuth, readInventory bool
 	waitingAuth := s.AuthErr != nil && !missingEndpoint(s.AuthErr)
 	waitingConfig := s.ConfigErr != nil && !missingEndpoint(s.ConfigErr)
 	s.accountPending = changed || mismatched ||
-		(newVersion || prev.accountPending) && (waitingInventory || waitingAuth || waitingConfig) ||
-		prev.accountPending && (s.PRsErr != nil || s.DraftErr != nil || s.PRsStale)
+		(newVersion || prev.accountPending) && (waitingInventory || waitingAuth || waitingConfig)
 	if s.accountPending {
 		s.Status.RepoAccess, s.Status.WatchedRepos = nil, nil
 	}
-	if s.accountPending || s.PRsStale {
+	// A partial workbench still cannot authorize PR actions, but a confirmed
+	// account can recover its batch receipts independently of those reads.
+	if s.accountPending || s.PRsStale || prev.accountPending && (s.PRsErr != nil || s.DraftErr != nil) {
+		rows := s.PRs
 		s.forgetPulls()
+		// On the first poll only, keep readable rows from a verified inventory
+		// under the stale banner. Never carry drafts or live data across versions.
+		if prev.generation == 0 && !prev.accountPending && !s.accountPending && readAuth && readInventory &&
+			s.Status.Workbench && s.InventoryLoaded && s.Inventory.Repos != nil && s.PRsErr == nil &&
+			s.InventoryErr == nil && version != "" && version == s.Status.InventoryVersion &&
+			s.Auth.VerifiedLogin != "" && sameLogin(s.Auth.VerifiedLogin, s.Inventory.Login) {
+			s.PRs = rows
+		}
 	}
 }
 
@@ -207,9 +225,7 @@ func (a *App) applyAccount(action string, auth api.GitHubAuthStatus, epoch uint6
 	s.Auth, s.AuthLoaded, s.AuthErr, s.authAt = auth, true, nil, time.Now()
 	s.authSequence++
 	// Removing a saved, inactive credential leaves the active client intact.
-	removedActive := action == "remove" && (!sameLogin(a.snap.Auth.ActiveUser, auth.ActiveUser) ||
-		!sameLogin(a.snap.Auth.ConfiguredUser, auth.ConfiguredUser))
-	mutated := action == "switch" || action == "import" || action == "token" || removedActive
+	mutated := action == "switch" || action == "import" || action == "token" || credentialsChanged(a.snap.Auth, auth)
 	if mutated || !sameLogin(a.snap.login(), s.login()) || auth.IdentityError != "" || auth.RestartRequired || auth.Source == "none" {
 		s.Config, s.ConfigLoaded = api.ConfigSnapshot{}, false
 		s.forgetInventory()

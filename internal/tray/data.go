@@ -92,13 +92,15 @@ type reloadFlags struct {
 }
 
 type traySummary struct {
-	online    bool
-	paused    bool
-	state     State
-	running   int
-	attention int
-	degraded  bool
-	readiness string
+	online       bool
+	paused       bool
+	state        State
+	running      int
+	waiting      int
+	attention    int
+	queueUnknown bool
+	degraded     bool
+	readiness    string
 }
 
 // requestReload marks data to read again and wakes the poller.
@@ -149,17 +151,26 @@ func (a *App) Refresh(ctx context.Context) ([]Event, error) {
 	statusCtx, cancelStatus := context.WithTimeout(ctx, refreshTimeout)
 	status, err := a.client.Status(statusCtx)
 	cancelStatus()
-	if err != nil {
-		next.Online = false
+	if err != nil || status.Readiness == api.DaemonRestarting {
+		next.Online = err == nil
 		next.Err = err
+		if err == nil {
+			next.Status = status
+		}
 		next.forgetAuth()
 		next.Config, next.ConfigLoaded = api.ConfigSnapshot{}, false
 		next.forgetInventory()
 		next.forgetPulls()
 		next.accountPending = true
 		next.LiveErr = err
-		a.publish(&next)
-		return nil, err
+		return a.publish(&next), err
+	}
+	// A fast handoff can replace the daemon between two successful polls.
+	replaced := status.HandoffID != prev.Status.HandoffID
+	if prev.Online && (replaced || prev.Status.Readiness == api.DaemonRestarting) {
+		prev = &Snapshot{generation: prev.generation, accountEpoch: prev.accountEpoch, authSequence: prev.authSequence, accountPending: true}
+		next = *prev
+		next.FetchedAt = now
 	}
 	next.Online, next.Err = true, nil
 	if !prev.Online {
@@ -366,7 +377,7 @@ func (a *App) publish(s *Snapshot) []Event {
 	}
 	a.last = s
 	var events []Event
-	if s.Online && !s.PRsStale && s.PRsErr == nil && s.DraftErr == nil {
+	if s.workbenchCurrent() {
 		events = a.notify.observe(s.Items, s.Drafts)
 	}
 	a.summary = summarize(s)
@@ -401,10 +412,14 @@ func (a *App) publish(s *Snapshot) []Event {
 		}
 		a.recoverModelList()
 		if previous.accountEpoch != next.accountEpoch {
+			if !next.Online || next.Status.Readiness == api.DaemonRestarting || previous.generation != next.generation {
+				a.rememberBatchIDs()
+			}
 			a.resetAccountUI(next.login())
 		} else if previous.generation == 0 {
 			a.prs.history.account = next.login()
 		}
+		a.syncBatch()
 	}
 	// A hidden window may not draw a frame for days. Keep the most recent
 	// snapshot, preserving the order of any queued actions and navigation.
@@ -419,6 +434,14 @@ func (a *App) publish(s *Snapshot) []Event {
 	return events
 }
 
+func pollFailed(st api.Status) bool {
+	if st.Health == nil || st.Health.PollSummary == nil {
+		return false
+	}
+	ps := st.Health.PollSummary
+	return ps.RateLimited || ps.FailureKind != "" || ps.FailedOwners+ps.FailedRepos > 0
+}
+
 func summarize(s *Snapshot) traySummary {
 	sum := traySummary{online: s.Online, paused: s.Status.Paused, running: s.Status.Running}
 	if !s.Online {
@@ -429,12 +452,10 @@ func summarize(s *Snapshot) traySummary {
 	if h := s.Status.Health; h != nil && h.Readiness != "" {
 		sum.readiness = h.Readiness
 	}
-	for _, it := range s.Items {
-		if it.Attention != attnNone {
-			sum.attention++
-		}
-	}
-	sum.degraded = s.PRsErr != nil || s.DraftErr != nil || s.ConfigErr != nil
+	queue := s.queueStats()
+	sum.waiting, sum.attention = queue.counts[queueWaiting], queue.attention
+	sum.queueUnknown = queue.counts == nil
+	sum.degraded = sum.queueUnknown || s.ConfigErr != nil || pollFailed(s.Status)
 	switch {
 	case sum.readiness == api.DaemonRecoveryFailed:
 		sum.state = StateError
@@ -442,7 +463,7 @@ func summarize(s *Snapshot) traySummary {
 		sum.state = StateOffline
 	case sum.attention > 0:
 		sum.state = StatePending
-	case sum.running > 0:
+	case sum.running > 0 || s.Status.Ready > 0 || queue.activeWait:
 		sum.state = StateBusy
 	default:
 		sum.state = StateIdle
@@ -488,7 +509,11 @@ func (a *App) Tooltip() string {
 	if sum.paused {
 		lines[0] += " · " + tr(lang, "service.paused")
 	}
-	lines = append(lines, trf(lang, "tray.counts", sum.running, sum.attention))
+	if sum.queueUnknown {
+		lines = append(lines, trf(lang, "tray.unknownCounts", sum.running))
+	} else {
+		lines = append(lines, trf(lang, "tray.counts", sum.running, sum.waiting, sum.attention))
+	}
 	if sum.readiness == api.DaemonRecoveryFailed {
 		lines = append(lines, tr(lang, "service.recoveryFailed"))
 	}

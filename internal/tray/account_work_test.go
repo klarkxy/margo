@@ -68,6 +68,31 @@ func TestReviewScopeMixedCurrentEvidence(t *testing.T) {
 	}
 }
 
+func TestReviewScopeDropsForeignBatchDecision(t *testing.T) {
+	own := &engine.AttemptView{ID: "own", ReviewLogin: "bob", Outcome: state.OutcomeSucceeded}
+	v := engine.PRView{Key: state.NewPRKey("org", "shared", 1),
+		Request: &state.Request{ID: "old", BatchAccount: "alice", Via: "batch_retry"},
+		Current: &engine.RunStatus{State: "candidate", Latest: own, NextAt: time.Now()},
+		Action:  policy.ActionWait, Reason: policy.ReasonQuotaDay, At: time.Now(),
+		VerificationPending: true}
+	s := Snapshot{Online: true, AuthLoaded: true, Auth: api.GitHubAuthStatus{VerifiedLogin: "bob"},
+		PRs: []api.WorkbenchPull{{PRView: v, Review: api.DescribePull(v, nil)}}}
+	s.scopeReviews()
+	s.Items = inbox(s.PRs, s.Drafts)
+	if len(s.Items) != 1 || s.Items[0].View.Current == nil || s.Items[0].View.Current.Latest != own {
+		t.Fatal("lost independent evidence for the current account")
+	}
+	it := s.Items[0]
+	if it.View.Request != nil || it.View.Action != "" || it.View.Reason != "" || !it.View.At.IsZero() ||
+		it.View.VerificationPending || it.View.Current.State != "unknown" || !it.View.Current.NextAt.IsZero() ||
+		it.Kind != kindSkipped || it.Attention != attnNone || s.queueStats().counts[queueWaiting] != 0 {
+		t.Fatalf("a foreign batch still contributes work: %+v", it)
+	}
+	if v.Request == nil || v.Current.State != "candidate" {
+		t.Fatal("mutated original PR")
+	}
+}
+
 func TestReviewScopeKeepsOnlyConfirmedLiveWork(t *testing.T) {
 	own := &engine.AttemptView{ID: "current", ReviewLogin: "bob"}
 	old := &engine.AttemptView{ID: "old", ReviewLogin: "alice", Outcome: state.OutcomeFailed}

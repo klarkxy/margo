@@ -1,6 +1,7 @@
 package tray
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/engine"
+	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -32,6 +34,55 @@ func TestWorkbenchShots(t *testing.T) {
 		{"history-small", PageHistory, "zh", showSampleHistory},
 		{"manual", PagePRs, "ja", func(a *App) { a.prs.manual.open = true }},
 		{"reviewing", PagePRs, "zh", func(a *App) { a.openPR("klarkxy/margo", 414) }},
+		{"queue-wait", PagePRs, "zh", func(a *App) {
+			s := *a.snap
+			s.Items = append([]PRItem(nil), s.Items...)
+			for i := range s.Items {
+				item := &s.Items[i]
+				if item.Kind == kindQueued {
+					item.Attention = attnBlocked
+					item.Reason = string(policy.ReasonTokenBudgetRepo)
+					item.View.Current = &engine.RunStatus{State: "candidate", NextAt: time.Now().Add(12 * time.Minute)}
+					a.prs.selected = item.Key
+				}
+			}
+			s.Status.Concurrency, s.Status.Running = 5, 6
+			a.snap = &s
+			a.selectQueue(queueWaiting)
+		}},
+		{"queue-draft-timeout", PagePRs, "zh", func(a *App) {
+			s := *a.snap
+			s.DraftErr, s.Drafts, s.Items, s.Status.Running = context.DeadlineExceeded, nil, nil, 0
+			for _, it := range a.snap.Items {
+				if queueFor(it) == queueWaiting {
+					s.Items = append(s.Items, it)
+				}
+			}
+			a.snap = &s
+		}},
+		{"queue-stale", PagePRs, "ja", func(a *App) {
+			a.selectQueue(queueWaiting)
+			s := *a.snap
+			s.PRsErr, s.Status.Running, s.Status.Paused = context.DeadlineExceeded, 0, true
+			a.snap = &s
+		}},
+		{"queue-poll", PagePRs, "zh", func(a *App) {
+			s := *a.snap
+			last := time.Now().Add(-time.Hour)
+			s.Status.Health = &api.DaemonHealth{PollSummary: &api.PollSummary{FailureKind: "timeout"}, LastSuccessfulPollAt: &last}
+			s.Status.Alerts = []api.Alert{{Code: "dayQuota"}}
+			a.snap = &s
+			a.settings.alertsExpanded = true
+		}},
+		{"queue-error", PagePRs, "en", func(a *App) {
+			for _, it := range a.snap.Items {
+				if at := it.failureAttempt(); at != nil {
+					at.ErrorClass = policy.ErrClassProviderTransient
+					at.Error = "model API returned HTTP 429: usage_limit_reached"
+				}
+			}
+			a.selectQueue(queueFailed)
+		}},
 		{"workers", PagePRs, "zh", func(a *App) {
 			a.openPR("klarkxy/margo", 414)
 			s := *a.snap
@@ -61,6 +112,37 @@ func TestWorkbenchShots(t *testing.T) {
 			}
 		}},
 		{"batch", PagePRs, "zh", func(a *App) { a.prs.batch = sampleBatch(a) }},
+		{"batch-missing", PagePRs, "en", func(a *App) {
+			b := sampleBatch(a)
+			b.pending = engine.BatchCommit{Account: a.identity(), BatchID: b.id, PreviewID: b.preview.ID, AttemptIDs: []string{"two"}}
+			b.preview.Items = b.preview.Items[1:2]
+			b.notice = "batch.missing"
+			a.prs.batch = b
+		}},
+		{"batch-unknown", PagePRs, "ja", func(a *App) {
+			b := sampleBatch(a)
+			b.pending = engine.BatchCommit{Account: a.identity(), BatchID: b.id, PreviewID: b.preview.ID, AttemptIDs: []string{"one", "two"}}
+			b.preview.Items = b.preview.Items[:2]
+			b.notice = "batch.unknown"
+			a.prs.batch = b
+		}},
+		{"batch-unavailable", PagePRs, "en", func(a *App) {
+			items := sampleBatch(a).preview.Items[:2]
+			a.prs.batch = batchView{id: "sample", open: true, notice: "batch.unavailable", others: []string{"other"},
+				progress: engine.BatchProgress{BatchID: "sample", Account: a.identity(), Items: items}}
+		}},
+		{"batch-running", PagePRs, "ja", func(a *App) {
+			items := sampleBatch(a).preview.Items[:2]
+			items[0].Status, items[1].Status = "running", "queued"
+			a.prs.batch = batchView{id: "sample", open: true, others: []string{"other"},
+				progress: engine.BatchProgress{BatchID: "sample", Account: a.identity(), Items: items}}
+		}},
+		{"batch-stopping", PagePRs, "zh", func(a *App) {
+			items := sampleBatch(a).preview.Items[:2]
+			items[0].Status, items[1].Status = "running", "stopped"
+			a.prs.batch = batchView{id: "sample", open: true, others: []string{"other"},
+				progress: engine.BatchProgress{BatchID: "sample", Account: a.identity(), Stopped: true, Items: items}}
+		}},
 		{"rules", PageRepos, "zh", func(a *App) { a.repos.tab = 1 }},
 		{"edit-rule", PageRepos, "en", func(a *App) { a.repos.tab = 1; a.editRule(0) }},
 		{"editor", PageRepos, "zh", func(a *App) { a.repos.selected = "Fei-Craft/DS-Bot" }},

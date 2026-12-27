@@ -62,7 +62,7 @@ func attemptLogin(at *engine.AttemptView) string {
 // A mixed summary cannot establish a retry, its timing or its result.
 // Keep each visible attempt. Only a matching live attempt can confirm
 // that the visible work is still running.
-func scopedRun(c *engine.RunStatus, running *engine.AttemptView, foreign func(*engine.AttemptView) bool) *engine.RunStatus {
+func scopedRun(c *engine.RunStatus, running *engine.AttemptView, foreign func(*engine.AttemptView) bool, lostDecision bool) *engine.RunStatus {
 	if c == nil {
 		return nil
 	}
@@ -73,7 +73,7 @@ func scopedRun(c *engine.RunStatus, running *engine.AttemptView, foreign func(*e
 	if foreign(failure) {
 		failure = nil
 	}
-	if latest == c.Latest && failure == c.LastFailure {
+	if !lostDecision && latest == c.Latest && failure == c.LastFailure {
 		return c
 	}
 	if latest == nil && failure == nil {
@@ -90,7 +90,7 @@ func scopedRun(c *engine.RunStatus, running *engine.AttemptView, foreign func(*e
 // Filter before joining drafts to pulls, synthesizing unpaired rows or
 // seeding notifications. Work on copies, including on partial poll failures.
 func (s *Snapshot) scopeReviews() {
-	if s.accountPending || s.PRsStale {
+	if s.accountPending {
 		return
 	}
 	scope := s.reviewScope()
@@ -118,17 +118,22 @@ func (s *Snapshot) scopeReviews() {
 			row.Last = nil
 			changed = true
 		}
+		lostDecision := false
 		if foreign(row.Running) {
 			row.Running = nil
-			changed = true
-		}
-		if current := scopedRun(row.Current, row.Running, foreign); current != row.Current {
-			row.Current = current
-			row.Action, row.Reason, row.At = "", "", time.Time{}
+			lostDecision = row.Current != nil && row.Current.State == "running"
 			changed = true
 		}
 		if row.Request != nil && !scope.includes(repo, row.Request.BatchAccount) {
 			row.Request = nil
+			lostDecision = true
+		}
+		// A removed request can still look queued through its policy decision,
+		// even before its first attempt. Keep independent attempt evidence.
+		if current := scopedRun(row.Current, row.Running, foreign, lostDecision); lostDecision || current != row.Current {
+			row.Current = current
+			row.Action, row.Reason, row.At = "", "", time.Time{}
+			row.VerificationPending, row.VerificationReason = false, ""
 			changed = true
 		}
 		if !scope.includes(repo, "") && !kept[row.Key] && row.Last == nil && row.Running == nil && row.Request == nil &&
