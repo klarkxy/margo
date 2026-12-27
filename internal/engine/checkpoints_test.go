@@ -107,6 +107,8 @@ func TestCheckpointSupersededExitDoesNotReplayStaleObservation(t *testing.T) {
 	h.exec.waitCanceled(t, first.ID)
 	// Another process has already observed a third head.
 	newer := seedPRCheckpoint(t, dir, "c", first.PR.String(), "third")
+	// Another client also saw a force push back to the original head.
+	rolledBack := seedPRCheckpoint(t, dir, "d", first.PR.String(), "first")
 	release()
 	v := h.finishAndWait(first.ID, ExecResult{Err: errors.New("superseded")})
 	if v.Outcome != state.OutcomeSuperseded {
@@ -115,6 +117,7 @@ func TestCheckpointSupersededExitDoesNotReplayStaleObservation(t *testing.T) {
 	h.stop()
 	h.engine.bgWG.Wait()
 	checkPRCheckpoint(t, dir, old, false)
+	checkPRCheckpoint(t, dir, rolledBack, true)
 	checkPRCheckpoint(t, dir, newer, true)
 }
 
@@ -134,8 +137,10 @@ func TestCheckpointFinishUsesActualRevision(t *testing.T) {
 			if a.Head != "scheduled" || a.ExpectedHead != "" {
 				t.Fatalf("want unpinned attempt: %+v", a)
 			}
-			old := seedPRCheckpoint(t, dir, "a", "o/r#1", "scheduled")
-			completed := seedPRCheckpoint(t, dir, "b", "o/r#1", "actual")
+			// Match the attempt clock used by both live and replayed finishes.
+			before := h.clock.Now().Add(-time.Second)
+			old := seedPRCheckpointAt(t, dir, "a", "o/r#1", "scheduled", before)
+			completed := seedPRCheckpointAt(t, dir, "b", "o/r#1", "actual", before)
 			other := seedPRCheckpoint(t, dir, "c", "o/r#2", "actual")
 			pull := openPull(1, "me", "actual")
 			newer := seedPRCheckpoint(t, dir, "d", "o/r#1", "newer")
@@ -176,8 +181,9 @@ func TestCheckpointCleanupAfterDurablePartialDraft(t *testing.T) {
 	h.releasePoll()
 	h.advance(2 * time.Millisecond)
 	a := h.awaitStarted()
-	one := seedPRCheckpoint(t, dir, "a", "o/r#1", "rev")
-	two := seedPRCheckpoint(t, dir, "b", "o/r#1", "rev")
+	before := h.clock.Now().Add(-time.Second)
+	one := seedPRCheckpointAt(t, dir, "a", "o/r#1", "rev", before)
+	two := seedPRCheckpointAt(t, dir, "b", "o/r#1", "rev", before)
 	other := seedPRCheckpoint(t, dir, "c", "o/r#2", "rev")
 	draft := draftFor("o", "r", 1, "rev")
 	draft.IncompleteDirections = []string{"2. concurrency"}

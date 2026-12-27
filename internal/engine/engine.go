@@ -133,6 +133,7 @@ const (
 )
 
 type runningAttempt struct {
+	obsoleteAt      time.Time // First observation superseding this worker, never its exit time.
 	stopAfterHold   bool
 	awaitingHandoff bool
 	target          *targetJob

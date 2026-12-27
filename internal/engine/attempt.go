@@ -341,10 +341,14 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		e.recoveryFailed = true
 	} else if draftID != "" || (ra.target != nil && outcome == state.OutcomeSucceeded) {
 		// Publish the cutoff before acknowledging the replayable handoff.
-		if ra.target == nil && outcome == state.OutcomeSucceeded && result.Draft != nil && result.Draft.HeadSHA != "" {
-			e.pruneCheckpoints(key, "", result.Draft.HeadSHA)
+		var markerErr error
+		if ra.target == nil && outcome == state.OutcomeSucceeded {
+			markerErr = e.finishDraftCheckpoint(key, ev)
 		}
-		if err := e.book.AcknowledgeAttemptFinish(key, id); err != nil {
+		if markerErr != nil {
+			e.logf("record checkpoint finish %s: %v", id, markerErr)
+			e.recoveryFailed = true
+		} else if err := e.book.AcknowledgeAttemptFinish(key, id); err != nil {
 			e.logf("acknowledge finish %s: %v", id, err)
 		}
 	}
@@ -469,7 +473,13 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	// cutoff could delete a newer head already saved by another process.
 	if scheduled := ra.attempt.Head; scheduled != "" && pr.obs != nil && (pr.obs.State == "closed" ||
 		(pr.obs.HeadSHA != "" && !strings.EqualFold(pr.obs.HeadSHA, scheduled))) {
-		e.queueCheckpointCleanup(key, "", scheduled, false, time.Now())
+		cutoff := ra.obsoleteAt
+		if cutoff.IsZero() {
+			// Preparation may have fetched another revision before the
+			// model ran. Its response is not a fresh observation at exit.
+			cutoff = ra.startedAt
+		}
+		_ = e.queueCheckpointCleanup(key, "", scheduled, false, cutoff)
 	}
 	if !e.shutdown && e.cleaningLogs.CompareAndSwap(false, true) {
 		logSettings := e.settings.Logs
@@ -485,7 +495,9 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		if err := e.book.RecordCoveredHead(key, head); err != nil {
 			e.logf("record covered head %s: %v", key, err)
 		} else if head != "" {
-			e.pruneCheckpoints(key, "", head)
+			if err := e.queueCheckpointCleanup(key, "", head, true, ev.At); err != nil {
+				e.logf("record checkpoint finish %s: %v", id, err)
+			}
 		}
 		e.recordPublication(pr, id, "", state.Publication{
 			Status:   "skipped",

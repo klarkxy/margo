@@ -470,7 +470,7 @@ func (e *Engine) hasOpenWork(key state.PRKey) bool {
 
 func (e *Engine) observeOpenPull(key state.PRKey, pull gh.Pull, now time.Time) {
 	if e.updateOpenPull(key, pull, now) && pull.HeadSHA != "" {
-		e.pruneCheckpoints(key, pull.HeadSHA, "")
+		e.observeCheckpointHead(key, pull.HeadSHA)
 	}
 }
 
@@ -576,7 +576,7 @@ func (e *Engine) closePull(key state.PRKey) error {
 	pr.verificationReason = ""
 	pr.probeRetry = probeRetry{}
 	pr.obs = &policy.Observation{State: "closed"}
-	e.pruneCheckpoints(key, "", "")
+	e.observeCheckpointHead(key, "")
 	pr.decision = policy.Decision{Action: policy.ActionIdle, Reason: policy.ReasonClosed, MatchedRuleIndex: -1}
 	pr.invalidateChecks()
 	pr.cancelDetail()

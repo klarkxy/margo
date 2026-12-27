@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"errors"
 	"strings"
 	"sync"
 	"time"
@@ -32,24 +33,45 @@ type checkpointEvent struct {
 
 // Coalesce observations and serialize scans. An empty current head without
 // a finish means confirmed closure. A finish applies only to its revision.
-func (e *Engine) pruneCheckpoints(key state.PRKey, current, finished string) {
-	e.queueCheckpointCleanup(key, current, finished, finished != "", time.Now())
+func (e *Engine) observeCheckpointHead(key state.PRKey, current string) {
+	cutoff := time.Now()
+	if ra := e.prs[key].running; ra != nil && ra.obsoleteAt.IsZero() && (current == "" || !strings.EqualFold(current, ra.attempt.Head)) {
+		ra.obsoleteAt = cutoff
+	}
+	_ = e.queueCheckpointCleanup(key, current, "", false, cutoff)
 }
 
-func (e *Engine) queueCheckpointCleanup(key state.PRKey, current, finished string, durable bool, cutoff time.Time) {
+// Older attempts can journal the scheduled head even when preparation read
+// another revision. The saved draft is authoritative for both live and
+// replayed finishes. Never acknowledge a finish without its durable cutoff.
+func (e *Engine) finishDraftCheckpoint(key state.PRKey, ev state.AttemptEvent) error {
+	draft, err := e.book.LoadDraft(ev.DraftID)
+	if err != nil {
+		return err
+	}
+	if draft.Reply != nil || state.NewPRKey(draft.Owner, draft.Repo, draft.Number) != key || strings.TrimSpace(draft.HeadSHA) == "" || ev.At.IsZero() {
+		return errors.New("cannot verify checkpoint finish identity or time")
+	}
+	return e.queueCheckpointCleanup(key, "", draft.HeadSHA, true, ev.At)
+}
+
+func (e *Engine) queueCheckpointCleanup(key state.PRKey, current, finished string, durable bool, cutoff time.Time) error {
 	provider, ok := e.executor.(interface {
 		checkpointStore() *review.CheckpointStore
 	})
 	if !ok {
-		return
+		return nil
 	}
 	s := provider.checkpointStore()
+	if s == nil {
+		return errors.New("checkpoint store unavailable")
+	}
 	pr := key.String()
 	// Recovery replays the original finish time. A later checkpoint can
 	// already belong to a different review of the same revision.
 	if durable {
 		if err := s.RecordFinish(pr, finished, cutoff); err != nil {
-			e.logf("record checkpoint finish for %s: %v", pr, err)
+			return err
 		}
 	}
 	gc := &e.checkpointGC
@@ -72,7 +94,7 @@ func (e *Engine) queueCheckpointCleanup(key state.PRKey, current, finished strin
 	}
 	gc.pending[pr] = event
 	if gc.running {
-		return
+		return nil
 	}
 	gc.running = true
 	e.bgWG.Add(1)
@@ -104,4 +126,5 @@ func (e *Engine) queueCheckpointCleanup(key state.PRKey, current, finished strin
 			}
 		}
 	}()
+	return nil
 }
