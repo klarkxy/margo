@@ -245,6 +245,12 @@ func applyConcreteModelSettings(cfg *store.Config, model, protocol string, effor
 			if ms.MaxConcurrency == 0 {
 				ms.MaxConcurrency = legacy.MaxConcurrency
 			}
+			if ms.ContextWindow == 0 {
+				ms.ContextWindow = legacy.ContextWindow
+			}
+			if ms.MaxOutput == 0 {
+				ms.MaxOutput = legacy.MaxOutput
+			}
 			delete(cfg.Models, model)
 		}
 	}

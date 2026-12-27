@@ -797,3 +797,41 @@ func TestConfigConservativeFilterEnabledDefaultAndOptOut(t *testing.T) {
 		t.Fatal("ConservativeFilterEnabled should be true when explicitly enabled")
 	}
 }
+
+func TestModelSettingsContextWindowAndMaxOutputValidation(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(SetConfigDirForTest(dir))
+
+	cfg := DefaultConfig()
+	cfg.Models = map[string]ModelSettings{
+		"openai/gpt-4.1": {ContextWindow: 256000, MaxOutput: 16384},
+	}
+	if err := SaveConfig(cfg); err != nil {
+		t.Fatalf("SaveConfig valid model limits: %v", err)
+	}
+	loaded, err := LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if got := loaded.Models["openai/gpt-4.1"]; got.ContextWindow != 256000 || got.MaxOutput != 16384 {
+		t.Fatalf("loaded model limits = %+v", got)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		models map[string]ModelSettings
+	}{
+		{"negative context_window", map[string]ModelSettings{"openai/gpt-4.1": {ContextWindow: -1}}},
+		{"negative max_output", map[string]ModelSettings{"openai/gpt-4.1": {MaxOutput: -1}}},
+		{"pool context_window", map[string]ModelSettings{"@daily": {ContextWindow: 128000}}},
+		{"pool max_output", map[string]ModelSettings{"@daily": {MaxOutput: 8192}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := DefaultConfig()
+			bad.Models = tc.models
+			if err := SaveConfig(bad); !errors.Is(err, ErrInvalidConfig) {
+				t.Fatalf("SaveConfig(%s) = %v, want ErrInvalidConfig", tc.name, err)
+			}
+		})
+	}
+}
