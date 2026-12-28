@@ -1,80 +1,71 @@
 # Code review benchmark
 
-**Last updated** 2026-12-26 · **Margo commit** [`395a6768`](https://github.com/klarkxy/margo/commit/395a6768bcac1dc102b4adfa0261a86ec2a83ae1) · **Requested model** `deepseek-v4.1-flash`
+**Last updated** 2026-12-28 · **Models** `gemini-4-neon-high` (Antigravity) · `deepseek-v4.1-flash` (Codex, Pi, Doro)
 
-We scored reviews of 20 historical pull requests against a frozen set of known defects and an expanded set that includes defects confirmed during adjudication. The fixed-budget comparison covers Margo, Codex, Pi and Doro. A separate analysis replaces five Margo reviews with higher-budget retries.
+We scored reviews of 20 historical pull requests against a frozen set of known defects and an expanded set that includes defects confirmed during adjudication. This snapshot compares Antigravity (`agy` 1.6.4 on Gemini Neon High) against the frozen Codex, Pi and Doro baselines (`deepseek-v4.1-flash`). Previous Margo results have been removed pending fixes to its current review pipeline.
 
-## Fixed budget
+## Results
 
-The initial blind comparison assigned labels A–D to Codex, Pi, Doro and an earlier Margo build in random order for each PR. These tables retain the Codex, Pi and Doro results and omit the earlier Margo results. **The Margo rows in both score tables and the timing table come from a separate 20-PR run at `395a6768`.** Judges could identify Margo in that run and in the five retries below.
+The initial blind comparison assigned labels A–D to Codex, Pi, Doro and an earlier Margo build in random order for each PR on `deepseek-v4.1-flash`. These tables retain the Codex, Pi and Doro results and omit all previous Margo results. **The Antigravity rows come from a separate 20-PR run on `gemini-4-neon-high`.** Judges could identify Antigravity during adjudication.
 
-Each review had limits of **30 minutes**, **150 model requests**, **6,000,000 input tokens** and **100,000 output tokens**.
+For Codex, Pi and Doro, an external benchmark driver enforced per-PR limits of **30 minutes**, **150 model requests**, **6,000,000 input tokens** and **100,000 output tokens**. It tracked elapsed time, counted requests including internal retries, and accumulated reported input (including cache reads) and output tokens. It stopped a review and recorded a truncation on timeout, on a request beyond the limit or when reported usage reached a token limit. A response could take usage past a token threshold before the driver received the count.
 
-An external benchmark driver enforced both the fixed and higher budgets per PR. It tracked elapsed time, counted requests including internal retries, and accumulated reported input (including cache reads) and output tokens. It stopped the review and recorded a truncation on timeout, on a request beyond the limit or when reported usage reached a token limit. A response could take usage past a token threshold before the driver received the count.
+Antigravity ran under a **30-minute** per-PR timeout (`--print-timeout 1800s`) using its own service backend rather than the local metering driver. Every one of its 20 runs finished within all four fixed-budget ceilings on its own (maximums across the 20 PRs: **37** model requests, **5,639,729** total input tokens, **54,852** output tokens and **756.3 s** wall-clock time).
 
-Margo completed 15 reviews and found 5 of the 29 frozen defects. On the expanded set, Pi found the most defects (25 of 60) and Codex had the highest precision (14 hits and 2 wrong reports). All four harnesses finished just 8 PRs in common. The tables include all 20 PRs.
+Antigravity completed all 20 reviews and led both recall and F1 on the frozen set (16 of 29 defects) and the expanded set (69 of 86 defects). Codex had the highest precision overall (14 hits and 2 wrong reports on the expanded set), and among the `deepseek-v4.1-flash` harnesses Pi found the most defects (25 of 86). All four harnesses finished 9 PRs in common. The tables include all 20 PRs.
 
 ### Frozen reference set
 
 Before the reviews began, the reference set contained **29 defects with a total severity weight of 100**. Fourteen PRs had at least one known defect and six had none.
 
-| Harness | Hits | Wrong | Precision | Recall | F1 | Weighted recall |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Margo | 5 | 14 | 26.32% | 17.24% | 20.83% | 22/100 (22.00%) |
-| Codex | 5 | 2 | 71.43% | 17.24% | 27.78% | 22/100 (22.00%) |
-| Pi | 10 | 17 | 37.04% | 34.48% | 35.71% | 38/100 (38.00%) |
-| Doro | 10 | 16 | 38.46% | 34.48% | 36.36% | 36/100 (36.00%) |
+| Harness | Model | Hits | Wrong | Precision | Recall | F1 | Weighted recall |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Antigravity | `gemini-4-neon-high` | 16 | 13 | 55.17% | 55.17% | 55.17% | 62/100 (62.00%) |
+| Codex | `deepseek-v4.1-flash` | 5 | 2 | 71.43% | 17.24% | 27.78% | 22/100 (22.00%) |
+| Pi | `deepseek-v4.1-flash` | 10 | 17 | 37.04% | 34.48% | 35.71% | 38/100 (38.00%) |
+| Doro | `deepseek-v4.1-flash` | 10 | 16 | 38.46% | 34.48% | 36.36% | 36/100 (36.00%) |
 
 ### Expanded reference set
 
-Adjudication added 24 distinct defects from the initial blind review, one from the fixed-budget Margo run and six from the retries. All harnesses use the same final denominator of **60 defects with a total weight of 157**, including defects found only during retries.
+Adjudication added 24 distinct defects from the initial blind review, 7 from earlier omitted Margo runs, and 26 newly confirmed defects from the Antigravity run. All four harnesses use the same final denominator of **86 defects with a total weight of 198**.
 
-| Harness | Hits | Wrong | Precision | Recall | F1 | Weighted recall |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Margo | 16 | 14 | 53.33% | 26.67% | 35.56% | 43/157 (27.39%) |
-| Codex | 14 | 2 | 87.50% | 23.33% | 36.84% | 40/157 (25.48%) |
-| Pi | 25 | 17 | 59.52% | 41.67% | 49.02% | 69/157 (43.95%) |
-| Doro | 23 | 16 | 58.97% | 38.33% | 46.46% | 61/157 (38.85%) |
+| Harness | Model | Hits | Wrong | Precision | Recall | F1 | Weighted recall |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Antigravity | `gemini-4-neon-high` | 69 | 13 | 84.15% | 80.23% | 82.14% | 152/198 (76.77%) |
+| Codex | `deepseek-v4.1-flash` | 14 | 2 | 87.50% | 16.28% | 27.45% | 40/198 (20.20%) |
+| Pi | `deepseek-v4.1-flash` | 25 | 17 | 59.52% | 29.07% | 39.06% | 69/198 (34.85%) |
+| Doro | `deepseek-v4.1-flash` | 23 | 16 | 58.97% | 26.74% | 36.80% | 61/198 (30.81%) |
+
+On the pre-Antigravity 60-defect expanded denominator (total weight 157, excluding the 26 Antigravity-only additions), Antigravity matched **43 of 60** defects (`76.79%` precision, `71.67%` recall, `74.14%` F1, `111/157` [`70.70%`] weighted recall), compared with Codex (`14/60`, F1 `36.84%`), Pi (`25/60`, F1 `49.02%`) and Doro (`23/60`, F1 `46.46%`).
 
 ### Completion, time and cost
 
-Both score tables use the same runs. Timing statistics cover all 20 per-PR wall-clock durations, including truncations and failures. For each harness and the mixed-budget result below, the scorer sorts the durations in ascending order and linearly interpolates P90 at zero-based index `0.90 × (20 − 1) = 17.1`. This gives 90% of the 18th duration plus 10% of the 19th, rounded to 0.1 seconds.
+Both score tables use the same runs. Timing statistics cover all 20 per-PR wall-clock durations, including truncations and failures. For each harness, the scorer sorts the durations in ascending order and linearly interpolates P90 at zero-based index `0.90 × (20 − 1) = 17.1`. This gives 90% of the 18th duration plus 10% of the 19th, rounded to 0.1 seconds.
 
-| Harness | Completed | Truncated | Failed | Median | P90 | Cost |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Margo | 15/20 (75%) | 5 | 0 | 364.0 s | 980.8 s | $1.4555 |
-| Codex | 12/20 (60%) | 8 | 0 | 1112.3 s | 1492.4 s | $1.0682 |
-| Pi | 19/20 (95%) | 1 | 0 | 255.4 s | 535.0 s | $0.4056 |
-| Doro | 16/20 (80%) | 0 | 4 | 218.1 s | 393.1 s | $0.3599 |
+| Harness | Model | Completed | Truncated | Failed | Median | P90 | Cost |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Antigravity | `gemini-4-neon-high` | 20/20 (100%) | 0 | 0 | 459.4 s | 667.0 s | Plan quota |
+| Codex | `deepseek-v4.1-flash` | 12/20 (60%) | 8 | 0 | 1112.3 s | 1492.4 s | $1.0682 |
+| Pi | `deepseek-v4.1-flash` | 19/20 (95%) | 1 | 0 | 255.4 s | 535.0 s | $0.4056 |
+| Doro | `deepseek-v4.1-flash` | 16/20 (80%) | 0 | 4 | 218.1 s | 393.1 s | $0.3599 |
 
-Costs are estimates for the 20 scored reviews using the rates recorded by the benchmark meter. The rates per million tokens were USD 0.15 for uncached input, USD 0.003 for cached input reads and USD 0.60 for output, with no separate charge for cache writes or reasoning. The meter rounded each run's cost to six decimal places in USD. The scorer summed those costs and rounded the total to four places.
+For Codex, Pi and Doro, costs are estimates for the 20 scored reviews using the rates recorded by the benchmark meter: USD 0.15 per million uncached input tokens, USD 0.003 per million cached input reads and USD 0.60 per million output tokens, with no separate charge for cache writes or reasoning. The meter rounded each run's cost to six decimal places in USD, and the scorer summed those costs and rounded the total to four places.
+
+Antigravity ran under its own account quota rather than per-token USD billing. Across the 20 reviews, its `stream-json` usage telemetry recorded **418** model requests, **693** tool calls, **35,293,113** total input tokens (**2,621,571** uncached input + **32,671,542** cached reads, `92.57%` cache read rate), and **634,360** output tokens (including **523,211** thinking tokens).
 
 Totals exclude adjudication and superseded attempts. The experiment allowed one retry each for Doro on samples 14 and 20 after stream interruptions. Both retries count among the four failures.
 
-## Margo with higher limits on five PRs
-
-Margo hit the input limit on samples 01 and 03 and the output limit on 07, 09 and 12. Only these five reviews ran again, with thresholds of **1 billion input tokens**, **100 million output tokens**, **10,000 requests** and **60 minutes** per PR. Four finished. Sample 12 reached the time limit.
-
-Replacing those five attempts and keeping the other 15 gives **19/20 completed (95%)**, one truncation and no failures. Median time was 410.4 s and P90 was 1172.0 s. The estimated cost of the resulting 20 reviews was USD 1.8553. The five retries alone cost USD 0.9029.
-
-| Reference set | Hits | Wrong | Precision | Recall | F1 | Weighted recall |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Frozen | 8 | 30 | 21.05% | 27.59% | 23.88% | 32/100 (32.00%) |
-| Expanded | 28 | 30 | 48.28% | 46.67% | 47.46% | 66/157 (42.04%) |
-
-Under this mixed budget, Margo found 12 more defects in the expanded set and made 16 more wrong reports. Expanded recall rose from 26.67% to 46.67% while precision fell from 53.33% to 48.28%. Only Margo received the extra budget, and the time and request limits changed along with the token limits.
-
 ## How the reviews were scored
 
-- **Review inputs.** Each run used an isolated copy of the frozen base and head without later commits. Margo and Codex used their review commands. Pi and Doro received the same short instruction to review the change from base to head.
+- **Review inputs.** Each run used an isolated copy of the frozen base and head without later commits. Codex used its native review command. Pi and Doro received the same short instruction to review the change from base to head. Antigravity (`agy` 1.6.4) ran headlessly (`--no-server --model gemini-4-neon-high --mode auto --disable-slash-commands --print-timeout 1800s --output-format stream-json`) with session-scoped settings denying web URLs, MCP tools, file writes and network CLI tools, and a short prompt to review `base..head` using only the local repository without web access or file edits. All 20 Antigravity runs recorded zero forbidden tool calls and zero modified workspace files.
 - **Initial blind review.** Four judge agents split the 20 PRs, checked anonymized findings against code, tests and available fixes, and locked their decisions before the labels were revealed. The 24 additions from that round remain in the expanded reference set.
-- **Margo follow-up.** The adjudication packets for all 20 fixed-budget reviews at `395a6768` and all five higher-budget retries named Margo and included the frozen defects and the 24 additions from the blind review. Both `bug` and `investigate` findings were eligible.
+- **Antigravity adjudication.** Four judge agents split the 20 PRs with access to the frozen defects and the 31 prior confirmed additions (24 from the blind review and 7 from earlier omitted Margo runs), verified every claim against both `base` and `head` in the isolated snapshots, and locked the resulting verdicts before scoring.
 - **Counting.** Scores pool findings across PRs. Each distinct reference defect earns at most one hit per harness. Wrong reports include false claims, pre-existing issues and intended behavior. Duplicates, suggestions and uncertain findings are excluded. Newly confirmed defects count only in the expanded scores and incur no penalty in the frozen scores.
 - **Metrics.** Precision is `hits / (hits + wrong reports)`. Recall is `hits / reference defects`. F1 is their harmonic mean. Weighted recall divides the weight of matched defects by total reference weight, using P0 = 8, P1 = 4, P2 = 2 and P3 = 1. The final column shows the weights used.
 
 ## Limits of this comparison
 
-The sample covers 20 selected PRs from 15 repositories. All runs requested the same model. Native prompts, tools, reasoning settings, step limits and retry behavior differ. Completion affects recall because an unfinished run with no findings earns no hits. The expanded set depends on what the participating harnesses surfaced, so it can miss defects all of them overlooked. The scores describe the tested commit and sample only.
+The sample covers 20 selected PRs from 15 repositories. **Antigravity ran on a different, stronger model (`gemini-4-neon-high`) than Codex, Pi and Doro (`deepseek-v4.1-flash`)**, so the comparison reflects end-to-end harness-plus-model performance rather than isolating harness design on a single model. Native prompts, tools, reasoning settings, step limits and retry behavior also differ. Completion affects recall because an unfinished run with no findings earns no hits. The expanded set depends on what the participating harnesses surfaced and is updated as later runs confirm additional defects; Codex, Pi and Doro's locked blind verdicts were not re-adjudicated against the 26 Antigravity additions, so the pre-Antigravity 60-defect baseline is reported alongside the unified 86-defect set. The scores describe the tested builds and sample only.
 
 ## Appendix — Frozen pull requests
 
