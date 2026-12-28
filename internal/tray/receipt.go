@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"strings"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/store"
@@ -44,17 +45,17 @@ func (r postReceipt) matches(it PRItem, login string) bool {
 	return true
 }
 
-func (a *App) showReceipt(c *ui.Context, it PRItem) {
+func (a *App) showReceipt(it PRItem) {
 	r, ok := a.prs.receipts[it.Key]
 	var id int64
 	var link string
 	if it.Draft != nil {
 		id, link = it.Draft.PostedReviewID, it.Draft.PostedHTMLURL
 		if it.Draft.PublishError != "" {
-			ui.Text(c, firstLine(it.Draft.PublishError)).FillWidth().TextColor(pal(c).Danger)
+			ui.Text(firstLine(it.Draft.PublishError)).Style(fillW, s.TextColor(colDangerInk))
 		}
 		for _, w := range it.Draft.PublishWarnings {
-			muted(c, firstLine(w)).FillWidth()
+			muted(firstLine(w)).Style(fillW)
 		}
 	}
 	if ok && r.matches(it, a.identity()) {
@@ -62,10 +63,10 @@ func (a *App) showReceipt(c *ui.Context, it PRItem) {
 			id, link = r.result.ReviewID, r.result.HTMLURL
 		}
 		if r.err != nil {
-			ui.Text(c, firstLine(errText(r.err))).FillWidth().TextColor(pal(c).Danger)
+			ui.Text(firstLine(errText(r.err))).Style(fillW, s.TextColor(colDangerInk))
 		}
 		for _, w := range r.result.Warnings {
-			ui.Text(c, firstLine(w)).FillWidth().TextColor(pal(c).Warning)
+			ui.Text(firstLine(w)).Style(fillW, s.TextColor(s.Palette.Warning))
 		}
 	}
 	if id == 0 {
@@ -80,11 +81,12 @@ func (a *App) showReceipt(c *ui.Context, it PRItem) {
 		label += " · " + shortHead(d.HeadSHA)
 	}
 	if a.OpenURL != nil && reviewLink(link, it.URL) {
-		if ui.Button(c, label).Clicked() {
-			a.toastErr(a.OpenURL(link))
-		}
+		target := link
+		actionButton(label, func() {
+			a.toastErr(a.OpenURL(target))
+		})
 	} else {
-		muted(c, label).Selectable()
+		muted(label).Selectable()
 	}
 }
 

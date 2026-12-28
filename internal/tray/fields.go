@@ -6,40 +6,77 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/ELY-Open-Source/CrychicUI/button"
+	cuiChoice "github.com/ELY-Open-Source/CrychicUI/choice"
+	"github.com/ELY-Open-Source/CrychicUI/layout"
+	"github.com/ELY-Open-Source/CrychicUI/overlay"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
-func (a *App) dialogButtons(c *ui.Context, open *bool, label string, enabled, danger bool) bool {
-	ok := false
-	ui.Row(c).FillWidth().Justify(ui.End).AlignItems(ui.Center).Gap(sp2).Margin(sp2, 0, 0, 0).Children(func() {
-		if ui.Button(c, a.T("common.cancel")).Clicked() {
+func (a *App) dialogButtons(open *bool, label string, enabled func() bool, danger bool, onConfirm func()) {
+	ui.Row().Style(fillW, s.Justify(s.End), s.Align(s.Center), s.Gap(sp2), s.Margin(sp2, 0, 0, 0)).Children(func() {
+		button.Ghost(a.T("common.cancel"), func() {
 			*open = false
+			a.bump()
+		})
+		doConfirm := func() {
+			*open = false
+			if onConfirm != nil {
+				onConfirm()
+			}
+			a.bump()
 		}
 		var b ui.Element
 		if danger {
-			b = dangerButton(c, label)
+			b = dangerButton(label, doConfirm)
 		} else {
-			b = ui.PrimaryButton(c, label)
+			b = button.Solid(label, doConfirm)
 		}
-		if b.Disabled(!enabled).Clicked() {
-			*open = false
-			ok = true
-		}
+		b.Disabled(func() bool {
+			a.watch()
+			return enabled != nil && !enabled()
+		})
 	})
-	return ok
 }
 
-func (a *App) formDialog(c *ui.Context, title string, open *bool, body func(), accept string, valid func() bool, save func()) {
-	ui.Modal(c, open, func() {
-		w, h := c.Size()
-		ui.Column(c).Width(min(610, w-90)).Gap(sp2).Children(func() {
-			ui.Text(c, title).FontSize(fsSection).Bold()
-			ui.Scroll(c).FillWidth().MaxHeight(min(540, h-190)).Children(func() {
-				ui.Column(c).FillWidth().Gap(sp1).Padding(0, sp2, sp2, 0).Children(body)
-			})
-			if a.dialogButtons(c, open, accept, valid == nil || valid(), false) {
-				save()
-			}
+// modal mounts a CrychicUI overlay.Modal (440 DIP) bound to *open.
+func (a *App) modal(title string, open *bool, content func()) {
+	openSig := bindSignal(a, open)
+	overlay.Modal(title, openSig, overlay.ModalOptions{
+		Close: a.T("common.close"),
+		OnClose: func() {
+			*open = false
+			a.bump()
+		},
+	}, content)
+}
+
+// formDialog mounts a responsive dialog (up to 610 DIP wide) with scrollable
+// body and CrychicUI Cancel / Save action buttons.
+func (a *App) formDialog(title string, open *bool, body func(), accept string, valid func() bool, save func()) {
+	openSig := bindSignal(a, open)
+	ui.Watch(openSig.Get, func(v, prev bool) {
+		if !v && prev && *open {
+			*open = false
+			a.bump()
+		}
+	})
+	size := ui.Current().Size()
+	ui.Dialog(openSig, func(panel ui.Element) {
+		panel.Style(
+			s.MaxWidth(660),
+			s.Width(func() s.Length { return s.Px(min(650, max(360, size.Get().Width-50))) }),
+		)
+		ui.Column().Style(fillW, s.Gap(sp2)).Children(func() {
+			ui.Text(title).Style(s.FontSize(fsSection), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text))
+			layout.ScrollArea(func() {
+				ui.Column().Style(fillW, s.Gap(sp1), s.Padding(0, sp2, sp2, 0)).Children(body)
+			}).Style(
+				fillW,
+				s.MaxHeight(func() s.Length { return s.Px(min(540, max(200, size.Get().Height-190))) }),
+			)
+			a.dialogButtons(open, accept, valid, false, save)
 		})
 	})
 }
@@ -57,79 +94,115 @@ func (a *App) choices(values ...string) []choice {
 	return out
 }
 
-func selectChoice(c *ui.Context, label string, value *string, choices []choice) bool {
+// selectChoice renders a CrychicUI choice.Dropdown mapped between *value and
+// localized labels.
+func selectChoice(a *App, label string, value *string, choices []choice) ui.Element {
 	labels := make([]string, len(choices))
-	selected := *value
 	for i, item := range choices {
 		labels[i] = item.label
-		if item.value == *value {
-			selected = item.label
-		}
 	}
-	if ui.Select(c, &selected, labels).Grow(1).MaxWidth(320).Label(label).Changed() {
-		if i := slices.Index(labels, selected); i >= 0 {
+	labelFor := func(v string) string {
+		for _, item := range choices {
+			if item.value == v {
+				return item.label
+			}
+		}
+		if len(labels) > 0 {
+			return labels[0]
+		}
+		return ""
+	}
+	selSig := bindValue(a, func() string { return labelFor(*value) })
+	return cuiChoice.Dropdown(label, labels, selSig).Style(grow1, s.MaxWidth(320)).OnChange(func() {
+		if i := slices.Index(labels, selSig.Peek()); i >= 0 {
 			*value = choices[i].value
-			return true
+			a.bump()
 		}
-	}
-	return false
+	})
 }
 
-func effortField(c *ui.Context, a *App, value *string, inherited string) {
-	optChoice(c, a, a.T("field.effort"), "", value, a.choices("low", "medium", "high"), inherited)
+func effortField(a *App, value *string, inherited string) {
+	optChoice(a, a.T("field.effort"), "", value, a.choices("low", "medium", "high"), inherited)
 }
-func intensityField(c *ui.Context, a *App, v *string, inherit string) {
-	optChoice(c, a, a.T("field.intensity"), "", v, a.choices("light", "medium", "heavy"), inherit)
+func intensityField(a *App, v *string, inherit string) {
+	optChoice(a, a.T("field.intensity"), "", v, a.choices("light", "medium", "heavy"), inherit)
 }
-func planField(c *ui.Context, a *App, v *string, inherit string) {
-	optChoice(c, a, a.T("field.plan"), "", v, a.choices("survey", "groups"), inherit)
+func planField(a *App, v *string, inherit string) {
+	optChoice(a, a.T("field.plan"), "", v, a.choices("survey", "groups"), inherit)
 }
-func languageField(c *ui.Context, a *App, v *string, inherit string) {
-	optChoice(c, a, a.T("field.lang"), "", v, a.choices("zh", "en", "ja"), inherit)
+func languageField(a *App, v *string, inherit string) {
+	optChoice(a, a.T("field.lang"), "", v, a.choices("zh", "en", "ja"), inherit)
 }
-func severityField(c *ui.Context, a *App, v *string, inherit string) {
+func severityField(a *App, v *string, inherit string) {
 	var options []choice
 	for _, k := range []string{"critical", "error", "warning", "info"} {
 		options = append(options, choice{k, a.T("severity." + k)})
 	}
-	optChoice(c, a, a.T("field.threshold"), "", v, options, inherit)
+	optChoice(a, a.T("field.threshold"), "", v, options, inherit)
 }
 
-func (a *App) tokensField(c *ui.Context, key string, value *[]string, options []string) {
+func (a *App) tokensField(key string, value *[]string, options []string) {
 	label := a.T(key)
-	fieldRow(c, label, a.T("field.enter"), func() {
-		ui.TokenField(c.Key(key), value, options).Label(label).Grow(1)
-	})
-}
-func (a *App) budgetField(c *ui.Context, key string, value *int64, inherited int64) {
-	fieldRow(c, a.T("field.tokens"), "", func() {
-		txt := ""
-		if *value > 0 {
-			txt = fmt.Sprint(*value)
-		}
-		placeholder := a.T("service.unlimited")
-		if inherited > 0 {
-			placeholder = fmt.Sprint(inherited)
-		}
-		if ui.TextInput(c.Key(key), &txt).Grow(1).MaxWidth(260).Label(a.T("field.tokens")).Placeholder(a.Tf("common.defaultV", placeholder)).Changed() {
-			if strings.TrimSpace(txt) == "" {
-				*value = 0
-			} else if n, e := strconv.ParseInt(strings.TrimSpace(txt), 10, 64); e == nil && n >= 0 {
-				*value = n
-			}
-		}
-		resetMark(c, a, *value != 0, func() { *value = 0 })
+	sig := bindStrings(a, value)
+	fieldRow(label, a.T("field.enter"), func() {
+		ui.TokenField(sig, options).Label(label).Key(key).Style(grow1).OnChange(func() {
+			*value = slices.Clone(sig.Peek())
+			a.bump()
+		})
 	})
 }
 
-func (a *App) modelField(c *ui.Context, key, label string, value *string, inherit string) {
-	fieldRow(c, label, "", func() {
-		a.modelPicker(c, key, value, inherit)
-		resetMark(c, a, *value != "", func() { *value = "" })
+func (a *App) budgetField(key string, value *int64, inherited int64) {
+	placeholder := a.T("service.unlimited")
+	if inherited > 0 {
+		placeholder = fmt.Sprint(inherited)
+	}
+	format := func() string {
+		if *value > 0 {
+			return fmt.Sprint(*value)
+		}
+		return ""
+	}
+	sig := bindValue(a, format)
+	fieldRow(a.T("field.tokens"), "", func() {
+		ui.TextInput(sig).Placeholder(a.Tf("common.defaultV", placeholder)).
+			Key(key).Label(a.T("field.tokens")).Style(grow1, s.MaxWidth(260)).
+			OnChange(func() {
+				txt := strings.TrimSpace(sig.Peek())
+				if txt == "" {
+					*value = 0
+					a.bump()
+				} else if n, err := strconv.ParseInt(txt, 10, 64); err == nil && n >= 0 {
+					*value = n
+					a.bump()
+				}
+			})
+		resetMark(a, func() bool { a.watch(); return *value != 0 }, func() {
+			*value = 0
+			a.bump()
+		})
 	})
 }
-func textField(c *ui.Context, key, label string, value *string, placeholder string) {
-	fieldRow(c, label, "", func() { ui.TextInput(c.Key(key), value).Placeholder(placeholder).Label(label).Grow(1).MaxWidth(390) })
+
+func (a *App) modelField(key, label string, value *string, inherit string) {
+	fieldRow(label, "", func() {
+		a.modelPicker(key, value, inherit)
+		resetMark(a, func() bool { a.watch(); return *value != "" }, func() {
+			*value = ""
+			a.bump()
+		})
+	})
+}
+
+func textField(a *App, key, label string, value *string, placeholder string) {
+	sig := bindSignal(a, value)
+	fieldRow(label, "", func() {
+		ui.TextInput(sig).Placeholder(placeholder).Key(key).Label(label).
+			Style(grow1, s.MaxWidth(390)).OnChange(func() {
+			*value = sig.Peek()
+			a.bump()
+		})
+	})
 }
 
 func init() {

@@ -5,150 +5,257 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/ELY-Open-Source/CrychicUI/button"
+	"github.com/ELY-Open-Source/CrychicUI/layout"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/store"
 )
 
 func (a *App) closeRepo() {
 	p := &a.repos
 	p.selected = ""
-	p.table.list.Choose(-1)
+	p.table.selected = ""
+	a.bump()
 }
 
-func (a *App) repoDetail(c *ui.Context) {
-	p := &a.repos
-	name := p.selected
-	cfg := &a.cfg.work
-	ids := store.RepoIndices(*cfg, name)
-	w, _ := c.Size()
-	narrow := w < 1010
-	panel := ui.Column(c.Key("detail." + name)).Grow(1).FillWidth()
-	if narrow {
-		panel.BorderWidth(1, 0, 0, 0).BorderColor(pal(c).Divider).Padding(sp2, 0, 0, 0)
+func (a *App) currentRepoConfig(name string) store.RepoConfig {
+	ids := store.RepoIndices(a.cfg.work, name)
+	if len(ids) == 1 {
+		return store.CloneRepoConfig(a.cfg.work.Repos[ids[0]])
 	}
-	panel.Children(func() {
-		ui.Row(c).FillWidth().Padding(sp1, sp4, sp2, sp4).Gap(sp2).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, name).FontSize(fsSection).Bold().SingleLine().TruncateMiddle().Grow(1).Tooltip(name)
-			if ui.Button(c, a.T("repo.viewPRs")).Clicked() {
-				a.showRepoPRs(name)
-			}
-			closeLabel := a.T("common.close")
-			if narrow {
-				closeLabel = a.T("queue.back")
-			}
-			if ui.Button(c, closeLabel).Clicked() {
-				a.closeRepo()
-			}
-		})
-		ui.Scroll(c).Grow(1).FillWidth().Children(func() {
-			ui.Column(c).FillWidth().Padding(0, sp4, sp4, sp4).Gap(sp2).Children(func() {
-				for _, r := range a.snap.Inventory.Repos {
-					if !strings.EqualFold(r.Name, name) {
-						continue
-					}
-					if slices.Contains(r.Sources, "invitation") {
-						login, version := a.invitationLogin(), a.snap.Inventory.InventoryVersion
-						if a.targetButton(ui.Button(c, a.T("repo.accept")), !a.canAcceptInvite(r.Name, login, version)).Clicked() {
-							p.inviteRepo = r.Name
-							p.inviteIdentity, p.inviteVersion = login, version
-							p.invite = true
-						}
-					}
-					details := slices.Clone(r.Flags)
-					if r.ErrorCode != nil {
-						details = append(details, *r.ErrorCode)
-					}
-					if r.AutoHoldReason != "" {
-						details = append(details, r.AutoHoldReason)
-					}
-					if r.NextRetryAt != nil {
-						details = append(details, a.relTime(*r.NextRetryAt))
-					}
-					if len(details) > 0 {
-						muted(c, strings.Join(details, " · ")).FillWidth().Selectable()
-					}
-					if r.ReadPulls != "" || r.WriteReview != "" {
-						kv(c, a.T("repo.accessLabel"), a.Tf("repo.access", a.accessLabel(r.ReadPulls), a.accessLabel(r.WriteReview)))
-					}
-					if r.OpenCount != nil {
-						kv(c, a.T("repo.open"), fmt.Sprint(*r.OpenCount))
-					}
-					if tokens := a.snap.Status.Watch.RepoDayTokens[store.RepoKey(name)]; tokens > 0 {
-						kv(c, a.T("repo.tokens"), fmtTokens(tokens))
-					}
-					break
-				}
+	return store.RepoConfig{Name: name}
+}
 
-				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Padding(sp2, 0).BorderWidth(1, 0, 0, 0).BorderColor(pal(c).Divider).Children(func() {
-					ui.Text(c, a.T("repo.settings")).FontSize(fsSection).FontWeight(600)
-					infoTip(c, a.T("repo.inherit"))
-					ui.Spacer(c)
-					if a.snap.Status.Assistant && ui.Button(c, a.T("repo.adjustOne")).Disabled(!a.snap.Online).Clicked() {
-						a.openAssistant(a.Tf("asst.prefillRepoOne", name))
+func (a *App) inventoryRepo(name string) (engine.WatchRepo, bool) {
+	for _, r := range a.snap.Inventory.Repos {
+		if strings.EqualFold(r.Name, name) {
+			return r, true
+		}
+	}
+	return engine.WatchRepo{}, false
+}
+
+func (a *App) repoDetail() {
+	ui.DynamicOn(func() string {
+		a.watch()
+		return a.repos.selected
+	}, func(name string) {
+		if name == "" {
+			return
+		}
+		a.repoDetailFor(name)
+	})
+}
+
+func (a *App) repoDetailFor(name string) {
+	p := &a.repos
+	cfg := &a.cfg.work
+	size := ui.Current().Size()
+	narrow := func() bool { return size.Get().Width < 1010 }
+
+	draft := a.currentRepoConfig(name)
+	last := store.CloneRepoConfig(draft)
+	modeVal := draft.EffectiveWatchMode()
+
+	ui.Watch(func() uint64 { return a.watch() }, func(_, _ uint64) {
+		if draft.EffectiveWatchMode() != modeVal {
+			draft.SetWatchMode(modeVal)
+		}
+		if !store.EqualRepoConfig(draft, last) {
+			a.storeRepo(store.CloneRepoConfig(draft))
+			last = store.CloneRepoConfig(draft)
+			a.bump()
+			return
+		}
+		cur := a.currentRepoConfig(name)
+		if !store.EqualRepoConfig(cur, last) {
+			draft = store.CloneRepoConfig(cur)
+			last = store.CloneRepoConfig(cur)
+			modeVal = draft.EffectiveWatchMode()
+			a.bump()
+		}
+	})
+
+	ui.Column().Key("detail."+name).Style(
+		growV, fillW,
+		s.Dynamic(func() s.Attr {
+			if narrow() {
+				return s.Of(s.BorderWidth(1, 0, 0, 0), s.BorderColor(colDivider), s.Padding(sp2, 0, 0, 0))
+			}
+			return s.Attr{}
+		}),
+	).Children(func() {
+		ui.Row().Style(fillW, s.Padding(sp1, sp4, sp2, sp4), s.Gap(sp2), s.Align(s.Center)).Children(func() {
+			ui.Text(name).Style(s.FontSize(fsSection), s.FontWeight(s.Bold), s.SingleLine(true), grow1).
+				TruncateMiddle().Tooltip(name)
+			button.Outline(a.T("repo.viewPRs"), func() {
+				a.showRepoPRs(name)
+			})
+			button.Outline(func() string {
+				if narrow() {
+					return a.T("queue.back")
+				}
+				return a.T("common.close")
+			}, func() {
+				a.closeRepo()
+			})
+		})
+
+		layout.ScrollArea(func() {
+			ui.Column().Style(fillW, s.Padding(0, sp4, sp4, sp4), s.Gap(sp2)).Children(func() {
+				ui.Dynamic(func() {
+					a.watch()
+					r, ok := a.inventoryRepo(name)
+					if !ok {
+						return
 					}
+					ui.Column().Style(fillW, s.Gap(sp2)).Children(func() {
+						if slices.Contains(r.Sources, "invitation") {
+							repoName := r.Name
+							a.targetButtonDyn(button.Solid(a.T("repo.accept"), func() {
+								login, version := a.invitationLogin(), a.snap.Inventory.InventoryVersion
+								if !a.canAcceptInvite(repoName, login, version) {
+									return
+								}
+								p.inviteRepo = repoName
+								p.inviteIdentity, p.inviteVersion = login, version
+								p.invite = true
+								a.bump()
+							}), func() bool {
+								login, version := a.invitationLogin(), a.snap.Inventory.InventoryVersion
+								return !a.canAcceptInvite(repoName, login, version)
+							})
+						}
+						details := slices.Clone(r.Flags)
+						if r.ErrorCode != nil {
+							details = append(details, *r.ErrorCode)
+						}
+						if r.AutoHoldReason != "" {
+							details = append(details, r.AutoHoldReason)
+						}
+						if r.NextRetryAt != nil {
+							details = append(details, a.relTime(*r.NextRetryAt))
+						}
+						if len(details) > 0 {
+							muted(strings.Join(details, " · ")).Style(fillW).Selectable()
+						}
+						if r.ReadPulls != "" || r.WriteReview != "" {
+							kv(a.T("repo.accessLabel"), a.Tf("repo.access", a.accessLabel(r.ReadPulls), a.accessLabel(r.WriteReview)))
+						}
+						if r.OpenCount != nil {
+							kv(a.T("repo.open"), fmt.Sprint(*r.OpenCount))
+						}
+						if tokens := a.snap.Status.Watch.RepoDayTokens[store.RepoKey(name)]; tokens > 0 {
+							kv(a.T("repo.tokens"), fmtTokens(tokens))
+						}
+					})
 				})
-				if len(ids) > 1 || !store.ValidRepoName(name) {
-					ui.Text(c, a.T("repo.duplicate")).TextColor(pal(c).Warning).FillWidth()
-					for _, idx := range ids {
-						r := cfg.Repos[idx]
-						ui.Row(c.Key(idx)).FillWidth().Gap(sp2).Children(func() {
-							ui.Text(c, fmt.Sprintf("#%d   %s   %s   %s", idx+1, r.Name, r.Model, a.overrideLabels(r))).Grow(1)
-							if dangerButton(c, a.T("common.remove")).Clicked() {
-								cfg.Repos = slices.Delete(cfg.Repos, idx, idx+1)
+
+				ui.Row().Style(fillW, s.Align(s.Center), s.Gap(sp2), s.Padding(sp2, 0),
+					s.BorderWidth(1, 0, 0, 0), s.BorderColor(colDivider)).Children(func() {
+					ui.Text(a.T("repo.settings")).Style(s.FontSize(fsSection), s.FontWeight(s.Semibold))
+					infoTip(a.T("repo.inherit"))
+					ui.Spacer()
+					ui.Show(func() bool { a.watch(); return a.snap.Status.Assistant }, func() {
+						button.Outline(a.T("repo.adjustOne"), func() {
+							a.openAssistant(a.Tf("asst.prefillRepoOne", name))
+						}).Disabled(func() bool { a.watch(); return !a.snap.Online })
+					})
+				})
+
+				dupOrInvalid := func() bool {
+					a.watch()
+					return len(store.RepoIndices(*cfg, name)) > 1 || !store.ValidRepoName(name)
+				}
+				ui.Show(dupOrInvalid, func() {
+					ui.Dynamic(func() {
+						a.watch()
+						ids := store.RepoIndices(*cfg, name)
+						ui.Column().Style(fillW, s.Gap(sp2)).Children(func() {
+							ui.Text(a.T("repo.duplicate")).Style(s.TextColor(s.Palette.Warning), fillW)
+							for _, idx := range ids {
+								i := idx
+								if i >= len(cfg.Repos) {
+									continue
+								}
+								r := cfg.Repos[i]
+								ui.Row().Key(i).Style(fillW, s.Gap(sp2), s.Align(s.Center)).Children(func() {
+									ui.Text(fmt.Sprintf("#%d   %s   %s   %s", i+1, r.Name, r.Model, a.overrideLabels(r))).Style(grow1)
+									dangerButton(a.T("common.remove"), func() {
+										if i < len(cfg.Repos) {
+											cfg.Repos = slices.Delete(cfg.Repos, i, i+1)
+											a.closeRepo()
+										}
+									})
+								})
+							}
+						})
+					})
+				}, func() {
+					fieldRow(a.T("repo.mode"), "", func() {
+						selectChoice(a, a.T("repo.mode"), &modeVal, []choice{
+							{"", a.T("repo.follow")},
+							{store.RepoWatchInclude, a.T("repo.always")},
+							{store.RepoWatchExclude, a.T("repo.excluded")},
+						})
+					})
+					optBool(a, a.T("field.auto"), a.T("repo.priority"), &draft.AutoPost, cfg.Watch.AutoPost)
+					overridesMemo := ui.NewMemo(func() string {
+						a.watch()
+						return a.overrideLabels(draft)
+					})
+					ui.Show(func() bool { return overridesMemo.Get() != "" }, func() {
+						kv(a.T("repo.overrides"), overridesMemo)
+					}, func() {
+						muted(a.T("repo.noOverrides")).Style(fillW)
+					})
+
+					reviewOpen := bindSignal(a, &p.reviewOpen)
+					ui.Collapsible(a.T("repo.parameters"), reviewOpen, func() {
+						a.modelField("repo.model", a.T("field.model"), &draft.Model, cfg.Model)
+						effortField(a, &draft.Effort, cfg.Effort)
+						intensityField(a, &draft.Intensity, fallback(cfg.Intensity, "light"))
+						planField(a, &draft.Plan, fallback(cfg.Plan, "survey"))
+						languageField(a, &draft.Language, fallback(cfg.Language, "zh"))
+						severityField(a, &draft.InlineMinSeverity, fallback(cfg.InlineMinSeverity, store.DefaultInlineMinSeverity))
+					}).Style(fillW).OnChange(func() {
+						p.reviewOpen = reviewOpen.Peek()
+						a.bump()
+					})
+
+					limitsOpen := bindSignal(a, &p.limitsOpen)
+					ui.Collapsible(a.T("repo.resources"), limitsOpen, func() {
+						a.budgetField("repo.tokens", &draft.TokensPerDay, cfg.Watch.Limits.TokensPerDay)
+						lines := a.T("service.unlimited")
+						if cfg.MaxLines > 0 {
+							lines = fmt.Sprint(cfg.MaxLines)
+						}
+						optInt(a, "repo.lines", a.T("field.lines"), "", "", &draft.MaxLines, lines)
+						optText(a, "repo.timeout", a.T("field.timeout"), a.T("field.duration"), &draft.Timeout, cfg.Timeout)
+						optText(a, "repo.idle", a.T("field.idle"), a.T("field.duration"), &draft.IdleTimeout, cfg.IdleTimeout)
+						a.tokensField("field.globs", &draft.GeneratedGlobs, nil)
+					}).Style(fillW).OnChange(func() {
+						p.limitsOpen = limitsOpen.Peek()
+						a.bump()
+					})
+
+					ui.Show(func() bool {
+						a.watch()
+						return len(store.RepoIndices(*cfg, name)) == 1
+					}, func() {
+						dangerButton(a.T("repo.reset"), func() {
+							ids := store.RepoIndices(*cfg, name)
+							if len(ids) == 1 {
+								cfg.Repos = slices.Delete(cfg.Repos, ids[0], ids[0]+1)
 								a.closeRepo()
 							}
 						})
-						if p.selected == "" {
-							break
-						}
-					}
-					return
-				}
-				r := store.RepoConfig{Name: name}
-				if len(ids) == 1 {
-					r = store.CloneRepoConfig(cfg.Repos[ids[0]])
-				}
-				old := store.CloneRepoConfig(r)
-				fieldRow(c, a.T("repo.mode"), "", func() {
-					mode := r.EffectiveWatchMode()
-					if selectChoice(c, a.T("repo.mode"), &mode, []choice{{"", a.T("repo.follow")}, {store.RepoWatchInclude, a.T("repo.always")}, {store.RepoWatchExclude, a.T("repo.excluded")}}) {
-						r.SetWatchMode(mode)
-					}
+					})
 				})
-				optBool(c, a, a.T("field.auto"), a.T("repo.priority"), &r.AutoPost, cfg.Watch.AutoPost)
-				if overrides := a.overrideLabels(r); overrides != "" {
-					kv(c, a.T("repo.overrides"), overrides)
-				} else {
-					muted(c, a.T("repo.noOverrides")).FillWidth()
-				}
-				ui.Collapsible(c, a.T("repo.parameters"), &p.reviewOpen, func() {
-					a.modelField(c, "repo.model", a.T("field.model"), &r.Model, cfg.Model)
-					effortField(c, a, &r.Effort, cfg.Effort)
-					intensityField(c, a, &r.Intensity, fallback(cfg.Intensity, "light"))
-					planField(c, a, &r.Plan, fallback(cfg.Plan, "survey"))
-					languageField(c, a, &r.Language, fallback(cfg.Language, "zh"))
-					severityField(c, a, &r.InlineMinSeverity, fallback(cfg.InlineMinSeverity, store.DefaultInlineMinSeverity))
-				}).FillWidth()
-				ui.Collapsible(c, a.T("repo.resources"), &p.limitsOpen, func() {
-					a.budgetField(c, "repo.tokens", &r.TokensPerDay, cfg.Watch.Limits.TokensPerDay)
-					lines := a.T("service.unlimited")
-					if cfg.MaxLines > 0 {
-						lines = fmt.Sprint(cfg.MaxLines)
-					}
-					optInt(c, a, "repo.lines", a.T("field.lines"), "", "", &r.MaxLines, lines)
-					optText(c, a, "repo.timeout", a.T("field.timeout"), a.T("field.duration"), &r.Timeout, cfg.Timeout)
-					optText(c, a, "repo.idle", a.T("field.idle"), a.T("field.duration"), &r.IdleTimeout, cfg.IdleTimeout)
-					a.tokensField(c, "field.globs", &r.GeneratedGlobs, nil)
-				}).FillWidth()
-				if !store.EqualRepoConfig(old, r) {
-					a.storeRepo(r)
-				}
-				if len(ids) == 1 && dangerButton(c, a.T("repo.reset")).Clicked() {
-					cfg.Repos = slices.Delete(cfg.Repos, ids[0], ids[0]+1)
-					a.closeRepo()
-				}
 			})
-		})
+		}).Style(growV, fillW)
 	})
 }
 

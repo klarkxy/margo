@@ -223,8 +223,8 @@ func TestAccountInvitationRequiresMatchingInventory(t *testing.T) {
 			a.repos.clearInvite()
 			accept := "accept old/private " + f.auth.VerifiedLogin
 			a.navigate(PageRepos)
-			tt := ui.NewTester(a.View, 1180, 760)
-			tt.Frame()
+			tt := openTester(t, a.View, 1180, 760, ui.TesterOptions{})
+			settleFrames(tt)
 			click(t, tt, a.T("repo.accept"))
 			if !a.repos.invite || f.called(accept) {
 				t.Fatal("expected confirmation before the invitation is submitted")
@@ -258,8 +258,11 @@ func TestAccountInvitationRequiresMatchingInventory(t *testing.T) {
 				t.Fatal("stale confirmation still allowed while a new frame was queued")
 			}
 			// Click where the confirm button was, before the queued refresh
-			// has had a frame to remove it.
-			click(t, tt, a.T("common.confirm"))
+			// has had a frame to remove it (an explicit account switch already
+			// drained and reactively closed the dialog).
+			if _, shown := tt.Find(a.T("common.confirm")); shown || change != "switch" {
+				click(t, tt, a.T("common.confirm"))
+			}
 			if _, shown := tt.Find(a.T("common.confirm")); a.repos.invite || shown || a.isBusy("invitation") || f.called(accept) {
 				t.Fatal("obsolete invitation stayed actionable")
 			}

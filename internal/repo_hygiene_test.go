@@ -58,6 +58,51 @@ func TestMyGoImportBoundary(t *testing.T) {
 			if p == "github.com/egoist/mygo" || strings.HasPrefix(p, "github.com/egoist/mygo/") {
 				t.Errorf("%s imports %q; MyGo may only be imported from cmd/margo-tray and internal/tray", rel, p)
 			}
+			if p == "github.com/ELY-Open-Source/CrychicUI" || strings.HasPrefix(p, "github.com/ELY-Open-Source/CrychicUI/") {
+				t.Errorf("%s imports %q; CrychicUI may only be imported from cmd/margo-tray and internal/tray", rel, p)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk repo: %v", err)
+	}
+}
+
+func TestCrychicUIDiagramExcluded(t *testing.T) {
+	root := repoRoot(t)
+	fset := token.NewFileSet()
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			if d.Name() == ".git" || d.Name() == "vendor" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(d.Name(), ".go") {
+			return nil
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		f, err := parser.ParseFile(fset, path, nil, parser.ImportsOnly)
+		if err != nil {
+			t.Errorf("parse %s: %v", rel, err)
+			return nil
+		}
+		for _, imp := range f.Imports {
+			p, err := strconv.Unquote(imp.Path.Value)
+			if err != nil {
+				continue
+			}
+			if p == "github.com/ELY-Open-Source/CrychicUI/diagram" || strings.HasPrefix(p, "github.com/ELY-Open-Source/CrychicUI/diagram/") {
+				t.Errorf("%s imports %q; CrychicUI/diagram is excluded to avoid linking pele-go", rel, p)
+			}
 		}
 		return nil
 	})

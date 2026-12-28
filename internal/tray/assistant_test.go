@@ -12,7 +12,7 @@ import (
 
 func TestAssistantSendConfirmAndClear(t *testing.T) {
 	f := sampleClient()
-	a, tt := newWindow(f)
+	a, tt := newWindow(t, f)
 	defer a.stopAssistantStream()
 
 	click(t, tt, a.T("nav.assistant"))
@@ -40,7 +40,7 @@ func TestAssistantSendConfirmAndClear(t *testing.T) {
 	f.mu.Lock()
 	f.assistant = a.assistant.snap
 	f.mu.Unlock()
-	tt.Frame()
+	syncFrame(a, tt)
 	if !tt.HasText(a.T("asst.confirmAction")) || !tt.HasText("concurrency") {
 		t.Fatalf("missing diff or confirmation card: %q", tt.Texts())
 	}
@@ -62,6 +62,7 @@ func TestAssistantSendConfirmAndClear(t *testing.T) {
 	// Confirm clear using modal button.
 	a.assistant.clearConfirm = false
 	a.clearAssistant()
+	syncFrame(a, tt)
 	framesUntil(t, tt, func() bool { return !a.isBusy("assistant.clear") && len(a.assistant.snap.Messages) == 0 })
 	if !f.called("assistant clear") {
 		t.Fatal("clear did not reach service")
@@ -83,7 +84,7 @@ func TestAssistantDisconnectWaitsBeforeReconnecting(t *testing.T) {
 		t.Fatal(err)
 	}
 	app.navigate(PageAssistant)
-	tester := ui.NewTester(app.View, 1180, 760)
+	tester := openTester(t, app.View, 1180, 760, ui.TesterOptions{})
 	tester.Frame()
 	framesUntil(t, tester, func() bool { return !app.assistant.streamActive })
 	retry := app.assistant.retryAfter
@@ -105,7 +106,7 @@ func TestAssistantDisconnectWaitsBeforeReconnecting(t *testing.T) {
 func TestAssistantUnsupportedServiceShowsNotice(t *testing.T) {
 	f := sampleClient()
 	f.status.Assistant = false
-	a, tt := newWindow(f)
+	a, tt := newWindow(t, f)
 	defer a.stopAssistantStream()
 
 	click(t, tt, a.T("nav.assistant"))
@@ -129,9 +130,10 @@ func TestAssistantMarkdownRendering(t *testing.T) {
 			},
 		},
 	}
-	a, tt := newWindow(f)
+	a, tt := newWindow(t, f)
 	defer a.stopAssistantStream()
 	a.navigate(PageAssistant)
+	syncFrame(a, tt)
 	framesUntil(t, tt, func() bool { return len(a.assistant.snap.Messages) == 1 })
 	if !tt.HasText("Summary") || !tt.HasText("First item") || !tt.HasText(a.T("asst.copy")) {
 		t.Fatalf("markdown blocks missing: %q", tt.Texts())
