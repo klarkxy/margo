@@ -228,6 +228,10 @@ func optInt(a *App, key, label, help, unit string, value *int, inherited string)
 			} else if n, err := strconv.Atoi(text); err == nil && n >= 0 {
 				*value = n
 				a.bump()
+			} else {
+				// Reject invalid input immediately, even when the draft did
+				// not change and its binding would otherwise stay silent.
+				sig.Set(format())
 			}
 		})
 		if unit != "" {

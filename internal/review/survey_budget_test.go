@@ -2,6 +2,7 @@ package review
 
 import (
 	"context"
+	"encoding/json"
 	"iter"
 	"strings"
 	"testing"
@@ -16,6 +17,45 @@ import (
 type timedSurveyStreamer struct {
 	sequenceStreamer
 	delay time.Duration
+}
+
+func TestResumedSurveyReservesFinalTwoTurns(t *testing.T) {
+	opts := Options{Input: makeDiffInput(t, 1, 20), Model: "home", Plan: "survey", Checkpoints: NewCheckpointStore(t.TempDir()), SurveyTurns: store.TurnLimits{Max: 5}}
+	first, _ := wrapUpAttempt(t, opts, wrapUpRead("a", llm.Usage{}), wrapUpRead("b", llm.Usage{}), wrapUpRead("c", llm.Usage{}), nil)
+	if first[3].ToolChoice != llm.ToolChoiceNone {
+		t.Fatal("fourth turn must be tool-free")
+	}
+	next, _ := wrapUpAttempt(t, opts, terminalEvents("", cutSurvey), terminalEvents("", completeSurvey), terminalEvents("", directionsJSON(1)), terminalEvents("", `{"findings":[]}`))
+	for i, req := range next[:2] {
+		if req.ToolChoice != llm.ToolChoiceNone {
+			t.Fatalf("turn %d re-enabled tools after resume", i+4)
+		}
+	}
+	checkWrapUpPrefix(t, first[0], next...)
+}
+
+type slowSurveyRead struct{ staticReadTool }
+
+func (s slowSurveyRead) Call(ctx context.Context, args json.RawMessage) (string, error) {
+	time.Sleep(11 * time.Second)
+	return s.staticReadTool.Call(ctx, args)
+}
+
+func TestSurveyTimeCrossedDuringTool(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancelCause(t.Context())
+		defer cancel(nil)
+		budget := newTimeBudget(ctx, 100*time.Second, cancel)
+		defer budget.close()
+		ctx = context.WithValue(ctx, budgetKey{}, budget)
+		client := &timedSurveyStreamer{delay: 20 * time.Second}
+		client.responses = [][]llm.Event{toolCallEvents("a", "read_file", `{"path":"a.go"}`), terminalEvents("", completeSurvey)}
+		opts := Options{Client: client, Model: "flash", Pool: NewWorkerPool(1), Timeout: 100 * time.Second, surveyTaskText: "survey"}
+		_, _, err := runSurvey(ctx, opts, CommonPrompts{Repository: "repo", Change: "diff"}, []agent.Tool{slowSurveyRead{staticReadTool{out: "contents"}}}, nil, nil, func(string, llm.Usage) {})
+		if err != nil || len(client.requests) != 2 || hintCount(client.requests[1], surveyTimeMessage) != 1 {
+			t.Fatalf("missing time reminder after slow tool: requests=%d err=%v", len(client.requests), err)
+		}
+	})
 }
 
 func TestSurveyTurnHintTakesPriorityOverTime(t *testing.T) {

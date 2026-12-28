@@ -12,6 +12,33 @@ import (
 	"github.com/klarkxy/margo/internal/llm"
 )
 
+func TestBetweenTurnsCancellation(t *testing.T) {
+	for _, expired := range []bool{false, true} {
+		ctx, cancel := context.WithCancelCause(t.Context())
+		defer cancel(nil)
+		var saved TurnCheckpoint
+		hints := make(chan WrapUpHint, 1)
+		hints <- WrapUpHint{Cause: "soft_output", Text: "Finish soon."}
+		stream := &fakeStreamer{responses: [][]llm.Event{toolEvents("noop", `{}`)}}
+		cfg := RunConfig{Model: "m", Tools: []Tool{dummyTool{}}, MaxTurns: UnlimitedTurns, WrapUpSignal: hints,
+			RemainingTime: func() (time.Duration, time.Duration, bool) {
+				if expired && ctx.Err() != nil {
+					return 0, time.Minute, true
+				}
+				return time.Minute, time.Minute, true
+			},
+			OnCheckpoint: func(cp TurnCheckpoint) {
+				saved = cp
+				cancel(errors.New("between turns"))
+			},
+		}
+		res, err := Run(ctx, stream, cfg, []llm.Part{{Text: "task"}})
+		if !errors.Is(err, context.Canceled) || saved.CompletedTurns != 1 || (res.Stats.StopReason == StopReasonDeadline) != expired || (len(saved.WrapUpCauses) == 0) != expired {
+			t.Fatalf("expired=%v cause=%s turns=%d hints=%v err=%v", expired, res.Stats.StopReason, saved.CompletedTurns, saved.WrapUpCauses, err)
+		}
+	}
+}
+
 func TestHardWrapUpNeverReenablesTools(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

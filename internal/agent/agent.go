@@ -252,6 +252,13 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 	}
 	logged := len(messages)
 	frozenEnd := frozenPrefixLen(baseHistoryLen, len(initial), messages)
+	// A survey checkpoints the clean tool round before the final-answer
+	// reminder. Restore its tool-free answer and correction slots on retry.
+	if cfg.TextCompletion != nil && progress.last != nil && cfg.MaxTurns > 0 && startTurn > cfg.MaxTurns-2 && startTurn > 1 {
+		limitReminderUsed, limitReminderActive = true, true
+		stats.LimitReminderFired, stats.StopReason = true, StopReasonTurns
+		appendInlineReminder(&messages, frozenEnd, limitReminderText)
+	}
 	searchCheckpoint := newSearchCheckpointTracker(cfg.SearchCheckpointAfter, cfg.SearchCheckpointText, priorSearchRounds, priorSearchFired)
 
 	cumulativeUsage := func() llm.Usage {
@@ -261,6 +268,17 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 	}
 	defer func() {
 		res.Usage = deltaUsage
+		// The active-time budget cancels the context with a cause. This can
+		// happen between requests as well as inside the stream.
+		if runErr != nil && res.Stats.StopReason == StopReasonNone {
+			if errors.Is(runErr, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				res.Stats.StopReason = StopReasonDeadline
+			} else if cfg.RemainingTime != nil {
+				if rem, _, ok := cfg.RemainingTime(); ok && rem <= 0 {
+					res.Stats.StopReason = StopReasonDeadline
+				}
+			}
+		}
 		// Charge terminal failures (including stream backoff and validation)
 		// and successful deadline answers against the last clean history.
 		if runErr != nil || res.Stats.StopReason == StopReasonDeadline {
@@ -455,14 +473,6 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 				stats.StopReason = StopReasonTokens
 			} else if errors.Is(err, errRepairWindow) || contextWindowRejected(err) {
 				stats.StopReason = StopReasonContextWindow
-			} else if stats.StopReason == StopReasonNone {
-				if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
-					stats.StopReason = StopReasonDeadline
-				} else if cfg.RemainingTime != nil {
-					if rem, _, ok := cfg.RemainingTime(); ok && rem <= 0 {
-						stats.StopReason = StopReasonDeadline
-					}
-				}
 			}
 			return Result{Usage: deltaUsage, Messages: messages, Stats: resultStats()}, err
 		}

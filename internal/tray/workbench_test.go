@@ -352,6 +352,48 @@ func TestGroupedSettingsAndLocalTheme(t *testing.T) {
 	}
 }
 
+func TestReviewerIntervalRejectsInvalidText(t *testing.T) {
+	f := sampleClient()
+	a, tt := newWindow(t, f)
+	defer a.stopAssistantStream()
+	label := a.T("set.reviewerInterval")
+	a.jumpSettings("review")
+	syncFrame(a, tt)
+	click(t, tt, a.T("set.search"))
+	tt.Type(label)
+	settleFrames(tt)
+	row, ok := tt.Find(label)
+	if !ok {
+		t.Fatal("missing interval field")
+	}
+	// The caption and the input have the same accessible label.
+	p := row.Center()
+	p.X += 190
+	tt.ClickAt(p)
+	tt.Frame()
+	if !tt.Focused(label) || !tt.TextInputState().Active {
+		t.Fatalf("interval input not focused: row=%+v point=%+v state=%+v", row, p, tt.TextInputState())
+	}
+	for _, bad := range []string{"-1", "abc", "999999999999999999999999999"} {
+		tt.Type(bad)
+		tt.Frame()
+		if tt.TextInputState().Text != "" || a.cfg.work.ReviewerTurns.Interval != 0 {
+			t.Logf("input value: %q", tt.TextInputState().Text)
+			t.Fatalf("invalid interval %q retained: %q", bad, tt.Texts())
+		}
+	}
+	tt.Type("7")
+	tt.Frame()
+	if a.cfg.work.ReviewerTurns.Interval != 7 {
+		t.Fatalf("valid edit failed: %q", tt.TextInputState().Text)
+	}
+	a.saveConfig()
+	settle(t, a, func() bool { return !a.isBusy("config.save") })
+	if a.cfg.base.ReviewerTurns.Interval != 7 || !f.called("save config") {
+		t.Fatal("interval not saved")
+	}
+}
+
 func TestSaveIndependentTurnLimits(t *testing.T) {
 	f := sampleClient()
 	a := newTestApp(f)

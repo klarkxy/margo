@@ -1471,6 +1471,8 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 		Logger:          logger,
 		Observer:        agentObserverInterface(obs),
 		OnLiveEvent:     wrapUp.observe(0, wrapLiveEventWithBudget(liveWorker.OnAgentEvent, opts.budgetTracker)),
+		// A slow tool may cross the time threshold after the model turn ended.
+		OnToolResults: func([]llm.Message, []*llm.ToolUse, []llm.Part) { wrapUp.NotifyBudget() },
 	}
 	taskText := opts.surveyTaskText
 	if taskText == "" {
