@@ -15,6 +15,7 @@ import (
 
 	"github.com/klarkxy/margo/internal/codefs"
 	"github.com/klarkxy/margo/internal/diff"
+	"github.com/klarkxy/margo/internal/filepeek"
 	"github.com/klarkxy/margo/internal/layerfs"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/source"
@@ -151,7 +152,7 @@ func TestDotMSnifferDistinguishesObjCMATLABAndOctave(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := looksLikeObjC(firstNonBlankLine(tc.content))
+			got := looksLikeObjC(filepeek.FirstNonBlankLine(tc.content))
 			if got != tc.wantObjC {
 				t.Fatalf("looksLikeObjC(%q) = %v, want %v", tc.name, got, tc.wantObjC)
 			}

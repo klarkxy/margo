@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/klarkxy/margo/internal/codefs"
+	"github.com/klarkxy/margo/internal/filepeek"
 	"github.com/klarkxy/margo/internal/layerfs"
 )
 
@@ -512,7 +513,7 @@ func (b *layerfsBackend) PeekFirstNonBlankLine(ctx context.Context, rel string, 
 		branch = b.snap.Base
 	}
 	if branch != "" {
-		callCtx, cancel := context.WithTimeout(ctx, sniffTimeout)
+		callCtx, cancel := context.WithTimeout(ctx, filepeek.GitTimeout)
 		defer cancel()
 		args := append(b.args("read", "/"+clean, base), "--start-line", "1", "--max-lines", "32")
 		var page struct {
@@ -523,7 +524,7 @@ func (b *layerfsBackend) PeekFirstNonBlankLine(ctx context.Context, rel string, 
 			if page.Binary || page.Text == nil {
 				return "", false
 			}
-			return firstNonBlankLine(*page.Text), true
+			return filepeek.FirstNonBlankLine(*page.Text), true
 		} else if b.isStrict() && ctx.Err() == nil && !layerfs.IsCode(err, "NotFound") && !layerfs.IsCode(err, "InvalidInput") {
 			b.snap.Fail(err)
 		}
