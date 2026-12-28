@@ -10,6 +10,7 @@ import (
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/source"
+	"github.com/klarkxy/margo/internal/store"
 )
 
 func TestReuseOnlyChecklistFromInheritedSurveyTask(t *testing.T) {
@@ -59,7 +60,7 @@ func TestReuseOnlyChecklistFromInheritedSurveyTask(t *testing.T) {
 
 func TestPlannerHintsRequireVerbatimTaskMatch(t *testing.T) {
 	hints := strings.Repeat("Coordinated symbol changes.\n", 16)
-	history := syntheticSurveyHistory(CommonPrompts{}, surveyTask(hints, "", 16), "ready")
+	history := syntheticSurveyHistory(CommonPrompts{}, surveyTask(hints, "", store.TurnLimits{Max: 16}), "ready")
 	if short := plannerHints(hints, history); len(short) >= len(hints) || !strings.Contains(short, "survey task") {
 		t.Fatal(short)
 	}

@@ -38,6 +38,8 @@ type Options struct {
 	Language                 string
 	Plan                     string
 	Intensity                string
+	SurveyTurns              store.TurnLimits
+	ReviewerTurns            store.ReviewerTurns
 	Concurrency              int
 	Pool                     *WorkerPool
 	Priority                 bool
@@ -59,6 +61,7 @@ type Options struct {
 	FailoverIncomplete       bool
 	FailoverAvailable        func() bool
 	RetryIncomplete          bool
+	WorkerRetries            int
 	DebugLogs                bool
 	DisableBuiltInChecklists bool
 	ChecklistByteCap         int
@@ -255,7 +258,7 @@ func (opts Options) checkpointEndpoint() string {
 
 func (opts Options) effectiveScaleBudget() reviewScaleBudget {
 	b := opts.scaleBudget
-	if b.SurveyMaxTurns <= 0 || b.DirectionMaxTurns <= 0 {
+	if b.Tier == "" {
 		b = reviewScaleBudgetFor(opts.Input, opts.Intensity)
 	}
 	if opts.SoftOutputTokenBudget > 0 {
@@ -348,6 +351,12 @@ func appendSummaryNote(summary, note string) string {
 }
 
 func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
+	if err := opts.SurveyTurns.Validate(); err != nil {
+		return Result{}, fmt.Errorf("survey_turns: %w", err)
+	}
+	if err := opts.ReviewerTurns.Validate(); err != nil {
+		return Result{}, fmt.Errorf("reviewer_turns: %w", err)
+	}
 	started := time.Now()
 	parent := ctx
 	ctx, cancel := context.WithCancelCause(parent)
@@ -1326,7 +1335,6 @@ const (
 	sensitivePathReason = diff.ExclusionReason("sensitive path")
 	reviewToolOutputCap = 24 << 10
 	reviewTurnOutputCap = 48 << 10
-	surveySoftTurnCap   = 12
 )
 
 func sensitiveOnlyDiff(set *diff.Set) bool {
@@ -1399,7 +1407,7 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 	report = AgentReport{Name: "survey", Kind: "survey"}
 	model := optsMetricsModel(opts)
 	effort := opts.stageEffort(opts.Effort, stageSurvey)
-	scaleBudget := opts.effectiveScaleBudget()
+	turns := opts.SurveyTurns.Resolved()
 	obs := opts.metrics.AgentObserver(AgentMeta{
 		Name:   "survey",
 		Kind:   "survey",
@@ -1434,15 +1442,9 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 		surveyMaxInputTokens = opts.ContextWindow * 45 / 100
 	}
 	surveyEndpoint := opts.checkpointEndpoint()
-	// A fast model can exhaust every survey turn before a time-based hint.
-	// Cap the soft wrap-up at min(SurveyMaxTurns/2, 12) turns so heavy-intensity
-	// surveys stay focused and compact while keeping SurveyMaxTurns as hard cap.
-	surveySoftBudget := min(scaleBudget.SurveyMaxTurns, surveySoftTurnCap*2)
 	wrapUpCfg := peerWrapUpConfig{
 		Total:            1,
-		SoftTurnBudget:   surveySoftBudget,
-		SoftTurnFraction: 0.5,
-		TurnMessage:      surveyTurnMessage,
+		SurveyTurns:      turns,
 		SoftTimeFraction: surveyTimeFraction,
 		TimeMessage:      surveyTimeMessage,
 	}
@@ -1460,7 +1462,7 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 		SessionID:       opts.sessionID,
 		System:          common.System,
 		Tools:           toolset,
-		MaxTurns:        scaleBudget.SurveyMaxTurns,
+		MaxTurns:        turns.Max,
 		ContextWindow:   opts.ContextWindow,
 		MaxInputTokens:  surveyMaxInputTokens,
 		ToolOutputCap:   reviewToolOutputCap,
@@ -1470,6 +1472,8 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 		Logger:          logger,
 		Observer:        agentObserverInterface(obs),
 		OnLiveEvent:     wrapUp.observe(0, wrapLiveEventWithBudget(liveWorker.OnAgentEvent, opts.budgetTracker)),
+		// A slow tool may cross the time threshold after the model turn ended.
+		OnToolResults: func([]llm.Message, []*llm.ToolUse, []llm.Part) { wrapUp.NotifyBudget() },
 	}
 	taskText := opts.surveyTaskText
 	if taskText == "" {
@@ -1632,9 +1636,9 @@ func runDirectionReviewersWithCheckpoint(
 	}
 
 	scaleBudget := opts.effectiveScaleBudget()
+	turns := opts.ReviewerTurns.Resolved()
 	wrapUpCfg := peerWrapUpConfig{
 		Total:                 liveCount,
-		SoftTurnBudget:        scaleBudget.DirectionMaxTurns,
 		DirectionOutputBudget: scaleBudget.DirectionOutputBudget(),
 	}
 	if opts.budgetTracker != nil && scaleBudget.SoftOutputTokenLimit > 0 {
@@ -1749,36 +1753,7 @@ func runDirectionReviewersWithCheckpoint(
 			}
 			liveWorker := opts.Live.StartWorker(opts.AttemptID, opts.PR, name, "reviewer", directionLabel, opts.checkpointEndpoint())
 			defer func() { liveWorker.Finish(outcomes[i].liveError()) }()
-			slotPrio := priorityFanout
-			if gateLease.isLeader {
-				slotPrio = priorityCritical
-			}
-			slotStart := time.Now()
-			slot, err := acquireAgentSlot(ctx, opts, cp, name, slotPrio, true)
-			obs.RecordQueueWait(time.Since(slotStart))
-			if err != nil {
-				fail(fmt.Errorf("direction %d: %w", k, err))
-				return
-			}
-			defer slot.release()
-			liveWorker.SlotAcquired(slot.Name, slot.spilled)
-			if slot.spilled {
-				gateLease.handoff()
-			} else if gateLease.isLeader {
-				gateLease.arm()
-			}
-			slot.report(&reports[i])
-			effort := opts.stageEffort(slot.Effort, stageReviewer)
-			obs.SetModel(slotMetricsModel(slot), effort, slot.spilled)
 
-			defer wrapUp.MarkFinished(liveIdx)
-
-			var history []llm.Message
-			if historyFor != nil {
-				history = historyFor(slot.Endpoint)
-			}
-			// runAgent binds the checkpoint to the selected history and slot.
-			// The fallback direction has no persisted planner identity.
 			var workerCP *checkpointCoordinator
 			if persistCheckpoints {
 				workerCP = cp
@@ -1788,60 +1763,139 @@ func runDirectionReviewersWithCheckpoint(
 				searchCheckpointAfter = opts.Experiments.SearchCheckpointRounds
 			}
 			onDirLiveEvent := wrapUp.observe(liveIdx, wrapLiveEventWithBudget(liveWorker.OnAgentEvent, opts.budgetTracker))
-			cfg := agent.RunConfig{
-				Model:                 slot.Model,
-				CheckpointModel:       slot.Name,
-				Effort:                effort,
-				SessionID:             opts.sessionID,
-				System:                common.System,
-				Tools:                 toolset,
-				Finish:                jsonFinish(findingsSchemaFor(opts.Experiments.ReasoningFirst), logger),
-				MaxTurns:              scaleBudget.DirectionMaxTurns,
-				ContextWindow:         slot.ContextWindow,
-				ToolOutputCap:         reviewToolOutputCap,
-				TurnOutputCap:         reviewTurnOutputCap,
-				SearchCheckpointAfter: searchCheckpointAfter,
-				WrapUpSignal:          wrapUp.Signal(liveIdx),
-				OnStart:               func(cp *agent.TurnCheckpoint) { wrapUp.start(liveIdx, cp) },
-				IdleTimeout:           slot.IdleTimeout,
-				CanFailover:           opts.canFailover,
-				Logger:                logger,
-				Observer:              agentObserverInterface(obs),
-				OnLiveEvent:           onDirLiveEvent,
-				History:               history,
-				OnFirstResponse:       gateLease.release,
-			}
-			checklistsSection := snap.directionChecklistForHistory(directions[k-1], reviewed, history)
-			initial := []llm.Part{{Kind: llm.PartText, Text: directionTaskWithBudget(directions, k, opts.Language, checklistsSection, opts.Experiments.ReasoningFirst, scaleBudget.DirectionMaxTurns)}}
-			if err := opts.fitRestoredWorker(&cfg, initial); err != nil {
-				fail(fmt.Errorf("direction %d: %w", k, slot.wrap(err)))
-				return
-			}
-			activeStart := time.Now()
-			res, err := workerCP.runAgent(ctx, name, slot.Client, cfg, initial, nil)
-			activeEnd := time.Now()
-			obs.RecordTiming(activeStart, activeEnd)
-			outcomes[i].duration = activeEnd.Sub(activeStart)
-			reports[i].Stats = res.Stats
-			outcomes[i].stats = res.Stats
-			outcomes[i].usage = res.Usage
-			addUsage(name, res.Usage)
-			if err != nil {
-				fail(fmt.Errorf("direction %d: %w", k, slot.wrap(err)))
-				return
-			}
-			found, err := finding.DecodeFindings(res.Raw)
-			if err != nil {
-				fail(fmt.Errorf("direction %d returned invalid findings JSON: %w", k, err))
-				return
-			}
-			for j := range found {
-				found[j].Group = k
-			}
-			reports[i].Findings = len(found)
-			outcomes[i].candidates = found
-			if !isTruncatedStop(res.Stats) {
-				workerCP.recordReviewerDone(cpKey, name, found, nil, reports[i])
+			wrapUpEntered := false
+			defer func() {
+				if wrapUpEntered {
+					wrapUp.MarkFinished(liveIdx)
+				}
+			}()
+			forceLowEffort := false
+
+			for attempt := 0; ; attempt++ {
+				slotPrio := priorityFanout
+				if attempt == 0 && gateLease.isLeader {
+					slotPrio = priorityCritical
+				}
+				slotStart := time.Now()
+				slot, err := acquireAgentSlot(ctx, opts, cp, name, slotPrio, true)
+				obs.RecordQueueWait(time.Since(slotStart))
+				if err != nil {
+					fail(fmt.Errorf("direction %d: %w", k, err))
+					return
+				}
+				wrapUpEntered = true
+
+				found, res, attemptErr := func() ([]finding.Candidate, agent.Result, error) {
+					defer slot.release()
+					liveWorker.SlotAcquired(slot.Name, slot.spilled)
+					if attempt == 0 {
+						if slot.spilled {
+							gateLease.handoff()
+						} else if gateLease.isLeader {
+							gateLease.arm()
+						}
+					}
+					reports[i].Model = ""
+					slot.report(&reports[i])
+					effort := opts.stageEffort(slot.Effort, stageReviewer)
+					if forceLowEffort {
+						effort = capWorkerRetryEffort(effort)
+					}
+					obs.SetModel(slotMetricsModel(slot), effort, slot.spilled)
+
+					var history []llm.Message
+					if historyFor != nil {
+						history = historyFor(slot.Endpoint)
+					}
+					var onFirstResponse func()
+					if attempt == 0 {
+						onFirstResponse = gateLease.release
+					}
+					cfg := agent.RunConfig{
+						Model:                 slot.Model,
+						CheckpointModel:       slot.Name,
+						Effort:                effort,
+						SessionID:             opts.sessionID,
+						System:                common.System,
+						Tools:                 toolset,
+						Finish:                jsonFinish(findingsSchemaFor(opts.Experiments.ReasoningFirst), logger),
+						MaxTurns:              agent.UnlimitedTurns,
+						TurnReminder:          reviewerReminder(turns),
+						ContextWindow:         slot.ContextWindow,
+						ToolOutputCap:         reviewToolOutputCap,
+						TurnOutputCap:         reviewTurnOutputCap,
+						SearchCheckpointAfter: searchCheckpointAfter,
+						WrapUpSignal:          wrapUp.Signal(liveIdx),
+						OnStart:               func(cp *agent.TurnCheckpoint) { wrapUp.start(liveIdx, cp) },
+						IdleTimeout:           slot.IdleTimeout,
+						CanFailover:           opts.canFailover,
+						Logger:                logger,
+						Observer:              agentObserverInterface(obs),
+						OnLiveEvent:           onDirLiveEvent,
+						History:               history,
+						OnFirstResponse:       onFirstResponse,
+					}
+					checklistsSection := snap.directionChecklistForHistory(directions[k-1], reviewed, history)
+					initial := []llm.Part{{Kind: llm.PartText, Text: directionTaskWithBudget(directions, k, opts.Language, checklistsSection, opts.Experiments.ReasoningFirst, turns)}}
+					if err := opts.fitRestoredWorker(&cfg, initial); err != nil {
+						return nil, agent.Result{}, err
+					}
+					activeStart := time.Now()
+					res, err := workerCP.runAgent(ctx, name, slot.Client, cfg, initial, nil)
+					activeEnd := time.Now()
+					obs.AddTiming(activeStart, activeEnd)
+					outcomes[i].duration += activeEnd.Sub(activeStart)
+					reports[i].Stats = res.Stats
+					outcomes[i].stats = res.Stats
+					outcomes[i].usage.Add(res.Usage)
+					addUsage(name, res.Usage)
+					if err != nil {
+						return nil, res, err
+					}
+					found, err := finding.DecodeFindings(res.Raw)
+					if err != nil {
+						return nil, res, fmt.Errorf("returned invalid findings JSON: %w", err)
+					}
+					return found, res, nil
+				}()
+				if attemptErr == nil {
+					for j := range found {
+						found[j].Group = k
+					}
+					reports[i].Findings = len(found)
+					outcomes[i].candidates = found
+					if !isTruncatedStop(res.Stats) {
+						workerCP.recordReviewerDone(cpKey, name, found, nil, reports[i])
+					}
+					return
+				}
+
+				delay, retry := shouldRetryWorkerInPass(ctx, opts, slot, attemptErr, res.Stats, attempt+1)
+				if !retry {
+					fail(fmt.Errorf("direction %d: %w", k, slot.wrap(attemptErr)))
+					return
+				}
+				gateLease.release()
+				wrapUp.pauseForRetry(liveIdx)
+				if shouldStepDownWorkerRetryEffort(slot.Client, slot.Model, attemptErr) {
+					forceLowEffort = true
+				}
+				if logger != nil {
+					logger.Log("worker_retry", map[string]any{
+						"attempt":           attempt + 1,
+						"max_retries":       opts.WorkerRetries,
+						"delay_ms":          delay.Milliseconds(),
+						"model":             slot.Name,
+						"effort_stepped_dn": forceLowEffort,
+						"error":             llm.SanitizeErrorText(attemptErr.Error()),
+					})
+				}
+				liveWorker.Retrying(attempt+1, opts.WorkerRetries, delay, attemptErr)
+				if waitErr := waitWorkerRetry(ctx, delay); waitErr != nil {
+					fail(fmt.Errorf("direction %d: %w", k, waitErr))
+					return
+				}
+				liveWorker.Requeued(attempt+1, opts.WorkerRetries, opts.checkpointEndpoint())
 			}
 		}()
 		if i == firstLiveDir && afterFirstGate != nil {

@@ -239,16 +239,16 @@ func invitedClient() *fakeClient {
 
 func TestInvitationDialogBindsInventoryAccount(t *testing.T) {
 	f := invitedClient()
-	a, tt := newWindow(f)
+	a, tt := newWindow(t, f)
 	a.navigate(PageRepos)
 	a.repos.selected = strings.ToLower(f.inventory.Repos[0].Name)
-	tt.Frame()
+	syncFrame(a, tt)
 	click(t, tt, a.T("repo.accept"))
 	if !a.repos.invite || !strings.Contains(strings.Join(tt.Texts(), " "), "@margorita") {
 		t.Fatal(tt.Texts())
 	}
 	a.snap.Auth.VerifiedLogin = "other"
-	tt.Frame()
+	syncFrame(a, tt)
 	if a.repos.invite || a.invitationLogin() != "" {
 		t.Fatal("changed identity kept invitation")
 	}
@@ -258,7 +258,7 @@ func TestInvitationDialogBindsInventoryAccount(t *testing.T) {
 		t.Fatal("stale inventory allowed acceptance")
 	}
 	a.snap.InventoryErr = nil
-	tt.Frame()
+	syncFrame(a, tt)
 	click(t, tt, a.T("repo.accept"))
 	click(t, tt, a.T("common.confirm"))
 	framesUntil(t, tt, func() bool { return !a.isBusy("invitation") })

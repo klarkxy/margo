@@ -317,6 +317,9 @@ func testRunnerCheckpointResume(t *testing.T, mode checkpointResumeMode) {
 				return
 			}
 			if shouldFailD2 {
+				// Use a Retry-After beyond the in-pass retry cap so this test
+				// exercises outer engine retry and checkpoint resume directly.
+				w.Header().Set("Retry-After", "120")
 				http.Error(w, `{"error":{"message":"transient 503"}}`, http.StatusServiceUnavailable)
 				return
 			}

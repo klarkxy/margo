@@ -154,35 +154,35 @@ func TestDiffScaleAdaptiveCapsAndIntensityScaling(t *testing.T) {
 	bLarge := reviewScaleBudgetFor(large, "")
 	bXLarge := reviewScaleBudgetFor(xlarge, "")
 
-	if bSmall.Tier != "small" || bSmall.SurveyMaxTurns > 12 || bSmall.DirectionMaxTurns > 20 {
+	if bSmall.Tier != "small" {
 		t.Fatalf("small budget not tight enough: %+v", bSmall)
 	}
-	if bMed.Tier != "medium" || bMed.SurveyMaxTurns <= bSmall.SurveyMaxTurns || bMed.DirectionMaxTurns <= bSmall.DirectionMaxTurns || bMed.SoftOutputTokenLimit <= bSmall.SoftOutputTokenLimit {
+	if bMed.Tier != "medium" || bMed.SoftOutputTokenLimit <= bSmall.SoftOutputTokenLimit {
 		t.Fatalf("medium budget should exceed small: small=%+v med=%+v", bSmall, bMed)
 	}
-	if bLarge.Tier != "large" || bLarge.SurveyMaxTurns <= bMed.SurveyMaxTurns || bLarge.SoftOutputTokenLimit <= bMed.SoftOutputTokenLimit {
+	if bLarge.Tier != "large" || bLarge.SoftOutputTokenLimit <= bMed.SoftOutputTokenLimit {
 		t.Fatalf("large budget should exceed medium: med=%+v large=%+v", bMed, bLarge)
 	}
-	if bXLarge.Tier != "xlarge" || bXLarge.SurveyMaxTurns <= bLarge.SurveyMaxTurns || bXLarge.SoftOutputTokenLimit <= bLarge.SoftOutputTokenLimit {
+	if bXLarge.Tier != "xlarge" || bXLarge.SoftOutputTokenLimit <= bLarge.SoftOutputTokenLimit {
 		t.Fatalf("xlarge budget should exceed large: large=%+v xlarge=%+v", bLarge, bXLarge)
 	}
 
 	bSmallHeavy := reviewScaleBudgetFor(small, store.IntensityHeavy)
-	if bSmallHeavy.SurveyMaxTurns <= bSmall.SurveyMaxTurns || bSmallHeavy.DirectionMaxTurns <= bSmall.DirectionMaxTurns || bSmallHeavy.SoftOutputTokenLimit <= bSmall.SoftOutputTokenLimit {
+	if bSmallHeavy.SoftOutputTokenLimit <= bSmall.SoftOutputTokenLimit {
 		t.Fatalf("heavy intensity should relax small caps: default=%+v heavy=%+v", bSmall, bSmallHeavy)
 	}
 	bXLargeHeavy := reviewScaleBudgetFor(xlarge, store.IntensityHeavy)
-	if bXLargeHeavy.SurveyMaxTurns != 60 || bXLargeHeavy.DirectionMaxTurns != 45 || bXLargeHeavy.SoftOutputTokenLimit != 220_000 {
-		t.Fatalf("heavy xlarge budget = %+v, want 60/45/220000", bXLargeHeavy)
+	if bXLargeHeavy.SoftOutputTokenLimit != 220_000 {
+		t.Fatalf("heavy xlarge budget = %+v, want 220000", bXLargeHeavy)
 	}
 
-	// Verify L3 prompts carry adaptive turn caps and change tier without direction caps while L0-L2 stay byte-identical.
+	// Verify L3 prompts carry turn caps and change tier without direction caps while L0-L2 stay byte-identical.
 	common := BuildCommon(small, "en")
 	survPrompt := SurveyTask(small, "en")
 	planPrompt := PlanTask(small, "en")
 	dirPrompt := DirectionTaskForInput(small, []Direction{{Name: "d1", Focus: "f1.go", Questions: []string{"ok?"}}}, 1, "en")
-	if !strings.Contains(survPrompt, fmt.Sprintf("The ceiling is %d model turns.", bSmall.SurveyMaxTurns)) {
-		t.Fatalf("survey prompt missing adaptive turn cap:\n%s", survPrompt)
+	if !strings.Contains(survPrompt, "The ceiling is 20 model turns.") {
+		t.Fatalf("survey prompt missing default turn cap:\n%s", survPrompt)
 	}
 	if !strings.Contains(planPrompt, "(small).") {
 		t.Fatalf("plan prompt missing change tier:\n%s", planPrompt)
@@ -190,8 +190,8 @@ func TestDiffScaleAdaptiveCapsAndIntensityScaling(t *testing.T) {
 	if strings.Contains(planPrompt, "Return at most") || strings.Contains(planPrompt, "Aim for") {
 		t.Fatalf("plan prompt must not contain a direction cap or numeric range:\n%s", planPrompt)
 	}
-	if !strings.Contains(dirPrompt, fmt.Sprintf("You have up to %d model turns for this task.", bSmall.DirectionMaxTurns)) {
-		t.Fatalf("direction prompt missing adaptive turn cap:\n%s", dirPrompt)
+	if !strings.Contains(dirPrompt, "after turn 10 and every 5 turns") || strings.Contains(dirPrompt, "You have up to") {
+		t.Fatalf("unexpected direction reminder schedule:\n%s", dirPrompt)
 	}
 	for name, prefix := range map[string]string{"L0": common.System, "L1": common.Repository, "L2": common.Change} {
 		if strings.Contains(prefix, "Return at most") || strings.Contains(prefix, "model turns") {
@@ -509,7 +509,7 @@ func TestPartialFindingsPreservedOnParentCancelAndDeadline(t *testing.T) {
 }
 
 func TestSoftTurnBudgetTriggersGracefulWrapUpBeforeHardTruncation(t *testing.T) {
-	input := makeDiffInput(t, 1, 10) // small diff: DirectionMaxTurns=16 -> soft wrap-up at turn 12, hard at turn 14
+	input := makeDiffInput(t, 1, 10)
 	var sawTurnWrapUp atomic.Bool
 	var dirTurns atomic.Int32
 	streamer := &routeStreamer{handler: func(req llm.Request) []llm.Event {
@@ -524,10 +524,10 @@ func TestSoftTurnBudgetTriggersGracefulWrapUpBeforeHardTruncation(t *testing.T) 
 				if strings.Contains(p.Text, "# Next task: review direction") {
 					isDirection = true
 				}
-				if strings.Contains(p.Text, "most of your turn budget") {
+				if strings.Contains(p.Text, reviewerTurnMessage) {
 					hasTurnWrapUp = true
 				}
-				if p.ToolResult != nil && strings.Contains(p.ToolResult.Content, "most of your turn budget") {
+				if p.ToolResult != nil && strings.Contains(p.ToolResult.Content, reviewerTurnMessage) {
 					hasTurnWrapUp = true
 				}
 			}
@@ -541,7 +541,7 @@ func TestSoftTurnBudgetTriggersGracefulWrapUpBeforeHardTruncation(t *testing.T) 
 				sawTurnWrapUp.Store(true)
 				return terminalEvents("", `{"findings":[{"kind":"bug","severity":"error","path":"f1.go","start_line":1,"end_line":1,"title":"turn-wrapped finding","scenario":"real issue","evidence":[{"path":"f1.go","start_line":1,"end_line":1,"note":"line 1"}]}]}`)
 			}
-			// Keep calling read_file on each turn until soft turn wrap-up fires at turn 12.
+			// Keep calling read_file on each turn until soft turn wrap-up fires at turn 10.
 			return []llm.Event{
 				{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{Index: 0, ID: fmt.Sprintf("c%d", turn), Name: "read_file"}},
 				{Kind: llm.EventToolCallArgsDelta, ToolCall: &llm.ToolCallDelta{Index: 0, Args: `{"path":"f1.go"}`}},
@@ -567,8 +567,8 @@ func TestSoftTurnBudgetTriggersGracefulWrapUpBeforeHardTruncation(t *testing.T) 
 	if !sawTurnWrapUp.Load() {
 		t.Fatalf("direction reviewer did not receive soft turn-budget wrap-up (dirTurns=%d)", dirTurns.Load())
 	}
-	if dirTurns.Load() != 13 {
-		t.Fatalf("dirTurns = %d, want 13 (12 tool turns + 1 clean wrap-up turn before hard limit at turn 14)", dirTurns.Load())
+	if dirTurns.Load() != 11 {
+		t.Fatalf("dirTurns = %d, want 11 (10 tool turns plus the final answer)", dirTurns.Load())
 	}
 	if len(res.Findings) != 1 || res.Findings[0].Title != "turn-wrapped finding" {
 		t.Fatalf("expected clean wrap-up finding to be preserved, got %+v", res.Findings)

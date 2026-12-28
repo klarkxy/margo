@@ -36,6 +36,7 @@ func TestWorkbenchShots(t *testing.T) {
 		{"manual", PagePRs, "ja", func(a *App) { a.prs.manual.open = true }},
 		{"reviewing", PagePRs, "zh", func(a *App) { a.openPR("klarkxy/margo", 414) }},
 		{"directions-small", PagePRs, "zh", showSampleDirections},
+		{"directions-retrying", PagePRs, "zh", showSampleRetryingWorkers},
 		{"worker-stream-small", PagePRs, "zh", showSampleWorkerStream},
 		{"queue-wait", PagePRs, "zh", func(a *App) {
 			s := *a.snap
@@ -157,6 +158,7 @@ func TestWorkbenchShots(t *testing.T) {
 			a.repos.owners = []string{"klarkxy"}
 		}},
 		{"settings-review", PageSettings, "zh", func(a *App) { a.settings.jump = "review" }},
+		{"settings-reviewer", PageSettings, "zh", func(a *App) { a.settings.search = "方向审查" }},
 		{"settings-limits", PageSettings, "ja", func(a *App) { a.settings.jump = "limits" }},
 		{"settings-schedule", PageSettings, "en", func(a *App) { a.settings.jump = "schedule" }},
 		{"settings-general", PageSettings, "zh", func(a *App) { a.settings.jump = "general" }},
@@ -205,10 +207,8 @@ func TestWorkbenchShots(t *testing.T) {
 				a.lang = tc.lang
 				a.mu.Unlock()
 				tc.prepare(a)
-				tt := ui.NewTesterWith(a.View, 800, 560, ui.TesterOptions{Dark: dark})
-				for range 6 {
-					tt.Frame()
-				}
+				tt, done := newScopedTester(t, a.View, 800, 560, ui.TesterOptions{Dark: dark})
+				settleFrames(tt)
 				a.stopAssistantStream()
 				if dir != "" {
 					name := tc.name
@@ -217,6 +217,7 @@ func TestWorkbenchShots(t *testing.T) {
 					}
 					writePNG(t, filepath.Join(dir, name+".png"), tt)
 				}
+				done()
 			}
 		})
 	}
@@ -276,10 +277,10 @@ func populateSampleAssistantChat(a *App) {
 		},
 	}
 	a.assistant.loaded = true
-	a.assistant.snap = snap
+	a.assistant.snap = cloneAssistantSnapshot(snap)
 	if fc, ok := a.client.(*fakeClient); ok {
 		fc.mu.Lock()
-		fc.assistant = snap
+		fc.assistant = cloneAssistantSnapshot(snap)
 		fc.mu.Unlock()
 	}
 }

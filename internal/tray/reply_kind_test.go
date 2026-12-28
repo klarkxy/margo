@@ -76,8 +76,9 @@ func TestShotsReplyNamedReview(t *testing.T) {
 		f.prs = []engine.PRView{{Key: key, Title: review.Title, Head: review.HeadSHA, State: "open"}}
 		a := newTestApp(f)
 		a.OpenURL = func(string) error { return nil }
-		tt := ui.NewTesterWith(a.View, 800, 560, ui.TesterOptions{Dark: dark})
+		tt, done := newScopedTester(t, a.View, 800, 560, ui.TesterOptions{Dark: dark})
 		framesUntil(t, tt, func() bool { return a.prs.detail != nil && !a.prs.detail.fetching && !a.prs.detail.loading })
+		settleFrames(tt)
 		if a.prs.detail.draft.ID != review.ID || !tt.HasText(a.T("pr.publish")) || !tt.HasText(a.T("pr.discard")) || tt.HasText(a.T("pr.reconcile")) {
 			t.Fatalf("incorrect review controls: %v", tt.Texts())
 		}
@@ -100,6 +101,7 @@ func TestShotsReplyNamedReview(t *testing.T) {
 		if f.called("post "+review.ID) || f.called("post "+reply.ID) {
 			t.Fatal("preview wrote a draft")
 		}
+		done()
 	}
 }
 
@@ -119,11 +121,12 @@ func TestAttemptHistoryFiltersOnlyReplies(t *testing.T) {
 		d := &prDetails{opened: map[string]*bool{}}
 		*d.expanded("attempt-old") = true
 		at := &engine.AttemptView{ID: "old", DraftID: tc.id, DraftKind: tc.kind, Outcome: state.OutcomeSucceeded}
-		tt := ui.NewTester(func(c *ui.Context) { a.attemptRow(c, d, at) }, 800, 560)
+		tt, done := newScopedTester(t, func() { a.attemptRow(d, at) }, 800, 560, ui.TesterOptions{})
 		tt.Frame()
 		if tt.HasText(a.T("pr.older")) != tc.show {
 			t.Errorf("history button for %q (%s): %v", tc.id, tc.kind, tt.Texts())
 		}
+		done()
 	}
 }
 

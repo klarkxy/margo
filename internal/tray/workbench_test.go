@@ -17,11 +17,12 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
-func newWindow(f *fakeClient) (*App, *ui.Tester) {
+func newWindow(t testing.TB, f *fakeClient) (*App, *ui.Tester) {
+	t.Helper()
 	a := newTestApp(f)
 	a.OpenURL = func(link string) error { f.record("url " + link); return nil }
-	tt := ui.NewTester(a.View, 1180, 760)
-	tt.Frame()
+	tt := openTester(t, a.View, 1180, 760, ui.TesterOptions{})
+	settleFrames(tt)
 	return a, tt
 }
 
@@ -31,6 +32,9 @@ func click(t *testing.T, tt *ui.Tester, label string) {
 		t.Fatalf("click %q: %v; visible = %q", label, err, tt.Texts())
 	}
 	tt.Frame()
+	if tt.Animating() {
+		tt.Advance(300 * time.Millisecond)
+	}
 }
 
 func framesUntil(t *testing.T, tt *ui.Tester, ok func() bool) {
@@ -63,7 +67,7 @@ func settle(t *testing.T, a *App, ok func() bool) {
 
 func TestPRSelectionAndFilters(t *testing.T) {
 	f := sampleClient()
-	a, tt := newWindow(f)
+	a, tt := newWindow(t, f)
 	if a.prs.filter != prFilterAttention || a.prs.selected != "fei-craft/ds-bot#4616" {
 		t.Fatalf("initial selection %d %q", a.prs.filter, a.prs.selected)
 	}
@@ -95,8 +99,9 @@ func TestDraftKeepsPlanAndAssessmentAfterWorkerExpiry(t *testing.T) {
 	draft.ReviewDirections = []string{"1. Canceling a response", "2. Retry boundaries"}
 	draft.Assessment.Direction = "Keep cancellation scoped to one response."
 	client.full[draft.ID] = draft
-	app, tester := newWindow(client)
+	app, tester := newWindow(t, client)
 	app.openPR("klarkxy/dorothy", 7)
+	syncFrame(app, tester)
 	framesUntil(t, tester, func() bool { return tester.HasText(app.T("stream.assessment")) })
 	click(t, tester, app.Tf("stream.planned", 2))
 	click(t, tester, app.T("stream.assessment"))
@@ -107,7 +112,7 @@ func TestDraftKeepsPlanAndAssessmentAfterWorkerExpiry(t *testing.T) {
 
 func TestDraftPreviewGuardsAndPublish(t *testing.T) {
 	f := sampleClient()
-	a, tt := newWindow(f)
+	a, tt := newWindow(t, f)
 	a.OpenNotification(EventDraftReady{Repo: "klarkxy/dorothy", Number: 7})
 	framesUntil(t, tt, func() bool { return a.prs.detail != nil && a.prs.detail.draft.ID == "draft-dorothy-7" })
 	if !tt.HasText(a.T("pr.conclusion")) {
@@ -171,7 +176,7 @@ func TestChangedAccountBlocksPostEvenBeforeRefresh(t *testing.T) {
 
 func TestDiscardNeedsConfirmation(t *testing.T) {
 	f := sampleClient()
-	a, tt := newWindow(f)
+	a, tt := newWindow(t, f)
 	a.OpenNotification(EventDraftReady{Repo: "klarkxy/dorothy", Number: 7})
 	tt.Frame()
 	click(t, tt, a.T("pr.discard"))
@@ -187,15 +192,15 @@ func TestDiscardNeedsConfirmation(t *testing.T) {
 func TestPastePRForSearchAndManualReview(t *testing.T) {
 	for _, input := range []string{"https://github.com/klarkxy/margo/pull/414/files#diff-abcd", "klarkxy/margo#414"} {
 		client := sampleClient()
-		app, tester := newWindow(client)
+		app, tester := newWindow(t, client)
 		app.prs.filter, app.prs.filterChosen, app.prs.query = prFilterAll, true, input
-		tester.Frame()
+		syncFrame(app, tester)
 		if rows := app.visiblePRs(); len(rows) != 1 || rows[0].Key != sampleStreamPR {
 			t.Fatalf("unexpected matches for %q", input)
 		}
 		click(t, tester, app.T("pr.manual"))
 		app.prs.manual.repo, app.prs.manual.number = input, "88"
-		tester.Frame()
+		syncFrame(app, tester)
 		if app.isBusy("pr.action") || client.called("review "+sampleStreamPR) {
 			t.Fatal("paste submitted the review")
 		}
@@ -214,14 +219,14 @@ func TestPastePRForSearchAndManualReview(t *testing.T) {
 
 func TestManualReviewAndBatchPreview(t *testing.T) {
 	f := sampleClient()
-	a, tt := newWindow(f)
+	a, tt := newWindow(t, f)
 	click(t, tt, a.T("pr.manual"))
 	if !a.prs.manual.open {
 		t.Fatal("manual dialog closed")
 	}
 	a.prs.manual.repo = "klarkxy/doro"
 	a.prs.manual.number = "12"
-	tt.Frame()
+	syncFrame(a, tt)
 	click(t, tt, a.T("pr.start"))
 	framesUntil(t, tt, func() bool { return !a.isBusy("pr.action") })
 	if !f.called("review klarkxy/doro#12") {
@@ -255,7 +260,7 @@ func TestManualReviewAndBatchPreview(t *testing.T) {
 
 func TestRepositorySummaryAndAssistantHandoff(t *testing.T) {
 	f := sampleClient()
-	a, tt := newWindow(f)
+	a, tt := newWindow(t, f)
 	defer a.stopAssistantStream()
 	click(t, tt, a.T("nav.repos"))
 	click(t, tt, "Fei-Craft/DS-Bot")
@@ -276,8 +281,9 @@ func TestRepositorySummaryAndAssistantHandoff(t *testing.T) {
 
 func TestRepositoryAndRuleInteraction(t *testing.T) {
 	client := sampleClient()
-	app, tester := newWindow(client)
+	app, tester := newWindow(t, client)
 	app.selectQueue(queueRunning)
+	syncFrame(app, tester)
 	click(t, tester, app.T("nav.repos"))
 	click(t, tester, "Fei-Craft/DS-Bot")
 	click(t, tester, app.T("repo.viewPRs"))
@@ -291,7 +297,7 @@ func TestRepositoryAndRuleInteraction(t *testing.T) {
 		t.Fatal("no rule editor")
 	}
 	app.repos.rule.draft.Name = "review changes"
-	tester.Frame()
+	syncFrame(app, tester)
 	click(t, tester, app.T("common.done"))
 	if len(app.cfg.work.Routes) != 2 || !app.cfg.dirty() {
 		t.Fatal("rule not in draft")
@@ -304,7 +310,7 @@ func TestRepositoryAndRuleInteraction(t *testing.T) {
 
 func TestUsageDrillDownAndWindowChange(t *testing.T) {
 	f := sampleClient()
-	a, tt := newWindow(f)
+	a, tt := newWindow(t, f)
 	click(t, tt, a.T("nav.usage"))
 	click(t, tt, a.T("usage.7d"))
 	if a.hints.metricsRange != api.MetricsRange7d {
@@ -322,7 +328,7 @@ func TestUsageDrillDownAndWindowChange(t *testing.T) {
 
 func TestGroupedSettingsAndLocalTheme(t *testing.T) {
 	f := sampleClient()
-	a, tt := newWindow(f)
+	a, tt := newWindow(t, f)
 	defer a.stopAssistantStream()
 	click(t, tt, a.T("nav.settings"))
 	if !tt.HasText(a.T("set.models")) || !tt.HasText(a.T("set.github")) || !tt.HasText(a.T("set.search")) {
@@ -338,11 +344,78 @@ func TestGroupedSettingsAndLocalTheme(t *testing.T) {
 		t.Fatalf("search did not isolate appearance controls: %q", tt.Texts())
 	}
 	a.jumpSettings("general")
-	tt.Frame()
+	syncFrame(a, tt)
 	tt.Frame()
 	click(t, tt, a.T("set.dark"))
 	if a.theme != 2 || a.cfg.dirty() || f.called("save config") {
 		t.Fatal("theme did not remain local")
+	}
+}
+
+func TestReviewerIntervalRejectsInvalidText(t *testing.T) {
+	f := sampleClient()
+	a, tt := newWindow(t, f)
+	defer a.stopAssistantStream()
+	label := a.T("set.reviewerInterval")
+	a.jumpSettings("review")
+	syncFrame(a, tt)
+	click(t, tt, a.T("set.search"))
+	tt.Type(label)
+	settleFrames(tt)
+	row, ok := tt.Find(label)
+	if !ok {
+		t.Fatal("missing interval field")
+	}
+	// The caption and the input have the same accessible label.
+	p := row.Center()
+	p.X += 190
+	tt.ClickAt(p)
+	tt.Frame()
+	if !tt.Focused(label) || !tt.TextInputState().Active {
+		t.Fatalf("interval input not focused: row=%+v point=%+v state=%+v", row, p, tt.TextInputState())
+	}
+	for _, bad := range []string{"-1", "abc", "999999999999999999999999999"} {
+		tt.Type(bad)
+		tt.Frame()
+		if tt.TextInputState().Text != "" || a.cfg.work.ReviewerTurns.Interval != 0 {
+			t.Logf("input value: %q", tt.TextInputState().Text)
+			t.Fatalf("invalid interval %q retained: %q", bad, tt.Texts())
+		}
+	}
+	tt.Type("7")
+	tt.Frame()
+	if a.cfg.work.ReviewerTurns.Interval != 7 {
+		t.Fatalf("valid edit failed: %q", tt.TextInputState().Text)
+	}
+	a.saveConfig()
+	settle(t, a, func() bool { return !a.isBusy("config.save") })
+	if a.cfg.base.ReviewerTurns.Interval != 7 || !f.called("save config") {
+		t.Fatal("interval not saved")
+	}
+}
+
+func TestSaveIndependentTurnLimits(t *testing.T) {
+	f := sampleClient()
+	a := newTestApp(f)
+	a.drain()
+	a.cfg.work.SurveyTurns = store.TurnLimits{FirstReminder: 6, SecondReminder: 6, Max: 12}
+	a.saveConfig()
+	if a.cfg.saveErr != a.T("set.surveyInvalid") || f.called("save config") {
+		t.Fatalf("accepted overlapping reminders: %s", a.cfg.saveErr)
+	}
+	a.cfg.work.SurveyTurns.SecondReminder = 9
+	a.cfg.work.ReviewerTurns = store.ReviewerTurns{FirstReminder: 3, Interval: -1}
+	a.saveConfig()
+	if a.cfg.saveErr != a.T("set.reviewerInvalid") || f.called("save config") {
+		t.Fatalf("accepted invalid reviewer schedule: %s", a.cfg.saveErr)
+	}
+	a.cfg.work.ReviewerTurns.Interval = 6
+	wantReviewer := a.cfg.work.ReviewerTurns
+	want := a.cfg.work.SurveyTurns
+	a.saveConfig()
+	settle(t, a, func() bool { return !a.isBusy("config.save") })
+	if a.cfg.dirty() || a.cfg.base.SurveyTurns != want || a.cfg.base.ReviewerTurns != wantReviewer || !f.called("save config") {
+		t.Fatalf("survey settings not saved: %+v, %s", a.cfg.base.SurveyTurns, a.cfg.saveErr)
 	}
 }
 
@@ -436,14 +509,14 @@ func TestOnboardingAndCredentials(t *testing.T) {
 	f.config.Config.Providers = nil
 	f.config.Config.Watch.Owners = nil
 	f.providers = nil
-	a, tt := newWindow(f)
+	a, tt := newWindow(t, f)
 	if !tt.HasText(a.T("setup.welcome")) {
 		t.Fatal(tt.Texts())
 	}
 	click(t, tt, a.T("gh.token"))
 	check := "placeholder-for-ui-test"
 	a.settings.github.token = check
-	tt.Frame()
+	syncFrame(a, tt)
 	if strings.Contains(strings.Join(tt.Texts(), " "), check) {
 		t.Fatal("unmasked token in account dialog")
 	}
@@ -459,17 +532,18 @@ func TestOnboardingAndCredentials(t *testing.T) {
 
 func TestNoServiceWritesDuringNavigation(t *testing.T) {
 	f := sampleClient()
-	a, tt := newWindow(f)
+	a, tt := newWindow(t, f)
 	for _, lang := range []string{"en", "ja", "zh"} {
 		a.mu.Lock()
 		a.lang = lang
 		a.mu.Unlock()
+		a.bump()
 		for _, dark := range []bool{true, false} {
 			tt.SetDark(dark)
-			tt.SetSize(800, 560)
+			tt.Resize(800, 560)
 			for _, page := range []Page{PagePRs, PageAssistant, PageRepos, PageUsage, PageSettings} {
 				a.navigate(page)
-				tt.Frame()
+				syncFrame(a, tt)
 				if a.cfg.dirty() {
 					t.Fatalf("navigation changed settings on %s", page)
 				}

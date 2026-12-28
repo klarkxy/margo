@@ -44,6 +44,9 @@ func StableToolChoiceCache(client Streamer, model string) bool {
 	return ok && c.ToolChoiceNoneBreaksCache(model)
 }
 
+// UnlimitedTurns removes only the model turn ceiling. Zero retains the default.
+const UnlimitedTurns = -1
+
 type RunConfig struct {
 	Model                     string
 	CheckpointModel           string
@@ -56,6 +59,7 @@ type RunConfig struct {
 	RetryFinish               func(json.RawMessage) error
 	TextCompletion            *TextCompletion
 	MaxTurns                  int
+	TurnReminder              func(completedTurn int) string
 	MaxTokens                 int
 	ContextWindow             int
 	MaxInputTokens            int
@@ -248,6 +252,13 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 	}
 	logged := len(messages)
 	frozenEnd := frozenPrefixLen(baseHistoryLen, len(initial), messages)
+	// A survey checkpoints the clean tool round before the final-answer
+	// reminder. Restore its tool-free answer and correction slots on retry.
+	if cfg.TextCompletion != nil && progress.last != nil && cfg.MaxTurns > 0 && startTurn > cfg.MaxTurns-2 && startTurn > 1 {
+		limitReminderUsed, limitReminderActive = true, true
+		stats.LimitReminderFired, stats.StopReason = true, StopReasonTurns
+		appendInlineReminder(&messages, frozenEnd, limitReminderText)
+	}
 	searchCheckpoint := newSearchCheckpointTracker(cfg.SearchCheckpointAfter, cfg.SearchCheckpointText, priorSearchRounds, priorSearchFired)
 
 	cumulativeUsage := func() llm.Usage {
@@ -262,7 +273,21 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		if runErr != nil || res.Stats.StopReason == StopReasonDeadline {
 			progress.updateUsage(cfg, initial, cumulativeUsage(), false)
 		}
-		if res.Stats.StopReason == StopReasonDeadline || res.Stats.StopReason == StopReasonTokens || errors.Is(runErr, context.DeadlineExceeded) {
+		// Active-time expiry can surface as context.Canceled, including
+		// between turns. Expire attempt-local state even if an earlier
+		// wrap-up already supplied the primary stop reason.
+		expired := res.Stats.StopReason == StopReasonDeadline
+		if runErr != nil && !expired {
+			expired = errors.Is(runErr, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded)
+			if !expired && cfg.RemainingTime != nil {
+				rem, _, ok := cfg.RemainingTime()
+				expired = ok && rem <= 0
+			}
+			if expired && res.Stats.StopReason == StopReasonNone {
+				res.Stats.StopReason = StopReasonDeadline
+			}
+		}
+		if expired || res.Stats.StopReason == StopReasonTokens {
 			progress.expire()
 		}
 	}()
@@ -276,7 +301,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		return st
 	}
 	captureCheckpoint := func(completedTurn int) *TurnCheckpoint {
-		if cfg.OnCheckpoint == nil || ctx.Err() != nil || completedTurn >= cfg.MaxTurns ||
+		if cfg.OnCheckpoint == nil || ctx.Err() != nil || (cfg.MaxTurns != UnlimitedTurns && completedTurn >= cfg.MaxTurns) ||
 			limitReminderUsed || contextFuseActive || stats.FormatRetries != 0 {
 			return nil
 		}
@@ -306,7 +331,10 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 	var slowest time.Duration
 	completingText := false
 	for turn := startTurn; ; turn++ {
-		if turn > cfg.MaxTurns {
+		if err := ctx.Err(); err != nil {
+			return Result{Usage: deltaUsage, Messages: messages, Stats: resultStats()}, err
+		}
+		if cfg.MaxTurns != UnlimitedTurns && turn > cfg.MaxTurns {
 			if stats.StopReason == StopReasonNone {
 				stats.StopReason = StopReasonTurns
 			}
@@ -448,14 +476,6 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 				stats.StopReason = StopReasonTokens
 			} else if errors.Is(err, errRepairWindow) || contextWindowRejected(err) {
 				stats.StopReason = StopReasonContextWindow
-			} else if stats.StopReason == StopReasonNone {
-				if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
-					stats.StopReason = StopReasonDeadline
-				} else if cfg.RemainingTime != nil {
-					if rem, _, ok := cfg.RemainingTime(); ok && rem <= 0 {
-						stats.StopReason = StopReasonDeadline
-					}
-				}
 			}
 			return Result{Usage: deltaUsage, Messages: messages, Stats: resultStats()}, err
 		}
@@ -577,7 +597,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			cfg.OnToolResults(messages, calls, results)
 		}
 		messages = append(messages, llm.Message{Role: "user", Parts: results})
-		turnsLeft := cfg.MaxTurns - turn
+		turnsNear := cfg.MaxTurns != UnlimitedTurns && cfg.MaxTurns-turn <= 2
 		checkTimeNear := func() bool {
 			if cfg.RemainingTime != nil {
 				if rem, total, ok := cfg.RemainingTime(); ok {
@@ -602,7 +622,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			limitReason = StopReasonContextWindow
 		case tokenNear:
 			limitReason = StopReasonTokens
-		case turnsLeft <= 2:
+		case turnsNear:
 			limitReason = StopReasonTurns
 		}
 		var injectedCause, wrapUpCause string
@@ -671,6 +691,15 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 					injectedCause, wrapUpCause = hint.Cause, hint.Cause
 				}
 			default:
+			}
+		}
+		// Recurring guidance follows the absolute completed turn, including
+		// restored progress. Keep it out of the one-shot cause list and the
+		// clean checkpoint. Time and output reminders remain independent.
+		if !toolsDisabled && !limitReminderActive && cfg.TurnReminder != nil {
+			text := cfg.TurnReminder(turn)
+			if appendAttemptReminder(&messages, frozenEnd, text) && injectedCause == "" {
+				injectedCause = "soft_turn"
 			}
 		}
 		if snapshot != nil {

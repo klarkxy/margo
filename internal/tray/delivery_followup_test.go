@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/engine"
@@ -24,10 +25,12 @@ func TestDeliveryWithoutDetails(t *testing.T) {
 		t.Fatal("missing details allowed publication")
 	}
 	a.excludeFinding(d, "c1", true)
-	tt := ui.NewTester(func(c *ui.Context) {
-		a.publicationStatus(c, it, d)
-		a.findingChoice(c, it, d, f.full[it.Draft.ID].Findings[0])
-	}, 800, 560)
+	tt := openTester(t, func() {
+		ui.Column().Style(fillW, s.Gap(sp2)).Children(func() {
+			a.publicationStatus(it, d)
+			a.findingChoice(it, d, f.full[it.Draft.ID].Findings[0])
+		})
+	}, 800, 560, ui.TesterOptions{})
 	tt.Frame()
 	if !tt.HasText(a.T("delivery.reason.recheck_pending")+"\n"+a.T("delivery.resume")) ||
 		!tt.HasText(a.T("pr.takeover")) || tt.HasText(a.T("delivery.edit")) || tt.HasText(a.T("pr.include")) || len(a.prs.exclusions) > 0 {
@@ -117,7 +120,7 @@ func TestDeliveryTakeoverAfterRefresh(t *testing.T) {
 				refreshIdentity(t, a)
 				refreshIdentity(t, a)
 				a.openPR("klarkxy/dorothy", 7)
-				tt.Frame()
+				syncFrame(a, tt)
 				if !a.canAct() || a.identity() != "another" {
 					t.Fatal("confirmed account did not regain its own actions")
 				}
@@ -154,6 +157,7 @@ func TestDeliveryTakeoverAfterRefresh(t *testing.T) {
 				t.Fatalf("current selection = %v, want %v", got, want)
 			}
 			a.prs.detail = nil
+			syncFrame(a, tt)
 			framesUntil(t, tt, func() bool { return a.prs.detail != nil && !a.prs.detail.fetching })
 			if got := a.prs.detail.drops(); !slices.Equal(got, want) || f.called("post "+old.draftID) {
 				t.Fatalf("selection after reload = %v, want %v without publishing", got, want)
@@ -185,7 +189,7 @@ func TestDeliveryLocksEditsOnlyWhileUnsafe(t *testing.T) {
 				s := *a.snap
 				s.PRsStale = true
 				a.snap = &s
-				tt.Frame()
+				syncFrame(a, tt)
 			}
 			click(t, tt, a.T("severity.critical")+"   1")
 			tt.Advance(time.Second)
@@ -207,7 +211,7 @@ func TestDeliveryLocksEditsOnlyWhileUnsafe(t *testing.T) {
 			s.PRsStale = false
 			s.Status.Readiness = api.DaemonReady
 			a.snap = &s
-			tt.Frame()
+			syncFrame(a, tt)
 			click(t, tt, a.T("pr.include"))
 			if a.prs.dialog.open || len(a.prs.detail.drops()) != 1 {
 				t.Fatal("ordinary manual selection blocked after recovery")

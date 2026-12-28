@@ -73,7 +73,7 @@ func (h *Handler) registerLive() {
 				countsByAttempt[worker.AttemptID] = c
 			}
 			c.total++
-			if worker.State == review.WorkerQueued {
+			if worker.State == review.WorkerQueued || worker.State == review.WorkerRetrying {
 				c.waiting++
 			} else {
 				c.active++
