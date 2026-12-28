@@ -112,25 +112,9 @@ type streamOptions struct {
 	degradedEffortCap   *string
 }
 
-// Bound the entire model turn, including retries and backoff. An endpoint
-// trickling real tokens can evade the shorter output-idle timeout.
-const maxModelTurn = 8 * time.Minute
-
-var errModelTurnLimit = &llm.StreamError{Code: "timeout", Summary: "model turn exceeded " + maxModelTurn.String()}
-
+// The stream reader enforces output inactivity. Active streams and replays
+// share the caller's budget without a separate per-turn deadline.
 func callWithRetries(ctx context.Context, client Streamer, req llm.Request, opts streamOptions) (streamReply, llm.Usage, error) {
-	turn, cancel := context.WithTimeoutCause(ctx, maxModelTurn, errModelTurnLimit)
-	defer cancel()
-	reply, usage, err := retryStream(turn, client, req, opts)
-	if err != nil && context.Cause(turn) == errModelTurnLimit {
-		// This is a provider timeout, not cancellation of the whole review.
-		// Preserve billed usage and allow the runner to switch endpoints.
-		return streamReply{}, usage, errModelTurnLimit
-	}
-	return reply, usage, err
-}
-
-func retryStream(ctx context.Context, client Streamer, req llm.Request, opts streamOptions) (streamReply, llm.Usage, error) {
 	maxConsecutiveDrops := opts.maxConsecutiveDrops
 	if maxConsecutiveDrops <= 0 {
 		maxConsecutiveDrops = defaultMaxConsecutiveStreamDrops

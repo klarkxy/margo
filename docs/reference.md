@@ -181,7 +181,7 @@ Callers already acquire s.mu.Lock() before calling writeLocked.
 
 The service limits each job to `watch.job_timeout` (45 minutes by default). Unless a flag, route, repository or global setting supplies `timeout`, the active review budget uses 80% of the time left after preparation. An explicit `0s` disables this inner timer. The job deadline still applies while waiting for workers.
 
-The output idle timer (`idle_timeout`, normally two minutes) advances on text, reasoning and tool output. Heartbeats and usage updates cannot keep a stalled stream alive. A model turn has eight minutes in total, including replays and backoff. After two failed requests that together take at least one idle interval, the agent stops replaying that turn on the current endpoint.
+New text, reasoning and tool call output reset the idle timer (`idle_timeout`, two minutes by default). Heartbeats and usage updates do not reset it. An active model turn can continue within the review and job budgets without a separate time limit. After two failed requests that together take at least one idle interval, the agent stops replaying that turn on the current endpoint.
 
 Automatic attempts for one PR head share a wall-clock allowance of 1.5 times the job timeout. Only failed, timed-out and interrupted attempts count. A planned service handoff preserves the retry count and remaining time allowance. Tokens already used still count. A new manual request gets its own allowance. Failures lasting at least 30 minutes raise the usual retry delay to at least one sixth of that duration, capped at 15 minutes. Repeated HTTP 401 responses cool down the endpoint for 2, 4, 8 and then 16 minutes. A successful request clears the streak.
 
