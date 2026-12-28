@@ -53,10 +53,7 @@ func (a *App) visiblePRs() []PRItem {
 		if p.scope != "" && queueFor(it) != p.scope {
 			continue
 		}
-		if p.scope == "" && p.filter == prFilterAttention && it.Attention == attnNone {
-			continue
-		}
-		if p.scope == "" && p.filter == prFilterActive && it.Kind != kindQueued && it.Kind != kindRunning && it.Kind != kindCI {
+		if !inFilter(it, p.filter) {
 			continue
 		}
 		if !matchesPRQuery(it, q) {
@@ -172,38 +169,16 @@ func (a *App) prList() {
 					return !a.snap.Online || a.snap.Status.Draining()
 				})
 			})
-			ui.Show(func() bool {
-				a.watch()
-				return p.scope != ""
-			}, func() {
-				ui.Row().Style(fillW, s.Align(s.Center), s.Gap(sp2)).Children(func() {
-					ui.Text(func() string {
-						a.watch()
-						if p.scope == "" {
-							return ""
-						}
-						return a.T(string(p.scope))
-					}).Style(s.FontWeight(s.Bold), s.FontSize(fsSection), s.TextColor(s.Palette.Text), grow1)
-					actionButton(a.T("queue.back"), func() {
-						p.scope, p.scrollToSelected = "", true
-						if p.showHistory() {
-							a.ensureHistory()
-						}
-						a.bump()
-					})
-				})
-			}, func() {
-				cuiChoice.Segments(a.T("nav.prs"), filterLabels, filterSig).OnChange(func() {
-					if idx := slices.Index(filterLabels, filterSig.Peek()); idx >= 0 {
-						p.filter = idx
-						p.filterChosen = true
-						p.scrollToSelected = true
-						if p.showHistory() {
-							a.ensureHistory()
-						}
-						a.bump()
+			cuiChoice.Segments(a.T("nav.prs"), filterLabels, filterSig).OnChange(func() {
+				if idx := slices.Index(filterLabels, filterSig.Peek()); idx >= 0 {
+					p.filter, p.scope = idx, ""
+					p.filterChosen = true
+					p.scrollToSelected = true
+					if p.showHistory() {
+						a.ensureHistory()
 					}
-				})
+					a.bump()
+				}
 			})
 			ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Center)).Children(func() {
 				input.SearchInput(querySig, input.SearchInputOptions{Placeholder: a.T("pr.search")}).
@@ -213,6 +188,7 @@ func (a *App) prList() {
 					a.bump()
 				})
 			})
+			a.scopeBar()
 		})
 
 		ui.Show(func() bool {
@@ -282,30 +258,24 @@ func (a *App) prList() {
 						return initial
 					}
 					listRow(r.Selected, 82).Children(func() {
-						ui.Row().Style(fillW, s.Gap(7), s.Align(s.Center)).Children(func() {
+						title := func() string {
+							a.watch()
+							it := current()
+							if it.Title != "" {
+								return it.Title
+							}
+							return a.reason(it)
+						}
+						ui.Text(title).Tooltip(title).Style(s.FontSize(fsBody), s.FontWeight(s.Semibold),
+							s.SingleLine(true), fillW, s.TextColor(s.Palette.Text))
+						ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Center)).Children(func() {
 							reference := prRef(initial.Repo, initial.Number)
-							ui.Text(reference).TruncateMiddle().Tooltip(reference).
-								Style(grow1, s.SingleLine(true), s.FontSize(fsBody), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+							muted(reference).TruncateMiddle().Tooltip(reference).Style(grow1, s.SingleLine(true))
 							muted(func() string {
 								a.watch()
 								return a.rowTime(current())
 							}).Style(s.SingleLine(true), s.NoShrink(true))
 						})
-						ui.Text(func() string {
-							a.watch()
-							it := current()
-							if it.Title != "" {
-								return it.Title
-							}
-							return a.reason(it)
-						}).Tooltip(func() string {
-							a.watch()
-							it := current()
-							if it.Title != "" {
-								return it.Title
-							}
-							return a.reason(it)
-						}).Style(s.FontSize(fsBody), s.SingleLine(true), fillW, s.TextColor(s.Palette.Text))
 						ui.DynamicOn(func() string {
 							a.watch()
 							it := current()
