@@ -26,7 +26,7 @@ func TestReviewFailureExplanations(t *testing.T) {
 	}
 	f := sampleClient()
 	f.prs[1].Current.LastFailure.ErrorClass = policy.ErrClassProviderStreamBreaker
-	a, tt := newWindow(f)
+	a, tt := newWindow(t, f)
 	if !tt.HasText("模型流连续返回空响应或中断") || !tt.HasText(a.T("failure.models")) {
 		t.Fatalf("missing model action: %q", tt.Texts())
 	}

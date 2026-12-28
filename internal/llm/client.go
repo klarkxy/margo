@@ -253,8 +253,8 @@ func ObserveStreamResult(ctx context.Context, err error) {
 
 func (c *Client) doModelRequest(ctx context.Context, protocol string, req *http.Request, idle time.Duration) (*http.Response, context.CancelFunc, error) {
 	httpClient := c.httpClient()
-	// The SSE reader cannot detect silence before the first response
-	// headers. The caller's turn deadline still covers the response body.
+	// Bound the wait for headers. The SSE reader takes over idle detection
+	// once the response starts.
 	sendCtx, cancel := context.WithCancel(ctx)
 	timer := time.AfterFunc(idle, cancel)
 	resp, err := httpClient.Do(req.WithContext(sendCtx))

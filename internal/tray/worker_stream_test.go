@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/agent"
 	"github.com/klarkxy/margo/internal/api"
@@ -80,10 +81,10 @@ func TestWorkerStreamDirectionsAndSwitch(t *testing.T) {
 		stopped <- id
 		return ctx.Err()
 	}
-	app, tester := newWindow(client)
+	app, tester := newWindow(t, client)
 	defer app.closeWorkerStream()
 	showSampleDirections(app)
-	tester.Frame()
+	syncFrame(app, tester)
 	if !tester.HasText("审查方向 1/4") || !tester.HasText("配置向后兼容性") || tester.HasText("Unrelated job") {
 		t.Fatal(tester.Texts())
 	}
@@ -158,10 +159,10 @@ func TestWorkerStreamThroughLocalAPI(t *testing.T) {
 	worker.OnAgentEvent(agent.LiveEvent{Kind: agent.LiveEventTextDelta, Turn: 1, Text: "partial response"})
 	client := sampleClient()
 	client.streamWorker = service.StreamWorker
-	app, tester := newWindow(client)
+	app, tester := newWindow(t, client)
 	defer app.closeWorkerStream()
 	app.openPR("klarkxy/margo", 414)
-	tester.Frame()
+	syncFrame(app, tester)
 	client.live, err = service.Live(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -205,19 +206,21 @@ func TestWorkerStreamReplayErrorAndIdentity(t *testing.T) {
 		emit(review.LiveStreamPacket{Op: "add", Entry: &review.LiveStreamEntry{Seq: 1, Kind: "text", Text: "wrong attempt"}})
 		return ctx.Err()
 	}
-	app, tester := newWindow(client)
+	app, tester := newWindow(t, client)
 	showSampleDirections(app)
 	app.openWorkerStream(sampleStreamPR, app.snap.Live.Workers[0])
+	syncFrame(app, tester)
 	framesUntil(t, tester, func() bool { return tester.HasText(app.T("stream.interrupted")) })
 	click(t, tester, app.T("common.retry"))
 	framesUntil(t, tester, func() bool { return tester.HasText(app.T("stream.expired")) })
 	app.openWorkerStream(sampleStreamPR, app.snap.Live.Workers[0])
+	syncFrame(app, tester)
 	framesUntil(t, tester, func() bool { return tester.HasText(app.T("pr.changed")) })
 	if tester.HasText("wrong attempt") {
 		t.Fatal("mismatched stream accepted")
 	}
 	app.snap.accountEpoch++
-	tester.Frame()
+	syncFrame(app, tester)
 	if app.activeWorkerFeed() != nil {
 		t.Fatal("old account still subscribed")
 	}
@@ -247,53 +250,71 @@ func TestWorkerStreamBufferAndFollow(t *testing.T) {
 		t.Fatal("unbounded stream")
 	}
 	viewer := &feed.viewer
-	viewer.scroll = ui.ScrollState{Y: 100, MaxY: 100}
-	viewer.track(1)
-	viewer.scroll.Y = 55
-	viewer.track(2)
-	if viewer.follow || viewer.scroll.Y != 55 {
-		t.Fatal("scroll jumped while reading")
+	scroll := viewer.scrollState()
+	contentH := ui.NewSignal(float32(300))
+	tt := openTester(t, func() {
+		ui.ScrollView().TrackScroll(scroll).Style(s.Width(s.Px(200)), s.Height(s.Px(200))).Children(func() {
+			ui.Box().Style(s.Width(s.Px(200)), s.Height(func() s.Length { return s.Px(contentH.Get()) }))
+		})
+	}, 200, 200, ui.TesterOptions{})
+	scroll.ScrollTo(0, 100)
+	tt.Frame()
+	if scroll.MaxY() != 100 || scroll.Y() != 100 {
+		t.Fatalf("unexpected initial scroll: y=%v maxY=%v", scroll.Y(), scroll.MaxY())
 	}
-	viewer.scroll.Y = 100
+	viewer.track(1)
+	scroll.ScrollTo(0, 55)
+	tt.Frame()
+	viewer.track(2)
+	tt.Frame()
+	if viewer.follow || scroll.Y() != 55 {
+		t.Fatalf("scroll jumped while reading: follow=%v y=%v", viewer.follow, scroll.Y())
+	}
+	scroll.ScrollTo(0, 100)
+	tt.Frame()
+	contentH.Set(360)
 	viewer.track(3)
-	if !viewer.follow || viewer.scroll.Y <= 100 {
-		t.Fatal("did not resume following")
+	tt.Frame()
+	if !viewer.follow || scroll.Y() <= 100 {
+		t.Fatalf("did not resume following: follow=%v y=%v maxY=%v", viewer.follow, scroll.Y(), scroll.MaxY())
 	}
 }
 
 func TestWorkerStreamModalScrollAndTranscript(t *testing.T) {
-	app, tester := newWindow(sampleClient())
+	app, tester := newWindow(t, sampleClient())
 	showSampleWorkerStream(app)
 	feed := app.activeWorkerFeed()
 	for index := range 35 {
 		feed.apply(review.LiveStreamPacket{Op: "add", Entry: &review.LiveStreamEntry{Seq: uint64(index + 9), Kind: "status", Text: "row"}})
 	}
-	for range 5 {
-		tester.Frame()
+	syncFrame(app, tester)
+	settleFrames(tester)
+	scroll := feed.viewer.scrollState()
+	if scroll.MaxY() == 0 || scroll.Y() != scroll.MaxY() {
+		t.Fatalf("expected bottom, got y=%v maxY=%v", scroll.Y(), scroll.MaxY())
 	}
-	scroll := &feed.viewer.scroll
-	if scroll.MaxY == 0 || scroll.Y != scroll.MaxY {
-		t.Fatalf("expected bottom, got %+v", scroll)
-	}
-	scroll.Y = 50
+	scroll.ScrollTo(0, 50)
+	tester.Frame()
 	tester.Frame()
 	if !tester.HasText(app.T("stream.bottom")) {
 		t.Fatal(tester.Texts())
 	}
 	click(t, tester, app.T("stream.bottom"))
-	if scroll.Y != scroll.MaxY {
-		t.Fatalf("jump to bottom failed: %+v", scroll)
+	tester.Frame()
+	if scroll.Y() != scroll.MaxY() {
+		t.Fatalf("jump to bottom failed: y=%v maxY=%v", scroll.Y(), scroll.MaxY())
 	}
 	steps := app.streamTranscript(sampleStreamPR, feed.snapshot(), true)
 	if !strings.Contains(steps, "read_file") || strings.Contains(steps, "正常完成") || !strings.Contains(steps, "90.0%") || !strings.Contains(steps, "91.3%") {
 		t.Fatal("expected step details and independent worker and turn cache rates")
 	}
 	feed.apply(review.LiveStreamPacket{Op: "eof"})
-	tester.Frame()
+	syncFrame(app, tester)
 	if !tester.HasText(app.T("stream.ended")) {
 		t.Fatal(tester.Texts())
 	}
 	app.openPR("klarkxy/dorothy", 7)
+	syncFrame(app, tester)
 	if app.activeWorkerFeed() != nil {
 		t.Fatal("navigation retained stream")
 	}
@@ -322,12 +343,12 @@ func TestWorkerRetryingDisplayAndWaitingCount(t *testing.T) {
 		{"ja", "再試行中 2/3"},
 	} {
 		t.Run(tc.lang, func(t *testing.T) {
-			app, tester := newWindow(sampleClient())
+			app, tester := newWindow(t, sampleClient())
 			app.mu.Lock()
 			app.lang = tc.lang
 			app.mu.Unlock()
 			showSampleRetryingWorkers(app)
-			tester.Frame()
+			syncFrame(app, tester)
 			wantChip := app.Tf("pr.workerTurn", 4, tc.status)
 			if !tester.HasText(wantChip) {
 				t.Fatalf("missing retrying chip %q in %v", wantChip, tester.Texts())

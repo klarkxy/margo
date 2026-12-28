@@ -154,7 +154,7 @@ func deliveryFixture(mode string) *deliveryClient {
 	return f
 }
 
-func deliveryWindow(t *testing.T, f Client, w, h int, dark bool) (*App, *ui.Tester) {
+func deliveryWindowScoped(t *testing.T, f Client, w, h int, dark bool) (*App, *ui.Tester, func()) {
 	t.Helper()
 	a := NewApp(f)
 	a.SetWindowVisible(true)
@@ -163,8 +163,15 @@ func deliveryWindow(t *testing.T, f Client, w, h int, dark bool) (*App, *ui.Test
 	}
 	a.drain()
 	a.openPR("klarkxy/dorothy", 7)
-	tt := ui.NewTesterWith(a.View, w, h, ui.TesterOptions{Dark: dark})
+	tt, done := newScopedTester(t, a.View, float32(w), float32(h), ui.TesterOptions{Dark: dark})
 	framesUntil(t, tt, func() bool { return a.prs.detail != nil && !a.prs.detail.loading && !a.prs.detail.fetching })
+	settleFrames(tt)
+	return a, tt, done
+}
+
+func deliveryWindow(t *testing.T, f Client, w, h int, dark bool) (*App, *ui.Tester) {
+	t.Helper()
+	a, tt, _ := deliveryWindowScoped(t, f, w, h, dark)
 	return a, tt
 }
 
@@ -374,7 +381,7 @@ func TestWorkbenchShotsDelivery(t *testing.T) {
 			if mode == "deferred" || mode == "reconcile" || mode == "preview" || mode == "legacy" || mode == "shortened" || mode == "partial" {
 				width, height = 800, 560
 			}
-			a, tt := deliveryWindow(t, deliveryFixture(mode), width, height, dark)
+			a, tt, done := deliveryWindowScoped(t, deliveryFixture(mode), width, height, dark)
 			switch mode {
 			case "history", "history-pending", "history-partial":
 				a.openHistorical("older-review", a.prs.selected)
@@ -393,6 +400,7 @@ func TestWorkbenchShotsDelivery(t *testing.T) {
 				name += "-dark"
 			}
 			writePNG(t, filepath.Join(dir, name+".png"), tt)
+			done()
 		}
 	}
 }

@@ -1,6 +1,8 @@
 package tray
 
 import (
+	"github.com/ELY-Open-Source/CrychicUI/button"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -53,23 +55,23 @@ func (a *App) setupNeeded() bool {
 	if !a.snap.Online || !a.cfg.loaded {
 		return false
 	}
-	s := &a.setup
-	if s.force {
+	st := &a.setup
+	if st.force {
 		return true
 	}
-	if s.hidden || !a.snap.AuthLoaded || !a.snap.ProvidersLoaded {
+	if st.hidden || !a.snap.AuthLoaded || !a.snap.ProvidersLoaded {
 		return false
 	}
 	steps := a.setupSteps()
 	if steps[0] && steps[1] {
-		if s.started {
-			s.started = false
+		if st.started {
+			st.started = false
 			a.openSetupDestination()
 		}
 		return false
 	}
-	if s.started || !steps[0] || !steps[1] {
-		s.started = true
+	if st.started || !steps[0] || !steps[1] {
+		st.started = true
 		return true
 	}
 	return false
@@ -90,61 +92,87 @@ func (a *App) openSetupDestination() {
 	}
 }
 
-func (a *App) setupView(c *ui.Context) {
+func (a *App) setupView() {
 	cfg := &a.cfg.work
-	s := &a.setup
-	steps := a.setupSteps()
-	pageHeader(c, a.T("setup.welcome"), func() {
-		if ui.Button(c, a.T("setup.later")).Clicked() {
-			a.finishSetup()
-		}
+	st := &a.setup
+
+	stepsMemo := ui.NewMemo(func() [2]bool {
+		a.watch()
+		return a.setupSteps()
 	})
-	scrollPage(c, func() {
-		done := true
+
+	pageHeader(a.T("setup.welcome"), func() {
+		button.Outline(a.T("setup.later"), func() {
+			a.finishSetup()
+		})
+	})
+
+	scrollPage(func() {
 		for j, k := range []string{"github", "models"} {
-			ui.Column(c.Key("setup-"+k)).FillWidth().Gap(sp2).Padding(sp3, 0).BorderWidth(0, 0, 1, 0).BorderColor(pal(c).Divider).Children(func() {
-				ui.Row(c).FillWidth().Gap(sp3).AlignItems(ui.Center).Children(func() {
-					t := toneNeutral
-					if steps[j] {
-						t = toneSuccess
-					} else if !s.skip[j] {
-						t = toneAccent
-					}
-					chip(c, string(rune('1'+j)), t)
-					ui.Text(c, a.T("setup."+k)).FontSize(fsSection).FontWeight(600).Grow(1)
-					if steps[j] {
-						chip(c, a.T("common.done"), toneSuccess)
-					} else {
-						label := a.T("setup.skip")
-						if s.skip[j] {
-							label = a.T("setup.continue")
+			idx := j
+			key := k
+			ui.Column().Key("setup-"+key).Style(
+				fillW, s.Gap(sp2), s.Padding(sp3, 0),
+				s.BorderWidth(0, 0, 1, 0), s.BorderColor(colDivider),
+			).Children(func() {
+				ui.Row().Style(fillW, s.Gap(sp3), s.Align(s.Center)).Children(func() {
+					chipDyn(func() string {
+						return string(rune('1' + idx))
+					}, func() tone {
+						a.watch()
+						if stepsMemo.Get()[idx] {
+							return toneSuccess
 						}
-						if ui.Button(c, label).Clicked() {
-							s.skip[j] = !s.skip[j]
+						if !st.skip[idx] {
+							return toneAccent
 						}
+						return toneNeutral
+					})
+					ui.Text(a.T("setup."+key)).Style(s.FontSize(fsSection), s.FontWeight(s.Semibold), grow1)
+					ui.Show(func() bool { return stepsMemo.Get()[idx] }, func() {
+						chip(a.T("common.done"), toneSuccess)
+					}, func() {
+						button.Outline(func() string {
+							a.watch()
+							if st.skip[idx] {
+								return a.T("setup.continue")
+							}
+							return a.T("setup.skip")
+						}, func() {
+							st.skip[idx] = !st.skip[idx]
+							a.bump()
+						})
+					})
+				})
+				ui.Show(func() bool {
+					a.watch()
+					return !stepsMemo.Get()[idx] && !st.skip[idx]
+				}, func() {
+					switch idx {
+					case 0:
+						a.githubConnect()
+					case 1:
+						a.providersView()
+						a.modelField("setup-model", a.T("set.defaultModel"), &cfg.Model, "")
+						a.poolsView()
 					}
 				})
-				if steps[j] || s.skip[j] {
-					return
-				}
-				done = false
-				switch j {
-				case 0:
-					a.githubConnect(c)
-				case 1:
-					a.providersView(c)
-					a.modelField(c, "setup-model", a.T("set.defaultModel"), &cfg.Model, "")
-					a.poolsView(c)
-				}
 			})
 		}
-		muted(c, a.T("setup.nextHint")).FillWidth().Margin(sp2, 0, 0, 0)
-		if done && ui.PrimaryButton(c, a.T("setup.enter")).Clicked() {
-			a.finishSetup()
-		}
+		muted(a.T("setup.nextHint")).Style(fillW, s.Margin(sp2, 0, 0, 0))
+		ui.Show(func() bool {
+			a.watch()
+			steps := stepsMemo.Get()
+			return (steps[0] || st.skip[0]) && (steps[1] || st.skip[1])
+		}, func() {
+			button.Solid(a.T("setup.enter"), func() {
+				a.finishSetup()
+			})
+		})
 	})
-	a.accountDialogs(c)
-	a.modelDialogs(c)
+
+	a.accountDialogs()
+	a.modelDialogs()
 }
 
 func (a *App) setupReminder() alert {
@@ -154,7 +182,10 @@ func (a *App) setupReminder() alert {
 	steps := a.setupSteps()
 	for j, k := range []string{"github", "models"} {
 		if !steps[j] {
-			return alert{tone: toneWarning, text: a.T("setup." + k), action: a.T("set.setup"), run: func() { a.setup.force = true }}
+			return alert{tone: toneWarning, text: a.T("setup." + k), action: a.T("set.setup"), run: func() {
+				a.setup.force = true
+				a.bump()
+			}}
 		}
 	}
 	return alert{}

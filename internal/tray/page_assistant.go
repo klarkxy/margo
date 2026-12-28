@@ -7,6 +7,12 @@ import (
 	"strings"
 	"time"
 
+	cuiChoice "github.com/ELY-Open-Source/CrychicUI/choice"
+	"github.com/ELY-Open-Source/CrychicUI/feedback"
+	"github.com/ELY-Open-Source/CrychicUI/kit"
+	"github.com/ELY-Open-Source/CrychicUI/layout"
+	"github.com/ELY-Open-Source/CrychicUI/overlay"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/assistant"
 )
@@ -18,9 +24,9 @@ type assistantPage struct {
 	input         string
 	suggestion    string
 	retryAfter    time.Time
-	scroll        ui.ScrollState
+	scroll        *ui.ScrollState
 	stickToBottom bool
-	scrollDirty   bool
+	scrollGen     uint64
 	clearConfirm  bool
 	expandedTools map[string]bool
 
@@ -46,6 +52,7 @@ func (a *App) suggestAssistant(prompt string) {
 	} else {
 		a.assistant.input = prompt
 	}
+	a.bump()
 }
 
 func (a *App) stopAssistantStream() {
@@ -111,13 +118,13 @@ func (a *App) applyAssistantEvent(ev assistant.StreamEvent) {
 		if ev.Snapshot != nil {
 			as.snap = *ev.Snapshot
 			as.loaded = true
-			as.scrollDirty = true
+			as.scrollGen++
 		}
 	case "done":
 		if ev.Snapshot != nil {
 			as.snap = *ev.Snapshot
 			as.loaded = true
-			as.scrollDirty = true
+			as.scrollGen++
 		}
 		a.requestReload(func(r *reloadFlags) {
 			r.config, r.inventory, r.metrics, r.providers = true, true, true, true
@@ -130,7 +137,7 @@ func (a *App) applyAssistantEvent(ev assistant.StreamEvent) {
 		if ev.Error != "" {
 			as.streamErr = ev.Error
 		}
-		as.scrollDirty = true
+		as.scrollGen++
 	case "delta":
 		if ev.BlockIndex < 0 {
 			return
@@ -149,10 +156,11 @@ func (a *App) applyAssistantEvent(ev assistant.StreamEvent) {
 			blocks[ev.BlockIndex].Kind = assistant.BlockText
 			blocks[ev.BlockIndex].Text += ev.Text
 			as.snap.Messages[i].Blocks = blocks
-			as.scrollDirty = true
+			as.scrollGen++
 			break
 		}
 	}
+	a.bump()
 }
 
 func (a *App) canSendAssistant() bool {
@@ -172,7 +180,7 @@ func (a *App) sendAssistant(text string) {
 	a.assistant.input = ""
 	a.assistant.streamErr = ""
 	a.assistant.stickToBottom = true
-	a.assistant.scrollDirty = true
+	a.assistant.scrollGen++
 	model := a.assistant.snap.Model
 	var snap assistant.Snapshot
 	a.query("assistant.send", func(ctx context.Context) error {
@@ -187,7 +195,7 @@ func (a *App) sendAssistant(text string) {
 		}
 		a.assistant.snap = snap
 		a.assistant.loaded = true
-		a.assistant.scrollDirty = true
+		a.assistant.scrollGen++
 		a.ensureAssistantStream()
 	})
 }
@@ -209,7 +217,7 @@ func (a *App) confirmAssistant(id string, approved bool) {
 		}
 		a.assistant.snap = snap
 		a.assistant.loaded = true
-		a.assistant.scrollDirty = true
+		a.assistant.scrollGen++
 		a.requestReload(func(r *reloadFlags) {
 			r.config, r.inventory, r.metrics, r.providers = true, true, true, true
 		})
@@ -263,152 +271,262 @@ func (a *App) setAssistantModel(model string) {
 	})
 }
 
-func (a *App) assistantView(c *ui.Context) {
-	as := &a.assistant
-	p := pal(c)
+func (a *App) assistantView() {
+	mode := ui.NewMemo(func() string {
+		a.watch()
+		if !a.snap.Online {
+			return "offline"
+		}
+		if !a.snap.Status.Assistant {
+			return "unsupported"
+		}
+		return "ready"
+	})
+	ui.DynamicOn(mode.Get, func(m string) {
+		switch m {
+		case "offline":
+			emptyState(a.T("nav.assistant"), a.T("alert.offline"))
+		case "unsupported":
+			emptyState(a.T("nav.assistant"), a.T("asst.unsupported"))
+		default:
+			a.assistantReadyView()
+		}
+	})
+}
 
-	if !a.snap.Online {
-		emptyState(c, a.T("nav.assistant"), a.T("alert.offline"))
-		return
+func (a *App) assistantReadyView() {
+	as := &a.assistant
+	if as.scroll == nil {
+		as.scroll = ui.NewScrollState()
+		as.stickToBottom = true
 	}
-	if !a.snap.Status.Assistant {
-		emptyState(c, a.T("nav.assistant"), a.T("asst.unsupported"))
-		return
-	}
+
 	// Track whether the user is near the bottom so streaming only auto-scrolls
 	// when they haven't scrolled up to read earlier messages.
-	if as.scroll.MaxY <= 0 || as.scroll.MaxY-as.scroll.Y <= 48 {
-		as.stickToBottom = true
-	} else if !as.scrollDirty {
-		as.stickToBottom = false
-	}
-
-	// Header bar.
-	ui.Row(c).FillWidth().Gap(sp2).Padding(sp3+2, sp5, sp3, sp5).AlignItems(ui.Center).
-		BorderWidth(0, 0, 1, 0).BorderColor(p.Divider).Children(func() {
-		ui.Text(c, a.T("nav.assistant")).FontSize(fsTitle).Bold().TextColor(p.Text)
-		if as.snap.Running {
-			ui.Spinner(c)
-			muted(c, a.assistantStatusLabel(as.snap.StatusText))
-		}
-		ui.Spacer(c)
-		a.assistantModelPicker(c)
-		if ui.Button(c, a.T("asst.clear")).Disabled(len(as.snap.Messages) == 0 || a.isBusy("assistant.clear")).Clicked() {
-			as.clearConfirm = true
+	ui.Watch(func() [2]float32 {
+		return [2]float32{as.scroll.Y(), as.scroll.MaxY()}
+	}, func(pos, prev [2]float32) {
+		if pos[1] <= 0 || pos[1]-pos[0] <= 48 {
+			as.stickToBottom = true
+		} else if pos[0] < prev[0] {
+			as.stickToBottom = false
 		}
 	})
 
-	if as.streamErr != "" {
-		banner(c, toneWarning, as.streamErr, "")
-	}
-	if a.cfg.dirty() {
-		banner(c, toneWarning, a.T("asst.unsaved"), "")
-	}
+	ui.Watch(func() uint64 {
+		a.watch()
+		if !as.stickToBottom {
+			return 0
+		}
+		return as.scrollGen
+	}, func(gen, prev uint64) {
+		if gen != 0 && gen != prev {
+			as.scroll.ScrollTo(0, math.MaxFloat32)
+		}
+	})
+
+	// Header bar.
+	ui.Row().Style(fillW, s.Gap(sp2), s.Padding(sp3+2, sp5, sp3, sp5), s.Align(s.Center),
+		s.BorderWidth(0, 0, 1, 0), s.BorderColor(colDivider)).Children(func() {
+		ui.Text(a.T("nav.assistant")).Style(s.FontSize(fsTitle), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text))
+		ui.Show(func() bool {
+			a.watch()
+			return as.snap.Running
+		}, func() {
+			feedback.Spin(a.T("asst.thinking"), feedback.SpinOptions{Size: feedback.SpinSmall})
+			muted(func() string {
+				a.watch()
+				return a.assistantStatusLabel(as.snap.StatusText)
+			})
+		})
+		ui.Spacer()
+		a.assistantModelPicker()
+		actionButton(a.T("asst.clear"), func() {
+			as.clearConfirm = true
+			a.bump()
+		}).Disabled(func() bool {
+			a.watch()
+			return len(as.snap.Messages) == 0 || a.isBusy("assistant.clear")
+		})
+	})
+
+	ui.DynamicOn(func() string {
+		a.watch()
+		return as.streamErr
+	}, func(errMsg string) {
+		if errMsg != "" {
+			banner(toneWarning, errMsg, "", nil)
+		}
+	})
+	ui.Show(func() bool {
+		a.watch()
+		return a.cfg.dirty()
+	}, func() {
+		banner(toneWarning, a.T("asst.unsaved"), "", nil)
+	})
 
 	// Scrollable message area.
-	if as.scrollDirty && as.stickToBottom {
-		as.scroll.Y = math.MaxFloat32
-		as.scrollDirty = false
-	}
-	ui.Scroll(c.Key("assistant-scroll")).TrackScroll(&as.scroll).Grow(1).FillWidth().Children(func() {
-		ui.Column(c).FillWidth().AlignItems(ui.Center).Padding(sp4, sp5, sp5, sp5).Children(func() {
-			ui.Column(c).FillWidth().MaxWidth(760).Gap(sp4).Children(func() {
-				if len(as.snap.Messages) == 0 {
-					a.assistantEmptyState(c)
-					return
-				}
-				for i := range as.snap.Messages {
-					msg := as.snap.Messages[i]
-					isLast := i == len(as.snap.Messages)-1
-					a.renderChatMessage(c.Key(msg.ID), msg, isLast && as.snap.Running)
-				}
+	msgIDs := ui.NewMemoFunc(func() []string {
+		a.watch()
+		ids := make([]string, len(as.snap.Messages))
+		for i, msg := range as.snap.Messages {
+			ids[i] = msg.ID
+		}
+		return ids
+	}, slices.Equal)
+
+	ui.ScrollView().Key("assistant-scroll").TrackScroll(as.scroll).Style(growV, fillW).Children(func() {
+		ui.Column().Style(fillW, s.Align(s.Center), s.Padding(sp4, sp5, sp5, sp5)).Children(func() {
+			ui.Column().Style(fillW, s.MaxWidth(760), s.Gap(sp4)).Children(func() {
+				ui.Show(func() bool {
+					return len(msgIDs.Get()) == 0
+				}, func() {
+					a.assistantEmptyState()
+				}, func() {
+					ui.For(msgIDs, func(id string) string { return id }, func(msgID string) {
+						a.renderChatMessage(msgID)
+					})
+				})
 			})
 		})
 	})
 
 	// Composer dock.
-	a.assistantComposer(c)
-	if as.suggestion != "" {
-		open := true
-		if confirm(c.Key("replace-message"), a, &open, a.T("asst.replaceAsk"), as.suggestion, a.T("asst.replace"), false) {
-			as.input = as.suggestion
-		}
-		if !open {
-			as.suggestion = ""
-		}
-	}
+	a.assistantComposer()
 
-	if confirm(c.Key("clear-assistant"), a, &as.clearConfirm, a.T("asst.clear"), a.T("asst.clearAsk"), a.T("asst.clear"), true) {
-		a.clearAssistant()
-	}
-}
-
-func (a *App) assistantModelPicker(c *ui.Context) {
-	as := &a.assistant
-	defaultLabel := a.T("asst.followDefault")
-	if m := strings.TrimSpace(a.cfg.base.Model); m != "" {
-		defaultLabel = a.Tf("asst.followDefaultV", m)
-	}
-	opts := []string{defaultLabel}
-	rawValues := []string{""}
-	seen := map[string]bool{"": true}
-	addOpt := func(v string) {
-		v = strings.TrimSpace(v)
-		if v == "" || seen[v] {
+	// Replace-draft confirmation dialog when user clicks a suggestion with an existing draft.
+	ui.DynamicOn(func() string {
+		a.watch()
+		return as.suggestion
+	}, func(sug string) {
+		if sug == "" {
 			return
 		}
-		seen[v] = true
-		opts = append(opts, v)
-		rawValues = append(rawValues, v)
-	}
-	for _, opt := range a.modelOptions(true) {
-		addOpt(opt)
-	}
-	addOpt(as.snap.Model)
+		openSig := ui.NewSignal(true)
+		overlay.ConfirmDialog(a.T("asst.replaceAsk"), sug, openSig, overlay.ConfirmDialogOptions{
+			Cancel:  a.T("common.cancel"),
+			Confirm: a.T("asst.replace"),
+			OnAction: func(string) {
+				as.input = sug
+				as.suggestion = ""
+				a.bump()
+			},
+			OnClose: func() {
+				as.suggestion = ""
+				a.bump()
+			},
+		})
+	})
 
-	selected := defaultLabel
-	if as.snap.Model != "" {
-		selected = as.snap.Model
-	}
-	w, _ := c.Size()
-	pickerWidth := float32(236)
-	if w < 900 {
-		pickerWidth = 176
-	}
-	if ui.Select(c.Key("asst-model"), &selected, opts).Width(pickerWidth).
-		Label(a.T("asst.model")).Disabled(as.snap.Running || a.isBusy("assistant.model")).Changed() {
-		if idx := slices.Index(opts, selected); idx >= 0 {
-			a.setAssistantModel(rawValues[idx])
-		}
-	}
+	confirm(a, &as.clearConfirm, a.T("asst.clear"), a.T("asst.clearAsk"), a.T("asst.clear"), true, func() {
+		a.clearAssistant()
+	})
 }
 
-func (a *App) assistantEmptyState(c *ui.Context) {
-	p := pal(c)
-	_, h := c.Size()
-	topPad := float32(sp5)
-	if h > 640 {
-		topPad = min(110, (h-500)*0.42)
-	}
-	ui.Column(c).FillWidth().Padding(topPad, 0, sp4, 0).Gap(sp4).AlignItems(ui.Center).Children(func() {
-		ui.Box(c).Size(40, 40).Radius(10).Background(p.Accent).Center().Children(func() {
-			ui.Text(c, "M").FontSize(fsTitle).Bold().TextColor(p.AccentText)
-		})
-		ui.Column(c).FillWidth().Gap(sp1).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, a.T("asst.welcomeTitle")).FontSize(fsTitle).Bold().TextColor(p.Text).TextAlign(ui.Center)
-			ui.Text(c, a.T("asst.welcomeBody")).FontSize(fsBody).TextColor(p.Muted).TextAlign(ui.Center).MaxWidth(460).LineHeight(1.55)
-		})
+type assistantModelOptions struct {
+	opts      []string
+	rawValues []string
+}
 
-		if a.cfg.loaded && a.snap.ProvidersLoaded && !a.modelReady() {
-			ui.Row(c).FillWidth().MaxWidth(560).Gap(sp3).Padding(sp3, sp4).Radius(radius).
-				Background(p.WarningSoft).AlignItems(ui.Center).Children(func() {
-				dot(c, toneWarning)
-				ui.Text(c, a.T("asst.needModel")).FontSize(fsBody).TextColor(p.Warning).Grow(1)
-				if ui.PrimaryButton(c, a.T("asst.openModels")).Clicked() {
-					a.jumpSettings("models")
+func sameModelOptions(x, y assistantModelOptions) bool {
+	return slices.Equal(x.opts, y.opts) && slices.Equal(x.rawValues, y.rawValues)
+}
+
+func (a *App) assistantModelPicker() {
+	as := &a.assistant
+	size := ui.Current().Size()
+
+	optsMemo := ui.NewMemoFunc(func() assistantModelOptions {
+		a.watch()
+		defaultLabel := a.T("asst.followDefault")
+		if m := strings.TrimSpace(a.cfg.base.Model); m != "" {
+			defaultLabel = a.Tf("asst.followDefaultV", m)
+		}
+		opts := []string{defaultLabel}
+		rawValues := []string{""}
+		seen := map[string]bool{"": true}
+		addOpt := func(v string) {
+			v = strings.TrimSpace(v)
+			if v == "" || seen[v] {
+				return
+			}
+			seen[v] = true
+			opts = append(opts, v)
+			rawValues = append(rawValues, v)
+		}
+		for _, opt := range a.modelOptions(true) {
+			addOpt(opt)
+		}
+		addOpt(as.snap.Model)
+		return assistantModelOptions{opts: opts, rawValues: rawValues}
+	}, sameModelOptions)
+
+	ui.Dynamic(func() {
+		st := optsMemo.Get()
+		if len(st.opts) == 0 {
+			return
+		}
+		selSig := bindValue(a, func() string {
+			if m := strings.TrimSpace(as.snap.Model); m != "" && slices.Contains(st.opts, m) {
+				return m
+			}
+			return st.opts[0]
+		})
+		cuiChoice.Dropdown(a.T("asst.model"), st.opts, selSig).
+			Key("asst-model").
+			Disabled(func() bool {
+				a.watch()
+				return as.snap.Running || a.isBusy("assistant.model")
+			}).
+			Style(s.Width(func() s.Length {
+				if size.Get().Width < 900 {
+					return s.Px(176)
+				}
+				return s.Px(236)
+			})).
+			OnChange(func() {
+				if idx := slices.Index(st.opts, selSig.Peek()); idx >= 0 {
+					a.setAssistantModel(st.rawValues[idx])
 				}
 			})
-		}
+	})
+}
+
+func (a *App) assistantEmptyState() {
+	size := ui.Current().Size()
+	ui.Column().Style(
+		fillW, s.Gap(sp4), s.Align(s.Center),
+		s.Dynamic(func() s.Attr {
+			h := size.Get().Height
+			topPad := float32(sp5)
+			if h > 640 {
+				topPad = min(110, (h-500)*0.42)
+			}
+			return s.Padding(topPad, 0, sp4, 0)
+		}),
+	).Children(func() {
+		ui.Box().Style(s.Width(40), s.Height(40), s.Radius(10), s.Background(s.Palette.Accent),
+			s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+			ui.Text("M").Style(s.FontSize(fsTitle), s.FontWeight(s.Bold), s.TextColor(s.Palette.AccentText))
+		})
+		ui.Column().Style(fillW, s.Gap(sp1), s.Align(s.Center)).Children(func() {
+			ui.Text(a.T("asst.welcomeTitle")).Style(s.FontSize(fsTitle), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text), s.TextAlign(s.Center))
+			ui.Text(a.T("asst.welcomeBody")).Style(s.FontSize(fsBody), s.TextColor(s.Palette.TextMuted), s.TextAlign(s.Center), s.MaxWidth(460), s.LineHeight(1.55))
+		})
+
+		ui.Show(func() bool {
+			a.watch()
+			return a.cfg.loaded && a.snap.ProvidersLoaded && !a.modelReady()
+		}, func() {
+			ui.Row().Style(fillW, s.MaxWidth(560), s.Gap(sp3), s.Padding(sp3, sp4), s.Radius(radius),
+				s.Background(colWarningSoft), s.Align(s.Center)).Children(func() {
+				dot(toneWarning)
+				ui.Text(a.T("asst.needModel")).Style(s.FontSize(fsBody), s.TextColor(s.Palette.Warning), grow1)
+				primaryButton(a.T("asst.openModels"), func() {
+					a.jumpSettings("models")
+				})
+			})
+		})
 
 		suggestions := []string{
 			a.T("asst.prompt1"),
@@ -416,120 +534,259 @@ func (a *App) assistantEmptyState(c *ui.Context) {
 			a.T("asst.prompt3"),
 			a.T("asst.prompt4"),
 		}
-		ui.Row(c).FillWidth().MaxWidth(520).Wrap().Gap(sp2).Justify(ui.Center).Children(func() {
+		ui.Row().Style(fillW, s.MaxWidth(520), s.Wrap(true), s.Gap(sp2), s.Justify(s.Center)).Children(func() {
 			for i, prompt := range suggestions {
-				if ui.Button(c.Key(i), prompt).Clicked() {
-					a.suggestAssistant(prompt)
-				}
+				p := prompt
+				actionButton(p, func() {
+					a.suggestAssistant(p)
+				}).Key(i)
 			}
 		})
 	})
 }
 
-func (a *App) renderChatMessage(c *ui.Context, msg assistant.Message, active bool) {
-	p := pal(c)
-	if msg.Role == "user" {
-		var text strings.Builder
-		for _, blk := range msg.Blocks {
-			if blk.Kind == assistant.BlockText && blk.Text != "" {
-				if text.Len() > 0 {
-					text.WriteByte('\n')
-				}
-				text.WriteString(blk.Text)
-			}
+type chatBlockSlot struct {
+	index  int
+	kind   string
+	toolID string
+}
+
+func (a *App) findAssistantMessage(msgID string) (assistant.Message, bool, bool) {
+	msgs := a.assistant.snap.Messages
+	for i := range msgs {
+		if msgs[i].ID == msgID {
+			return msgs[i], i == len(msgs)-1, true
 		}
-		ui.Row(c).FillWidth().Justify(ui.End).Children(func() {
-			ui.Column(c).MaxWidth(560).Padding(sp2+2, sp3+2).Radius(10).Background(p.AccentSoft).Children(func() {
-				ui.Text(c, text.String()).FontSize(fsBody).TextColor(p.Text).LineHeight(1.5).Selectable()
+	}
+	return assistant.Message{}, false, false
+}
+
+func (a *App) renderChatMessage(msgID string) {
+	initial, _, ok := a.findAssistantMessage(msgID)
+	if !ok {
+		return
+	}
+	if initial.Role == "user" {
+		ui.Row().Key(msgID).Style(fillW, s.Justify(s.End)).Children(func() {
+			ui.Column().Style(s.MaxWidth(560), s.Padding(sp2+2, sp3+2), s.Radius(10), s.Background(colAccentSoft)).Children(func() {
+				ui.Text(func() string {
+					a.watch()
+					msg, _, ok := a.findAssistantMessage(msgID)
+					if !ok {
+						return ""
+					}
+					var text strings.Builder
+					for _, blk := range msg.Blocks {
+						if blk.Kind == assistant.BlockText && blk.Text != "" {
+							if text.Len() > 0 {
+								text.WriteByte('\n')
+							}
+							text.WriteString(blk.Text)
+						}
+					}
+					return text.String()
+				}).Style(s.FontSize(fsBody), s.TextColor(s.Palette.Text), s.LineHeight(1.5)).Selectable()
 			})
 		})
 		return
 	}
 
-	ui.Column(c).FillWidth().Gap(sp2).Children(func() {
-		ui.Row(c).FillWidth().Gap(sp2).AlignItems(ui.Center).Children(func() {
-			ui.Box(c).Size(18, 18).Radius(5).Background(p.Accent).Center().Children(func() {
-				ui.Text(c, "M").FontSize(11).Bold().TextColor(p.AccentText)
+	slots := ui.NewMemoFunc(func() []chatBlockSlot {
+		a.watch()
+		msg, _, ok := a.findAssistantMessage(msgID)
+		if !ok {
+			return nil
+		}
+		out := make([]chatBlockSlot, 0, len(msg.Blocks))
+		for j, blk := range msg.Blocks {
+			toolID := ""
+			if blk.Tool != nil {
+				toolID = blk.Tool.ID
+			}
+			out = append(out, chatBlockSlot{index: j, kind: blk.Kind, toolID: toolID})
+		}
+		return out
+	}, slices.Equal)
+
+	ui.Column().Key(msgID).Style(fillW, s.Gap(sp2)).Children(func() {
+		ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Center)).Children(func() {
+			ui.Box().Style(s.Width(18), s.Height(18), s.Radius(5), s.Background(s.Palette.Accent),
+				s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+				ui.Text("M").Style(s.FontSize(11), s.FontWeight(s.Bold), s.TextColor(s.Palette.AccentText))
 			})
-			ui.Text(c, "Margo").FontSize(fsSmall).FontWeight(600).TextColor(p.Text)
-			if msg.Model != "" {
-				muted(c, msg.Model).SingleLine()
-			}
-			if !msg.CreatedAt.IsZero() {
-				muted(c, fmtClock(msg.CreatedAt))
-			}
+			ui.Text("Margo").Style(s.FontSize(fsSmall), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+			ui.Show(func() bool {
+				a.watch()
+				msg, _, ok := a.findAssistantMessage(msgID)
+				return ok && msg.Model != ""
+			}, func() {
+				muted(func() string {
+					a.watch()
+					msg, _, _ := a.findAssistantMessage(msgID)
+					return msg.Model
+				}).Style(s.SingleLine(true))
+			})
+			ui.Show(func() bool {
+				a.watch()
+				msg, _, ok := a.findAssistantMessage(msgID)
+				return ok && !msg.CreatedAt.IsZero()
+			}, func() {
+				muted(func() string {
+					a.watch()
+					msg, _, _ := a.findAssistantMessage(msgID)
+					return fmtClock(msg.CreatedAt)
+				})
+			})
 		})
 
-		ui.Column(c).FillWidth().Gap(sp2).Padding(0, 0, 0, 26).Children(func() {
-			for j, blk := range msg.Blocks {
-				switch blk.Kind {
+		ui.Column().Style(fillW, s.Gap(sp2), s.Padding(0, 0, 0, 26)).Children(func() {
+			ui.For(slots, func(sl chatBlockSlot) chatBlockSlot { return sl }, func(sl chatBlockSlot) {
+				switch sl.kind {
 				case assistant.BlockText:
-					a.renderMarkdown(c.Key(j), blk.Text)
+					a.renderMarkdown(func() string {
+						a.watch()
+						msg, _, ok := a.findAssistantMessage(msgID)
+						if !ok || sl.index >= len(msg.Blocks) {
+							return ""
+						}
+						return msg.Blocks[sl.index].Text
+					})
 				case assistant.BlockTool:
-					if blk.Tool != nil {
-						a.renderToolBlock(c.Key(blk.Tool.ID), blk.Tool)
+					if sl.toolID != "" {
+						a.renderToolBlock(msgID, sl.index, sl.toolID)
 					}
 				}
-			}
-			if msg.Error != "" {
-				ui.Row(c).FillWidth().Gap(sp2).Padding(sp2, sp3).Radius(radius).Background(p.DangerSoft).AlignItems(ui.Center).Children(func() {
-					dot(c, toneDanger)
-					ui.Text(c, msg.Error).FontSize(fsSmall).TextColor(p.Danger).Selectable().Grow(1)
+			})
+
+			ui.Show(func() bool {
+				a.watch()
+				msg, _, ok := a.findAssistantMessage(msgID)
+				return ok && msg.Error != ""
+			}, func() {
+				ui.Row().Style(fillW, s.Gap(sp2), s.Padding(sp2, sp3), s.Radius(radius),
+					s.Background(colDangerSoft), s.Align(s.Center)).Children(func() {
+					dot(toneDanger)
+					ui.Text(func() string {
+						a.watch()
+						msg, _, _ := a.findAssistantMessage(msgID)
+						return msg.Error
+					}).Style(s.FontSize(fsSmall), s.TextColor(colDangerInk), grow1).Selectable()
 				})
-			}
-			if active {
-				ui.Row(c).Gap(sp2).AlignItems(ui.Center).Children(func() {
-					ui.Spinner(c)
-					muted(c, a.assistantStatusLabel(a.assistant.snap.StatusText))
+			})
+
+			ui.Show(func() bool {
+				a.watch()
+				_, isLast, ok := a.findAssistantMessage(msgID)
+				return ok && isLast && a.assistant.snap.Running
+			}, func() {
+				ui.Row().Style(s.Gap(sp2), s.Align(s.Center)).Children(func() {
+					feedback.Spin(a.T("asst.thinking"), feedback.SpinOptions{Size: feedback.SpinSmall})
+					muted(func() string {
+						a.watch()
+						return a.assistantStatusLabel(a.assistant.snap.StatusText)
+					})
 				})
-			}
+			})
 		})
 	})
 }
 
-func (a *App) renderToolBlock(c *ui.Context, tb *assistant.ToolBlock) {
-	p := pal(c)
+type toolBlockKey struct {
+	status         string
+	summary        string
+	changesCount   int
+	hasConfirm     bool
+	confirmID      string
+	confirmSummary string
+	confirmDanger  bool
+	detailsCount   int
+	argsLen        int
+}
 
+func (a *App) findToolBlock(msgID string, blockIdx int) *assistant.ToolBlock {
+	msg, _, ok := a.findAssistantMessage(msgID)
+	if !ok || blockIdx < 0 || blockIdx >= len(msg.Blocks) {
+		return nil
+	}
+	return msg.Blocks[blockIdx].Tool
+}
+
+func (a *App) renderToolBlock(msgID string, blockIdx int, toolID string) {
+	stateMemo := ui.NewMemo(func() toolBlockKey {
+		a.watch()
+		tb := a.findToolBlock(msgID, blockIdx)
+		if tb == nil {
+			return toolBlockKey{}
+		}
+		k := toolBlockKey{
+			status:       tb.Status,
+			summary:      tb.Summary,
+			changesCount: len(tb.Changes),
+			argsLen:      len(tb.Args),
+		}
+		if tb.Confirm != nil {
+			k.hasConfirm = true
+			k.confirmID = tb.Confirm.ID
+			k.confirmSummary = tb.Confirm.Summary
+			k.confirmDanger = tb.Confirm.Danger
+			k.detailsCount = len(tb.Confirm.Details)
+		}
+		return k
+	})
+
+	ui.DynamicOn(stateMemo.Get, func(_ toolBlockKey) {
+		tb := a.findToolBlock(msgID, blockIdx)
+		if tb == nil {
+			return
+		}
+		a.renderToolBlockBody(tb, toolID)
+	})
+}
+
+func (a *App) renderToolBlockBody(tb *assistant.ToolBlock, toolID string) {
 	// High-risk pending confirmation card.
 	if tb.Confirm != nil && tb.Status == assistant.ToolStatusPendingConfirm {
-		borderColor := p.Warning
-		if tb.Confirm.Danger {
-			borderColor = p.Danger
+		confirmInfo := tb.Confirm
+		borderColor := s.Palette.Warning
+		t := toneWarning
+		if confirmInfo.Danger {
+			borderColor = colDangerInk
+			t = toneDanger
 		}
-		ui.Column(c).FillWidth().Gap(sp2).Padding(sp3, sp4).Radius(8).
-			Background(p.Surface).BorderWidth(1).BorderColor(borderColor).Children(func() {
-			ui.Row(c).FillWidth().Gap(sp2).AlignItems(ui.Center).Children(func() {
-				t := toneWarning
-				if tb.Confirm.Danger {
-					t = toneDanger
-				}
-				dot(c, t)
-				ui.Text(c, a.confirmTitle(tb.Confirm)).FontSize(fsBody).FontWeight(600).TextColor(p.Text).Grow(1)
-				chip(c, a.T("asst.pendingConfirm"), t)
+		kit.Card().Key(toolID).BaseStyle(s.Gap(sp2), s.Padding(sp3, sp4)).Style(
+			fillW, s.Radius(8), s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(borderColor),
+		).Children(func() {
+			ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Center)).Children(func() {
+				dot(t)
+				ui.Text(a.confirmTitle(confirmInfo)).Style(s.FontSize(fsBody), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), grow1)
+				chip(a.T("asst.pendingConfirm"), t)
 			})
-			if tb.Confirm.Summary != "" {
-				ui.Text(c, tb.Confirm.Summary).FontSize(fsBody).TextColor(p.Muted).LineHeight(1.45).FillWidth()
+			if confirmInfo.Summary != "" {
+				ui.Text(confirmInfo.Summary).Style(s.FontSize(fsBody), s.TextColor(s.Palette.TextMuted), s.LineHeight(1.45), fillW)
 			}
-			if len(tb.Confirm.Details) > 0 {
-				ui.Column(c).FillWidth().Gap(sp1).Padding(sp2, sp3).Radius(radius).Background(p.Bg).Children(func() {
-					for i, line := range tb.Confirm.Details {
-						ui.Text(c.Key(i), line).Font("monospace").FontSize(fsSmall).TextColor(p.Text).Selectable().FillWidth()
+			if len(confirmInfo.Details) > 0 {
+				ui.Column().Style(fillW, s.Gap(sp1), s.Padding(sp2, sp3), s.Radius(radius), s.Background(s.Palette.Background)).Children(func() {
+					for i, line := range confirmInfo.Details {
+						ui.Text(line).Key(i).Style(s.Font("monospace"), s.FontSize(fsSmall), s.TextColor(s.Palette.Text), fillW).Selectable()
 					}
 				})
 			}
-			disabled := a.isBusy("assistant.confirm") || a.assistant.snap.Running || !a.snap.Online
-			ui.Row(c).FillWidth().Gap(sp2).Justify(ui.End).Margin(sp1, 0, 0, 0).Children(func() {
-				if ui.Button(c, a.T("common.cancel")).Disabled(disabled).Clicked() {
-					a.confirmAssistant(tb.Confirm.ID, false)
-				}
-				var okBtn ui.Element
-				if tb.Confirm.Danger {
-					okBtn = dangerButton(c, a.T("asst.confirmAction"))
+			disabled := func() bool {
+				a.watch()
+				return a.isBusy("assistant.confirm") || a.assistant.snap.Running || !a.snap.Online
+			}
+			ui.Row().Style(fillW, s.Gap(sp2), s.Justify(s.End), s.Margin(sp1, 0, 0, 0)).Children(func() {
+				actionButton(a.T("common.cancel"), func() {
+					a.confirmAssistant(confirmInfo.ID, false)
+				}).Disabled(disabled)
+				if confirmInfo.Danger {
+					dangerButton(a.T("asst.confirmAction"), func() {
+						a.confirmAssistant(confirmInfo.ID, true)
+					}).Disabled(disabled)
 				} else {
-					okBtn = ui.PrimaryButton(c, a.T("asst.confirmAction"))
-				}
-				if okBtn.Disabled(disabled).Clicked() {
-					a.confirmAssistant(tb.Confirm.ID, true)
+					primaryButton(a.T("asst.confirmAction"), func() {
+						a.confirmAssistant(confirmInfo.ID, true)
+					}).Disabled(disabled)
 				}
 			})
 		})
@@ -549,24 +806,25 @@ func (a *App) renderToolBlock(c *ui.Context, tb *assistant.ToolBlock) {
 
 	// Mutation / diff card (shows exact before -> after changes inline).
 	if len(tb.Changes) > 0 || tb.Confirm != nil || tb.Status == assistant.ToolStatusError {
-		ui.Column(c).FillWidth().Gap(sp2).Padding(sp2+2, sp3).Radius(radius).
-			Background(p.Surface).BorderWidth(1).BorderColor(p.Divider).Children(func() {
-			ui.Row(c).FillWidth().Gap(sp2).AlignItems(ui.Center).Children(func() {
-				dot(c, t)
-				ui.Text(c, a.toolDisplayName(tb.Name)).FontSize(fsSmall).FontWeight(600).TextColor(p.Text)
+		kit.Card().Key(toolID).BaseStyle(s.Gap(sp2), s.Padding(sp2+2, sp3)).Style(
+			fillW, s.Background(s.Palette.Surface), s.BorderColor(colDivider),
+		).Children(func() {
+			ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Center)).Children(func() {
+				dot(t)
+				ui.Text(a.toolDisplayName(tb.Name)).Style(s.FontSize(fsSmall), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 				if tb.Summary != "" {
-					muted(c, tb.Summary).SingleLine().Grow(1).Tooltip(tb.Summary)
+					muted(tb.Summary).Style(s.SingleLine(true), grow1).Tooltip(tb.Summary)
 				} else {
-					ui.Spacer(c)
+					ui.Spacer()
 				}
-				chip(c, statusLabel, t)
+				chip(statusLabel, t)
 			})
 			if len(tb.Changes) > 0 {
-				ui.Column(c).FillWidth().Gap(sp1).Children(func() {
+				ui.Column().Style(fillW, s.Gap(sp1)).Children(func() {
 					for i, ch := range tb.Changes {
-						ui.Row(c.Key(i)).FillWidth().Gap(sp2).AlignItems(ui.Center).Children(func() {
-							ui.Text(c, ch.Field).Font("monospace").FontSize(fsSmall).TextColor(p.Muted).Shrink(0)
-							ui.Text(c, ch.Before+"  →  "+ch.After).FontSize(fsSmall).TextColor(p.Text).Selectable().Grow(1)
+						ui.Row().Key(i).Style(fillW, s.Gap(sp2), s.Align(s.Center)).Children(func() {
+							ui.Text(ch.Field).Style(s.Font("monospace"), s.FontSize(fsSmall), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
+							ui.Text(ch.Before+"  →  "+ch.After).Style(s.FontSize(fsSmall), s.TextColor(s.Palette.Text), grow1).Selectable()
 						})
 					}
 				})
@@ -576,47 +834,51 @@ func (a *App) renderToolBlock(c *ui.Context, tb *assistant.ToolBlock) {
 	}
 
 	// Compact collapsible pill for read-only / simple action steps.
-	if a.assistant.expandedTools == nil {
-		a.assistant.expandedTools = map[string]bool{}
+	open := func() bool {
+		a.watch()
+		return a.assistant.expandedTools[toolID]
 	}
-	open := a.assistant.expandedTools[tb.ID]
-	ui.Column(c).FillWidth().Gap(sp1).Padding(sp1+2, sp3).Radius(radius).Background(p.Surface).Children(func() {
-		row := ui.Row(c).FillWidth().Gap(sp2).AlignItems(ui.Center).Cursor(ui.CursorPointer).Children(func() {
+	argsText := string(tb.Args)
+	ui.Column().Key(toolID).Style(fillW, s.Gap(sp1), s.Padding(sp1+2, sp3), s.Radius(radius), s.Background(s.Palette.Surface)).Children(func() {
+		ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Center), s.Cursor(s.CursorPointer)).OnClick(func() {
+			if a.assistant.expandedTools == nil {
+				a.assistant.expandedTools = map[string]bool{}
+			}
+			a.assistant.expandedTools[toolID] = !a.assistant.expandedTools[toolID]
+			a.bump()
+		}).Children(func() {
 			if tb.Status == assistant.ToolStatusRunning {
-				ui.Spinner(c)
+				feedback.Spin(a.T("asst.toolRunning"), feedback.SpinOptions{Size: feedback.SpinSmall})
 			} else {
-				dot(c, t)
+				dot(t)
 			}
-			ui.Text(c, a.toolDisplayName(tb.Name)).FontSize(fsSmall).FontWeight(600).TextColor(p.Text)
+			ui.Text(a.toolDisplayName(tb.Name)).Style(s.FontSize(fsSmall), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 			if tb.Summary != "" {
-				muted(c, tb.Summary).SingleLine().Grow(1)
+				muted(tb.Summary).Style(s.SingleLine(true), grow1)
 			} else {
-				ui.Spacer(c)
+				ui.Spacer()
 			}
-			muted(c, statusLabel)
+			muted(statusLabel)
 		})
-		if row.Clicked() {
-			a.assistant.expandedTools[tb.ID] = !open
-		}
-		if open && len(tb.Args) > 0 {
-			ui.Text(c, string(tb.Args)).Font("monospace").FontSize(fsSmall).TextColor(p.Muted).Selectable().FillWidth()
+		if argsText != "" {
+			layout.Collapse(open, func() {
+				ui.Text(argsText).Style(s.Font("monospace"), s.FontSize(fsSmall), s.TextColor(s.Palette.TextMuted), fillW).Selectable()
+			})
 		}
 	})
 }
 
-func (a *App) assistantComposer(c *ui.Context) {
+func (a *App) assistantComposer() {
 	as := &a.assistant
-	p := pal(c)
-	ui.Column(c).FillWidth().AlignItems(ui.Center).Padding(sp3, sp5, sp4, sp5).
-		BorderWidth(1, 0, 0, 0).BorderColor(p.Divider).Children(func() {
-		ui.Column(c).FillWidth().MaxWidth(760).Gap(sp2).Padding(sp2+2, sp3).Radius(10).
-			Background(p.Surface).BorderWidth(1).BorderColor(p.Border).Children(func() {
-			ui.TextArea(c.Key("assistant-input"), &as.input).
-				FillWidth().MinHeight(44).MaxHeight(136).
-				BorderWidth(0).Background(ui.Transparent).
+	inputSig := bindSignal(a, &as.input)
+
+	ui.Column().Style(fillW, s.Align(s.Center), s.Padding(sp3, sp5, sp4, sp5),
+		s.BorderWidth(1, 0, 0, 0), s.BorderColor(colDivider)).Children(func() {
+		kit.Card().BaseStyle(s.Gap(sp2), s.Padding(sp2+2, sp3)).Style(
+			fillW, s.MaxWidth(760), s.Radius(10), s.Background(s.Palette.Surface),
+		).Children(func() {
+			ui.TextArea(inputSig).
 				Placeholder(a.T("asst.placeholder")).
-				Label(a.T("nav.assistant")).
-				Disabled(!a.snap.Online || !a.snap.Status.Assistant).
 				OnTextKey(func(k ui.TextKey) bool {
 					if k.Key == ui.KeyEnter && k.Mods&(ui.Shift|ui.Ctrl|ui.Alt|ui.Super) == 0 {
 						text := strings.TrimSpace(k.Text())
@@ -627,22 +889,46 @@ func (a *App) assistantComposer(c *ui.Context) {
 						return true
 					}
 					return false
+				}).
+				OnChange(func() {
+					as.input = inputSig.Peek()
+					a.bump()
+				}).
+				Key("assistant-input").
+				Label(a.T("nav.assistant")).
+				Disabled(func() bool {
+					a.watch()
+					return !a.snap.Online || !a.snap.Status.Assistant
+				}).
+				Style(fillW, s.MinHeight(44), s.MaxHeight(136), s.BorderWidth(0), s.Background(s.Transparent))
+
+			ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Center)).Children(func() {
+				ui.Show(func() bool {
+					a.watch()
+					return a.assistantHasPendingConfirm()
+				}, func() {
+					muted(a.T("asst.resolveFirst")).Style(s.TextColor(s.Palette.Warning), grow1)
+				}, func() {
+					muted(a.T("asst.hint")).Style(grow1)
 				})
-			ui.Row(c).FillWidth().Gap(sp2).AlignItems(ui.Center).Children(func() {
-				if a.assistantHasPendingConfirm() {
-					muted(c, a.T("asst.resolveFirst")).TextColor(p.Warning).Grow(1)
-				} else {
-					muted(c, a.T("asst.hint")).Grow(1)
-				}
-				if as.snap.Running {
-					if dangerButton(c, a.T("asst.stop")).Disabled(a.isBusy("assistant.stop")).Clicked() {
+				ui.Show(func() bool {
+					a.watch()
+					return as.snap.Running
+				}, func() {
+					dangerButton(a.T("asst.stop"), func() {
 						a.stopAssistantRun()
-					}
-				} else {
-					if ui.PrimaryButton(c, a.T("asst.send")).Disabled(!a.canSendAssistant()).Clicked() {
+					}).Disabled(func() bool {
+						a.watch()
+						return a.isBusy("assistant.stop")
+					})
+				}, func() {
+					primaryButton(a.T("asst.send"), func() {
 						a.sendAssistant(as.input)
-					}
-				}
+					}).Disabled(func() bool {
+						a.watch()
+						return !a.canSendAssistant()
+					})
+				})
 			})
 		})
 	})

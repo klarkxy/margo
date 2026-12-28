@@ -7,13 +7,15 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ELY-Open-Source/CrychicUI/button"
+	"github.com/ELY-Open-Source/CrychicUI/overlay"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/assistant"
 )
 
-func navWidth(c *ui.Context) float32 {
-	w, _ := c.Size()
+func navWidth(w float32) float32 {
 	if w < 960 {
 		return 148
 	}
@@ -23,193 +25,285 @@ func navWidth(c *ui.Context) float32 {
 	return 184
 }
 
-// shell lays out the sidebar, the global notices and the current page.
-func (a *App) shell(c *ui.Context) {
-	p := pal(c)
-	a.frameHints = fetchHints{}
-	ui.Row(c).Fill().Disabled(a.exiting).AlignItems(ui.Stretch).Children(func() {
-		ui.Column(c).Width(navWidth(c)).Shrink(0).FillHeight().Background(p.Sidebar).
-			BorderWidth(0, 1, 0, 0).BorderColor(p.Divider).Children(func() {
-			a.brand(c)
-			navTheme := *c.Theme()
-			_, height := c.Size()
-			if height < 640 {
-				navTheme.Spacing = 3
-			}
-			navTheme.Accent, navTheme.InactiveAccent, navTheme.AccentText = p.AccentInk, p.AccentInk, p.Bg
-			ui.Themed(c, &navTheme).Background(ui.Transparent).FillWidth().Grow(1).Children(func() { a.navigation(c) })
-			a.serviceBlock(c)
+// shell lays out the sidebar, the global notices and the current page once on
+// mount; reactive bindings drive all subsequent updates.
+func (a *App) shell() {
+	c := ui.Current()
+	size := c.Size()
+
+	ui.Effect(func() {
+		a.watch()
+		a.ensureAssistantStream()
+		a.publishHints()
+	})
+
+	ui.Row().Style(fillStyle, s.Align(s.Stretch)).Disabled(func() bool {
+		a.watch()
+		return a.exiting
+	}).Children(func() {
+		ui.Column().Style(
+			s.Width(func() s.Length { return s.Px(navWidth(size.Get().Width)) }),
+			s.NoShrink(true), fillH, s.Background(colSidebar),
+			s.BorderWidth(0, 1, 0, 0), s.BorderColor(colDivider),
+		).Children(func() {
+			a.brand()
+			ui.Themed(func() *ui.Theme {
+				t := *c.Theme()
+				p := &lightPalette
+				if t.Dark {
+					p = &darkPalette
+				}
+				if size.Get().Height < 640 {
+					t.Spacing = 3
+				}
+				t.Accent, t.InactiveAccent, t.AccentText = p.AccentInk, p.AccentInk, p.Bg
+				return &t
+			}).Style(s.Background(s.Transparent), fillW, growV).Children(func() { a.navigation() })
+			a.serviceBlock()
 		})
-		ui.Column(c).Grow(1).FillHeight().Children(func() {
-			a.alerts(c)
-			ui.Column(c).Grow(1).FillWidth().Disabled(a.isBusy("config.save")).Children(func() {
-				if a.setupNeeded() {
-					a.setupView(c)
-					return
-				}
-				switch Page(a.page) {
-				case PageAssistant:
-					a.assistantView(c)
-				case PageHistory:
-					a.historyView(c)
-				case PageRepos:
-					a.reposView(c)
-				case PageUsage:
-					a.usageView(c)
-				case PageSettings:
-					a.settingsView(c)
-				default:
-					a.prsView(c)
-				}
+		ui.Column().Style(grow1, fillH).Children(func() {
+			a.alerts()
+			ui.Column().Style(growV, fillW).Disabled(func() bool {
+				a.watch()
+				return a.isBusy("config.save")
+			}).Children(func() {
+				ui.DynamicOn(func() string {
+					a.watch()
+					if a.setupNeeded() {
+						return "setup"
+					}
+					return a.page
+				}, func(dest string) {
+					if dest == "setup" {
+						a.setupView()
+						return
+					}
+					switch Page(dest) {
+					case PageAssistant:
+						a.assistantView()
+					case PageHistory:
+						a.historyView()
+					case PageRepos:
+						a.reposView()
+					case PageUsage:
+						a.usageView()
+					case PageSettings:
+						a.settingsView()
+					default:
+						a.prsView()
+					}
+				})
 			})
-			a.saveBar(c)
+			a.saveBar()
 		})
 	})
-	a.ensureAssistantStream()
-	a.workerStreamDialog(c)
-	a.publishHints()
+	a.workerStreamDialog()
 }
 
-func (a *App) brand(c *ui.Context) {
-	p := pal(c)
-	ui.Row(c).FillWidth().Gap(sp2).Padding(sp4, sp4, sp3, sp4).AlignItems(ui.Center).Children(func() {
-		ui.Box(c).Size(22, 22).Radius(6).Background(p.Accent).Center().Children(func() {
-			ui.Text(c, "M").FontSize(fsBody).Bold().TextColor(p.AccentText)
+func (a *App) brand() {
+	ui.Row().Style(fillW, s.Gap(sp2), s.Padding(sp4, sp4, sp3, sp4), s.Align(s.Center)).Children(func() {
+		ui.Box().Style(s.Width(22), s.Height(22), s.Radius(radius), s.Background(s.Palette.Accent),
+			s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+			ui.Text("M").Style(s.FontSize(fsBody), s.FontWeight(s.Bold), s.TextColor(s.Palette.AccentText))
 		})
-		ui.Text(c, "Margo").FontSize(fsSection).Bold().TextColor(p.Text)
+		ui.Text("Margo").Style(s.FontSize(fsSection), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text))
 	})
 }
 
-func (a *App) navigation(c *ui.Context) {
-	queue := a.snap.queueStats()
-	page := a.page
+func (a *App) currentNavID() string {
 	if a.setupNeeded() {
-		page = ""
-	} else if page == string(PagePRs) && a.prs.scope != "" {
-		page = string(a.prs.scope)
+		return ""
 	}
-	nav := ui.Sidebar(c, &page, func() {
-		ui.SidebarItem(c, string(PagePRs), pullIcon, a.T("nav.prs")).Children(func() {
-			if queue.counts == nil {
-				ui.Badge(c, "—")
-			} else if queue.attention > 0 {
-				chip(c, fmt.Sprint(queue.attention), toneAccent).Tooltip(a.T("pr.attention"))
-			}
+	if a.page == string(PagePRs) && a.prs.scope != "" {
+		return string(a.prs.scope)
+	}
+	return a.page
+}
+
+func (a *App) navigation() {
+	stats := ui.NewMemoFunc(func() queueStats {
+		a.watch()
+		return a.snap.queueStats()
+	}, nil)
+	navSel := bindValue(a, a.currentNavID)
+	ui.Sidebar(navSel, func() {
+		ui.SidebarItem(string(PagePRs), pullIcon, a.T("nav.prs")).Children(func() {
+			ui.Show(func() bool { return stats.Get().counts == nil }, func() {
+				ui.Badge("—")
+			}, func() {
+				ui.Show(func() bool { return stats.Get().attention > 0 }, func() {
+					chip(func() string { return fmt.Sprint(stats.Get().attention) }, toneAccent).
+						Tooltip(a.T("pr.attention"))
+				})
+			})
 		})
-		ui.SidebarItem(c, string(PageAssistant), assistantIcon, a.T("nav.assistant")).Children(func() {
-			if a.assistantHasPendingConfirm() {
-				chip(c, "!", toneWarning).Tooltip(a.T("asst.pendingConfirm"))
-			}
+		ui.SidebarItem(string(PageAssistant), assistantIcon, a.T("nav.assistant")).Children(func() {
+			ui.Show(func() bool {
+				a.watch()
+				return a.assistantHasPendingConfirm()
+			}, func() {
+				chip("!", toneWarning).Tooltip(a.T("asst.pendingConfirm"))
+			})
 		})
-		ui.SidebarItem(c, string(PageHistory), historyIcon, a.T("nav.history"))
-		ui.SidebarItem(c, string(PageRepos), repoIcon, a.T("nav.repos"))
-		ui.SidebarItem(c, string(PageUsage), usageIcon, a.T("nav.usage"))
-		ui.SidebarItem(c, string(PageSettings), settingsIcon, a.T("nav.settings"))
-		a.queueNavigation(c, queue.counts)
-	}).FillWidth().Grow(1).Background(ui.Transparent).Label("Margo")
-	if nav.Changed() {
+		ui.SidebarItem(string(PageHistory), historyIcon, a.T("nav.history"))
+		ui.SidebarItem(string(PageRepos), repoIcon, a.T("nav.repos"))
+		ui.SidebarItem(string(PageUsage), usageIcon, a.T("nav.usage"))
+		ui.SidebarItem(string(PageSettings), settingsIcon, a.T("nav.settings"))
+		a.queueNavigation(stats)
+	}).Style(fillW, growV, s.Background(s.Transparent)).Label("Margo").OnChange(func() {
+		chosen := navSel.Peek()
 		if a.setupNeeded() {
 			a.setup.force = false
 			a.setSetupHidden(true)
 		}
-		if slices.Contains(queueScopes[:], queueScope(page)) {
-			a.selectQueue(queueScope(page))
+		if slices.Contains(queueScopes[:], queueScope(chosen)) {
+			a.selectQueue(queueScope(chosen))
 		} else {
-			a.navigate(Page(page))
+			a.navigate(Page(chosen))
 		}
+	})
+}
+
+func (a *App) serviceStatusInfo() (tone, string) {
+	snap := a.snap
+	starting, _ := a.serviceStartState()
+	switch {
+	case !snap.Online && starting:
+		return toneInfo, a.T("service.starting")
+	case !snap.Online:
+		return toneDanger, a.T("service.offline")
+	case snap.Status.Readiness == api.DaemonStopping:
+		return toneInfo, a.T("tray.exiting")
+	case snap.Status.Readiness == api.DaemonRecoveryFailed:
+		return toneDanger, a.T("queue.unhealthy")
+	case snap.Status.Readiness == api.DaemonStarting:
+		return toneInfo, a.T("service.recovering")
+	case snap.Status.Paused:
+		return toneWarning, a.T("service.paused")
+	case pollFailed(snap.Status):
+		return toneWarning, a.T("queue.pollFailed")
+	default:
+		return toneSuccess, a.T("service.online")
 	}
 }
 
 // serviceBlock shows the service state at the bottom of the sidebar.
-func (a *App) serviceBlock(c *ui.Context) {
-	p := pal(c)
-	s := a.snap
-	starting, _ := a.serviceStartState()
-	t, label := toneDanger, a.T("service.offline")
-	switch {
-	case !s.Online && starting:
-		t, label = toneInfo, a.T("service.starting")
-	case !s.Online:
-	case s.Status.Readiness == api.DaemonStopping:
-		t, label = toneInfo, a.T("tray.exiting")
-	case s.Status.Readiness == api.DaemonRecoveryFailed:
-		t, label = toneDanger, a.T("queue.unhealthy")
-	case s.Status.Readiness == api.DaemonStarting:
-		t, label = toneInfo, a.T("service.recovering")
-	case s.Status.Paused:
-		t, label = toneWarning, a.T("service.paused")
-	case pollFailed(s.Status):
-		t, label = toneWarning, a.T("queue.pollFailed")
-	default:
-		t, label = toneSuccess, a.T("service.online")
-	}
-	block := ui.Column(c).FillWidth().Gap(sp1).Padding(sp3, sp3).BorderWidth(1, 0, 0, 0).BorderColor(p.Divider)
-	block.Children(func() {
-		row := ui.Row(c).FillWidth().Gap(sp2).AlignItems(ui.Center).Cursor(ui.CursorPointer).Children(func() {
-			dot(c, t)
-			ui.Text(c, label).FontSize(fsBody).FontWeight(600).TextColor(p.Text).Grow(1)
-			if s.Online {
-				infoTip(c, a.T("service.details"))
-			}
-		})
-		if row.Clicked() && s.Online {
-			a.settings.statusOpen = !a.settings.statusOpen
+func (a *App) serviceBlock() {
+	statusOpen := bindSignal(a, &a.settings.statusOpen)
+	ui.Watch(statusOpen.Get, func(v, prev bool) {
+		if v != prev && a.settings.statusOpen != v {
+			a.settings.statusOpen = v
+			a.bump()
 		}
-		ui.Popover(c, row, &a.settings.statusOpen, func() { a.serviceDetails(c) })
-		if s.Online {
-			running := s.Status.Running
-			if s.Status.Concurrency > 0 && running > s.Status.Concurrency {
-				muted(c, a.Tf("queue.extra", s.Status.Concurrency, running-s.Status.Concurrency)).
-					Tooltip(a.Tf("queue.capacity", running, s.Status.Concurrency))
-			} else if s.Status.Concurrency > 0 {
-				muted(c, a.Tf("service.reviewing", running, s.Status.Concurrency))
-			} else {
-				muted(c, a.Tf("queue.reviews", running))
-			}
-			if w := s.Status.Workers; w != nil {
-				muted(c, a.Tf("queue.workers", w.Active, w.Limit))
-			}
-			key := "service.pause"
-			if s.Status.Paused {
-				key = "service.resume"
-			}
-			if ui.Button(c, a.T(key)).Tooltip(a.T("service.pauseHint")).Disabled(a.isBusy("service.pause") || s.Status.Draining()).FillWidth().Margin(sp1, 0, 0, 0).Clicked() {
-				paused := s.Status.Paused
+	})
+	ui.Column().Style(fillW, s.Gap(sp1), s.Padding(sp3, sp3),
+		s.BorderWidth(1, 0, 0, 0), s.BorderColor(colDivider)).Children(func() {
+		row := ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Center), s.Cursor(s.CursorPointer)).
+			OnClick(func() {
+				if a.snap.Online {
+					a.settings.statusOpen = !a.settings.statusOpen
+					a.bump()
+				}
+			}).Children(func() {
+			dotDyn(func() tone {
+				a.watch()
+				t, _ := a.serviceStatusInfo()
+				return t
+			})
+			ui.Text(func() string {
+				a.watch()
+				_, label := a.serviceStatusInfo()
+				return label
+			}).Style(s.FontSize(fsBody), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), grow1)
+			ui.Show(func() bool { a.watch(); return a.snap.Online }, func() {
+				infoTip(a.T("service.details"))
+			})
+		})
+		overlay.PopoverCard(row, statusOpen, func() { a.serviceDetails() })
+
+		ui.Show(func() bool { a.watch(); return a.snap.Online }, func() {
+			muted(func() string {
+				a.watch()
+				st := a.snap.Status
+				running := st.Running
+				if st.Concurrency > 0 && running > st.Concurrency {
+					return a.Tf("queue.extra", st.Concurrency, running-st.Concurrency)
+				}
+				if st.Concurrency > 0 {
+					return a.Tf("service.reviewing", running, st.Concurrency)
+				}
+				return a.Tf("queue.reviews", running)
+			}).Tooltip(func() string {
+				a.watch()
+				st := a.snap.Status
+				if st.Concurrency > 0 && st.Running > st.Concurrency {
+					return a.Tf("queue.capacity", st.Running, st.Concurrency)
+				}
+				return ""
+			})
+			ui.Show(func() bool { a.watch(); return a.snap.Status.Workers != nil }, func() {
+				muted(func() string {
+					a.watch()
+					if w := a.snap.Status.Workers; w != nil {
+						return a.Tf("queue.workers", w.Active, w.Limit)
+					}
+					return ""
+				})
+			})
+			button.Outline(func() string {
+				a.watch()
+				if a.snap.Status.Paused {
+					return a.T("service.resume")
+				}
+				return a.T("service.pause")
+			}, func() {
+				paused := a.snap.Status.Paused
 				a.do("service.pause", func(ctx context.Context) error {
 					if paused {
 						return a.client.Resume(ctx)
 					}
 					return a.client.Pause(ctx)
 				}, func(err error) { a.toastErr(err) })
-			}
-		} else if !starting && a.StartService != nil {
-			if ui.Button(c, a.T("service.start")).FillWidth().Clicked() {
-				go a.StartService()
-			}
-		}
+			}).Tooltip(a.T("service.pauseHint")).Disabled(func() bool {
+				a.watch()
+				return a.isBusy("service.pause") || a.snap.Status.Draining()
+			}).Style(fillW, s.Margin(sp1, 0, 0, 0))
+		}, func() {
+			ui.Show(func() bool {
+				a.watch()
+				starting, _ := a.serviceStartState()
+				return !starting && a.StartService != nil
+			}, func() {
+				button.Solid(a.T("service.start"), func() {
+					a.startService()
+				}).Style(fillW)
+			})
+		})
 	})
 }
 
 // serviceDetails lists the low-frequency service facts.
-func (a *App) serviceDetails(c *ui.Context) {
-	s := a.snap
-	st := s.Status
-	ui.Column(c).Width(300).Gap(sp2).Padding(sp1).Children(func() {
-		if h := st.Health; h != nil && h.LastSuccessfulPollAt != nil {
-			kv(c, a.T("service.lastPoll"), fmtClock(*h.LastSuccessfulPollAt))
-		}
-		if w := st.Workers; w != nil {
-			kv(c, a.T("service.workers"), fmt.Sprintf("%d/%d", w.Active, w.Limit))
-		}
-		kv(c, a.T("service.hourStarts"), limitText(a, int64(st.Watch.Hour), int64(st.Watch.HourLimit), false))
-		kv(c, a.T("service.dayStarts"), limitText(a, int64(st.Watch.Day), int64(st.Watch.DayLimit), false))
-		kv(c, a.T("service.dayTokens"), limitText(a, st.Watch.DayTokens, st.Watch.DayTokenLimit, true))
-		kv(c, a.T("service.version"), st.Version)
-		muted(c, a.T("service.pauseHint")).FillWidth()
-		if ui.Button(c, a.T("service.limits")).FillWidth().Clicked() {
-			a.settings.statusOpen = false
-			a.jumpLimits()
-		}
+func (a *App) serviceDetails() {
+	ui.Dynamic(func() {
+		a.watch()
+		st := a.snap.Status
+		ui.Column().Style(fillW, s.Gap(sp2)).Children(func() {
+			if h := st.Health; h != nil && h.LastSuccessfulPollAt != nil {
+				kv(a.T("service.lastPoll"), fmtClock(*h.LastSuccessfulPollAt))
+			}
+			if w := st.Workers; w != nil {
+				kv(a.T("service.workers"), fmt.Sprintf("%d/%d", w.Active, w.Limit))
+			}
+			kv(a.T("service.hourStarts"), limitText(a, int64(st.Watch.Hour), int64(st.Watch.HourLimit), false))
+			kv(a.T("service.dayStarts"), limitText(a, int64(st.Watch.Day), int64(st.Watch.DayLimit), false))
+			kv(a.T("service.dayTokens"), limitText(a, st.Watch.DayTokens, st.Watch.DayTokenLimit, true))
+			kv(a.T("service.version"), st.Version)
+			muted(a.T("service.pauseHint")).Style(fillW)
+			button.Outline(a.T("service.limits"), func() {
+				a.settings.statusOpen = false
+				a.jumpLimits()
+			}).Style(fillW)
+		})
 	})
 }
 
@@ -234,35 +328,65 @@ type alert struct {
 	run    func()
 }
 
+type alertSnap struct {
+	expanded bool
+	items    []alert
+}
+
+func sameAlerts(a, b alertSnap) bool {
+	if a.expanded != b.expanded || len(a.items) != len(b.items) {
+		return false
+	}
+	for i := range a.items {
+		if a.items[i].tone != b.items[i].tone || a.items[i].text != b.items[i].text || a.items[i].action != b.items[i].action {
+			return false
+		}
+	}
+	return true
+}
+
 // Show one alert at a time. Other notices expand on demand.
-func (a *App) alerts(c *ui.Context) {
-	list := a.collectAlerts()
-	if len(list) == 0 {
-		return
-	}
-	shown := list
-	if !a.settings.alertsExpanded && len(shown) > 1 {
-		shown = shown[:1]
-	}
-	ui.Column(c).FillWidth().Children(func() {
-		for i, al := range shown {
-			ui.Column(c.Key(i)).FillWidth().Children(func() {
-				if banner(c, al.tone, al.text, al.action) && al.run != nil {
-					al.run()
-				}
-			})
-		}
-		if len(list) > 1 {
-			label := a.Tf("alert.more", len(list)-1)
-			if a.settings.alertsExpanded {
-				label = a.T("alert.fewer")
+func (a *App) alerts() {
+	snapMemo := ui.NewMemoFunc(func() alertSnap {
+		a.watch()
+		return alertSnap{expanded: a.settings.alertsExpanded, items: a.collectAlerts()}
+	}, sameAlerts)
+
+	ui.Show(func() bool { return len(snapMemo.Get().items) > 0 }, func() {
+		ui.Dynamic(func() {
+			cur := snapMemo.Get()
+			list := cur.items
+			if len(list) == 0 {
+				return
 			}
-			ui.Row(c).FillWidth().Padding(sp1, sp5).Children(func() {
-				if ui.Button(c, label).Clicked() {
-					a.settings.alertsExpanded = !a.settings.alertsExpanded
+			shown := list
+			if !cur.expanded && len(shown) > 1 {
+				shown = shown[:1]
+			}
+			ui.Column().Style(fillW).Children(func() {
+				for _, al := range shown {
+					item := al
+					banner(item.tone, item.text, item.action, func() {
+						if item.run != nil {
+							item.run()
+							a.bump()
+						}
+					})
+				}
+				if len(list) > 1 {
+					label := a.Tf("alert.more", len(list)-1)
+					if cur.expanded {
+						label = a.T("alert.fewer")
+					}
+					ui.Row().Style(fillW, s.Padding(sp1, sp5)).Children(func() {
+						button.Ghost(label, func() {
+							a.settings.alertsExpanded = !a.settings.alertsExpanded
+							a.bump()
+						})
+					})
 				}
 			})
-		}
+		})
 	})
 }
 
@@ -393,6 +517,7 @@ func (a *App) collectAlerts() []alert {
 		out = append(out, alert{tone: toneWarning, text: a.Tf("alert.configIssues", len(s.Config.Issues), firstLine(s.Config.Issues[0].Message)), action: a.T("alert.view"), run: func() {
 			a.navigate(PageSettings)
 			a.settings.jump = "about"
+			a.bump()
 		}})
 	}
 	if s.ConfigLoaded && s.Config.RestartRequired {
@@ -411,6 +536,7 @@ func (a *App) leaveSetup() {
 	if a.setup.force || a.setup.started {
 		a.setup.force = false
 		a.setup.hidden = true
+		a.bump()
 	}
 }
 
@@ -420,12 +546,14 @@ func (a *App) jumpRepos(filter int) {
 	a.repos.tab = 0
 	a.repos.filter = filter
 	a.repos.selected, a.repos.query = "", ""
+	a.bump()
 }
 
 func (a *App) jumpSettings(id string) {
 	a.leaveSetup()
 	a.navigate(PageSettings)
 	a.settings.jump = id
+	a.bump()
 }
 func (a *App) jumpLimits() {
 	a.jumpSettings("limits")

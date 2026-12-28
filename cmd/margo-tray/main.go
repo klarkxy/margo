@@ -595,7 +595,7 @@ func main() {
 		model.SetWindowVisible(true)
 		triggerPoll()
 		if win != nil {
-			win.Invalidate()
+			win.Update(model.SyncUI)
 			win.Show()
 			win.Focus()
 		}
@@ -623,7 +623,7 @@ func main() {
 		})
 		model.Redraw = func() {
 			if win != nil && model.WindowVisible() {
-				win.Invalidate()
+				win.Update(model.SyncUI)
 			}
 		}
 		win.OnClose(func(e *mygo.CloseEvent) {
@@ -742,7 +742,7 @@ func main() {
 					}
 				}
 				if win != nil && model.WindowVisible() {
-					win.Invalidate()
+					win.Update(model.SyncUI)
 				}
 			}
 			for {
