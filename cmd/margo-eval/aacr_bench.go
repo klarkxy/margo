@@ -887,6 +887,8 @@ func runAACRCommand(args []string) int {
 			Effort:        settings.Effort,
 			Language:      cfg.Language,
 			Plan:          planMode,
+			SurveyTurns:   cfg.SurveyTurns,
+			ReviewerTurns: cfg.ReviewerTurns,
 			Pool:          evalWorkerPool(cfg),
 			ContextWindow: resolved.ContextWindow,
 			IdleTimeout:   settings.IdleTimeout,

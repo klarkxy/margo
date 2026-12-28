@@ -44,6 +44,9 @@ func StableToolChoiceCache(client Streamer, model string) bool {
 	return ok && c.ToolChoiceNoneBreaksCache(model)
 }
 
+// UnlimitedTurns removes only the model turn ceiling. Zero retains the default.
+const UnlimitedTurns = -1
+
 type RunConfig struct {
 	Model                     string
 	CheckpointModel           string
@@ -56,6 +59,7 @@ type RunConfig struct {
 	RetryFinish               func(json.RawMessage) error
 	TextCompletion            *TextCompletion
 	MaxTurns                  int
+	TurnReminder              func(completedTurn int) string
 	MaxTokens                 int
 	ContextWindow             int
 	MaxInputTokens            int
@@ -276,7 +280,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		return st
 	}
 	captureCheckpoint := func(completedTurn int) *TurnCheckpoint {
-		if cfg.OnCheckpoint == nil || ctx.Err() != nil || completedTurn >= cfg.MaxTurns ||
+		if cfg.OnCheckpoint == nil || ctx.Err() != nil || (cfg.MaxTurns != UnlimitedTurns && completedTurn >= cfg.MaxTurns) ||
 			limitReminderUsed || contextFuseActive || stats.FormatRetries != 0 {
 			return nil
 		}
@@ -306,7 +310,10 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 	var slowest time.Duration
 	completingText := false
 	for turn := startTurn; ; turn++ {
-		if turn > cfg.MaxTurns {
+		if err := ctx.Err(); err != nil {
+			return Result{Usage: deltaUsage, Messages: messages, Stats: resultStats()}, err
+		}
+		if cfg.MaxTurns != UnlimitedTurns && turn > cfg.MaxTurns {
 			if stats.StopReason == StopReasonNone {
 				stats.StopReason = StopReasonTurns
 			}
@@ -577,7 +584,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			cfg.OnToolResults(messages, calls, results)
 		}
 		messages = append(messages, llm.Message{Role: "user", Parts: results})
-		turnsLeft := cfg.MaxTurns - turn
+		turnsNear := cfg.MaxTurns != UnlimitedTurns && cfg.MaxTurns-turn <= 2
 		checkTimeNear := func() bool {
 			if cfg.RemainingTime != nil {
 				if rem, total, ok := cfg.RemainingTime(); ok {
@@ -602,7 +609,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			limitReason = StopReasonContextWindow
 		case tokenNear:
 			limitReason = StopReasonTokens
-		case turnsLeft <= 2:
+		case turnsNear:
 			limitReason = StopReasonTurns
 		}
 		var injectedCause, wrapUpCause string
@@ -671,6 +678,15 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 					injectedCause, wrapUpCause = hint.Cause, hint.Cause
 				}
 			default:
+			}
+		}
+		// Recurring guidance follows the absolute completed turn, including
+		// restored progress. Keep it out of the one-shot cause list and the
+		// clean checkpoint. Time and output reminders remain independent.
+		if !toolsDisabled && !limitReminderActive && cfg.TurnReminder != nil {
+			text := cfg.TurnReminder(turn)
+			if appendAttemptReminder(&messages, frozenEnd, text) && injectedCause == "" {
+				injectedCause = "soft_turn"
 			}
 		}
 		if snapshot != nil {

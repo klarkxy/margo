@@ -296,7 +296,7 @@ func TestCheckpointLegacySoftWrapUpKeepsSearchAndEvidence(t *testing.T) {
 }
 
 func TestLegacyUpgradeStripsAttemptRemindersOnWire(t *testing.T) {
-	for _, hint := range []string{surveyTurnMessage, directionOutputMessage} {
+	for _, hint := range []string{legacySurveyTurnMessage, surveyTurnMessage, surveySecondTurnMessage, legacyReviewerTurnMessage, directionOutputMessage} {
 		opts, common, old, key := legacyFixture(t)
 		msgs := []llm.Message{llm.TextMessage("user", hint),
 			{Role: "assistant", Parts: []llm.Part{{Kind: llm.PartToolUse, ToolUse: &llm.ToolUse{ID: "r", Name: "read_file", Args: json.RawMessage("{}")}}}},

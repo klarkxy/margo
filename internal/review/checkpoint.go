@@ -368,7 +368,7 @@ func checkpointFingerprint(common CommonPrompts, opts Options, snap *checklistSn
 		writePart(common.Change)
 	}
 	hints := common.changeHintsFor(opts.Input)
-	scaleBudget := opts.effectiveScaleBudget()
+	turns := opts.ReviewerTurns.Resolved()
 	writePart(surveyTaskForOpts(common, opts, snap))
 	writePart(planTaskWithHints(opts.Input, hints, opts.Language))
 	if snap != nil {
@@ -379,7 +379,8 @@ func checkpointFingerprint(common CommonPrompts, opts Options, snap *checklistSn
 	writePart(opts.Language)
 	writePart(normalizePlan(opts.Plan))
 	writePart(strings.ToLower(strings.TrimSpace(opts.Intensity)))
-	writePart(strconv.Itoa(scaleBudget.DirectionMaxTurns))
+	writePart(strconv.Itoa(turns.FirstReminder))
+	writePart(strconv.Itoa(turns.Interval))
 	if opts.Input != nil && len(opts.Input.Prior) > 0 {
 		writePart(recheckTaskText(opts.Input.Prior, opts.Language, legacy))
 	} else {

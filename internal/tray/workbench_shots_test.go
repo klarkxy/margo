@@ -157,6 +157,7 @@ func TestWorkbenchShots(t *testing.T) {
 			a.repos.owners = []string{"klarkxy"}
 		}},
 		{"settings-review", PageSettings, "zh", func(a *App) { a.settings.jump = "review" }},
+		{"settings-reviewer", PageSettings, "zh", func(a *App) { a.settings.search = "方向审查" }},
 		{"settings-limits", PageSettings, "ja", func(a *App) { a.settings.jump = "limits" }},
 		{"settings-schedule", PageSettings, "en", func(a *App) { a.settings.jump = "schedule" }},
 		{"settings-general", PageSettings, "zh", func(a *App) { a.settings.jump = "general" }},

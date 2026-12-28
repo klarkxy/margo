@@ -2,10 +2,10 @@ package review
 
 import (
 	"encoding/json"
-	"fmt"
 	"strings"
 
 	"github.com/klarkxy/margo/internal/source"
+	"github.com/klarkxy/margo/internal/store"
 )
 
 // Experiments holds review experiment and verification flags for paired A/B
@@ -169,31 +169,7 @@ func rechecksSchemaFor(reasoningFirst bool) json.RawMessage {
 }
 
 func directionTaskWithOptions(directions []Direction, index int, language, checklistsSection string, reasoningFirst bool) string {
-	return directionTaskWithBudget(directions, index, language, checklistsSection, reasoningFirst, defaultDirectionMaxTurns)
-}
-
-func directionTaskWithBudget(directions []Direction, index int, language, checklistsSection string, reasoningFirst bool, maxTurns int) string {
-	if maxTurns <= 0 {
-		maxTurns = defaultDirectionMaxTurns
-	}
-	if !reasoningFirst {
-		return directionTask(directions, index, language, checklistsSection, maxTurns)
-	}
-	d := directions[index-1]
-	task := render(template("task-direction.md"), map[string]string{
-		"DIRECTION_INDEX":     fmt.Sprint(index),
-		"DIRECTION_COUNT":     fmt.Sprint(len(directions)),
-		"DIRECTION_NAME":      d.Name,
-		"DIRECTION_FOCUS":     d.Focus,
-		"DIRECTION_FILES":     directionFiles(d),
-		"DIRECTION_QUESTIONS": directionQuestions(d),
-		"OTHER_DIRECTIONS":    otherDirections(directions, index),
-		"CHECKLISTS_SECTION":  checklistsSection,
-		"DIRECTION_MAX_TURNS": fmt.Sprint(maxTurns),
-		"FINDINGS_FORMAT":     reasoningFirstFindingsFormat,
-		"LANGUAGE":            languageName(language),
-	})
-	return collapseBlankLines(task)
+	return directionTaskWithBudget(directions, index, language, checklistsSection, reasoningFirst, store.ReviewerTurns{})
 }
 
 func planTaskWithOptions(input *source.ReviewInput, hints, language string, reasoningFirst bool) string {

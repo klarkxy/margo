@@ -352,6 +352,31 @@ func TestGroupedSettingsAndLocalTheme(t *testing.T) {
 	}
 }
 
+func TestSaveIndependentTurnLimits(t *testing.T) {
+	f := sampleClient()
+	a := newTestApp(f)
+	a.drain()
+	a.cfg.work.SurveyTurns = store.TurnLimits{FirstReminder: 6, SecondReminder: 6, Max: 12}
+	a.saveConfig()
+	if a.cfg.saveErr != a.T("set.surveyInvalid") || f.called("save config") {
+		t.Fatalf("accepted overlapping reminders: %s", a.cfg.saveErr)
+	}
+	a.cfg.work.SurveyTurns.SecondReminder = 9
+	a.cfg.work.ReviewerTurns = store.ReviewerTurns{FirstReminder: 3, Interval: -1}
+	a.saveConfig()
+	if a.cfg.saveErr != a.T("set.reviewerInvalid") || f.called("save config") {
+		t.Fatalf("accepted invalid reviewer schedule: %s", a.cfg.saveErr)
+	}
+	a.cfg.work.ReviewerTurns.Interval = 6
+	wantReviewer := a.cfg.work.ReviewerTurns
+	want := a.cfg.work.SurveyTurns
+	a.saveConfig()
+	settle(t, a, func() bool { return !a.isBusy("config.save") })
+	if a.cfg.dirty() || a.cfg.base.SurveyTurns != want || a.cfg.base.ReviewerTurns != wantReviewer || !f.called("save config") {
+		t.Fatalf("survey settings not saved: %+v, %s", a.cfg.base.SurveyTurns, a.cfg.saveErr)
+	}
+}
+
 func TestConfigSavePreviewAndStop(t *testing.T) {
 	f := sampleClient()
 	f.config.Config.Watch.AutoPost = false
