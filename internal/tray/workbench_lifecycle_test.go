@@ -78,7 +78,6 @@ func TestDraftExclusionsSurviveNavigation(t *testing.T) {
 	draft := EventDraftReady{Repo: "klarkxy/dorothy", Number: 7}
 	a.OpenNotification(draft)
 	framesUntil(t, tt, func() bool { return tt.HasText(a.T("severity.critical") + "   1") })
-	click(t, tt, a.T("severity.critical")+"   1")
 	tt.Advance(time.Second)
 	click(t, tt, a.T("pr.include"))
 	if !slices.Equal(a.prs.detail.drops(), []string{"c1"}) {

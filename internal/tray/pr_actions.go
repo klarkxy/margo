@@ -43,21 +43,18 @@ func (a *App) prActions(it PRItem, d *prDetails) {
 			}).Disabled(func() bool {
 				return disabled() || !a.snap.Status.Workbench || !d.readyToPost(it)
 			})
-			dangerButton(a.T("pr.discard"), func() {
-				a.askReview(it, "discard")
-			}).Disabled(disabled)
 		case it.Kind == kindFailed && it.Attention == attnFailed:
-			if modelFailure(it.failureAttempt()) {
-				actionButton(a.T("failure.models"), func() {
-					a.jumpSettings("models")
-				})
-			}
 			a.targetButtonDyn(primaryButton(a.T("common.retry"), func() {
 				a.reviewAgain(it)
 			}), func() bool {
 				_, retryable := a.retryTarget(it)
 				return disabled() || !retryable
 			})
+			if modelFailure(it.failureAttempt()) {
+				actionButton(a.T("failure.models"), func() {
+					a.jumpSettings("models")
+				})
+			}
 		case it.Kind != kindClosed:
 			actionButton(a.T("pr.review"), func() {
 				a.reviewAgain(it)
@@ -70,6 +67,13 @@ func (a *App) prActions(it PRItem, d *prDetails) {
 			a.watch()
 			return a.OpenURL == nil
 		})
+		// Keep the one action that loses work last, away from Publish.
+		if it.Attention != attnReconcile && it.Kind != kindRunning && it.View.Request == nil && it.Kind != kindClosed &&
+			it.Draft != nil && it.Draft.Status == store.DraftOpen {
+			dangerButton(a.T("pr.discard"), func() {
+				a.askReview(it, "discard")
+			}).Disabled(disabled)
+		}
 	})
 }
 

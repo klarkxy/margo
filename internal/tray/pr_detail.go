@@ -185,10 +185,10 @@ func (a *App) prDetail(key string) {
 				ui.Text(title).Style(s.FontSize(fsTitle), s.FontWeight(s.Bold), fillW, s.TextColor(s.Palette.Text)).Selectable()
 				ref := prID(it.View.Key)
 				if it.Author != "" {
-					ref += "   @" + it.Author
+					ref += " · @" + it.Author
 				}
 				if it.View.Head != "" {
-					ref += "   " + shortHead(it.View.Head)
+					ref += " · " + shortHead(it.View.Head)
 				}
 				muted(ref).Style(fillW).Selectable()
 				ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Center), s.Margin(sp2, 0, sp1, 0)).Children(func() {
@@ -387,10 +387,14 @@ func (a *App) conclusion(d *prDetails, it PRItem) {
 		}
 		k := sev
 		group := findings
-		a.collapsible(k, fmt.Sprintf("%s   %d", a.T("severity."+k), len(group)), d.expanded("severity-"+k), func() {
+		// Findings are the reason to open a draft. Only the minor ones start folded.
+		open := k != "info" && k != "other"
+		a.collapsible(k, fmt.Sprintf("%s   %d", a.T("severity."+k), len(group)), d.disclosure("severity-"+k, open), func() {
 			for _, item := range group {
 				f := item
-				ui.Column().Key(f.ID).Style(fillW, s.Padding(sp2, sp2, sp3, sp2), s.Gap(sp1)).Children(func() {
+				ink, _ := toneColors(severityTone(k))
+				ui.Column().Key(f.ID).Style(fillW, s.Padding(sp3, sp4), s.Gap(sp2), s.Background(s.Palette.Surface),
+					s.Radius(radius), s.BorderWidth(0, 0, 0, 3), s.BorderColor(ink)).Children(func() {
 					ui.Text(f.Title).Style(fillW, s.FontWeight(s.Semibold)).Selectable()
 					muted(fmt.Sprintf("%s:%d", f.Path, f.StartLine)).Style(fillW).Selectable()
 					for _, body := range []string{f.Scenario, f.Example, f.Fix} {
@@ -403,6 +407,18 @@ func (a *App) conclusion(d *prDetails, it PRItem) {
 			}
 		})
 	}
+}
+
+func severityTone(severity string) tone {
+	switch severity {
+	case "critical", "error":
+		return toneDanger
+	case "warning":
+		return toneWarning
+	case "info":
+		return toneInfo
+	}
+	return toneNeutral
 }
 
 func renderMD(text string) {
