@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/ELY-Open-Source/CrychicUI/button"
+	cuiChoice "github.com/ELY-Open-Source/CrychicUI/choice"
 	"github.com/ELY-Open-Source/CrychicUI/layout"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -57,12 +58,8 @@ func (a *App) repoDetailFor(name string) {
 
 	draft := a.currentRepoConfig(name)
 	last := store.CloneRepoConfig(draft)
-	modeVal := draft.EffectiveWatchMode()
 
 	ui.Watch(func() uint64 { return a.watch() }, func(_, _ uint64) {
-		if draft.EffectiveWatchMode() != modeVal {
-			draft.SetWatchMode(modeVal)
-		}
 		if !store.EqualRepoConfig(draft, last) {
 			a.storeRepo(store.CloneRepoConfig(draft))
 			last = store.CloneRepoConfig(draft)
@@ -73,7 +70,6 @@ func (a *App) repoDetailFor(name string) {
 		if !store.EqualRepoConfig(cur, last) {
 			draft = store.CloneRepoConfig(cur)
 			last = store.CloneRepoConfig(cur)
-			modeVal = draft.EffectiveWatchMode()
 			a.bump()
 		}
 	})
@@ -194,11 +190,27 @@ func (a *App) repoDetailFor(name string) {
 						})
 					})
 				}, func() {
+					modeChoices := []choice{
+						{"", a.T("repo.follow")},
+						{store.RepoWatchInclude, a.T("repo.always")},
+						{store.RepoWatchExclude, a.T("repo.excluded")},
+					}
+					modeLabels := []string{modeChoices[0].label, modeChoices[1].label, modeChoices[2].label}
+					modeSig := bindValue(a, func() string {
+						cur := draft.EffectiveWatchMode()
+						for _, item := range modeChoices {
+							if item.value == cur {
+								return item.label
+							}
+						}
+						return modeLabels[0]
+					})
 					fieldRow(a.T("repo.mode"), "", func() {
-						selectChoice(a, a.T("repo.mode"), &modeVal, []choice{
-							{"", a.T("repo.follow")},
-							{store.RepoWatchInclude, a.T("repo.always")},
-							{store.RepoWatchExclude, a.T("repo.excluded")},
+						cuiChoice.Dropdown(a.T("repo.mode"), modeLabels, modeSig).Style(grow1, s.MaxWidth(320)).OnChange(func() {
+							if i := slices.Index(modeLabels, modeSig.Peek()); i >= 0 {
+								draft.SetWatchMode(modeChoices[i].value)
+								a.bump()
+							}
 						})
 					})
 					optBool(a, a.T("field.auto"), a.T("repo.priority"), &draft.AutoPost, cfg.Watch.AutoPost)

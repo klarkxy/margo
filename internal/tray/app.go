@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/ELY-Open-Source/CrychicUI/feedback"
-	"github.com/ELY-Open-Source/CrychicUI/sound"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
@@ -165,7 +164,6 @@ type App struct {
 
 // NewApp creates the window state for a service client.
 func NewApp(client Client) *App {
-	sound.SetEnabled(false)
 	a := &App{
 		client: client,
 		lang:   "zh",
@@ -283,6 +281,7 @@ func (a *App) post(fn func()) {
 func (a *App) requestRedraw() {
 	if a.Redraw != nil {
 		a.Redraw()
+		return
 	}
 	a.mu.Lock()
 	c := a.uiCtx

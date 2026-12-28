@@ -257,10 +257,16 @@ func TestAccountInvitationRequiresMatchingInventory(t *testing.T) {
 			if a.canAcceptInvite(a.repos.inviteRepo, a.repos.inviteIdentity, a.repos.inviteVersion) {
 				t.Fatal("stale confirmation still allowed while a new frame was queued")
 			}
-			// Click where the confirm button was, before the queued refresh
-			// has had a frame to remove it (an explicit account switch already
-			// drained and reactively closed the dialog).
-			if _, shown := tt.Find(a.T("common.confirm")); shown || change != "switch" {
+			if change == "switch" {
+				// An explicit account switch already drained and reactively
+				// closed the dialog; verify the switched final state explicitly.
+				if _, shown := tt.Find(a.T("common.confirm")); shown || a.repos.invite || a.repos.inviteRepo != "" || a.identity() != "another" {
+					t.Fatalf("account switch did not clear invitation dialog: shown=%v invite=%v repo=%q identity=%q", shown, a.repos.invite, a.repos.inviteRepo, a.identity())
+				}
+				tt.Frame()
+			} else {
+				// Click where the confirm button was, before the queued refresh
+				// has had a frame to remove it.
 				click(t, tt, a.T("common.confirm"))
 			}
 			if _, shown := tt.Find(a.T("common.confirm")); a.repos.invite || shown || a.isBusy("invitation") || f.called(accept) {

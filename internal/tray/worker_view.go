@@ -152,7 +152,6 @@ func (app *App) workerStreamDialog() {
 			return modeLabels[clampFilter(viewer.mode, len(modeLabels))]
 		})
 
-		initialWorker := feed.snapshot().worker
 		ui.Dialog(openSig, func(panel ui.Element) {
 			panel.Style(
 				s.MaxWidth(func() s.Length { return s.Px(min(max(320, size.Get().Width-48), 1008)) }),
@@ -277,7 +276,7 @@ func (app *App) workerStreamDialog() {
 						return len(viewMemo.Get().entries) == 0
 					})
 				})
-				ui.ScrollView().Key("events-"+initialWorker.ID).TrackScroll(scroll).
+				ui.ScrollView().Key(fmt.Sprintf("events-%d", key)).TrackScroll(scroll).
 					Style(fillW, growV, s.Background(s.Palette.Surface), s.Radius(radius)).Children(func() {
 					ui.Column().Style(fillW, s.Padding(sp3, sp4), s.Gap(sp2)).Children(func() {
 						ui.Dynamic(func() {
