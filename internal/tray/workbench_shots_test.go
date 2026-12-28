@@ -275,10 +275,10 @@ func populateSampleAssistantChat(a *App) {
 		},
 	}
 	a.assistant.loaded = true
-	a.assistant.snap = snap
+	a.assistant.snap = cloneAssistantSnapshot(snap)
 	if fc, ok := a.client.(*fakeClient); ok {
 		fc.mu.Lock()
-		fc.assistant = snap
+		fc.assistant = cloneAssistantSnapshot(snap)
 		fc.mu.Unlock()
 	}
 }

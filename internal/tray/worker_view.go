@@ -98,15 +98,26 @@ func (app *App) workerStreamDialog() {
 	})
 
 	size := ui.Current().Size()
-	ui.DynamicOn(func() *workerFeed {
+	var lastFeed *workerFeed
+	var feedKey uint64
+	ui.DynamicOn(func() uint64 {
 		app.watch()
 		feed := app.activeWorkerFeed()
 		if !app.workerFeedValid(feed) {
-			return nil
+			lastFeed = nil
+			return 0
 		}
-		return feed
-	}, func(feed *workerFeed) {
-		if feed == nil {
+		if feed != lastFeed {
+			lastFeed = feed
+			feedKey++
+		}
+		return feedKey
+	}, func(key uint64) {
+		if key == 0 {
+			return
+		}
+		feed := app.activeWorkerFeed()
+		if !app.workerFeedValid(feed) {
 			return
 		}
 		viewer := &feed.viewer

@@ -38,7 +38,7 @@ func TestAssistantSendConfirmAndClear(t *testing.T) {
 	// Populate a pending confirmation card and approve it.
 	populateSampleAssistantChat(a)
 	f.mu.Lock()
-	f.assistant = a.assistant.snap
+	f.assistant = cloneAssistantSnapshot(a.assistant.snap)
 	f.mu.Unlock()
 	syncFrame(a, tt)
 	if !tt.HasText(a.T("asst.confirmAction")) || !tt.HasText("concurrency") {
