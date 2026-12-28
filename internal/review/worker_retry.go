@@ -1,0 +1,189 @@
+package review
+
+import (
+	"context"
+	"errors"
+	"math/rand/v2"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/klarkxy/margo/internal/agent"
+	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+// DefaultWorkerRetries bounds in-pass restarts of a failed direction or
+// recheck worker before marking it failed and releasing its pool slot.
+const DefaultWorkerRetries = 3
+
+var (
+	workerRetryMu           sync.RWMutex
+	workerRetryDelays       = []time.Duration{5 * time.Second, 15 * time.Second, 30 * time.Second}
+	workerRetryMaxDelay     = 60 * time.Second
+	workerRetryMinRemaining = 2 * time.Minute
+	workerRetryJitter       = func(maxExtra time.Duration) time.Duration {
+		if maxExtra <= 0 {
+			return 0
+		}
+		return time.Duration(rand.Int64N(int64(maxExtra) + 1))
+	}
+)
+
+// SetWorkerRetryDelaysForTest overrides in-pass worker retry backoff delays
+// and disables random jitter, returning a restore function.
+func SetWorkerRetryDelaysForTest(delays []time.Duration) func() {
+	workerRetryMu.Lock()
+	prevDelays := append([]time.Duration(nil), workerRetryDelays...)
+	prevJitter := workerRetryJitter
+	workerRetryDelays = append([]time.Duration(nil), delays...)
+	workerRetryJitter = func(time.Duration) time.Duration { return 0 }
+	workerRetryMu.Unlock()
+	return func() {
+		workerRetryMu.Lock()
+		workerRetryDelays = prevDelays
+		workerRetryJitter = prevJitter
+		workerRetryMu.Unlock()
+	}
+}
+
+func workerRetryDelay(retryNum int) (time.Duration, time.Duration, func(time.Duration) time.Duration) {
+	workerRetryMu.RLock()
+	defer workerRetryMu.RUnlock()
+	var base time.Duration
+	if len(workerRetryDelays) > 0 {
+		idx := max(0, min(retryNum-1, len(workerRetryDelays)-1))
+		base = workerRetryDelays[idx]
+	}
+	return base, workerRetryMaxDelay, workerRetryJitter
+}
+
+func workerRetryMinBudget() time.Duration {
+	workerRetryMu.RLock()
+	defer workerRetryMu.RUnlock()
+	return workerRetryMinRemaining
+}
+
+// shouldRetryWorkerInPass reports whether a failed direction or recheck worker
+// should release its slot, wait delay, and restart within the current pass.
+//
+// Everything is retried up to opts.WorkerRetries except three fail-fast classes:
+//  1. external cancellation, review timeout, or insufficient remaining time budget,
+//  2. deterministic auth, quota, config, or non-retryable 4xx/request rejections,
+//  3. exhausted-budget hard limits (turn limit, context window, token limit, truncation).
+//
+// In pool mode, failover-eligible provider errors on a spilled overflow member
+// or on home while a healthy backup exists defer to runner failover/overflow
+// recovery so endpoint breakers and backup selection run promptly.
+func shouldRetryWorkerInPass(ctx context.Context, opts Options, slot agentSlot, err error, stats agent.Stats, retryNum int) (time.Duration, bool) {
+	if err == nil || opts.WorkerRetries <= 0 || retryNum < 1 || retryNum > opts.WorkerRetries {
+		return 0, false
+	}
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrReviewTimeout) {
+		return 0, false
+	}
+	var rem time.Duration
+	hasRem := false
+	if budget, _ := ctx.Value(budgetKey{}).(*timeBudget); budget != nil {
+		if budget.fired() {
+			return 0, false
+		}
+		if r, total, ok := budget.remaining(); ok && total > 0 {
+			minRem := min(workerRetryMinBudget(), total/4)
+			if r <= minRem {
+				return 0, false
+			}
+			rem, hasRem = r, true
+		}
+	}
+	if errors.Is(err, llm.ErrMissingAPIKey) ||
+		errors.Is(err, errWorkerWindow) ||
+		errors.As(err, new(*llm.MagpieIdentityError)) ||
+		errors.As(err, new(*llm.RequestError)) ||
+		errors.As(err, new(*ReportedAuthError)) {
+		return 0, false
+	}
+	if errors.Is(err, agent.ErrTurnLimit) ||
+		errors.Is(err, errTruncatedRecheck) ||
+		isTruncatedStop(stats) ||
+		stats.StopReason == agent.StopReasonContextWindow ||
+		stats.StopReason == agent.StopReasonTokens ||
+		stats.StopReason == agent.StopReasonTurns {
+		return 0, false
+	}
+	switch classifyFailure(err) {
+	case store.FailureTurnLimit, store.FailureBudget:
+		return 0, false
+	}
+
+	base, maxDelay, jitter := workerRetryDelay(retryNum)
+	var serverDelay time.Duration
+	var httpErr *llm.HTTPError
+	if errors.As(err, &httpErr) {
+		if httpErr.IsQuotaExhausted() || httpErr.UsageWindowLimited() || !httpErr.Retryable() {
+			return 0, false
+		}
+		if httpErr.RetryAfter > 0 || !httpErr.RetryAfterAt.IsZero() {
+			d := httpErr.RetryAfter
+			if !httpErr.RetryAfterAt.IsZero() {
+				d = max(0, time.Until(httpErr.RetryAfterAt))
+			}
+			if maxDelay > 0 && d > maxDelay {
+				return 0, false
+			}
+			serverDelay = d
+		}
+	}
+	var breakerErr *llm.StreamBreakerError
+	if !errors.As(err, &breakerErr) {
+		var streamErr *llm.StreamError
+		if errors.As(err, &streamErr) && !streamErr.Retryable() {
+			return 0, false
+		}
+	}
+	if llm.IsFailoverEligibleError(err) && (slot.spilled || opts.canFailover()) {
+		return 0, false
+	}
+
+	delay := max(base, serverDelay)
+	if delay > 0 && jitter != nil {
+		delay += jitter(delay / 4)
+	}
+	if maxDelay > 0 && delay > maxDelay {
+		delay = maxDelay
+	}
+	if hasRem && delay >= rem {
+		return 0, false
+	}
+	return delay, true
+}
+
+func waitWorkerRetry(ctx context.Context, delay time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if delay <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func shouldStepDownWorkerRetryEffort(client agent.Streamer, model string, err error) bool {
+	return errors.As(err, new(*llm.StreamBreakerError)) && !agent.EffortScopedCache(client, model)
+}
+
+func capWorkerRetryEffort(effort string) string {
+	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "xhigh", "high", "medium":
+		return "low"
+	default:
+		return effort
+	}
+}

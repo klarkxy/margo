@@ -43,13 +43,20 @@ func workerTone(state review.WorkerState) tone {
 		return toneSuccess
 	case review.WorkerFailed:
 		return toneDanger
-	case review.WorkerQueued:
+	case review.WorkerQueued, review.WorkerRetrying:
 		return toneWarning
 	case review.WorkerCanceled:
 		return toneNeutral
 	default:
 		return toneInfo
 	}
+}
+
+func (app *App) workerStateLabel(worker review.LiveWorker) string {
+	if worker.State == review.WorkerRetrying && worker.Retry > 0 && worker.MaxRetries > 0 {
+		return app.Tf("stage.retryingCount", worker.Retry, worker.MaxRetries)
+	}
+	return app.stage(string(worker.State))
 }
 
 func (app *App) workerLabel(worker review.LiveWorker) string {
@@ -92,7 +99,7 @@ func (app *App) workerStreamDialog(c *ui.Context) {
 			})
 			ui.Row(c).FillWidth().Gap(sp2).AlignItems(ui.Center).Children(func() {
 				app.workerPicker(c, feed.pr, worker)
-				chip(c, app.stage(string(worker.State)), workerTone(worker.State))
+				chip(c, app.workerStateLabel(worker), workerTone(worker.State))
 				if worker.Turn > 0 {
 					muted(c, app.Tf("stream.turn", worker.Turn)).NoWrap()
 				}
