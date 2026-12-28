@@ -312,7 +312,7 @@ func (a *App) accountDialogs() {
 					g.token = ""
 					a.bump()
 				})
-				button.Solid(a.T("gh.login"), func() {
+				primaryButton(a.T("gh.login"), func() {
 					g.tokenOpen = false
 					a.accountAction("token", "")
 					a.bump()

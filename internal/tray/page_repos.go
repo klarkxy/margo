@@ -62,7 +62,7 @@ func (a *App) reposView() {
 }
 
 func (a *App) reposLoadedView(p *reposPage) {
-	tabNames := []string{a.T("nav.repos"), a.T("repo.rules")}
+	tabNames := []string{a.T("repo.list"), a.T("repo.rules")}
 	tabSig := bindValue(a, func() string {
 		if p.tab == 1 {
 			return tabNames[1]
@@ -70,16 +70,7 @@ func (a *App) reposLoadedView(p *reposPage) {
 		return tabNames[0]
 	})
 
-	ui.Row().Style(fillW, s.Padding(sp4, sp5, sp3, sp5), s.Align(s.Center), s.Gap(sp2)).Children(func() {
-		navigation.PillTabs(a.T("nav.repos"), tabNames, tabSig).OnChange(func() {
-			if tabSig.Peek() == tabNames[1] {
-				p.tab = 1
-			} else {
-				p.tab = 0
-			}
-			a.bump()
-		})
-		ui.Spacer()
+	pageHeader(a.T("nav.repos"), func() {
 		ui.Show(func() bool { a.watch(); return p.tab == 0 }, func() {
 			ui.Show(func() bool {
 				a.watch()
@@ -89,7 +80,7 @@ func (a *App) reposLoadedView(p *reposPage) {
 					a.openAssistant(a.T("asst.prefillRepos"))
 				}).Disabled(func() bool { a.watch(); return !a.snap.Online })
 			})
-			button.Solid(a.T("repo.add"), func() {
+			primaryButton(a.T("repo.add"), func() {
 				p.name = ""
 				p.adding = true
 				p.editorRev = a.cfg.revision
@@ -102,9 +93,21 @@ func (a *App) reposLoadedView(p *reposPage) {
 				a.watch()
 				return a.isBusy("rule.preview") || !a.configReady()
 			})
-			button.Solid(a.T("rule.add"), func() {
+			primaryButton(a.T("rule.add"), func() {
 				a.editRule(-1)
 			})
+		})
+	})
+
+	// Tabs pad their labels by sp3; the inset lines them up with the title.
+	ui.Row().Style(fillW, s.Padding(0, sp5, sp3, sp5-sp3)).Children(func() {
+		navigation.UnderlineTabs(a.T("nav.repos"), tabNames, tabSig).OnChange(func() {
+			if tabSig.Peek() == tabNames[1] {
+				p.tab = 1
+			} else {
+				p.tab = 0
+			}
+			a.bump()
 		})
 	})
 
@@ -661,6 +664,7 @@ func init() {
 		"repo.empty":        {"当前筛选下没有仓库", "No repositories match", "一致するリポジトリなし"},
 		"repo.accept":       {"接受邀请", "Accept invitation", "招待を承諾"},
 		"repo.ask":          {"以 @%s 接受 %s 的 GitHub 仓库邀请？", "Accept the invitation for @%s to join %s on GitHub?", "@%s として %s への GitHub 招待を承諾しますか？"},
+		"repo.list":         {"仓库列表", "Repository list", "リポジトリ一覧"},
 		"repo.rules":        {"规则与人员", "Rules and people", "ルールとユーザー"},
 		"repo.auto":         {"自动发现", "Discovery", "自動検出"},
 		"repo.add":          {"添加仓库", "Add repository", "リポジトリを追加"},

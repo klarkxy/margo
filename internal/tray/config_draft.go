@@ -148,7 +148,7 @@ func (a *App) saveBar() {
 				a.watch()
 				return a.isBusy("config.save")
 			})
-			button.Solid(a.T("common.save"), func() {
+			primaryButton(a.T("common.save"), func() {
 				a.saveConfig()
 			}).Disabled(func() bool {
 				a.watch()

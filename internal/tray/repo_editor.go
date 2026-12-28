@@ -110,7 +110,7 @@ func (a *App) repoDetailFor(name string) {
 					ui.Column().Style(fillW, s.Gap(sp2)).Children(func() {
 						if slices.Contains(r.Sources, "invitation") {
 							repoName := r.Name
-							a.targetButtonDyn(button.Solid(a.T("repo.accept"), func() {
+							a.targetButtonDyn(primaryButton(a.T("repo.accept"), func() {
 								login, version := a.invitationLogin(), a.snap.Inventory.InventoryVersion
 								if !a.canAcceptInvite(repoName, login, version) {
 									return

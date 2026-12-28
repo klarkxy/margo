@@ -165,7 +165,7 @@ func (a *App) setupView() {
 			steps := stepsMemo.Get()
 			return (steps[0] || st.skip[0]) && (steps[1] || st.skip[1])
 		}, func() {
-			button.Solid(a.T("setup.enter"), func() {
+			primaryButton(a.T("setup.enter"), func() {
 				a.finishSetup()
 			})
 		})

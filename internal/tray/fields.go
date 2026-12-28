@@ -29,9 +29,9 @@ func (a *App) dialogButtons(open *bool, label string, enabled func() bool, dange
 		}
 		var b ui.Element
 		if danger {
-			b = dangerButton(label, doConfirm)
+			b = dangerConfirmButton(label, doConfirm)
 		} else {
-			b = button.Solid(label, doConfirm)
+			b = primaryButton(label, doConfirm)
 		}
 		b.Disabled(func() bool {
 			a.watch()
