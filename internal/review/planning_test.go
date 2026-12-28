@@ -419,7 +419,7 @@ func TestDirectionScopeResolutionMatchesChecklistAndTask(t *testing.T) {
 		t.Fatalf("different scopes: %+v err=%v", dirs, err)
 	}
 	for _, rf := range []bool{false, true} {
-		task := directionTaskWithBudget(dirs, 1, "en", "", rf, 10)
+		task := directionTaskWithBudget(dirs, 1, "en", "", rf, store.ReviewerTurns{})
 		if !strings.Contains(task, "one/cache.go") || strings.Contains(task, "two/cache.go") || strings.Contains(task, "store.go") || strings.Contains(task, "{{DIRECTION_FILES}}") {
 			t.Errorf("wrong task scope, reasoning-first=%v", rf)
 		}
@@ -462,7 +462,7 @@ func TestDirectionPrefersExplicitFilesToCrossReferences(t *testing.T) {
 		if !slices.Equal(dirs[i].Files, want) || !slices.Equal(directionChecklistPaths(dirs[i], files), want) {
 			t.Errorf("wrong scope for %q: %+v", f.Path, dirs[i])
 		}
-		task := directionTaskWithBudget(dirs, i+1, "en", "", false, 10)
+		task := directionTaskWithBudget(dirs, i+1, "en", "", false, store.ReviewerTurns{})
 		if !strings.Contains(task, fmt.Sprintf("Files in focus: %q", want)) {
 			t.Errorf("wrong task scope for %q", f.Path)
 		}

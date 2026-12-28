@@ -5,11 +5,12 @@ import (
 	"time"
 
 	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/store"
 )
 
 func TestDirectionBudgetIsIsolatedAndLaterHintsAreDelivered(t *testing.T) {
 	c := newPeerWrapUpCoordinator(t.Context(), peerWrapUpConfig{
-		Total: 3, DirectionOutputBudget: 64_000, SoftTurnBudget: 40, PollInterval: time.Hour,
+		Total: 3, DirectionOutputBudget: 64_000, PollInterval: time.Hour,
 	})
 	defer c.Close()
 	for i := range 3 {
@@ -29,24 +30,12 @@ func TestDirectionBudgetIsIsolatedAndLaterHintsAreDelivered(t *testing.T) {
 	if len(c.Signal(0)) != 1 || len(c.Signal(1))+len(c.Signal(2)) != 0 {
 		t.Fatal("charged the wrong worker")
 	}
-	// A full channel cannot consume the next threshold. The next evaluation
-	// must retry delivery once the agent has processed its first hint.
-	c.RecordTurn(0, 30)
 	if got := <-c.Signal(0); got.Cause != "soft_output" {
 		t.Fatal(got)
 	}
 	c.RecordTurn(0, 31)
-	select {
-	case got := <-c.Signal(0):
-		if got.Cause != "soft_turn" {
-			t.Fatal(got)
-		}
-	default:
-		t.Fatal("turn reminder lost")
-	}
-	c.RecordTurn(0, 32)
 	if len(c.Signal(0)) != 0 {
-		t.Fatal("duplicate turn hint")
+		t.Fatal("duplicate output hint")
 	}
 	c.MarkFinished(1)
 	c.MarkFinished(2)
@@ -67,7 +56,7 @@ func TestExplicitReviewBudgetDoesNotSuppressTimeAndTurnHints(t *testing.T) {
 	output := 1000
 	remaining := time.Hour
 	c := newPeerWrapUpCoordinator(t.Context(), peerWrapUpConfig{
-		Total: 1, SoftOutputTokenBudget: 1000, OutputTokens: func() int { return output }, SoftTurnBudget: 20,
+		Total: 1, SoftOutputTokenBudget: 1000, OutputTokens: func() int { return output }, SurveyTurns: (store.TurnLimits{}).Resolved(),
 		RemainingTime: func() (time.Duration, time.Duration, bool) { return remaining, time.Hour, true }, PollInterval: time.Hour,
 	})
 	defer c.Close()
@@ -83,12 +72,15 @@ func TestExplicitReviewBudgetDoesNotSuppressTimeAndTurnHints(t *testing.T) {
 			t.Fatalf("missing %s", cause)
 		}
 	}
+	c.RecordTurn(0, 1)
 	want("soft_output")
 	remaining = 10 * time.Minute
 	c.NotifyBudget()
 	want("soft_time")
-	c.RecordTurn(0, 15)
+	c.RecordTurn(0, 10)
 	want("soft_turn")
+	c.RecordTurn(0, 15)
+	want("soft_turn_final")
 	c.NotifyBudget()
 	if len(c.Signal(0)) != 0 {
 		t.Fatal("repeated budget warning")

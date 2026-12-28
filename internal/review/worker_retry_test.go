@@ -14,6 +14,7 @@ import (
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/source"
+	"github.com/klarkxy/margo/internal/store"
 )
 
 func TestWorkerRetryPolicyExclusionsAndBackoff(t *testing.T) {
@@ -360,17 +361,48 @@ func TestDirectionWorkerReleasesPoolSlotDuringRetryBackoff(t *testing.T) {
 	}
 }
 
+func TestReviewerReminderSurvivesInPassRetry(t *testing.T) {
+	restore := SetWorkerRetryDelaysForTest([]time.Duration{time.Millisecond})
+	defer restore()
+	var reminders []int
+	client := &scriptedStreamer{fn: func(_ context.Context, req llm.Request) ([]llm.Event, error) {
+		// Survey and planner finish on their first requests.
+		switch len(reminders) {
+		case 0:
+			reminders = append(reminders, 0)
+			return terminalEvents("", "Survey facts."), nil
+		case 1:
+			reminders = append(reminders, 0)
+			return terminalEvents("", directionsJSON(1)), nil
+		}
+		reminders = append(reminders, hintCount(req, reviewerTurnMessage))
+		switch len(reminders) {
+		case 3:
+			return wrapUpRead("a", llm.Usage{}), nil
+		case 4:
+			return nil, &llm.StreamBreakerError{Drops: 3, Cause: &llm.StreamClosedError{Truncated: true}}
+		case 5:
+			return wrapUpRead("b", llm.Usage{}), nil
+		default:
+			return terminalEvents("", `{"findings":[]}`), nil
+		}
+	}}
+	res, err := Run(t.Context(), Options{Input: surveyTestInput(t), Model: "home", Client: client, Plan: "survey", Checkpoints: NewCheckpointStore(t.TempDir()), WorkerRetries: 1, ReviewerTurns: store.ReviewerTurns{FirstReminder: 2, Interval: 3}})
+	if err != nil || len(reminders) != 6 || reminders[3] != 0 || reminders[4] != 0 || reminders[5] != 1 || agentReportByName(t, res, "reviewer-d1").Stats.Turns != 3 {
+		t.Fatalf("expected turn 2 reminder after in-pass retry, got %v, err=%v", reminders, err)
+	}
+}
+
 func TestPeerWrapUpCoordinatorPauseAndResetOnRetry(t *testing.T) {
 	c := newPeerWrapUpCoordinator(t.Context(), peerWrapUpConfig{
-		Total:            2,
-		SoftTurnBudget:   4,
-		SoftTurnFraction: 0.5,
-		PollInterval:     time.Hour,
+		Total:                 2,
+		DirectionOutputBudget: 400,
+		PollInterval:          time.Hour,
 	})
 	defer c.Close()
 
 	c.start(0, nil)
-	c.RecordTurn(0, 2) // Triggers soft_turn hint into buffered ch.
+	c.recordProgress(0, 2, 300) // Triggers soft_output hint into buffered ch.
 	c.pauseForRetry(0)
 
 	// Unread hint was drained and worker is paused (no hint queued).
@@ -380,7 +412,7 @@ func TestPeerWrapUpCoordinatorPauseAndResetOnRetry(t *testing.T) {
 	default:
 	}
 
-	// Fresh restart (resume == nil) resets turns/sent so soft_turn can fire again later.
+	// Fresh restart (resume == nil) resets turns/sent so soft_output can fire again later.
 	c.start(0, nil)
 	c.RecordTurn(0, 1)
 	select {
@@ -388,19 +420,19 @@ func TestPeerWrapUpCoordinatorPauseAndResetOnRetry(t *testing.T) {
 		t.Fatalf("unexpected hint at turn 1 after fresh reset: %+v", h)
 	default:
 	}
-	c.RecordTurn(0, 2)
+	c.recordProgress(0, 2, 300)
 	select {
 	case h := <-c.Signal(0):
-		if h.Cause != "soft_turn" {
-			t.Fatalf("hint cause = %q, want soft_turn", h.Cause)
+		if h.Cause != "soft_output" {
+			t.Fatalf("hint cause = %q, want soft_output", h.Cause)
 		}
 	default:
-		t.Fatal("expected soft_turn hint after reaching threshold on fresh restart")
+		t.Fatal("expected soft_output hint after reaching threshold on fresh restart")
 	}
 
 	// Resumed restart restores WrapUpCauses from checkpoint so already-sent cause does not repeat.
 	c.pauseForRetry(0)
-	c.start(0, &agent.TurnCheckpoint{CompletedTurns: 2, WrapUpCauses: []string{"soft_turn"}})
+	c.start(0, &agent.TurnCheckpoint{CompletedTurns: 2, BudgetOutputTokens: 300, WrapUpCauses: []string{"soft_output"}})
 	select {
 	case h := <-c.Signal(0):
 		t.Fatalf("already-sent WrapUpCause re-fired on checkpoint resume: %+v", h)

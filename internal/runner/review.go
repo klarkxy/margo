@@ -323,6 +323,8 @@ func executeReviewPasses(ctx context.Context, cfg store.Config, opts ReviewOptio
 				Language:           lang,
 				Plan:               opts.Plan,
 				Intensity:          opts.Intensity,
+				SurveyTurns:        cfg.SurveyTurns,
+				ReviewerTurns:      cfg.ReviewerTurns,
 				Pool:               pool,
 				Priority:           opts.Priority,
 				Live:               opts.Live,

@@ -464,6 +464,8 @@ type Config struct {
 	Plan               string                   `json:"plan"`
 	ProcessPriority    string                   `json:"process_priority,omitempty"`
 	Intensity          string                   `json:"intensity,omitempty"`
+	SurveyTurns        TurnLimits               `json:"survey_turns,omitzero"`
+	ReviewerTurns      ReviewerTurns            `json:"reviewer_turns,omitzero"`
 	IdleTimeout        string                   `json:"idle_timeout,omitempty"`
 	Timeout            string                   `json:"timeout,omitempty"`
 	MaxLines           int                      `json:"max_lines,omitempty"`
@@ -1198,6 +1200,12 @@ func ValidCLIFSBackend(s string) bool {
 }
 
 func validateConfig(cfg Config) error {
+	if err := cfg.SurveyTurns.Validate(); err != nil {
+		return fmt.Errorf("survey_turns: %w", err)
+	}
+	if err := cfg.ReviewerTurns.Validate(); err != nil {
+		return fmt.Errorf("reviewer_turns: %w", err)
+	}
 	if cfg.FS.Backend != "" && !ValidFSBackend(cfg.FS.Backend) {
 		return fmt.Errorf("invalid fs.backend %q (must be local, git-tree, or layerfs)", cfg.FS.Backend)
 	}

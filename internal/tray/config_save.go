@@ -80,6 +80,16 @@ func (a *App) saveConfig() {
 	if !a.configReady() || !d.dirty() || a.isBusy("config.preview") {
 		return
 	}
+	if d.work.SurveyTurns.Validate() != nil {
+		d.saveErr = a.T("set.surveyInvalid")
+		a.bump()
+		return
+	}
+	if d.work.ReviewerTurns.Validate() != nil {
+		d.saveErr = a.T("set.reviewerInvalid")
+		a.bump()
+		return
+	}
 	if issues := store.ValidateConfigDraft(d.work); len(issues) > 0 {
 		d.saveErr = issues[0].Field + " " + issues[0].Message
 		a.bump()

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/margo/internal/agent"
+	"github.com/klarkxy/margo/internal/store"
 )
 
 const (
@@ -17,17 +18,18 @@ const (
 
 	defaultSoftOutputFraction      = 0.75
 	defaultSoftTimeFraction        = 0.75
-	defaultSoftTurnFraction        = 0.75
 	defaultSoftBudgetWrapUpMessage = "The review is approaching its output-token budget. Finish your current verification and return your final JSON findings now. Avoid starting broad new searches."
 	directionOutputMessage         = "This direction is approaching its output-token budget, including reasoning. Finish your current check and return the verified findings as JSON now."
 	defaultSoftTimeWrapUpMessage   = "The review is approaching its time budget. Finish your current verification and return your final JSON findings now; avoid starting broad new searches."
-	defaultSoftTurnWrapUpMessage   = "You have used most of your turn budget for this direction. Finish your current verification and return your final JSON findings soon; avoid starting broad new searches."
+	legacyReviewerTurnMessage      = "You have used most of your turn budget for this direction. Finish your current verification and return your final JSON findings soon; avoid starting broad new searches."
 
 	// Leave room for the survey answer, planner, reviewers and final checks.
 	// The survey can still investigate an outstanding material question.
-	surveyTimeFraction = 0.25
-	surveyTimeMessage  = "The survey has used a quarter of the review time. Summarize the facts and open questions now, with paths and line numbers. Use another tool only if a key fact is missing. Leave the remaining checks to the reviewers."
-	surveyTurnMessage  = "The survey has used half its turns. Finish the shared map now. Return Purpose, Facts and Open questions as plain text. Hand off unresolved questions with exact locations instead of starting new searches."
+	surveyTimeFraction      = 0.25
+	surveyTimeMessage       = "The survey has used a quarter of the review time. Summarize the facts and open questions now, with paths and line numbers. Use another tool only if a key fact is missing. Leave the remaining checks to the reviewers."
+	legacySurveyTurnMessage = "The survey has used half its turns. Finish the shared map now. Return Purpose, Facts and Open questions as plain text. Hand off unresolved questions with exact locations instead of starting new searches."
+	surveyTurnMessage       = "First survey reminder. Finish the shared map using the evidence already collected. Only batch one last set of reads if a missing fact would change the review plan. Hand off all other checks as Open questions with paths and line numbers."
+	surveySecondTurnMessage = "Final survey reminder. Stop calling tools and return Purpose, Facts and Open questions now in plain text. Give reviewers the exact locations of unresolved checks. Use N/A if there are no open questions."
 )
 
 type peerWrapUpConfig struct {
@@ -47,9 +49,7 @@ type peerWrapUpConfig struct {
 	SoftTimeFraction float64
 	TimeMessage      string
 
-	SoftTurnBudget   int
-	SoftTurnFraction float64
-	TurnMessage      string
+	SurveyTurns store.TurnLimits
 }
 
 type peerWorkerState struct {
@@ -64,8 +64,7 @@ type peerWorkerState struct {
 
 // The coordinator sends at most one non-blocking reminder per cause:
 //  1. the review reaches the soft output-token or soft time budget threshold,
-//  2. a direction reaches its soft turn-budget threshold (strictly before the
-//     hard turnsLeft <= 2 truncation fuse), or
+//  2. the survey reaches either of its two turn reminders, or
 //  3. a majority of sibling directions have completed and a straggler exceeds
 //     max(Ratio*median, MinElapsed).
 type peerWrapUpCoordinator struct {
@@ -82,8 +81,7 @@ type peerWrapUpCoordinator struct {
 	remainingTime            func() (time.Duration, time.Duration, bool)
 	softTimeFraction         float64
 	timeMessage              string
-	softTurnThreshold        int
-	turnMessage              string
+	surveyTurns              store.TurnLimits
 	stopCh                   chan struct{}
 	doneCh                   chan struct{}
 	closeOnce                sync.Once
@@ -92,8 +90,7 @@ type peerWrapUpCoordinator struct {
 func newPeerWrapUpCoordinator(ctx context.Context, cfg peerWrapUpConfig) *peerWrapUpCoordinator {
 	hasOutputBudget := cfg.SoftOutputTokenBudget > 0 && cfg.OutputTokens != nil
 	hasTimeBudget := cfg.RemainingTime != nil
-	hasTurnBudget := cfg.SoftTurnBudget > 0
-	hasReviewBudget := hasOutputBudget || hasTimeBudget || hasTurnBudget || cfg.DirectionOutputBudget > 0
+	hasReviewBudget := hasOutputBudget || hasTimeBudget || cfg.DirectionOutputBudget > 0 || cfg.SurveyTurns.Max > 0
 	if cfg.Total <= 0 || (cfg.Total <= 1 && !hasReviewBudget) {
 		return nil
 	}
@@ -144,24 +141,6 @@ func newPeerWrapUpCoordinator(ctx context.Context, cfg peerWrapUpConfig) *peerWr
 	if timeMsg == "" {
 		timeMsg = defaultSoftTimeWrapUpMessage
 	}
-	turnFrac := cfg.SoftTurnFraction
-	if turnFrac <= 0 || turnFrac >= 1 {
-		turnFrac = defaultSoftTurnFraction
-	}
-	softTurnThreshold := 0
-	if hasTurnBudget {
-		softTurnThreshold = max(1, int(float64(cfg.SoftTurnBudget)*turnFrac))
-		// Keep soft turn wrap-up strictly before agent.Run's hard turnsLeft <= 2
-		// limit reminder so a cooperative reviewer finishes cleanly without
-		// tripping isTruncatedStop.
-		if cfg.SoftTurnBudget >= 5 && softTurnThreshold > cfg.SoftTurnBudget-3 {
-			softTurnThreshold = cfg.SoftTurnBudget - 3
-		}
-	}
-	turnMsg := cfg.TurnMessage
-	if turnMsg == "" {
-		turnMsg = defaultSoftTurnWrapUpMessage
-	}
 	workers := make([]peerWorkerState, cfg.Total)
 	for i := range workers {
 		workers[i].ch = make(chan agent.WrapUpHint, 1)
@@ -180,12 +159,17 @@ func newPeerWrapUpCoordinator(ctx context.Context, cfg peerWrapUpConfig) *peerWr
 		remainingTime:            cfg.RemainingTime,
 		softTimeFraction:         timeFrac,
 		timeMessage:              timeMsg,
-		softTurnThreshold:        softTurnThreshold,
-		turnMessage:              turnMsg,
+		surveyTurns:              cfg.SurveyTurns,
 		stopCh:                   make(chan struct{}),
 		doneCh:                   make(chan struct{}),
 	}
-	go c.loop(ctx)
+	// A survey has one worker. Evaluate its deadline together with each
+	// completed turn so a timer cannot queue a weaker hint ahead of a turn reminder.
+	if cfg.SurveyTurns.Max > 0 {
+		close(c.doneCh)
+	} else {
+		go c.loop(ctx)
+	}
 	return c
 }
 
@@ -224,7 +208,9 @@ func (c *peerWrapUpCoordinator) start(idx int, resume *agent.TurnCheckpoint) {
 		}
 		w.started = now
 	}
-	c.evaluateLocked(now)
+	if c.surveyTurns.Max == 0 {
+		c.evaluateLocked(now)
+	}
 	c.mu.Unlock()
 }
 
@@ -303,7 +289,9 @@ func (c *peerWrapUpCoordinator) recordProgress(idx, turn, output int) {
 		c.workers[idx].turns = turn
 	}
 	c.workers[idx].output += max(0, output)
-	c.evaluateLocked(now)
+	if turn > 0 || c.surveyTurns.Max == 0 {
+		c.evaluateLocked(now)
+	}
 	c.mu.Unlock()
 }
 
@@ -370,11 +358,13 @@ func (c *peerWrapUpCoordinator) evaluateLocked(now time.Time) {
 	}
 	for i := range c.workers {
 		w := &c.workers[i]
-		if timeNear {
+		switch {
+		case c.surveyTurns.Max > 0 && w.turns >= c.surveyTurns.SecondReminder:
+			w.nudge("soft_turn_final", surveySecondTurnMessage)
+		case c.surveyTurns.Max > 0 && w.turns >= c.surveyTurns.FirstReminder && !w.sent["soft_turn"]:
+			w.nudge("soft_turn", surveyTurnMessage)
+		case timeNear:
 			w.nudge("soft_time", c.timeMessage)
-		}
-		if c.softTurnThreshold > 0 && w.turns >= c.softTurnThreshold {
-			w.nudge("soft_turn", c.turnMessage)
 		}
 		if c.directionOutputThreshold > 0 && w.output >= c.directionOutputThreshold {
 			w.nudge("soft_output", directionOutputMessage)
@@ -408,5 +398,17 @@ func (c *peerWrapUpCoordinator) evaluateLocked(now time.Time) {
 		if now.Sub(w.started) >= threshold {
 			w.nudge("peer_sibling", c.message)
 		}
+	}
+}
+
+const reviewerTurnMessage = "Review your progress on the assigned questions. Return the required JSON now if the evidence is sufficient, including an empty findings array when appropriate. Otherwise continue only with concrete checks that could change a finding. Batch missing reads and avoid repeating the survey."
+
+func reviewerReminder(r store.ReviewerTurns) func(int) string {
+	r = r.Resolved()
+	return func(turn int) string {
+		if turn >= r.FirstReminder && (turn-r.FirstReminder)%r.Interval == 0 {
+			return reviewerTurnMessage
+		}
+		return ""
 	}
 }

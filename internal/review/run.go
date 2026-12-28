@@ -38,6 +38,8 @@ type Options struct {
 	Language                 string
 	Plan                     string
 	Intensity                string
+	SurveyTurns              store.TurnLimits
+	ReviewerTurns            store.ReviewerTurns
 	Concurrency              int
 	Pool                     *WorkerPool
 	Priority                 bool
@@ -256,7 +258,7 @@ func (opts Options) checkpointEndpoint() string {
 
 func (opts Options) effectiveScaleBudget() reviewScaleBudget {
 	b := opts.scaleBudget
-	if b.SurveyMaxTurns <= 0 || b.DirectionMaxTurns <= 0 {
+	if b.Tier == "" {
 		b = reviewScaleBudgetFor(opts.Input, opts.Intensity)
 	}
 	if opts.SoftOutputTokenBudget > 0 {
@@ -349,6 +351,12 @@ func appendSummaryNote(summary, note string) string {
 }
 
 func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
+	if err := opts.SurveyTurns.Validate(); err != nil {
+		return Result{}, fmt.Errorf("survey_turns: %w", err)
+	}
+	if err := opts.ReviewerTurns.Validate(); err != nil {
+		return Result{}, fmt.Errorf("reviewer_turns: %w", err)
+	}
 	started := time.Now()
 	parent := ctx
 	ctx, cancel := context.WithCancelCause(parent)
@@ -1327,7 +1335,6 @@ const (
 	sensitivePathReason = diff.ExclusionReason("sensitive path")
 	reviewToolOutputCap = 24 << 10
 	reviewTurnOutputCap = 48 << 10
-	surveySoftTurnCap   = 12
 )
 
 func sensitiveOnlyDiff(set *diff.Set) bool {
@@ -1400,7 +1407,7 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 	report = AgentReport{Name: "survey", Kind: "survey"}
 	model := optsMetricsModel(opts)
 	effort := opts.stageEffort(opts.Effort, stageSurvey)
-	scaleBudget := opts.effectiveScaleBudget()
+	turns := opts.SurveyTurns.Resolved()
 	obs := opts.metrics.AgentObserver(AgentMeta{
 		Name:   "survey",
 		Kind:   "survey",
@@ -1435,15 +1442,9 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 		surveyMaxInputTokens = opts.ContextWindow * 45 / 100
 	}
 	surveyEndpoint := opts.checkpointEndpoint()
-	// A fast model can exhaust every survey turn before a time-based hint.
-	// Cap the soft wrap-up at min(SurveyMaxTurns/2, 12) turns so heavy-intensity
-	// surveys stay focused and compact while keeping SurveyMaxTurns as hard cap.
-	surveySoftBudget := min(scaleBudget.SurveyMaxTurns, surveySoftTurnCap*2)
 	wrapUpCfg := peerWrapUpConfig{
 		Total:            1,
-		SoftTurnBudget:   surveySoftBudget,
-		SoftTurnFraction: 0.5,
-		TurnMessage:      surveyTurnMessage,
+		SurveyTurns:      turns,
 		SoftTimeFraction: surveyTimeFraction,
 		TimeMessage:      surveyTimeMessage,
 	}
@@ -1461,7 +1462,7 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 		SessionID:       opts.sessionID,
 		System:          common.System,
 		Tools:           toolset,
-		MaxTurns:        scaleBudget.SurveyMaxTurns,
+		MaxTurns:        turns.Max,
 		ContextWindow:   opts.ContextWindow,
 		MaxInputTokens:  surveyMaxInputTokens,
 		ToolOutputCap:   reviewToolOutputCap,
@@ -1471,6 +1472,8 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 		Logger:          logger,
 		Observer:        agentObserverInterface(obs),
 		OnLiveEvent:     wrapUp.observe(0, wrapLiveEventWithBudget(liveWorker.OnAgentEvent, opts.budgetTracker)),
+		// A slow tool may cross the time threshold after the model turn ended.
+		OnToolResults: func([]llm.Message, []*llm.ToolUse, []llm.Part) { wrapUp.NotifyBudget() },
 	}
 	taskText := opts.surveyTaskText
 	if taskText == "" {
@@ -1633,9 +1636,9 @@ func runDirectionReviewersWithCheckpoint(
 	}
 
 	scaleBudget := opts.effectiveScaleBudget()
+	turns := opts.ReviewerTurns.Resolved()
 	wrapUpCfg := peerWrapUpConfig{
 		Total:                 liveCount,
-		SoftTurnBudget:        scaleBudget.DirectionMaxTurns,
 		DirectionOutputBudget: scaleBudget.DirectionOutputBudget(),
 	}
 	if opts.budgetTracker != nil && scaleBudget.SoftOutputTokenLimit > 0 {
@@ -1816,7 +1819,8 @@ func runDirectionReviewersWithCheckpoint(
 						System:                common.System,
 						Tools:                 toolset,
 						Finish:                jsonFinish(findingsSchemaFor(opts.Experiments.ReasoningFirst), logger),
-						MaxTurns:              scaleBudget.DirectionMaxTurns,
+						MaxTurns:              agent.UnlimitedTurns,
+						TurnReminder:          reviewerReminder(turns),
 						ContextWindow:         slot.ContextWindow,
 						ToolOutputCap:         reviewToolOutputCap,
 						TurnOutputCap:         reviewTurnOutputCap,
@@ -1832,7 +1836,7 @@ func runDirectionReviewersWithCheckpoint(
 						OnFirstResponse:       onFirstResponse,
 					}
 					checklistsSection := snap.directionChecklistForHistory(directions[k-1], reviewed, history)
-					initial := []llm.Part{{Kind: llm.PartText, Text: directionTaskWithBudget(directions, k, opts.Language, checklistsSection, opts.Experiments.ReasoningFirst, scaleBudget.DirectionMaxTurns)}}
+					initial := []llm.Part{{Kind: llm.PartText, Text: directionTaskWithBudget(directions, k, opts.Language, checklistsSection, opts.Experiments.ReasoningFirst, turns)}}
 					if err := opts.fitRestoredWorker(&cfg, initial); err != nil {
 						return nil, agent.Result{}, err
 					}

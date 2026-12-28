@@ -15,6 +15,7 @@ import (
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/source"
+	"github.com/klarkxy/margo/internal/store"
 )
 
 func TestReasoningFirstDefaultOffIsByteIdentical(t *testing.T) {
@@ -70,7 +71,7 @@ func TestReasoningFirstFindingsParity(t *testing.T) {
 	task := func(first bool) (string, map[string]any) {
 		t.Helper()
 		dirs := []Direction{{Name: "review", Focus: "edge cases", Questions: []string{"what breaks?"}}}
-		prompt := directionTaskWithBudget(dirs, 1, "en", "checklist", first, 7)
+		prompt := directionTaskWithBudget(dirs, 1, "en", "checklist", first, store.ReviewerTurns{FirstReminder: 7})
 		before, block, ok := strings.Cut(prompt, "```json\n")
 		if !ok {
 			t.Fatal("missing direction task JSON")
