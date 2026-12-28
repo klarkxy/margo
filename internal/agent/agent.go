@@ -268,23 +268,26 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 	}
 	defer func() {
 		res.Usage = deltaUsage
-		// The active-time budget cancels the context with a cause. This can
-		// happen between requests as well as inside the stream.
-		if runErr != nil && res.Stats.StopReason == StopReasonNone {
-			if errors.Is(runErr, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				res.Stats.StopReason = StopReasonDeadline
-			} else if cfg.RemainingTime != nil {
-				if rem, _, ok := cfg.RemainingTime(); ok && rem <= 0 {
-					res.Stats.StopReason = StopReasonDeadline
-				}
-			}
-		}
 		// Charge terminal failures (including stream backoff and validation)
 		// and successful deadline answers against the last clean history.
 		if runErr != nil || res.Stats.StopReason == StopReasonDeadline {
 			progress.updateUsage(cfg, initial, cumulativeUsage(), false)
 		}
-		if res.Stats.StopReason == StopReasonDeadline || res.Stats.StopReason == StopReasonTokens || errors.Is(runErr, context.DeadlineExceeded) {
+		// Active-time expiry can surface as context.Canceled, including
+		// between turns. Expire attempt-local state even if an earlier
+		// wrap-up already supplied the primary stop reason.
+		expired := res.Stats.StopReason == StopReasonDeadline
+		if runErr != nil && !expired {
+			expired = errors.Is(runErr, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded)
+			if !expired && cfg.RemainingTime != nil {
+				rem, _, ok := cfg.RemainingTime()
+				expired = ok && rem <= 0
+			}
+			if expired && res.Stats.StopReason == StopReasonNone {
+				res.Stats.StopReason = StopReasonDeadline
+			}
+		}
+		if expired || res.Stats.StopReason == StopReasonTokens {
 			progress.expire()
 		}
 	}()

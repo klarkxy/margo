@@ -39,6 +39,35 @@ func TestBetweenTurnsCancellation(t *testing.T) {
 	}
 }
 
+func TestResumedFinalTurnsExpireOnlyOnTimeout(t *testing.T) {
+	for _, expired := range []bool{false, true} {
+		ctx, cancel := context.WithCancelCause(t.Context())
+		cp := TurnCheckpoint{Model: "m", CompletedTurns: 3, DisabledToolTurns: 1, WrapUpCauses: []string{"soft_turn"}, Messages: []llm.Message{llm.TextMessage("user", "survey")}}
+		saved := cp
+		cfg := RunConfig{
+			Model: "m", MaxTurns: 5, Resume: &cp, TextCompletion: &TextCompletion{},
+			OnStart: func(accepted *TurnCheckpoint) {
+				if accepted == nil {
+					t.Fatal("did not restore checkpoint")
+				}
+				cancel(errors.New("interrupted before the answer"))
+			},
+			OnCheckpoint: func(next TurnCheckpoint) { saved = next },
+			RemainingTime: func() (time.Duration, time.Duration, bool) {
+				if expired {
+					return 0, time.Minute, true
+				}
+				return time.Minute, time.Minute, true
+			},
+		}
+		res, err := Run(ctx, &fakeStreamer{}, cfg, []llm.Part{{Text: "survey"}})
+		if !errors.Is(err, context.Canceled) || res.Stats.StopReason != StopReasonTurns || saved.CompletedTurns != 3 ||
+			(saved.DisabledToolTurns == 0) != expired || (len(saved.WrapUpCauses) == 0) != expired {
+			t.Fatalf("expired=%v stop=%s progress=%d refusals=%d hints=%v err=%v", expired, res.Stats.StopReason, saved.CompletedTurns, saved.DisabledToolTurns, saved.WrapUpCauses, err)
+		}
+	}
+}
+
 func TestHardWrapUpNeverReenablesTools(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
