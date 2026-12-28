@@ -204,7 +204,7 @@ func (s *deadlineFlash) Stream(ctx context.Context, req llm.Request) iter.Seq2[l
 	return s.flashStreamer.Stream(ctx, req)
 }
 
-func TestFlashRecoverySharesTurnDeadline(t *testing.T) {
+func TestFlashRecoverySharesParentDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		start := time.Now()
 		parent, cancel := context.WithTimeout(t.Context(), 12*time.Minute)
@@ -219,12 +219,8 @@ func TestFlashRecoverySharesTurnDeadline(t *testing.T) {
 			!time.Now().Equal(s.deadlines[0]) || !strings.Contains(lastUserText(t, s.requests[1]), "Output limit reached") {
 			t.Fatalf("recovery changed deadline: deadlines=%v elapsed=%v err=%v", s.deadlines, time.Since(start), err)
 		}
-		if parent.Err() != nil {
-			if !errors.Is(err, context.DeadlineExceeded) || llm.IsFailoverEligibleError(err) {
-				t.Fatalf("lost parent deadline: %v", err)
-			}
-		} else if !llm.IsFailoverEligibleError(err) {
-			t.Fatalf("lost provider timeout: %v", err)
+		if !errors.Is(err, context.DeadlineExceeded) || llm.IsFailoverEligibleError(err) || parent.Err() == nil {
+			t.Fatalf("lost parent deadline: %v", err)
 		}
 	})
 }
