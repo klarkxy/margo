@@ -319,3 +319,47 @@ func TestWorkerStreamModalScrollAndTranscript(t *testing.T) {
 		t.Fatal("navigation retained stream")
 	}
 }
+
+func showSampleRetryingWorkers(app *App) {
+	showSampleDirections(app)
+	snapshot := *app.snap
+	workers := append([]review.LiveWorker(nil), snapshot.Live.Workers...)
+	workers[1].State = review.WorkerRetrying
+	workers[1].Turn = 4
+	workers[1].Retry = 2
+	workers[1].MaxRetries = 3
+	workers[1].LastActivity = "retry 2/3 in 15s: stream truncated"
+	snapshot.Live.Workers = workers
+	app.snap = &snapshot
+}
+
+func TestWorkerRetryingDisplayAndWaitingCount(t *testing.T) {
+	for _, tc := range []struct {
+		lang   string
+		status string
+	}{
+		{"zh", "重试中 2/3"},
+		{"en", "Retrying 2/3"},
+		{"ja", "再試行中 2/3"},
+	} {
+		t.Run(tc.lang, func(t *testing.T) {
+			app, tester := newWindow(t, sampleClient())
+			app.mu.Lock()
+			app.lang = tc.lang
+			app.mu.Unlock()
+			showSampleRetryingWorkers(app)
+			syncFrame(app, tester)
+			wantChip := app.Tf("pr.workerTurn", 4, tc.status)
+			if !tester.HasText(wantChip) {
+				t.Fatalf("missing retrying chip %q in %v", wantChip, tester.Texts())
+			}
+			// 1 active (worker 0) + 1 waiting (retrying worker 1); failed worker 2 is terminal.
+			if !tester.HasText(app.Tf("pr.progress", 1, 1)) {
+				t.Fatalf("expected active=1 waiting=1 progress badge, got %v", tester.Texts())
+			}
+			if !tester.HasText("retry 2/3 in 15s: stream truncated") {
+				t.Fatalf("missing retry detail text in %v", tester.Texts())
+			}
+		})
+	}
+}

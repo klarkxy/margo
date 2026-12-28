@@ -18,6 +18,7 @@ type WorkerState string
 
 const (
 	WorkerQueued    WorkerState = "queued"
+	WorkerRetrying  WorkerState = "retrying"
 	WorkerRunning   WorkerState = "running"
 	WorkerThinking  WorkerState = "thinking"
 	WorkerStreaming WorkerState = "streaming"
@@ -62,6 +63,8 @@ type LiveWorker struct {
 	Model        string      `json:"model,omitempty"`
 	Spilled      bool        `json:"spilled,omitempty"`
 	Turn         int         `json:"turn,omitempty"`
+	Retry        int         `json:"retry,omitempty"`
+	MaxRetries   int         `json:"max_retries,omitempty"`
 	ActiveTools  []string    `json:"active_tools,omitempty"`
 	LastActivity string      `json:"last_activity,omitempty"`
 	Error        string      `json:"error,omitempty"`
@@ -320,8 +323,71 @@ func (h *LiveWorkerHandle) SlotAcquired(model string, spilled bool) {
 	if spilled {
 		msg += " (overflow)"
 	}
+	if rec.meta.Retry > 0 && rec.meta.MaxRetries > 0 {
+		msg += fmt.Sprintf(" (retry %d/%d)", rec.meta.Retry, rec.meta.MaxRetries)
+	}
 	rec.meta.LastActivity = msg
 	rec.addEntryLocked(LiveStreamEntry{At: now, Kind: "status", Text: msg})
+	snap := rec.snapshotLocked()
+	rec.broadcastLocked(LiveStreamPacket{Op: "worker", Worker: &snap})
+}
+
+func (h *LiveWorkerHandle) Retrying(attempt, maxRetries int, delay time.Duration, err error) {
+	if h == nil || h.tracker == nil {
+		return
+	}
+	now := h.tracker.clock()
+	h.tracker.mu.Lock()
+	defer h.tracker.mu.Unlock()
+	rec := h.tracker.workers[h.id]
+	if rec == nil || rec.meta.State.Terminal() {
+		return
+	}
+	clear(rec.activeTools)
+	rec.meta.State = WorkerRetrying
+	rec.meta.Retry = attempt
+	rec.meta.MaxRetries = maxRetries
+	rec.meta.Error = ""
+	rec.meta.UpdatedAt = now
+	msg := fmt.Sprintf("retry %d/%d", attempt, maxRetries)
+	if delay > 0 {
+		rounded := delay.Round(time.Second)
+		if rounded <= 0 {
+			rounded = delay.Round(time.Millisecond)
+		}
+		msg += " in " + rounded.String()
+	}
+	if err != nil {
+		if reason := firstLiveLine(llm.SanitizeErrorText(err.Error())); reason != "" {
+			msg += ": " + reason
+		}
+	}
+	rec.meta.LastActivity = msg
+	rec.addEntryLocked(LiveStreamEntry{At: now, Kind: "status", Turn: rec.meta.Turn, Text: msg})
+	snap := rec.snapshotLocked()
+	rec.broadcastLocked(LiveStreamPacket{Op: "worker", Worker: &snap})
+}
+
+func (h *LiveWorkerHandle) Requeued(attempt, maxRetries int, homeModel string) {
+	if h == nil || h.tracker == nil {
+		return
+	}
+	now := h.tracker.clock()
+	h.tracker.mu.Lock()
+	defer h.tracker.mu.Unlock()
+	rec := h.tracker.workers[h.id]
+	if rec == nil || rec.meta.State.Terminal() {
+		return
+	}
+	clear(rec.activeTools)
+	rec.meta.State = WorkerQueued
+	rec.meta.Retry = attempt
+	rec.meta.MaxRetries = maxRetries
+	rec.meta.Error = ""
+	rec.meta.UpdatedAt = now
+	msg := fmt.Sprintf("queued for model slot (%s) (retry %d/%d)", homeModel, attempt, maxRetries)
+	rec.meta.LastActivity = fmt.Sprintf("waiting for worker slot (retry %d/%d)", attempt, maxRetries)
+	rec.addEntryLocked(LiveStreamEntry{At: now, Kind: "status", Turn: rec.meta.Turn, Text: msg})
 	snap := rec.snapshotLocked()
 	rec.broadcastLocked(LiveStreamPacket{Op: "worker", Worker: &snap})
 }
@@ -547,7 +613,7 @@ func workerStateSortRank(s WorkerState) int {
 	switch s {
 	case WorkerTool, WorkerStreaming, WorkerThinking, WorkerRunning:
 		return 0
-	case WorkerQueued:
+	case WorkerQueued, WorkerRetrying:
 		return 1
 	case WorkerFailed:
 		return 2

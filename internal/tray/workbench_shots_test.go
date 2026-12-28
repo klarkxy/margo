@@ -36,6 +36,7 @@ func TestWorkbenchShots(t *testing.T) {
 		{"manual", PagePRs, "ja", func(a *App) { a.prs.manual.open = true }},
 		{"reviewing", PagePRs, "zh", func(a *App) { a.openPR("klarkxy/margo", 414) }},
 		{"directions-small", PagePRs, "zh", showSampleDirections},
+		{"directions-retrying", PagePRs, "zh", showSampleRetryingWorkers},
 		{"worker-stream-small", PagePRs, "zh", showSampleWorkerStream},
 		{"queue-wait", PagePRs, "zh", func(a *App) {
 			s := *a.snap
