@@ -6,6 +6,8 @@ import (
 	"strings"
 	"time"
 
+	cuiChoice "github.com/ELY-Open-Source/CrychicUI/choice"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/engine"
@@ -49,18 +51,19 @@ func (a *App) excludeFinding(d *prDetails, id string, exclude bool) {
 	if d.dropped != nil {
 		d.dropped[id] = exclude
 	}
+	a.bump()
 }
 
-func (a *App) findingChoice(c *ui.Context, it PRItem, d *prDetails, f finding.Finding) {
+func (a *App) findingChoice(it PRItem, d *prDetails, f finding.Finding) {
 	if !postableFinding(f) {
-		chip(c, a.T("delivery.local"), toneNeutral).AlignSelf(ui.Start)
+		chip(a.T("delivery.local"), toneNeutral).Style(s.AlignSelf(s.Start))
 		return
 	}
 	if d == nil || f.ID == "" {
 		return
 	}
 	if slices.Contains(d.draft.PreviouslyPosted, f.ID) && d.draft.Status == store.DraftOpen && d.draft.PublishIntent == nil {
-		chip(c, a.T("delivery.previous"), toneNeutral).AlignSelf(ui.Start)
+		chip(a.T("delivery.previous"), toneNeutral).Style(s.AlignSelf(s.Start))
 		return
 	}
 	if d.draft.Posted != nil || d.draft.PublishIntent != nil || d.draft.Status != store.DraftOpen {
@@ -71,46 +74,53 @@ func (a *App) findingChoice(c *ui.Context, it PRItem, d *prDetails, f finding.Fi
 			dropped = intent.Dropped
 		}
 		if slices.Contains(dropped, f.ID) {
-			chip(c, a.T("delivery.excluded"), toneNeutral).AlignSelf(ui.Start)
+			chip(a.T("delivery.excluded"), toneNeutral).Style(s.AlignSelf(s.Start))
 		}
 		return
 	}
-	s := it.Draft
-	if s == nil || s.ID != d.draft.ID || s.Status != store.DraftOpen || s.HasPublishIntent {
+	st := it.Draft
+	if st == nil || st.ID != d.draft.ID || st.Status != store.DraftOpen || st.HasPublishIntent {
 		return
 	}
-	include := !d.dropped[f.ID]
+	findingID := f.ID
 	deferred := draftPublication(it, d).Status == engine.PublicationDeferred
-	locked := !a.canAct() || s.Posting || d.draft.Posting || it.View.Publishing || a.isBusy("pr.action") || a.isBusy("pr.preview") ||
-		deferred && s.TakeoverSupported && !s.CanTakeOver
-	if ui.Checkbox(c, &include, a.T("pr.include")).Disabled(locked).Changed() {
+	includeSig := bindValue(a, func() bool { return !d.dropped[findingID] })
+	cuiChoice.Check(a.T("pr.include"), includeSig).Disabled(func() bool {
+		a.watch()
+		return !a.canAct() || st.Posting || d.draft.Posting || it.View.Publishing ||
+			a.isBusy("pr.action") || a.isBusy("pr.preview") ||
+			deferred && st.TakeoverSupported && !st.CanTakeOver
+	}).OnChange(func() {
+		include := includeSig.Peek()
 		// The first edit is applied only after the actor has withdrawn the
 		// scheduled post. Canceling or losing the race leaves the choice intact.
-		if s.CanTakeOver && deferred {
+		if st.CanTakeOver && deferred {
+			includeSig.Set(!d.dropped[findingID])
 			a.askReview(it, "takeover")
 			q := &a.prs.dialog
-			q.detail, q.findingID, q.exclude = d, f.ID, !include
+			q.detail, q.findingID, q.exclude = d, findingID, !include
+			a.bump()
 			return
 		}
-		a.excludeFinding(d, f.ID, !include)
-	}
+		a.excludeFinding(d, findingID, !include)
+	})
 }
 
 // Summary fields take priority. Older servers expose the retry time only on
 // the attempt. Never use a different draft's latest publication for this row.
 func draftPublication(it PRItem, d *prDetails) state.Publication {
-	s := it.Draft
-	if s == nil {
+	st := it.Draft
+	if st == nil {
 		return state.Publication{}
 	}
-	pub := state.Publication{Status: s.PublishStatus, Reason: s.PublishReason, RetryAt: s.PublishRetryAt}
+	pub := state.Publication{Status: st.PublishStatus, Reason: st.PublishReason, RetryAt: st.PublishRetryAt}
 	match := func(at *engine.AttemptView) bool {
-		if at == nil || at.DraftID != s.ID || at.Publish == nil || at.Head != "" && s.HeadSHA != "" && !strings.EqualFold(at.Head, s.HeadSHA) {
+		if at == nil || at.DraftID != st.ID || at.Publish == nil || at.Head != "" && st.HeadSHA != "" && !strings.EqualFold(at.Head, st.HeadSHA) {
 			return false
 		}
 		if pub.Status == "" {
 			pub = *at.Publish
-		} else if pub.Status == at.Publish.Status && pub.Reason == at.Publish.Reason && pub.RetryAt.IsZero() && !s.TakeoverSupported && !s.CanTakeOver {
+		} else if pub.Status == at.Publish.Status && pub.Reason == at.Publish.Reason && pub.RetryAt.IsZero() && !st.TakeoverSupported && !st.CanTakeOver {
 			pub.RetryAt = at.Publish.RetryAt
 		}
 		return true
@@ -162,41 +172,44 @@ func (a *App) publicationPlan(p state.Publication) string {
 	return strings.Join(parts, "\n")
 }
 
-func (a *App) publicationStatus(c *ui.Context, it PRItem, d *prDetails) {
-	s := it.Draft
-	if s == nil {
+func (a *App) publicationStatus(it PRItem, d *prDetails) {
+	st := it.Draft
+	if st == nil {
 		return
 	}
 	pub := draftPublication(it, d)
 	switch {
-	case s.Posting || it.View.Publishing && it.View.Last != nil && it.View.Last.DraftID == s.ID:
+	case st.Posting || it.View.Publishing && it.View.Last != nil && it.View.Last.DraftID == st.ID:
 		return // The action row shows publication in progress.
-	case s.HasPublishIntent:
-		if s.HeadSHA != "" && !strings.EqualFold(s.HeadSHA, it.View.Head) {
-			ui.Text(c, a.Tf("delivery.reconcileHead", shortHead(s.HeadSHA))).FillWidth().TextColor(pal(c).Warning)
+	case st.HasPublishIntent:
+		if st.HeadSHA != "" && !strings.EqualFold(st.HeadSHA, it.View.Head) {
+			ui.Text(a.Tf("delivery.reconcileHead", shortHead(st.HeadSHA))).Style(fillW, s.TextColor(s.Palette.Warning))
 		}
 		return
-	case s.Status != store.DraftOpen:
+	case st.Status != store.DraftOpen:
 		return
 	case pub.Status == engine.PublicationDeferred:
-		rechecksDone := s.PendingRecheckCount == 0 && d != nil && d.draft.ID == s.ID && len(d.draft.PendingRechecks) == 0
+		rechecksDone := st.PendingRecheckCount == 0 && d != nil && d.draft.ID == st.ID && len(d.draft.PendingRechecks) == 0
 		if pub.Reason == engine.ReasonRecheckPending && rechecksDone {
 			pub.Reason = ""
 		}
-		card(c).Children(func() {
-			ui.Text(c, a.T("delivery.deferred")).FontWeight(600).TextColor(pal(c).Warning).FillWidth()
-			ui.Text(c, a.publicationPlan(pub)).FillWidth().Selectable()
-			if s.CanTakeOver {
+		card(func() {
+			ui.Text(a.T("delivery.deferred")).Style(fillW, s.FontWeight(s.Semibold), s.TextColor(s.Palette.Warning))
+			ui.Text(a.publicationPlan(pub)).Style(fillW).Selectable()
+			if st.CanTakeOver {
 				if rechecksDone {
-					muted(c, a.T("delivery.edit")).FillWidth()
+					muted(a.T("delivery.edit")).Style(fillW)
 				}
-				if ui.Button(c, a.T("pr.takeover")).Disabled(!a.canAct() || a.isBusy("pr.action") || a.isBusy("pr.preview")).Clicked() {
+				actionButton(a.T("pr.takeover"), func() {
 					a.askReview(it, "takeover")
-				}
-			} else if s.TakeoverSupported {
-				muted(c, a.T("delivery.unavailable")).FillWidth()
+				}).Disabled(func() bool {
+					a.watch()
+					return !a.canAct() || a.isBusy("pr.action") || a.isBusy("pr.preview")
+				})
+			} else if st.TakeoverSupported {
+				muted(a.T("delivery.unavailable")).Style(fillW)
 			} else {
-				ui.Text(c, a.T("delivery.legacy")).FillWidth().TextColor(pal(c).Warning)
+				ui.Text(a.T("delivery.legacy")).Style(fillW, s.TextColor(s.Palette.Warning))
 			}
 		})
 	case pub.Status == "skipped" || pub.Status == "failed":
@@ -207,7 +220,7 @@ func (a *App) publicationStatus(c *ui.Context, it PRItem, d *prDetails) {
 		if plan := a.publicationPlan(pub); plan != "" {
 			line += " · " + plan
 		}
-		muted(c, line).Selectable().FillWidth()
+		muted(line).Style(fillW).Selectable()
 	}
 }
 
@@ -217,20 +230,20 @@ func coverageIncomplete(d store.Draft) bool {
 		slices.ContainsFunc(d.Rechecks, func(r finding.Recheck) bool { return r.ExecutionFailed && !slices.Contains(d.PendingRechecks, r.ID) })
 }
 
-func (a *App) coverageDetails(c *ui.Context, d store.Draft) {
+func (a *App) coverageDetails(d store.Draft) {
 	if len(d.PendingRechecks) > 0 {
-		ui.Text(c, a.Tf("delivery.pending", len(d.PendingRechecks))).FillWidth().TextColor(pal(c).Warning)
+		ui.Text(a.Tf("delivery.pending", len(d.PendingRechecks))).Style(fillW, s.TextColor(s.Palette.Warning))
 	}
 	if !coverageIncomplete(d) {
 		return
 	}
-	chip(c, a.T("pr.partial"), toneWarning).AlignSelf(ui.Start)
+	chip(a.T("pr.partial"), toneWarning).Style(s.AlignSelf(s.Start))
 	paths := d.FailedPaths()
 	var timedOut []string
 	directions := slices.Clone(d.IncompleteDirections)
 	if cov := d.Coverage.Sanitized(); cov != nil {
 		if cov.SelectedFiles > 0 || cov.SelectedDirections > 0 {
-			muted(c, a.Tf("delivery.coverage", cov.ReviewedFiles(), cov.SelectedFiles, cov.ReviewedDirections(), cov.SelectedDirections)).FillWidth()
+			muted(a.Tf("delivery.coverage", cov.ReviewedFiles(), cov.SelectedFiles, cov.ReviewedDirections(), cov.SelectedDirections)).Style(fillW)
 		}
 		directions = append(directions, cov.IncompleteDirections...)
 		for _, f := range cov.Failures {
@@ -244,7 +257,7 @@ func (a *App) coverageDetails(c *ui.Context, d store.Draft) {
 		if len(cov.UnreviewedFiles) > 0 {
 			other := slices.DeleteFunc(cov.UnreviewedFiles, func(v string) bool { return slices.Contains(paths, v) })
 			if len(other) > 0 {
-				muted(c, a.Tf("delivery.unreviewed", strings.Join(other, ", "))).FillWidth().Selectable()
+				muted(a.Tf("delivery.unreviewed", strings.Join(other, ", "))).Style(fillW).Selectable()
 			}
 		}
 	}
@@ -259,21 +272,21 @@ func (a *App) coverageDetails(c *ui.Context, d store.Draft) {
 			return
 		}
 		slices.Sort(items)
-		muted(c, a.Tf(k, strings.Join(slices.Compact(items), ", "))).FillWidth().Selectable()
+		muted(a.Tf(k, strings.Join(slices.Compact(items), ", "))).Style(fillW).Selectable()
 	}
 	show("delivery.directions", directions)
 	show("delivery.failedFiles", paths)
 	show("delivery.timeoutFiles", timedOut)
 }
 
-func (a *App) partialPublication(c *ui.Context, verdict string) {
-	ui.Text(c, a.T("delivery.partial")).TextColor(pal(c).Warning).FillWidth()
+func (a *App) partialPublication(verdict string) {
+	ui.Text(a.T("delivery.partial")).Style(fillW, s.TextColor(s.Palette.Warning))
 	if verdict != "" {
-		ui.Text(c, a.Tf("delivery.originalVerdict", a.stage(verdict))).FontWeight(600).FillWidth()
+		ui.Text(a.Tf("delivery.originalVerdict", a.stage(verdict))).Style(fillW, s.FontWeight(s.Semibold))
 	}
 }
 
-func (a *App) recheckDetails(c *ui.Context, rows []finding.Recheck, pending []string, local bool) {
+func (a *App) recheckDetails(rows []finding.Recheck, pending []string, local bool) {
 	if len(pending) > 0 {
 		rows = slices.Clone(rows)
 		for _, id := range pending {
@@ -289,7 +302,7 @@ func (a *App) recheckDetails(c *ui.Context, rows []finding.Recheck, pending []st
 	if local {
 		title = "delivery.localRechecks"
 	}
-	sectionTitle(c, a.Tf(title, len(rows)), nil)
+	sectionTitle(a.Tf(title, len(rows)), nil)
 	for i, r := range rows {
 		key := "delivery.recheck." + r.Status
 		t := toneWarning
@@ -303,20 +316,23 @@ func (a *App) recheckDetails(c *ui.Context, rows []finding.Recheck, pending []st
 		if _, ok := catalog[key]; !ok {
 			key = "delivery.recheck.unclear"
 		}
-		ui.Column(c.Key(fmt.Sprintf("recheck-%d", i))).FillWidth().Gap(sp1).Children(func() {
-			ui.Row(c).FillWidth().Gap(sp2).AlignItems(ui.Center).Children(func() {
-				chip(c, a.T(key), t)
-				ui.Text(c, fallback(r.Title, r.ID)).Grow(1).Selectable()
+		row := r
+		rowKey := key
+		rowTone := t
+		ui.Column().Key(fmt.Sprintf("recheck-%d", i)).Style(fillW, s.Gap(sp1)).Children(func() {
+			ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Center)).Children(func() {
+				chip(a.T(rowKey), rowTone)
+				ui.Text(fallback(row.Title, row.ID)).Style(grow1).Selectable()
 			})
-			if r.Path != "" && !repopath.Denied(r.Path) {
-				ref := r.Path
-				if r.StartLine > 0 {
-					ref += fmt.Sprintf(":%d", r.StartLine)
+			if row.Path != "" && !repopath.Denied(row.Path) {
+				ref := row.Path
+				if row.StartLine > 0 {
+					ref += fmt.Sprintf(":%d", row.StartLine)
 				}
-				muted(c, ref).FillWidth().Selectable()
+				muted(ref).Style(fillW).Selectable()
 			}
-			if r.Note != "" {
-				ui.Text(c, r.Note).FillWidth().Selectable()
+			if row.Note != "" {
+				ui.Text(row.Note).Style(fillW).Selectable()
 			}
 		})
 	}

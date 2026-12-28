@@ -90,8 +90,8 @@ func TestBatchLostResponseClosesReopensAndReplaysOnlyConfirmedSelection(t *testi
 	if f.called("batch preview") || a.isBusy("batch") {
 		t.Fatal("replaced pending request")
 	}
-	tt := ui.NewTester(a.View, 800, 560)
-	tt.Frame()
+	tt := openTester(t, a.View, 800, 560, ui.TesterOptions{})
+	settleFrames(tt)
 	click(t, tt, a.T("pr.batch"))
 	if !tt.HasText(a.T("batch.missing")) || !tt.HasText(a.T("batch.replay")) {
 		t.Fatal(tt.Texts())
@@ -141,8 +141,8 @@ func TestBatchAcceptedTimeoutReconnectAfterExpiryAndDraftFailure(t *testing.T) {
 		t.Fatal("repeated or lost stop")
 	}
 	b.open = true
-	tt := ui.NewTester(a.View, 800, 560)
-	tt.Frame()
+	tt := openTester(t, a.View, 800, 560, ui.TesterOptions{})
+	settleFrames(tt)
 	if !tt.HasText(a.T("batch.stopping")) || tt.HasText(a.T("pr.stopBatch")) || !tt.HasText(a.T("common.refresh")) {
 		t.Fatal(tt.Texts())
 	}
@@ -175,8 +175,8 @@ func TestBatchStaleReceiptCanExit(t *testing.T) {
 				if a.isBusy("batch") {
 					t.Fatal("expired preview submitted")
 				}
-				tt := ui.NewTester(a.View, 800, 560)
-				tt.Frame()
+				tt := openTester(t, a.View, 800, 560, ui.TesterOptions{})
+				settleFrames(tt)
 				click(t, tt, a.T("batch.forget"))
 			case "refresh", "stop":
 				a.retryBatch(action)
@@ -211,8 +211,8 @@ func TestBatchStartupDiscoveryAndAccountBoundaries(t *testing.T) {
 	if b.open || !b.running() || b.id != "one" || !b.progress.Stopped {
 		t.Fatal(b)
 	}
-	tt := ui.NewTester(a.View, 800, 560)
-	tt.Frame()
+	tt := openTester(t, a.View, 800, 560, ui.TesterOptions{})
+	settleFrames(tt)
 	click(t, tt, a.T("pr.batch"))
 	click(t, tt, a.T("batch.next"))
 	framesUntil(t, tt, func() bool { return !a.isBusy("batch") })

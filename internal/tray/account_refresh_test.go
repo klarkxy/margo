@@ -15,10 +15,10 @@ import (
 )
 
 func TestVerifyDisabledDuringInvitation(t *testing.T) {
-	a, tt := newWindow(sampleClient())
+	a, tt := newWindow(t, sampleClient())
 	a.jumpSettings("github")
 	a.busy["invitation"] = true
-	tt.Frame()
+	syncFrame(a, tt)
 	tt.Frame()
 	if a.canCheckAccount() {
 		t.Fatal("verify enabled during invitation")
@@ -36,7 +36,7 @@ func TestVerifyDisabledDuringInvitation(t *testing.T) {
 	if !a.canCheckAccount() {
 		t.Fatal("verify stayed disabled after invitation")
 	}
-	tt.Frame()
+	syncFrame(a, tt)
 	click(t, tt, label)
 	framesUntil(t, tt, func() bool { return a.snap.authSequence != 0 && !a.isBusy("github.action") })
 }
@@ -367,11 +367,11 @@ func TestAccountLiveSnapshotInvalidation(t *testing.T) {
 func TestAccountSwitchWithQueuedReview(t *testing.T) {
 	f := &identityClient{fakeClient: sampleClient()}
 	f.live = sampleLiveWorkers()
-	a, tt := newWindow(f.fakeClient)
+	a, tt := newWindow(t, f.fakeClient)
 	a.openPR("klarkxy/margo", 414)
-	tt.Frame()
+	syncFrame(a, tt)
 	refreshIdentity(t, a)
-	tt.Frame()
+	syncFrame(a, tt)
 	running, ok := a.selectedPR()
 	if !ok || !tt.HasText("read_file") || !a.hints.live {
 		t.Fatal("missing original review")
@@ -403,7 +403,7 @@ func TestAccountSwitchWithQueuedReview(t *testing.T) {
 	}
 	refreshIdentity(t, a)
 	a.openPR("klarkxy/margo", 414)
-	tt.Frame()
+	syncFrame(a, tt)
 	queued, ok := a.selectedPR()
 	if !ok || queued.Kind != kindQueued || queued.View.Request == nil || queued.View.Request.ID != "queued" ||
 		queued.View.Running != nil || a.hints.live || a.snap.LiveLoaded || tt.HasText("read_file") || !a.canAct() {

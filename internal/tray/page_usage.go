@@ -7,6 +7,10 @@ import (
 	"strings"
 	"time"
 
+	cuiChoice "github.com/ELY-Open-Source/CrychicUI/choice"
+	"github.com/ELY-Open-Source/CrychicUI/kit"
+	"github.com/ELY-Open-Source/CrychicUI/layout"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/chart"
 	"github.com/klarkxy/margo/internal/api"
@@ -17,12 +21,6 @@ type usagePage struct {
 	rangeIdx      int
 	perf          bool
 	repos, models sortedTable
-}
-
-type sortedTable struct {
-	list     ui.ListState
-	order    ui.SortOrder
-	selected int
 }
 
 var metricWindows = []string{api.MetricsRangeToday, api.MetricsRange24h, api.MetricsRange7d, api.MetricsRange30d, api.MetricsRangeAll}
@@ -59,133 +57,305 @@ func modelLabels(models []api.ModelMetrics) map[string]string {
 	return short
 }
 
-func (a *App) usageView(c *ui.Context) {
+func sameTrend(x, y []api.MetricBucket) bool {
+	if len(x) != len(y) {
+		return false
+	}
+	for i := range x {
+		if !x[i].Start.Equal(y[i].Start) || x[i].Tokens != y[i].Tokens || x[i].Reviews != y[i].Reviews {
+			return false
+		}
+	}
+	return true
+}
+
+func (a *App) usageView() {
 	p := &a.usage
-	s := a.snap
-	now := time.Now()
-	pageHeader(c, a.T("nav.usage"), func() {
-		if !s.metricsAt.IsZero() && s.showMetrics(metricWindows[p.rangeIdx], now) {
-			muted(c, a.Tf("usage.updated", fmtClock(s.metricsAt)))
-		}
-		if ui.Button(c, a.T("service.limits")).Disabled(!a.cfg.loaded).Clicked() {
-			a.jumpLimits()
-		}
-		if ui.Button(c, a.T("common.refresh")).Disabled(!s.Online).Clicked() {
-			a.requestReload(func(r *reloadFlags) { r.metrics = true })
-		}
+	size := ui.Current().Size()
+
+	ui.Effect(func() {
+		a.watch()
+		a.setHint(func(h *fetchHints) { h.perf = p.perf })
 	})
-	scrollPage(c, func() {
-		ui.Segmented(c, &p.rangeIdx, a.T("usage.today"), a.T("usage.24h"), a.T("usage.7d"), a.T("usage.30d"), a.T("pr.all")).Label(a.T("usage.range"))
-		window := metricWindows[p.rangeIdx]
-		if s.unsupportedMetrics(window) {
-			banner(c, toneWarning, a.T("usage.unsupported"), "")
-			return
+	ui.OnCleanup(func() {
+		a.setHint(func(h *fetchHints) { h.perf = false })
+	})
+
+	window := func() string {
+		if p.rangeIdx < 0 || p.rangeIdx >= len(metricWindows) {
+			return metricWindows[0]
 		}
-		failed := s.metricsRequest == window && s.MetricsErr != nil
-		if failed {
-			banner(c, toneWarning, a.Tf("usage.stale", firstLine(errText(s.MetricsErr))), "")
-		}
-		if !s.showMetrics(window, now) {
-			if !failed {
-				emptyState(c, a.T("common.loading"), "")
-			}
-			return
-		}
-		m := s.Metrics
-		headline := func(label, main, detail string) {
-			ui.Column(c).Grow(1).MinWidth(0).Gap(sp1).Padding(sp3).Background(pal(c).Surface).Radius(radius).Children(func() {
-				muted(c, label)
-				ui.Text(c, main).FontSize(fsBig).Bold()
-				muted(c, detail).MaxLines(2).Tooltip(detail)
+		return metricWindows[p.rangeIdx]
+	}
+
+	pageHeader(a.T("nav.usage"), func() {
+		ui.Show(func() bool {
+			a.watch()
+			snap := a.snap
+			return !snap.metricsAt.IsZero() && snap.showMetrics(window(), time.Now())
+		}, func() {
+			muted(func() string {
+				a.watch()
+				return a.Tf("usage.updated", fmtClock(a.snap.metricsAt))
 			})
-		}
-		ui.Row(c).FillWidth().Gap(sp2).AlignItems(ui.Stretch).Padding(sp3, 0, sp2, 0).Children(func() {
-			total := m.Usage.Total()
-			reported := m.UsageJobs > 0 || total > 0
-			headline("Token", reportedTokens(int64(total), reported), a.Tf("usage.io", reportedTokens(int64(total-m.Usage.Output), reported), reportedTokens(int64(m.Usage.Output), reported)))
-			headline(a.T("usage.cache"), cachePercent(m.Usage), a.Tf("usage.read", reportedTokens(int64(m.Usage.CacheRead), reported)))
-			headline(a.T("usage.finished"), fmt.Sprint(m.DoneJobs+m.ErrorJobs), a.Tf("usage.result", m.DoneJobs, m.ErrorJobs))
-			rate := "—"
-			if m.DoneJobs+m.ErrorJobs > 0 {
-				rate = fmt.Sprintf("%.1f%%", m.SuccessRate*100)
-			}
-			headline(a.T("usage.rate"), rate, a.Tf("usage.avg", fmtDuration(time.Duration(m.AvgDurationSec)*time.Second)))
 		})
-		if len(m.Trend) == 0 && m.TotalJobs > 0 {
-			muted(c, a.T("usage.noTrend"))
-		} else {
-			a.usagePlot(c, m.Trend)
+		actionButton(a.T("service.limits"), func() {
+			a.jumpLimits()
+		}).Disabled(func() bool {
+			a.watch()
+			return !a.cfg.loaded
+		})
+		actionButton(a.T("common.refresh"), func() {
+			a.requestReload(func(r *reloadFlags) { r.metrics = true })
+		}).Disabled(func() bool {
+			a.watch()
+			return !a.snap.Online
+		})
+	})
+
+	rangeLabels := []string{
+		a.T("usage.today"),
+		a.T("usage.24h"),
+		a.T("usage.7d"),
+		a.T("usage.30d"),
+		a.T("pr.all"),
+	}
+	rangeLabelFor := func(idx int) string {
+		if idx < 0 || idx >= len(rangeLabels) {
+			return rangeLabels[0]
 		}
-		repo := func() {
-			sectionTitle(c, a.T("usage.repos"), nil)
-			rows := make([]usageRow, 0, len(m.ByRepo))
-			for _, r := range m.ByRepo {
-				rows = append(rows, usageRow{name: r.Repo, count: r.Runs, errors: r.Errors, reports: r.UsageRuns, usage: r.Usage, duration: r.AvgDuration})
+		return rangeLabels[idx]
+	}
+	rangeSel := bindValue(a, func() string { return rangeLabelFor(p.rangeIdx) })
+
+	scrollPage(func() {
+		cuiChoice.Segments(a.T("usage.range"), rangeLabels, rangeSel).OnChange(func() {
+			if idx := slices.Index(rangeLabels, rangeSel.Peek()); idx >= 0 && idx != p.rangeIdx {
+				p.rangeIdx = idx
+				a.publishHints()
+				a.bump()
 			}
-			a.usageTable(c.Key("repos"), &p.repos, rows, true)
-		}
-		models := func() {
-			sectionTitle(c, a.T("usage.models"), nil)
-			rows := make([]usageRow, 0, len(m.ByModel))
-			labels := modelLabels(m.ByModel)
-			for _, r := range m.ByModel {
-				rows = append(rows, usageRow{name: r.Model, label: labels[r.Model], count: r.Runs, errors: r.Errors, reports: r.UsageRuns, usage: r.Usage, duration: r.AvgDuration})
+		})
+
+		unsupported := ui.NewMemo(func() bool {
+			a.watch()
+			return a.snap.unsupportedMetrics(window())
+		})
+		staleErr := ui.NewMemo(func() string {
+			a.watch()
+			w := window()
+			if a.snap.unsupportedMetrics(w) {
+				return ""
 			}
-			a.usageTable(c.Key("models"), &p.models, rows, false)
-		}
-		w, _ := c.Size()
-		if w >= 1100 {
-			ui.Row(c).FillWidth().Gap(sp5).AlignItems(ui.Start).Children(func() {
-				ui.Column(c).Width((w - navWidth(c) - 96) * .54).Gap(sp2).Children(repo)
-				ui.Column(c).Grow(1).Gap(sp2).Children(models)
+			if a.snap.metricsRequest == w && a.snap.MetricsErr != nil {
+				return firstLine(errText(a.snap.MetricsErr))
+			}
+			return ""
+		})
+		ready := ui.NewMemo(func() bool {
+			a.watch()
+			w := window()
+			if a.snap.unsupportedMetrics(w) {
+				return false
+			}
+			return a.snap.showMetrics(w, time.Now())
+		})
+
+		ui.Show(unsupported, func() {
+			banner(toneWarning, a.T("usage.unsupported"), "", nil)
+		})
+
+		ui.DynamicOn(staleErr.Get, func(msg string) {
+			if msg != "" {
+				banner(toneWarning, a.Tf("usage.stale", msg), "", nil)
+			}
+		})
+
+		ui.Show(func() bool {
+			return !unsupported.Get() && !ready.Get() && staleErr.Get() == ""
+		}, func() {
+			emptyState(a.T("common.loading"), "")
+		})
+
+		ui.Show(ready, func() {
+			headline := func(label string, mainFn, detailFn func() string) {
+				layout.Card(func() {
+					muted(label)
+					kit.Numeric(mainFn).Style(s.FontSize(fsBig), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text))
+					muted(detailFn).Style(s.MaxLines(2)).Tooltip(detailFn)
+				}).Style(grow1, s.Padding(sp3), s.Gap(sp1))
+			}
+
+			ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Stretch), s.Padding(sp3, 0, sp2, 0)).Children(func() {
+				headline("Token", func() string {
+					a.watch()
+					m := a.snap.Metrics
+					total := m.Usage.Total()
+					return reportedTokens(int64(total), m.UsageJobs > 0 || total > 0)
+				}, func() string {
+					a.watch()
+					m := a.snap.Metrics
+					total := m.Usage.Total()
+					reported := m.UsageJobs > 0 || total > 0
+					return a.Tf("usage.io", reportedTokens(int64(total-m.Usage.Output), reported), reportedTokens(int64(m.Usage.Output), reported))
+				})
+
+				headline(a.T("usage.cache"), func() string {
+					a.watch()
+					return cachePercent(a.snap.Metrics.Usage)
+				}, func() string {
+					a.watch()
+					m := a.snap.Metrics
+					total := m.Usage.Total()
+					reported := m.UsageJobs > 0 || total > 0
+					return a.Tf("usage.read", reportedTokens(int64(m.Usage.CacheRead), reported))
+				})
+
+				headline(a.T("usage.finished"), func() string {
+					a.watch()
+					m := a.snap.Metrics
+					return fmt.Sprint(m.DoneJobs + m.ErrorJobs)
+				}, func() string {
+					a.watch()
+					m := a.snap.Metrics
+					return a.Tf("usage.result", m.DoneJobs, m.ErrorJobs)
+				})
+
+				headline(a.T("usage.rate"), func() string {
+					a.watch()
+					m := a.snap.Metrics
+					if m.DoneJobs+m.ErrorJobs == 0 {
+						return "—"
+					}
+					return fmt.Sprintf("%.1f%%", m.SuccessRate*100)
+				}, func() string {
+					a.watch()
+					m := a.snap.Metrics
+					return a.Tf("usage.avg", fmtDuration(time.Duration(m.AvgDurationSec)*time.Second))
+				})
 			})
-		} else {
-			repo()
-			models()
-		}
-		if m.MissingUsageJobs > 0 {
-			muted(c, a.Tf("usage.missing", m.MissingUsageJobs)).FillWidth()
-		}
-		ui.Collapsible(c, a.T("usage.resources"), &p.perf, func() { a.resources(c) }).FillWidth().Margin(sp3, 0, 0, 0)
+
+			trendMemo := ui.NewMemoFunc(func() []api.MetricBucket {
+				a.watch()
+				return a.snap.Metrics.Trend
+			}, sameTrend)
+
+			ui.Show(func() bool {
+				a.watch()
+				return len(trendMemo.Get()) == 0 && a.snap.Metrics.TotalJobs > 0
+			}, func() {
+				muted(a.T("usage.noTrend"))
+			}, func() {
+				ui.Dynamic(func() {
+					a.usagePlot(trendMemo.Get())
+				})
+			})
+
+			repoSection := func() {
+				sectionTitle(a.T("usage.repos"), nil)
+				a.usageTable("repos", &p.repos, func() []usageRow {
+					a.watch()
+					byRepo := a.snap.Metrics.ByRepo
+					rows := make([]usageRow, 0, len(byRepo))
+					for _, r := range byRepo {
+						rows = append(rows, usageRow{
+							name: r.Repo, count: r.Runs, errors: r.Errors,
+							reports: r.UsageRuns, usage: r.Usage, duration: r.AvgDuration,
+						})
+					}
+					return rows
+				}, true)
+			}
+
+			modelSection := func() {
+				sectionTitle(a.T("usage.models"), nil)
+				a.usageTable("models", &p.models, func() []usageRow {
+					a.watch()
+					byModel := a.snap.Metrics.ByModel
+					rows := make([]usageRow, 0, len(byModel))
+					labels := modelLabels(byModel)
+					for _, r := range byModel {
+						rows = append(rows, usageRow{
+							name: r.Model, label: labels[r.Model], count: r.Runs,
+							errors: r.Errors, reports: r.UsageRuns, usage: r.Usage, duration: r.AvgDuration,
+						})
+					}
+					return rows
+				}, false)
+			}
+
+			wide := ui.NewMemo(func() bool { return size.Get().Width >= 1100 })
+			ui.Show(wide, func() {
+				ui.Row().Style(fillW, s.Gap(sp5), s.Align(s.Start)).Children(func() {
+					ui.Column().Style(
+						s.Width(func() s.Length {
+							w := size.Get().Width
+							return s.Px((w - navWidth(w) - 96) * .54)
+						}),
+						s.Gap(sp2),
+					).Children(repoSection)
+					ui.Column().Style(grow1, s.Gap(sp2)).Children(modelSection)
+				})
+			}, func() {
+				repoSection()
+				modelSection()
+			})
+
+			ui.Show(func() bool {
+				a.watch()
+				return a.snap.Metrics.MissingUsageJobs > 0
+			}, func() {
+				muted(func() string {
+					a.watch()
+					return a.Tf("usage.missing", a.snap.Metrics.MissingUsageJobs)
+				}).Style(fillW)
+			})
+
+			perfSig := bindSignal(a, &p.perf)
+			ui.Watch(perfSig.Get, func(v, prev bool) {
+				if v != prev && p.perf != v {
+					p.perf = v
+					a.setHint(func(h *fetchHints) { h.perf = v })
+					a.bump()
+				}
+			})
+			ui.Collapsible(a.T("usage.resources"), perfSig, func() {
+				a.resources()
+			}).Style(fillW, s.Margin(sp3, 0, 0, 0))
+		})
 	})
-	a.frameHints.perf = p.perf
 }
 
-func (a *App) resources(c *ui.Context) {
-	s := a.snap
-	if s.PerfErr != nil {
-		muted(c, firstLine(errText(s.PerfErr)))
-		return
-	}
-	if !s.PerfLoaded {
-		muted(c, a.T("common.loading"))
-		return
-	}
-	p := s.Perf
-	if p.SystemSupported && p.Live.SystemCPU >= 0 {
-		kv(c, a.T("usage.cpu"), fmt.Sprintf("%.1f%%", p.Live.SystemCPU))
-	}
-	kv(c, "Margo CPU", fmt.Sprintf("%.1f%%", p.Live.MargoCPU))
-	kv(c, a.T("usage.memory"), fmt.Sprintf("%.0f MB", p.Live.MemoryMB))
-	if p.DiskTotal != 0 {
-		kv(c, a.T("usage.disk"), fmt.Sprintf("%.1f / %.1f GiB", float64(p.DiskFree)/(1<<30), float64(p.DiskTotal)/(1<<30)))
-	}
-	kv(c, a.T("usage.uptime"), fmtDuration(time.Duration(p.UptimeSec)*time.Second))
+func (a *App) resources() {
+	ui.Dynamic(func() {
+		a.watch()
+		snap := a.snap
+		if snap.PerfErr != nil {
+			muted(firstLine(errText(snap.PerfErr)))
+			return
+		}
+		if !snap.PerfLoaded {
+			muted(a.T("common.loading"))
+			return
+		}
+		p := snap.Perf
+		if p.SystemSupported && p.Live.SystemCPU >= 0 {
+			kv(a.T("usage.cpu"), fmt.Sprintf("%.1f%%", p.Live.SystemCPU))
+		}
+		kv("Margo CPU", fmt.Sprintf("%.1f%%", p.Live.MargoCPU))
+		kv(a.T("usage.memory"), fmt.Sprintf("%.0f MB", p.Live.MemoryMB))
+		if p.DiskTotal != 0 {
+			kv(a.T("usage.disk"), fmt.Sprintf("%.1f / %.1f GiB", float64(p.DiskFree)/(1<<30), float64(p.DiskTotal)/(1<<30)))
+		}
+		kv(a.T("usage.uptime"), fmtDuration(time.Duration(p.UptimeSec)*time.Second))
+	})
 }
 
-func (a *App) usagePlot(c *ui.Context, trend []api.MetricBucket) {
+func (a *App) usagePlot(trend []api.MetricBucket) {
 	if len(trend) == 0 {
-		emptyState(c, a.T("usage.empty"), "")
+		emptyState(a.T("usage.empty"), "")
 		return
 	}
-	p := pal(c)
-	ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
-		dot(c, toneInfo)
-		muted(c, "Token")
-		ui.Spacer(c)
-		dot(c, toneSuccess)
-		muted(c, a.T("usage.finished"))
-	})
 	var maxTokens, maxRuns float64
 	for _, v := range trend {
 		maxTokens = max(maxTokens, float64(v.Tokens))
@@ -216,27 +386,46 @@ func (a *App) usagePlot(c *ui.Context, trend []api.MetricBucket) {
 			bottom = append(bottom, chart.Tick{At: xx, Label: b.Start.Format(dateFmt)})
 		}
 	}
-	chart.Plot(c, chart.Axes{Left: left, Right: right, Bottom: bottom, Label: func(side chart.Side, t chart.Tick) { muted(c, t.Label).NoWrap() }}, func(area ui.Element) {
-		area.Draw(func(paint *ui.Painter, r ui.Rect) {
-			for _, t := range left {
-				yy := chart.Y(r, t.At)
-				paint.Line(r.X, yy, r.X+r.W, yy, 1, p.Divider)
-			}
-			if len(xs) > 1 {
-				paint.FillPath(chart.Area(r, xs, nil, ys, chart.CurveMonotone), p.Info.Alpha(.09))
-				paint.StrokePath(chart.Line(r, xs, ys, chart.CurveMonotone), 2, p.Info)
-				paint.StrokePath(chart.Line(r, xs, rs, chart.CurveMonotone), 1.8, p.Success)
-			}
+
+	kit.Card().BaseStyle(s.Padding(sp3, sp4), s.Gap(sp2)).Style(fillW).Children(func() {
+		ui.Row().Style(fillW, s.Align(s.Center), s.Gap(sp2)).Children(func() {
+			dot(toneInfo)
+			muted("Token")
+			ui.Spacer()
+			dot(toneSuccess)
+			muted(a.T("usage.finished"))
 		})
-		for j, b := range trend {
-			if len(xs) == 1 {
-				chart.Anchor(c, xs[j], ys[j], ui.Center, ui.Center, func() { dot(c, toneInfo) })
-				chart.Anchor(c, xs[j], rs[j], ui.Center, ui.Center, func() { dot(c, toneSuccess) })
+		chart.Plot(chart.Axes{
+			Left:   left,
+			Right:  right,
+			Bottom: bottom,
+			Gap:    sp2,
+			Label: func(_ chart.Side, t chart.Tick) {
+				muted(t.Label).Style(s.NoWrap(true))
+			},
+		}, func(area ui.Element) {
+			area.Draw(func(paint *ui.Painter, r ui.Rect) {
+				p := pal()
+				for _, t := range left {
+					yy := chart.Y(r, t.At)
+					paint.Line(r.X, yy, r.X+r.W, yy, 1, p.Divider)
+				}
+				if len(xs) > 1 {
+					paint.FillPath(chart.Area(r, xs, nil, ys, chart.CurveMonotone), p.Info.Alpha(.09))
+					paint.StrokePath(chart.Line(r, xs, ys, chart.CurveMonotone), 2, p.Info)
+					paint.StrokePath(chart.Line(r, xs, rs, chart.CurveMonotone), 1.8, p.Success)
+				}
+			})
+			for j, b := range trend {
+				if len(xs) == 1 {
+					chart.Anchor(xs[j], ys[j], s.Center, s.Center, func() { dot(toneInfo) })
+					chart.Anchor(xs[j], rs[j], s.Center, s.Center, func() { dot(toneSuccess) })
+				}
+				tip := fmt.Sprintf("%s    %s Token    %s %d", b.Start.Format("01-02 15:04"), fmtTokens(b.Tokens), a.T("usage.finished"), b.Reviews)
+				chart.Rect(x.Span(float64(j)-.5, float64(j)+.5), chart.Span{Lo: 0, Hi: 1}).Tooltip(tip).Label(tip)
 			}
-			tip := fmt.Sprintf("%s    %s Token    %s %d", b.Start.Format("01-02 15:04"), fmtTokens(b.Tokens), a.T("usage.finished"), b.Reviews)
-			chart.Rect(c, x.Span(float64(j)-.5, float64(j)+.5), chart.Span{Lo: 0, Hi: 1}).Tooltip(tip).Label(tip)
-		}
-	}).FillWidth().Height(174).Gap(sp2).Label(a.T("usage.trend"))
+		}).Style(fillW, s.Height(174)).Label(a.T("usage.trend"))
+	})
 }
 
 type usageRow struct {
@@ -249,83 +438,91 @@ type usageRow struct {
 	duration float64
 }
 
-func (a *App) usageTable(c *ui.Context, t *sortedTable, rows []usageRow, repos bool) {
-	if len(rows) == 0 {
-		muted(c, a.T("common.empty"))
-		return
-	}
+func (a *App) usageTable(keyName string, t *sortedTable, readRows func() []usageRow, repos bool) {
 	title := a.T("pr.model")
+	tableLabel := a.T("usage.models")
 	if repos {
 		title = a.T("nav.repos")
+		tableLabel = a.T("usage.repos")
 	}
 	cols := []ui.TableColumn{
 		{ID: "name", Title: title, Sortable: true},
-		{ID: "runs", Title: a.T("usage.count"), Width: 58, Align: ui.End, Sortable: true},
-		{ID: "errors", Title: a.T("usage.errors"), Width: 62, Align: ui.End, Sortable: true},
-		{ID: "tokens", Title: "Token", Width: 76, Align: ui.End, Sortable: true},
+		{ID: "runs", Title: a.T("usage.count"), Width: 58, Align: s.End, Sortable: true},
+		{ID: "errors", Title: a.T("usage.errors"), Width: 62, Align: s.End, Sortable: true},
+		{ID: "tokens", Title: "Token", Width: 76, Align: s.End, Sortable: true},
 	}
 	if repos {
-		cols = append(cols, ui.TableColumn{ID: "time", Title: a.T("usage.time"), Width: 84, Align: ui.End, Sortable: true})
+		cols = append(cols, ui.TableColumn{ID: "time", Title: a.T("usage.time"), Width: 84, Align: s.End, Sortable: true})
 	} else {
-		cols = append(cols, ui.TableColumn{ID: "cache", Title: a.T("usage.hit"), Width: 82, Align: ui.End, Sortable: true})
+		cols = append(cols, ui.TableColumn{ID: "cache", Title: a.T("usage.hit"), Width: 82, Align: s.End, Sortable: true})
 	}
-	slices.SortStableFunc(rows, func(x, y usageRow) int {
-		var d int
-		switch t.order.Column {
-		case "name":
-			d = strings.Compare(strings.ToLower(fallback(x.label, x.name)), strings.ToLower(fallback(y.label, y.name)))
-		case "runs":
-			d = cmp.Compare(x.count, y.count)
-		case "errors":
-			d = cmp.Compare(x.errors, y.errors)
-		case "cache":
-			d = cmp.Compare(x.usage.CacheHitRate(), y.usage.CacheHitRate())
-		case "time":
-			d = cmp.Compare(x.duration, y.duration)
-		case "tokens":
-			d = cmp.Compare(x.usage.Total(), y.usage.Total())
-		default:
-			d = cmp.Compare(y.usage.Total(), x.usage.Total())
-		}
-		if t.order.Descending {
-			return -d
-		}
-		return d
-	})
-	t.list.Sort = &t.order
-	t.list.Key = func(i int) any { return rows[i].name }
+
+	sortedRows := ui.NewMemoFunc(func() []usageRow {
+		a.watch()
+		rows := readRows()
+		order := t.order
+		slices.SortStableFunc(rows, func(x, y usageRow) int {
+			var d int
+			switch order.Column {
+			case "name":
+				d = strings.Compare(strings.ToLower(fallback(x.label, x.name)), strings.ToLower(fallback(y.label, y.name)))
+			case "runs":
+				d = cmp.Compare(x.count, y.count)
+			case "errors":
+				d = cmp.Compare(x.errors, y.errors)
+			case "cache":
+				d = cmp.Compare(x.usage.CacheHitRate(), y.usage.CacheHitRate())
+			case "time":
+				d = cmp.Compare(x.duration, y.duration)
+			case "tokens":
+				d = cmp.Compare(x.usage.Total(), y.usage.Total())
+			default:
+				d = cmp.Compare(y.usage.Total(), x.usage.Total())
+			}
+			if order.Descending {
+				return -d
+			}
+			return d
+		})
+		return rows
+	}, slices.Equal)
+
+	var onPick func(string)
 	if repos {
-		if t.list.Selected == nil {
-			t.selected = -1
+		onPick = func(repoName string) {
+			a.showRepoPRs(repoName)
 		}
-		t.list.Selected = &t.selected
 	}
-	tab := ui.Table(c, &t.list, cols, len(rows), func(i, j int) {
-		r := rows[i]
-		switch j {
-		case 0:
-			ui.Text(c, fallback(r.label, r.name)).SingleLine().TruncateMiddle().Tooltip(r.name)
-		case 1:
-			ui.Text(c, fmt.Sprint(r.count))
-		case 2:
-			label := ui.Text(c, fmt.Sprint(r.errors))
-			if r.errors > 0 {
-				label.TextColor(pal(c).Danger)
+
+	ui.Show(func() bool {
+		return len(sortedRows.Get()) > 0
+	}, func() {
+		sortedDataTable(a, tableLabel, sortedRows, func(r usageRow) string { return r.name }, cols, func(r usageRow, col int) {
+			switch col {
+			case 0:
+				ui.Text(fallback(r.label, r.name)).Style(s.SingleLine(true)).Tooltip(r.name)
+			case 1:
+				ui.Text(fmt.Sprint(r.count))
+			case 2:
+				label := ui.Text(fmt.Sprint(r.errors))
+				if r.errors > 0 {
+					label.Style(s.TextColor(colDangerInk))
+				}
+			case 3:
+				ui.Text(reportedTokens(int64(r.usage.Total()), r.reports > 0)).Tooltip(a.Tf("usage.coverage", r.reports, r.count))
+			case 4:
+				if repos {
+					ui.Text(fmtDuration(time.Duration(r.duration) * time.Second))
+				} else {
+					ui.Text(cachePercent(r.usage)).Tooltip(a.T("usage.definition"))
+				}
 			}
-		case 3:
-			ui.Text(c, reportedTokens(int64(r.usage.Total()), r.reports > 0)).Tooltip(a.Tf("usage.coverage", r.reports, r.count))
-		case 4:
-			if repos {
-				ui.Text(c, fmtDuration(time.Duration(r.duration)*time.Second))
-			} else {
-				ui.Text(c, cachePercent(r.usage)).Tooltip(a.T("usage.definition"))
-			}
-		}
-	}).FillWidth().Height(float32(min(7, len(rows))*32 + 41))
-	if repos && (tab.Changed() || tab.Submitted()) && t.selected >= 0 && t.selected < len(rows) {
-		a.showRepoPRs(rows[t.selected].name)
-		t.list.Choose(-1)
-	}
+		}, t, 0, onPick).Key(keyName).Style(fillW, s.Height(func() s.Length {
+			return s.Px(float32(min(7, max(1, len(sortedRows.Get())))*32 + 41))
+		}))
+	}, func() {
+		muted(a.T("common.empty"))
+	})
 }
 
 func init() {

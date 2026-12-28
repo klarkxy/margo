@@ -7,6 +7,11 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/ELY-Open-Source/CrychicUI/button"
+	cuiChoice "github.com/ELY-Open-Source/CrychicUI/choice"
+	"github.com/ELY-Open-Source/CrychicUI/input"
+	"github.com/ELY-Open-Source/CrychicUI/navigation"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/store"
@@ -44,83 +49,155 @@ type repositoryRow struct {
 	problem, watched  bool
 }
 
-func (a *App) reposView(c *ui.Context) {
+func (a *App) reposView() {
 	p := &a.repos
-	if !a.cfg.loaded {
-		emptyState(c, a.T("nav.repos"), a.T("common.loading"))
-		return
-	}
-	ui.Row(c).FillWidth().Padding(sp4, sp5, sp3, sp5).AlignItems(ui.Center).Gap(sp2).Children(func() {
-		ui.Tabs(c, &p.tab, a.T("nav.repos"), a.T("repo.rules")).Label(a.T("nav.repos"))
-		ui.Spacer(c)
-		if p.tab == 0 {
-			if p.selected == "" && a.snap.Status.Assistant && ui.Button(c, a.T("repo.askAssistant")).Disabled(!a.snap.Online).Clicked() {
-				a.openAssistant(a.T("asst.prefillRepos"))
+	ui.Show(func() bool {
+		a.watch()
+		return !a.cfg.loaded
+	}, func() {
+		emptyState(a.T("nav.repos"), a.T("common.loading"))
+	}, func() {
+		a.reposLoadedView(p)
+	})
+}
+
+func (a *App) reposLoadedView(p *reposPage) {
+	tabNames := []string{a.T("nav.repos"), a.T("repo.rules")}
+	tabSig := bindValue(a, func() string {
+		if p.tab == 1 {
+			return tabNames[1]
+		}
+		return tabNames[0]
+	})
+
+	ui.Row().Style(fillW, s.Padding(sp4, sp5, sp3, sp5), s.Align(s.Center), s.Gap(sp2)).Children(func() {
+		navigation.PillTabs(a.T("nav.repos"), tabNames, tabSig).OnChange(func() {
+			if tabSig.Peek() == tabNames[1] {
+				p.tab = 1
+			} else {
+				p.tab = 0
 			}
-			if ui.PrimaryButton(c, a.T("repo.add")).Clicked() {
+			a.bump()
+		})
+		ui.Spacer()
+		ui.Show(func() bool { a.watch(); return p.tab == 0 }, func() {
+			ui.Show(func() bool {
+				a.watch()
+				return p.selected == "" && a.snap.Status.Assistant
+			}, func() {
+				button.Outline(a.T("repo.askAssistant"), func() {
+					a.openAssistant(a.T("asst.prefillRepos"))
+				}).Disabled(func() bool { a.watch(); return !a.snap.Online })
+			})
+			button.Solid(a.T("repo.add"), func() {
 				p.name = ""
 				p.adding = true
 				p.editorRev = a.cfg.revision
-			}
-		} else {
-			if ui.Button(c, a.T("rule.preview")).Disabled(a.isBusy("rule.preview") || !a.configReady()).Clicked() {
+				a.bump()
+			})
+		}, func() {
+			button.Outline(a.T("rule.preview"), func() {
 				a.previewRules()
-			}
-			if ui.PrimaryButton(c, a.T("rule.add")).Clicked() {
+			}).Disabled(func() bool {
+				a.watch()
+				return a.isBusy("rule.preview") || !a.configReady()
+			})
+			button.Solid(a.T("rule.add"), func() {
 				a.editRule(-1)
-			}
-		}
+			})
+		})
 	})
-	if p.tab == 1 {
-		a.rulesView(c)
-		return
-	}
-	if a.snap.InventoryErr != nil {
-		banner(c, toneWarning, firstLine(errText(a.snap.InventoryErr)), "")
-	}
-	a.repoToolbar(c)
-	if p.selected == "" {
-		a.repoTable(c, false)
-	} else {
-		w, _ := c.Size()
-		if w < 1010 {
-			a.repoDetail(c)
-		} else {
-			if p.split == 0 {
-				p.split = 370
-			}
-			p.split = max(280, min(p.split, w-navWidth(c)-490))
-			ui.Split(c, &p.split, func() { a.repoTable(c, true) }, func() { a.repoDetail(c) }).SplitReset(370).Grow(1).FillWidth()
+
+	size := ui.Current().Size()
+	ui.DynamicOn(func() int {
+		a.watch()
+		return p.tab
+	}, func(tab int) {
+		if tab == 1 {
+			a.rulesView()
+			return
 		}
-	}
-	a.repoModals(c)
+		ui.Column().Style(fillW, growV).Children(func() {
+			ui.Show(func() bool { a.watch(); return a.snap.InventoryErr != nil }, func() {
+				ui.Dynamic(func() {
+					a.watch()
+					if a.snap.InventoryErr != nil {
+						banner(toneWarning, firstLine(errText(a.snap.InventoryErr)), "", nil)
+					}
+				})
+			})
+			a.repoToolbar()
+			ui.DynamicOn(func() string {
+				a.watch()
+				if p.selected == "" {
+					return "table"
+				}
+				if size.Get().Width < 1010 {
+					return "detail"
+				}
+				return "split"
+			}, func(mode string) {
+				switch mode {
+				case "table":
+					a.repoTable(false)
+				case "detail":
+					a.repoDetail()
+				default:
+					if p.split == 0 {
+						p.split = 370
+					}
+					splitSig := bindSignal(a, &p.split)
+					ui.Split(splitSig, func() { a.repoTable(true) }, func() { a.repoDetail() }).
+						Reset(370).
+						Limits(ui.SplitLimits{FirstMin: 280, SecondMin: 490}).
+						Style(growV, fillW).
+						OnChange(func() {
+							p.split = splitSig.Peek()
+						})
+				}
+			})
+			a.repoModals()
+		})
+	})
 }
 
-func (a *App) repoToolbar(c *ui.Context) {
+func (a *App) repoToolbar() {
 	p := &a.repos
 	cfg := &a.cfg.work
-	inv := a.snap.Inventory
-	w, _ := c.Size()
-	ui.Row(c).FillWidth().Gap(sp2).AlignItems(ui.Center).Padding(0, sp5, sp3, sp5).Children(func() {
-		names := strings.Join(cfg.Watch.Owners, ", ")
-		if names == "" {
-			names = a.T("common.none")
+	size := ui.Current().Size()
+	ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Center), s.Padding(0, sp5, sp3, sp5)).Children(func() {
+		discoveryLabel := func() string {
+			a.watch()
+			names := strings.Join(cfg.Watch.Owners, ", ")
+			if names == "" {
+				names = a.T("common.none")
+			}
+			return a.Tf("repo.discovery", names)
 		}
-		label := a.Tf("repo.discovery", names)
-		muted(c, label).Grow(1).SingleLine().Tooltip(label)
-		if len(cfg.Routes) > 0 {
-			muted(c, a.Tf("repo.ruleCount", len(cfg.Routes))).SingleLine()
-		}
-		if inv.LastFullCoverageAt != nil && w >= 1100 {
-			muted(c, a.Tf("repo.last", fmtClock(*inv.LastFullCoverageAt))).SingleLine()
-		}
-		if ui.Button(c, a.T("repo.scope")).Clicked() {
+		muted(discoveryLabel).Style(grow1, s.SingleLine(true)).Tooltip(discoveryLabel)
+		ui.Show(func() bool { a.watch(); return len(cfg.Routes) > 0 }, func() {
+			muted(func() string { a.watch(); return a.Tf("repo.ruleCount", len(cfg.Routes)) }).Style(s.SingleLine(true))
+		})
+		ui.Show(func() bool {
+			a.watch()
+			return a.snap.Inventory.LastFullCoverageAt != nil && size.Get().Width >= 1100
+		}, func() {
+			muted(func() string {
+				a.watch()
+				if t := a.snap.Inventory.LastFullCoverageAt; t != nil {
+					return a.Tf("repo.last", fmtClock(*t))
+				}
+				return ""
+			}).Style(s.SingleLine(true))
+		})
+		button.Outline(a.T("repo.scope"), func() {
 			p.owners = slices.Clone(cfg.Watch.Owners)
 			p.forks = cfg.Watch.IncludeForks
 			p.discovery = true
 			p.editorRev = a.cfg.revision
-		}
-		if ui.Button(c, a.T("repo.scan")).Disabled(!a.snap.Online || a.isBusy("scan")).Clicked() {
+			a.bump()
+		})
+		button.Outline(a.T("repo.scan"), func() {
 			a.do("scan", func(ctx context.Context) error { _, err := a.client.RefreshWatch(ctx); return err }, func(err error) {
 				if err != nil {
 					a.toastErr(err)
@@ -129,14 +206,27 @@ func (a *App) repoToolbar(c *ui.Context) {
 				a.toast(a.T("repo.scanning"))
 				a.requestReload(func(r *reloadFlags) { r.inventory = true })
 			})
-		}
+		}).Disabled(func() bool {
+			a.watch()
+			return !a.snap.Online || a.isBusy("scan")
+		})
 	})
-	for _, owner := range inv.Owners {
-		if len(owner.Errors) > 0 || owner.Persistence == "failed" || owner.State == "failed" {
-			banner(c, toneWarning, owner.Name+" · "+strings.Join(owner.Errors, ", "), "")
-			break
+	ownerErr := ui.NewMemo(func() string {
+		a.watch()
+		for _, owner := range a.snap.Inventory.Owners {
+			if len(owner.Errors) > 0 || owner.Persistence == "failed" || owner.State == "failed" {
+				return owner.Name + " · " + strings.Join(owner.Errors, ", ")
+			}
 		}
-	}
+		return ""
+	})
+	ui.Show(func() bool { return ownerErr.Get() != "" }, func() {
+		ui.Dynamic(func() {
+			if msg := ownerErr.Get(); msg != "" {
+				banner(toneWarning, msg, "", nil)
+			}
+		})
+	})
 }
 
 func (a *App) repoRows() ([]repositoryRow, [4]int) {
@@ -256,102 +346,150 @@ func (a *App) overrideLabels(r store.RepoConfig) string {
 	return strings.Join(labels, " · ")
 }
 
-func (a *App) repoTable(c *ui.Context, compact bool) {
+type repoRowsSnap struct {
+	rows   []repositoryRow
+	counts [4]int
+}
+
+func (a *App) repoTable(compact bool) {
 	p := &a.repos
 	t := &p.table
-	rows, count := a.repoRows()
-	w, _ := c.Size()
+	size := ui.Current().Size()
 	margin := float32(sp5)
 	if compact {
 		margin = sp3
 	}
-	ui.Column(c).Grow(1).FillWidth().Padding(0, margin, sp4, margin).Gap(sp3).Children(func() {
-		filters := func() {
-			opts := []string{}
-			for j, k := range []string{"watched", "excluded", "all", "problem"} {
-				opts = append(opts, fmt.Sprintf("%s %d", a.T("repo."+k), count[j]))
+
+	snapMemo := ui.NewMemoFunc(func() repoRowsSnap {
+		a.watch()
+		rows, counts := a.repoRows()
+		return repoRowsSnap{rows: rows, counts: counts}
+	}, nil)
+	rowsMemo := ui.NewMemoFunc(func() []repositoryRow {
+		return snapMemo.Get().rows
+	}, nil)
+	countsMemo := ui.NewMemo(func() [4]int {
+		return snapMemo.Get().counts
+	})
+
+	filterKeys := []string{"watched", "excluded", "all", "problem"}
+	filters := func() {
+		ui.DynamicOn(countsMemo.Get, func(count [4]int) {
+			opts := make([]string, len(filterKeys))
+			for j, k := range filterKeys {
+				opts[j] = fmt.Sprintf("%s %d", a.T("repo."+k), count[j])
 			}
-			if compact {
-				label := opts[p.filter]
-				if ui.Select(c, &label, opts).Label(a.T("repo.status")).Changed() {
-					p.filter = max(0, slices.Index(opts, label))
+			filterLabel := bindValue(a, func() string {
+				if p.filter >= 0 && p.filter < len(opts) {
+					return opts[p.filter]
 				}
-			} else {
-				ui.Segmented(c, &p.filter, opts...).Label(a.T("repo.status"))
-			}
-		}
-		narrow := w < 1050 || compact
-		ui.Row(c).FillWidth().Gap(sp3).AlignItems(ui.Center).Children(func() {
-			ui.SearchField(c, &p.query).Label(a.T("repo.search")).Placeholder(a.T("repo.search")).Grow(1)
-			if !narrow {
-				filters()
-			}
-		})
-		if narrow {
-			filters()
-		}
-		cols := []ui.TableColumn{{ID: "name", Title: a.T("nav.repos"), Sortable: true}, {ID: "status", Title: a.T("repo.status"), Width: 106, Sortable: true}}
-		if !compact {
-			cols = append(cols, ui.TableColumn{ID: "open", Title: a.T("repo.open"), Width: 96, Align: ui.End, Sortable: true}, ui.TableColumn{ID: "tokens", Title: a.T("repo.tokens"), Width: 122, Align: ui.End, Sortable: true}, ui.TableColumn{ID: "overrides", Title: a.T("repo.overrides"), Width: min(248, (w-navWidth(c))*.23), Sortable: true})
-		}
-		if t.list.Selected == nil {
-			t.selected = -1
-		}
-		if p.selected != "" {
-			t.selected = slices.IndexFunc(rows, func(r repositoryRow) bool {
-				return strings.EqualFold(r.Name, p.selected)
+				return opts[0]
 			})
-		} else {
-			t.selected = -1
-		}
-		t.list.Selected = &t.selected
-		t.list.Label = func(i int) string { return rows[i].Name }
-		t.list.Sort = &t.order
-		t.list.Key = func(i int) any { return store.RepoKey(rows[i].Name) }
-		t.list.RowHeight = 36
-		selectionPanel(c).Children(func() {
-			tab := ui.Table(c.Key(compact), &t.list, cols, len(rows), func(i, j int) {
-				r := rows[i]
-				val := "—"
-				switch j {
-				case 0:
-					val = r.Name
-				case 1:
-					tone := toneNeutral
-					if r.watched {
-						tone = toneSuccess
-					}
-					if r.problem {
-						tone = toneWarning
-					}
-					ui.Row(c).Gap(sp2).AlignItems(ui.Center).Children(func() { dot(c, tone); ui.Text(c, r.status).SingleLine() })
-					return
-				case 2:
-					if r.OpenCount != nil {
-						val = fmt.Sprint(*r.OpenCount)
-					}
-				case 3:
-					if r.tokens > 0 {
-						val = fmtTokens(r.tokens)
-					}
-				case 4:
-					if r.overrides != "" {
-						val = r.overrides
-					}
-				}
-				ui.Text(c, val).SingleLine().TruncateMiddle().Tooltip(val)
-			}).FillWidth().Grow(1)
-			if (tab.Changed() || tab.Submitted()) && t.selected >= 0 && t.selected < len(rows) {
-				p.selected = rows[t.selected].Name
+			if compact {
+				cuiChoice.Dropdown(a.T("repo.status"), opts, filterLabel).OnChange(func() {
+					p.filter = max(0, slices.Index(opts, filterLabel.Peek()))
+					a.bump()
+				})
+			} else {
+				cuiChoice.Segments(a.T("repo.status"), opts, filterLabel).OnChange(func() {
+					p.filter = max(0, slices.Index(opts, filterLabel.Peek()))
+					a.bump()
+				})
 			}
 		})
-		if len(rows) == 0 {
-			msg := a.T("repo.empty")
-			if !a.snap.InventoryLoaded || a.snap.Inventory.State == "loading" {
-				msg = a.T("common.loading")
-			}
-			muted(c, msg)
+	}
+
+	querySig := bindSignal(a, &p.query)
+	narrow := ui.NewMemo(func() bool {
+		return compact || size.Get().Width < 1050
+	})
+
+	ui.Column().Style(growV, fillW, s.Padding(0, margin, sp4, margin), s.Gap(sp3)).Children(func() {
+		ui.Row().Style(fillW, s.Gap(sp3), s.Align(s.Center)).Children(func() {
+			input.SearchInput(querySig, input.SearchInputOptions{
+				Placeholder: a.T("repo.search"),
+			}).Style(grow1).OnChange(func() {
+				p.query = querySig.Peek()
+				a.bump()
+			})
+			ui.Show(func() bool { return !narrow.Get() }, filters)
+		})
+		ui.Show(narrow.Get, filters)
+
+		cols := []ui.TableColumn{
+			{ID: "name", Title: a.T("nav.repos"), Sortable: true},
+			{ID: "status", Title: a.T("repo.status"), Width: 106, Sortable: true},
 		}
+		if !compact {
+			cols = append(cols,
+				ui.TableColumn{ID: "open", Title: a.T("repo.open"), Width: 96, Align: s.End, Sortable: true},
+				ui.TableColumn{ID: "tokens", Title: a.T("repo.tokens"), Width: 122, Align: s.End, Sortable: true},
+				ui.TableColumn{ID: "overrides", Title: a.T("repo.overrides"), Width: 220, Sortable: true},
+			)
+		}
+		ui.Show(func() bool { return len(rowsMemo.Get()) > 0 }, func() {
+			selectionPanel().Children(func() {
+				sortedDataTable(
+					a,
+					a.T("nav.repos"),
+					rowsMemo,
+					func(r repositoryRow) string { return store.RepoKey(r.Name) },
+					cols,
+					func(r repositoryRow, col int) {
+						val := "—"
+						switch col {
+						case 0:
+							val = r.Name
+						case 1:
+							tn := toneNeutral
+							if r.watched {
+								tn = toneSuccess
+							}
+							if r.problem {
+								tn = toneWarning
+							}
+							ui.Row().Style(s.Gap(sp2), s.Align(s.Center)).Children(func() {
+								dot(tn)
+								ui.Text(r.status).Style(s.SingleLine(true))
+							})
+							return
+						case 2:
+							if r.OpenCount != nil {
+								val = fmt.Sprint(*r.OpenCount)
+							}
+						case 3:
+							if r.tokens > 0 {
+								val = fmtTokens(r.tokens)
+							}
+						case 4:
+							if r.overrides != "" {
+								val = r.overrides
+							}
+						}
+						ui.Text(val).Style(s.SingleLine(true)).TruncateMiddle().Tooltip(val)
+					},
+					t,
+					0,
+					func(key string) {
+						for _, r := range rowsMemo.Peek() {
+							if store.RepoKey(r.Name) == key {
+								p.selected = r.Name
+								t.selected = key
+								break
+							}
+						}
+					},
+				).Style(fillW, growV)
+			})
+		}, func() {
+			muted(func() string {
+				a.watch()
+				if !a.snap.InventoryLoaded || a.snap.Inventory.State == "loading" {
+					return a.T("common.loading")
+				}
+				return a.T("repo.empty")
+			})
+		})
 	})
 }
 
@@ -385,21 +523,39 @@ func (a *App) canAcceptInvite(name, login, version string) bool {
 	return latest == nil || latest == a.snap || latest.accountEpoch == a.snap.accountEpoch && latest.hasInvitation(name, login, version)
 }
 
-func (a *App) repoModals(c *ui.Context) {
+func (a *App) repoModals() {
 	p := &a.repos
 	cfg := &a.cfg.work
-	if p.invite && (!strings.EqualFold(p.selected, p.inviteRepo) || !a.canAcceptInvite(p.inviteRepo, p.inviteIdentity, p.inviteVersion)) {
-		p.clearInvite()
-	}
-	if p.editorRev != a.cfg.revision {
-		p.adding = false
-		p.discovery = false
-	}
-	a.formDialog(c.Key("add-repo"), a.T("repo.add"), &p.adding, func() {
-		textField(c, "repo.new", a.T("nav.repos"), &p.name, "owner/repo")
-		if p.name != "" && !store.ValidRepoName(p.name) {
-			ui.Text(c, a.T("repo.invalid")).TextColor(pal(c).Danger)
+
+	ui.Watch(func() bool {
+		a.watch()
+		return p.invite && (!strings.EqualFold(p.selected, p.inviteRepo) || !a.canAcceptInvite(p.inviteRepo, p.inviteIdentity, p.inviteVersion))
+	}, func(stale, _ bool) {
+		if stale {
+			p.clearInvite()
+			a.bump()
 		}
+	})
+
+	ui.Watch(func() bool {
+		a.watch()
+		return (p.adding || p.discovery) && p.editorRev != a.cfg.revision
+	}, func(stale, _ bool) {
+		if stale {
+			p.adding = false
+			p.discovery = false
+			a.bump()
+		}
+	})
+
+	a.formDialog(a.T("repo.add"), &p.adding, func() {
+		textField(a, "repo.new", a.T("nav.repos"), &p.name, "owner/repo")
+		ui.Show(func() bool {
+			a.watch()
+			return p.name != "" && !store.ValidRepoName(p.name)
+		}, func() {
+			ui.Text(a.T("repo.invalid")).Style(s.TextColor(colDangerInk))
+		})
 	}, a.T("common.add"), func() bool { return store.ValidRepoName(p.name) }, func() {
 		name := strings.TrimSpace(p.name)
 		if len(store.RepoIndices(*cfg, name)) == 0 {
@@ -411,43 +567,76 @@ func (a *App) repoModals(c *ui.Context) {
 		p.query = ""
 		p.filter = repoFilterAll
 	})
-	a.formDialog(c.Key("discover"), a.T("repo.auto"), &p.discovery, func() {
-		a.tokensField(c, "repo.owners", &p.owners, nil)
-		ui.Checkbox(c, &p.forks, a.T("repo.forks")).Disabled(!a.snap.Status.Workbench)
-		if ui.Button(c, a.T("repo.authorRules")).Disabled(slices.ContainsFunc(p.owners, func(owner string) bool { return !store.ValidOwner(owner) })).Clicked() {
+
+	forksSig := bindSignal(a, &p.forks)
+	a.formDialog(a.T("repo.auto"), &p.discovery, func() {
+		a.tokensField("repo.owners", &p.owners, nil)
+		cuiChoice.Check(a.T("repo.forks"), forksSig).
+			Disabled(func() bool { a.watch(); return !a.snap.Status.Workbench }).
+			OnChange(func() {
+				p.forks = forksSig.Peek()
+				a.bump()
+			})
+		button.Outline(a.T("repo.authorRules"), func() {
 			cfg.Watch.Owners = slices.Clone(p.owners)
 			cfg.Watch.IncludeForks = p.forks
 			p.discovery = false
 			p.tab = 1
-		}
-		for _, o := range p.owners {
-			if !store.ValidOwner(o) {
-				ui.Text(c, a.Tf("repo.badOwner", o)).TextColor(pal(c).Danger)
+			a.bump()
+		}).Disabled(func() bool {
+			a.watch()
+			return slices.ContainsFunc(p.owners, func(owner string) bool { return !store.ValidOwner(owner) })
+		})
+		badOwners := ui.NewMemoFunc(func() []string {
+			a.watch()
+			var bad []string
+			for _, o := range p.owners {
+				if !store.ValidOwner(o) {
+					bad = append(bad, o)
+				}
 			}
-		}
+			return bad
+		}, slices.Equal)
+		ui.Show(func() bool { return len(badOwners.Get()) > 0 }, func() {
+			ui.For(badOwners, func(o string) string { return o }, func(o string) {
+				ui.Text(a.Tf("repo.badOwner", o)).Style(s.TextColor(colDangerInk))
+			})
+		})
 	}, a.T("common.done"), func() bool {
 		return !slices.ContainsFunc(p.owners, func(o string) bool { return !store.ValidOwner(o) })
 	}, func() {
 		cfg.Watch.Owners = slices.Clone(p.owners)
 		cfg.Watch.IncludeForks = p.forks
 	})
-	if confirm(c.Key("invite"), a, &p.invite, a.T("repo.accept"), a.Tf("repo.ask", p.inviteIdentity, p.inviteRepo), a.T("common.confirm"), false) &&
-		a.canAcceptInvite(p.inviteRepo, p.inviteIdentity, p.inviteVersion) {
-		name, login, epoch := p.inviteRepo, p.inviteIdentity, a.targetEpoch
-		p.clearInvite()
-		a.do("invitation", func(ctx context.Context) error {
-			_, err := a.client.AcceptRepoInvitationAs(ctx, name, login)
-			return err
-		}, func(err error) {
-			if err != nil {
-				if epoch == a.targetEpoch {
-					a.invitationError(err)
-				}
+
+	confirmDynamic(
+		a,
+		&p.invite,
+		func() string { return a.T("repo.accept") },
+		func() string { return a.Tf("repo.ask", p.inviteIdentity, p.inviteRepo) },
+		func() string { return a.T("common.confirm") },
+		func() bool { return false },
+		func() {
+			if !a.canAcceptInvite(p.inviteRepo, p.inviteIdentity, p.inviteVersion) {
+				p.clearInvite()
 				return
 			}
-			a.requestReload(func(r *reloadFlags) { r.inventory = true })
-		})
-	}
+			name, login, epoch := p.inviteRepo, p.inviteIdentity, a.targetEpoch
+			p.clearInvite()
+			a.do("invitation", func(ctx context.Context) error {
+				_, err := a.client.AcceptRepoInvitationAs(ctx, name, login)
+				return err
+			}, func(err error) {
+				if err != nil {
+					if epoch == a.targetEpoch {
+						a.invitationError(err)
+					}
+					return
+				}
+				a.requestReload(func(r *reloadFlags) { r.inventory = true })
+			})
+		},
+	)
 }
 
 func init() {

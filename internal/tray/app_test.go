@@ -5,12 +5,65 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/store"
 )
+
+func newScopedTester(t testing.TB, view func(), w, h float32, opts ui.TesterOptions) (*ui.Tester, func()) {
+	t.Helper()
+	if opts.Now.IsZero() {
+		opts.Now = time.Now()
+	}
+	tt := ui.NewTesterWith(view, w, h, opts)
+	cleanup := sync.OnceFunc(func() {
+		t.Helper()
+		for _, r := range []struct {
+			name string
+			at   []string
+		}{
+			{"Untracked", tt.Untracked()},
+			{"OwnedWrites", tt.OwnedWrites()},
+			{"StaticEffects", tt.StaticEffects()},
+			{"StoreWrites", tt.StoreWrites()},
+		} {
+			if len(r.at) > 0 {
+				t.Errorf("%s: %q", r.name, r.at)
+			}
+		}
+		tt.Close()
+	})
+	t.Cleanup(cleanup)
+	return tt, cleanup
+}
+
+func openTester(t testing.TB, view func(), w, h float32, opts ui.TesterOptions) *ui.Tester {
+	t.Helper()
+	tt, _ := newScopedTester(t, view, w, h, opts)
+	return tt
+}
+
+// settleFrames advances pending frames and finite mount/transition animations
+// until the window rests or a bounded animation budget elapses.
+func settleFrames(tt *ui.Tester) {
+	for range 5 {
+		if !tt.Animating() && !tt.FrameRequested() {
+			break
+		}
+		tt.Advance(200 * time.Millisecond)
+	}
+	tt.Frame()
+}
+
+// syncFrame drains queued closures, bumps reactive state, and renders a frame.
+func syncFrame(a *App, tt *ui.Tester) {
+	a.SyncUI()
+	tt.Frame()
+}
 
 func TestCatalogComplete(t *testing.T) {
 	for _, k := range catalogKeys() {
@@ -85,7 +138,7 @@ func TestNotificationsSkipFirstObservation(t *testing.T) {
 
 func TestShellRendersEveryPage(t *testing.T) {
 	a := newTestApp(sampleClient())
-	tt := ui.NewTester(a.View, 1180, 760)
+	tt := openTester(t, a.View, 1180, 760, ui.TesterOptions{})
 	for _, p := range []Page{PagePRs, PageAssistant, PageHistory, PageRepos, PageUsage, PageSettings} {
 		a.post(func() { a.navigate(p) })
 		tt.Frame()
@@ -101,8 +154,8 @@ func TestOfflineShowsStartAction(t *testing.T) {
 	f.offline = true
 	a := newTestApp(f)
 	a.StartService = func() {}
-	tt := ui.NewTester(a.View, 1180, 760)
-	tt.Frame()
+	tt := openTester(t, a.View, 1180, 760, ui.TesterOptions{})
+	settleFrames(tt)
 	if !tt.HasText(a.T("alert.offline")) || !tt.HasText(a.T("service.start")) {
 		t.Fatalf("offline texts: %q", tt.Texts())
 	}
@@ -129,29 +182,27 @@ func TestShots(t *testing.T) {
 			if hook := shotHooks[p]; hook != nil {
 				hook(a)
 			}
-			tt := ui.NewTesterWith(a.View, 1180, 760, ui.TesterOptions{Dark: dark})
-			for range 5 {
-				tt.Frame()
-			}
+			tt, done := newScopedTester(t, a.View, 1180, 760, ui.TesterOptions{Dark: dark})
+			settleFrames(tt)
 			a.stopAssistantStream()
 			name := strings.TrimPrefix(string(p), "/")
 			if dark {
 				name += "-dark"
 			}
 			writePNG(t, filepath.Join(dir, name+".png"), tt)
+			done()
 		}
 		for name, prepare := range extraShots {
 			a := newTestApp(sampleClient())
 			prepare(a)
-			tt := ui.NewTesterWith(a.View, 1180, 760, ui.TesterOptions{Dark: dark})
-			for range 5 {
-				tt.Frame()
-			}
+			tt, done := newScopedTester(t, a.View, 1180, 760, ui.TesterOptions{Dark: dark})
+			settleFrames(tt)
 			a.stopAssistantStream()
 			if dark {
 				name += "-dark"
 			}
 			writePNG(t, filepath.Join(dir, name+".png"), tt)
+			done()
 		}
 	}
 }
@@ -166,6 +217,7 @@ var extraShots = map[string]func(a *App){}
 
 func writePNG(t *testing.T, path string, tt *ui.Tester) {
 	t.Helper()
+	settleFrames(tt)
 	img := tt.Image()
 	if img == nil {
 		t.Fatalf("%s: no frame", path)

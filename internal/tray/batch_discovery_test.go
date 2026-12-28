@@ -36,8 +36,8 @@ func TestBatchExitUnknownAfterLostResponse(t *testing.T) {
 			a.retryBatch("commit")
 			a.retryBatch("stop")
 			b.preview.ExpiresAt = time.Now().Add(-time.Minute)
-			tt := ui.NewTester(a.View, 800, 560)
-			tt.Frame()
+			tt := openTester(t, a.View, 800, 560, ui.TesterOptions{})
+			settleFrames(tt)
 			click(t, tt, a.T("common.close"))
 			if !b.running() || a.canPreviewBatch() {
 				t.Fatal("closing lost the original submission")
@@ -61,8 +61,8 @@ func TestBatchForgetPersistsAcrossDiscovery(t *testing.T) {
 	f.progressErr = context.DeadlineExceeded
 	a.retryBatch("refresh")
 	settleBatch(t, a)
-	tt := ui.NewTester(a.View, 800, 560)
-	tt.Frame()
+	tt := openTester(t, a.View, 800, 560, ui.TesterOptions{})
+	settleFrames(tt)
 	click(t, tt, a.T("batch.forget"))
 	f.index = engine.BatchIndex{Account: a.identity(), IDs: []string{"sample"}}
 	f.progressErr = nil
