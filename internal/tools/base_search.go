@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/klarkxy/margo/internal/codefs"
 )
 
 const (
@@ -119,7 +121,7 @@ func findGitTreeFiles(ctx context.Context, env Env, rev, glob string) ([]string,
 	}
 	var files []string
 	for _, blob := range blobs {
-		if matchGlobSegments(glob, blob.path) {
+		if codefs.MatchGlobSegments(glob, blob.path) {
 			files = append(files, blob.path)
 		}
 	}

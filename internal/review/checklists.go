@@ -1169,7 +1169,7 @@ func matchGlob(pattern, target string) bool {
 		if normBranch == "" {
 			continue
 		}
-		if matchSegments(strings.Split(normBranch, "/"), targetSegs) {
+		if codefs.MatchGlobSegmentSlices(strings.Split(normBranch, "/"), targetSegs) {
 			return true
 		}
 	}
@@ -1241,34 +1241,6 @@ func expandBracesRecursive(s string) ([]string, error) {
 		return results, nil
 	}
 	return []string{s}, nil
-}
-
-// matchSegments performs O(len(pat)*len(path)) DP matching where "**" matches
-// zero or more path segments and other segments use path.Match.
-func matchSegments(patSegs, pathSegs []string) bool {
-	pLen, sLen := len(patSegs), len(pathSegs)
-	dp := make([]bool, sLen+1)
-	dp[sLen] = true
-
-	for pi := pLen - 1; pi >= 0; pi-- {
-		next := make([]bool, sLen+1)
-		if patSegs[pi] == "**" {
-			next[sLen] = dp[sLen]
-			for si := sLen - 1; si >= 0; si-- {
-				next[si] = dp[si] || next[si+1]
-			}
-		} else {
-			for si := sLen - 1; si >= 0; si-- {
-				if dp[si+1] {
-					if ok, err := pathpkg.Match(patSegs[pi], pathSegs[si]); err == nil && ok {
-						next[si] = true
-					}
-				}
-			}
-		}
-		dp = next
-	}
-	return dp[0]
 }
 
 func truncateToBytes(s string, maxBytes int, marker string) string {

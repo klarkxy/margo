@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/klarkxy/margo/internal/codefs"
 	"github.com/klarkxy/margo/internal/perf"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -241,7 +242,7 @@ func TestDependencyGlobMatcher(t *testing.T) {
 		{"vendor/?oo/bar.go", "vendor/foo/bar.go", true},
 	}
 	for _, tc := range cases {
-		if got := matchGlobSegments(tc.pattern, tc.path); got != tc.want {
+		if got := codefs.MatchGlobSegments(tc.pattern, tc.path); got != tc.want {
 			t.Fatalf("match %q %q = %v want %v", tc.pattern, tc.path, got, tc.want)
 		}
 	}

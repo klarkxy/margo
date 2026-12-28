@@ -386,7 +386,7 @@ var errSkippedBinary = errors.New("layerfs skipped binary files")
 func (b *layerfsBackend) FindFiles(ctx context.Context, glob string) ([]string, error) {
 	var files []string
 	err := b.pages(ctx, b.args("glob", glob, false), func(row layerRow) bool {
-		if row.Type == "file" && matchGlobSegments(glob, row.Path) {
+		if row.Type == "file" && codefs.MatchGlobSegments(glob, row.Path) {
 			files = append(files, row.Path)
 		}
 		return true
@@ -455,7 +455,7 @@ func (b *layerfsBackend) Grep(ctx context.Context, o GrepRequest) ([]GrepMatch, 
 	}
 	seen := map[key]int{}
 	err := b.pagesWithBinaryFallback(ctx, args, b.canBinaryGrepFallback(false), func(row layerRow) bool {
-		if row.Path == "" || o.Glob != "" && !matchGlobSegments(o.Glob, row.Path) {
+		if row.Path == "" || o.Glob != "" && !codefs.MatchGlobSegments(o.Glob, row.Path) {
 			return true
 		}
 		m := GrepMatch{Path: row.Path, Line: row.Line, Text: row.Text, IsHit: !row.Context, Binary: row.Binary, Count: row.Count}
@@ -542,7 +542,7 @@ func (b *layerfsBackend) FindBaseFiles(ctx context.Context, glob string) ([]stri
 	}
 	var files []string
 	err := b.pages(ctx, b.args("glob", glob, true), func(row layerRow) bool {
-		if row.Type == "file" && matchGlobSegments(glob, row.Path) {
+		if row.Type == "file" && codefs.MatchGlobSegments(glob, row.Path) {
 			files = append(files, row.Path)
 		}
 		return true
@@ -580,7 +580,7 @@ func (b *layerfsBackend) GrepBase(ctx context.Context, o GrepRequest) ([]GrepMat
 	}
 	seen := map[key]int{}
 	err := b.pagesWithBinaryFallback(ctx, args, b.canBinaryGrepFallback(true), func(row layerRow) bool {
-		if row.Path == "" || (row.Type != "" && row.Type != "file") || o.Glob != "" && !matchGlobSegments(o.Glob, row.Path) {
+		if row.Path == "" || (row.Type != "" && row.Type != "file") || o.Glob != "" && !codefs.MatchGlobSegments(o.Glob, row.Path) {
 			return true
 		}
 		m := GrepMatch{Path: row.Path, Line: row.Line, Text: row.Text, IsHit: !row.Context, Binary: row.Binary, Count: row.Count}
