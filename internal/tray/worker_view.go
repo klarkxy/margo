@@ -54,13 +54,20 @@ func workerTone(state review.WorkerState) tone {
 		return toneSuccess
 	case review.WorkerFailed:
 		return toneDanger
-	case review.WorkerQueued:
+	case review.WorkerQueued, review.WorkerRetrying:
 		return toneWarning
 	case review.WorkerCanceled:
 		return toneNeutral
 	default:
 		return toneInfo
 	}
+}
+
+func (app *App) workerStateLabel(worker review.LiveWorker) string {
+	if worker.State == review.WorkerRetrying && worker.Retry > 0 && worker.MaxRetries > 0 {
+		return app.Tf("stage.retryingCount", worker.Retry, worker.MaxRetries)
+	}
+	return app.stage(string(worker.State))
 }
 
 func (app *App) workerLabel(worker review.LiveWorker) string {
@@ -174,7 +181,7 @@ func (app *App) workerStreamDialog() {
 				ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Center)).Children(func() {
 					app.workerPicker(feed.pr, viewMemo)
 					chipDyn(func() string {
-						return app.stage(string(viewMemo.Get().worker.State))
+						return app.workerStateLabel(viewMemo.Get().worker)
 					}, func() tone {
 						return workerTone(viewMemo.Get().worker.State)
 					})

@@ -42,6 +42,7 @@ type ReviewOptions struct {
 	Checkpoints        *review.CheckpointStore
 	Fresh              bool
 	RetriesRemaining   int
+	WorkerRetries      int // 0 uses review.DefaultWorkerRetries; negative disables in-pass retries.
 	ConservativeFilter *bool
 	IsEndpointHealthy  func(model string) bool
 	OnFailover         func(failedModel string, err error)
@@ -303,6 +304,12 @@ func executeReviewPasses(ctx context.Context, cfg store.Config, opts ReviewOptio
 			if opts.ConservativeFilter != nil {
 				conservativeFilter = *opts.ConservativeFilter
 			}
+			workerRetries := review.DefaultWorkerRetries
+			if opts.WorkerRetries > 0 {
+				workerRetries = opts.WorkerRetries
+			} else if opts.WorkerRetries < 0 {
+				workerRetries = 0
+			}
 			res, err := run(ctx, review.Options{
 				TargetOnly:         opts.TargetOnly,
 				RefreshPrior:       opts.RefreshPrior,
@@ -336,6 +343,7 @@ func executeReviewPasses(ctx context.Context, cfg store.Config, opts ReviewOptio
 				FailoverIncomplete: len(overflow) > 0 || nextHealthyCandidate(i) >= 0,
 				FailoverAvailable:  func() bool { return nextHealthyCandidate(i) >= 0 },
 				RetryIncomplete:    opts.RetriesRemaining > 0,
+				WorkerRetries:      workerRetries,
 				DebugLogs:          logSettings.Debug,
 				Experiments: review.Experiments{
 					ConservativeFilter: conservativeFilter,

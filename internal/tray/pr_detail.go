@@ -239,7 +239,7 @@ func (a *App) liveReview(it PRItem, d *prDetails) {
 	var tokens int64
 	active, waiting := 0, 0
 	for _, worker := range details {
-		if worker.State == review.WorkerQueued {
+		if worker.State == review.WorkerQueued || worker.State == review.WorkerRetrying {
 			waiting++
 		} else if !worker.State.Terminal() {
 			active++
@@ -277,7 +277,7 @@ func (a *App) liveReview(it PRItem, d *prDetails) {
 }
 
 func (a *App) workerRow(pr string, w review.LiveWorker) ui.Element {
-	status := a.stage(string(w.State))
+	status := a.workerStateLabel(w)
 	if w.Turn > 0 {
 		status = a.Tf("pr.workerTurn", w.Turn, status)
 	}
@@ -303,6 +303,10 @@ func (a *App) workerRow(pr string, w review.LiveWorker) ui.Element {
 		})
 		if len(worker.ActiveTools) > 0 {
 			muted(strings.Join(worker.ActiveTools, ", ")).Style(fillW).Selectable()
+		}
+		if worker.State == review.WorkerRetrying && worker.LastActivity != "" {
+			muted(firstLine(worker.LastActivity)).Tooltip(worker.LastActivity).
+				Style(s.FontSize(fsSmall), fillW, s.MaxLines(2)).Selectable()
 		}
 		if worker.Error != "" {
 			ui.Text(firstLine(worker.Error)).Tooltip(worker.Error).

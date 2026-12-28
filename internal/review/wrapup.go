@@ -195,17 +195,40 @@ func (c *peerWrapUpCoordinator) start(idx int, resume *agent.TurnCheckpoint) {
 	c.mu.Lock()
 	w := &c.workers[idx]
 	if w.started.IsZero() {
+		clear(w.sent)
 		if resume != nil {
 			w.turns = resume.CompletedTurns
 			w.output = resume.PriorBudgetOutput()
 			for _, cause := range resume.WrapUpCauses {
 				w.sent[cause] = true
 			}
+		} else {
+			w.turns = 0
+			w.output = 0
 		}
 		w.started = now
 	}
 	if c.surveyTurns.Max == 0 {
 		c.evaluateLocked(now)
+	}
+	c.mu.Unlock()
+}
+
+// pauseForRetry stops periodic wrap-up nudges and drops any unread hint while
+// a failed worker releases its slot and waits to restart. The next start() call
+// re-seeds progress from either the accepted checkpoint or a clean slate.
+func (c *peerWrapUpCoordinator) pauseForRetry(idx int) {
+	if c == nil || idx < 0 || idx >= len(c.workers) {
+		return
+	}
+	c.mu.Lock()
+	w := &c.workers[idx]
+	if !w.finished {
+		w.started = time.Time{}
+		select {
+		case <-w.ch:
+		default:
+		}
 	}
 	c.mu.Unlock()
 }
