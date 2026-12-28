@@ -540,10 +540,16 @@ func TestChecklistResolverLiteralBackslashPaths(t *testing.T) {
 		t.Fatalf("Resolve(other/x/y.go) = %q, want %q", got, "Backslash pattern rule")
 	}
 
-	// Literal backslashes in target paths are preserved and not split as separators,
-	// so they must not match the multi-segment override rules and instead fall through
-	// to the built-in **/*.go checklist.
+	// Unlike source.matchesGeneratedGlobs (which normalizes OS separators via
+	// filepath.ToSlash), matchGlob and ChecklistResolver split target paths
+	// strictly on "/" and use path.Match on all platforms (including Windows).
+	// Literal backslashes in Git target paths are therefore preserved and never
+	// split as separators, so they must not match multi-segment override rules
+	// and instead fall through to the built-in **/*.go checklist.
 	for _, target := range []string{`dir/a\b.go`, `other/x\y.go`} {
+		if matchGlob("dir/a/b.go", target) || matchGlob(`other\x\y.go`, target) {
+			t.Fatalf("matchGlob unexpectedly split literal backslash in target path %q", target)
+		}
 		got := resolver.Resolve(target)
 		if got == "Slash path rule" || got == "Backslash pattern rule" {
 			t.Fatalf("Resolve(%q) unexpectedly matched slash-separated override rule: %q", target, got)
