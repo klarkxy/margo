@@ -521,6 +521,44 @@ func TestNestedBracesAndLiteralTargetPaths(t *testing.T) {
 	}
 }
 
+func TestChecklistResolverLiteralBackslashPaths(t *testing.T) {
+	input := &source.ReviewInput{
+		Checklists: &source.ChecklistConfig{
+			Rules: []source.ChecklistRule{
+				{Path: "dir/a/b.go", Rule: "Slash path rule", MergeBuiltin: false},
+				{Path: `other\x\y.go`, Rule: "Backslash pattern rule", MergeBuiltin: false},
+			},
+		},
+	}
+	resolver := NewChecklistResolver(input, false)
+
+	// Slash-separated control paths match their repo override rules.
+	if got := resolver.Resolve("dir/a/b.go"); got != "Slash path rule" {
+		t.Fatalf("Resolve(dir/a/b.go) = %q, want %q", got, "Slash path rule")
+	}
+	if got := resolver.Resolve("other/x/y.go"); got != "Backslash pattern rule" {
+		t.Fatalf("Resolve(other/x/y.go) = %q, want %q", got, "Backslash pattern rule")
+	}
+
+	// Literal backslashes in target paths are preserved and not split as separators,
+	// so they must not match the multi-segment override rules and instead fall through
+	// to the built-in **/*.go checklist.
+	for _, target := range []string{`dir/a\b.go`, `other/x\y.go`} {
+		got := resolver.Resolve(target)
+		if got == "Slash path rule" || got == "Backslash pattern rule" {
+			t.Fatalf("Resolve(%q) unexpectedly matched slash-separated override rule: %q", target, got)
+		}
+		if !strings.Contains(got, "# Go review checklist") {
+			t.Fatalf("Resolve(%q) = %q, want built-in Go review checklist", target, got)
+		}
+	}
+
+	rendered := resolver.ResolveForPaths([]string{`dir/a\b.go`, "x.sql"}, DefaultChecklistByteCap)
+	if !strings.Contains(rendered, `<rules for="dir/a\b.go">`) || !strings.Contains(rendered, "# Go review checklist") {
+		t.Fatalf("ResolveForPaths did not preserve literal backslash target path:\n%s", rendered)
+	}
+}
+
 func TestBaseChecklistRulesLiveInL1AndControlL3Builtins(t *testing.T) {
 	input := &source.ReviewInput{
 		Mode: source.ModeWorktree,
