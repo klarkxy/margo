@@ -55,7 +55,7 @@ func TestBatchSelectionUsesVisibleCandidates(t *testing.T) {
 func TestSingleRetryStaysManualEvenWithAutoPost(t *testing.T) {
 	f := sampleClient()
 	f.prs[1].Current.LastFailure.Params = &state.ReviewParams{Model: "deepseek/test", Fresh: true}
-	a, tt := newWindow(f)
+	a, tt := newWindow(t, f)
 	if !a.cfg.base.Watch.AutoPost {
 		t.Fatal("need automatic publication enabled for this regression")
 	}

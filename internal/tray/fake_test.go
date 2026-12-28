@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -350,15 +351,45 @@ func (f *fakeClient) ProbeProvider(_ context.Context, name, model string) ([]sto
 	return nil, model, nil
 }
 
+func cloneAssistantSnapshot(snap assistant.Snapshot) assistant.Snapshot {
+	out := snap
+	if snap.Messages != nil {
+		out.Messages = make([]assistant.Message, len(snap.Messages))
+		for i, m := range snap.Messages {
+			mc := m
+			if m.Blocks != nil {
+				mc.Blocks = make([]assistant.Block, len(m.Blocks))
+				for j, b := range m.Blocks {
+					bc := b
+					if b.Tool != nil {
+						tb := *b.Tool
+						tb.Args = slices.Clone(tb.Args)
+						tb.Changes = slices.Clone(tb.Changes)
+						if tb.Confirm != nil {
+							cf := *tb.Confirm
+							cf.Details = slices.Clone(cf.Details)
+							tb.Confirm = &cf
+						}
+						bc.Tool = &tb
+					}
+					mc.Blocks[j] = bc
+				}
+			}
+			out.Messages[i] = mc
+		}
+	}
+	return out
+}
+
 func (f *fakeClient) Assistant(context.Context) (assistant.Snapshot, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.assistant, nil
+	return cloneAssistantSnapshot(f.assistant), nil
 }
 
 func (f *fakeClient) StreamAssistant(ctx context.Context, onEvent func(assistant.StreamEvent)) error {
 	f.mu.Lock()
-	snap := f.assistant
+	snap := cloneAssistantSnapshot(f.assistant)
 	f.mu.Unlock()
 	if onEvent != nil {
 		onEvent(assistant.StreamEvent{Op: "snapshot", Snapshot: &snap})
@@ -379,7 +410,7 @@ func (f *fakeClient) SendAssistantMessage(_ context.Context, text, model string)
 		assistant.Message{ID: fmt.Sprintf("u-%d", len(f.assistant.Messages)), Role: "user", CreatedAt: now, Blocks: []assistant.Block{{Kind: assistant.BlockText, Text: text}}},
 		assistant.Message{ID: fmt.Sprintf("a-%d", len(f.assistant.Messages)+1), Role: "assistant", CreatedAt: now, Model: "@daily", Blocks: []assistant.Block{{Kind: assistant.BlockText, Text: "Received: " + text}}},
 	)
-	return f.assistant, nil
+	return cloneAssistantSnapshot(f.assistant), nil
 }
 
 func (f *fakeClient) ConfirmAssistantAction(_ context.Context, id string, approved bool) (assistant.Snapshot, error) {
@@ -404,7 +435,7 @@ func (f *fakeClient) ConfirmAssistantAction(_ context.Context, id string, approv
 			}
 		}
 	}
-	return f.assistant, nil
+	return cloneAssistantSnapshot(f.assistant), nil
 }
 
 func (f *fakeClient) StopAssistant(context.Context) (assistant.Snapshot, error) {
@@ -412,7 +443,7 @@ func (f *fakeClient) StopAssistant(context.Context) (assistant.Snapshot, error) 
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.assistant.Running = false
-	return f.assistant, nil
+	return cloneAssistantSnapshot(f.assistant), nil
 }
 
 func (f *fakeClient) ClearAssistant(context.Context) (assistant.Snapshot, error) {
@@ -420,7 +451,7 @@ func (f *fakeClient) ClearAssistant(context.Context) (assistant.Snapshot, error)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.assistant.Messages = nil
-	return f.assistant, nil
+	return cloneAssistantSnapshot(f.assistant), nil
 }
 
 func (f *fakeClient) SetAssistantModel(_ context.Context, model string) (assistant.Snapshot, error) {
@@ -428,7 +459,7 @@ func (f *fakeClient) SetAssistantModel(_ context.Context, model string) (assista
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.assistant.Model = model
-	return f.assistant, nil
+	return cloneAssistantSnapshot(f.assistant), nil
 }
 
 // Sample data --------------------------------------------------------------

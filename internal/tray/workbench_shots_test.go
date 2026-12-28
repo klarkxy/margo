@@ -205,10 +205,8 @@ func TestWorkbenchShots(t *testing.T) {
 				a.lang = tc.lang
 				a.mu.Unlock()
 				tc.prepare(a)
-				tt := ui.NewTesterWith(a.View, 800, 560, ui.TesterOptions{Dark: dark})
-				for range 6 {
-					tt.Frame()
-				}
+				tt, done := newScopedTester(t, a.View, 800, 560, ui.TesterOptions{Dark: dark})
+				settleFrames(tt)
 				a.stopAssistantStream()
 				if dir != "" {
 					name := tc.name
@@ -217,6 +215,7 @@ func TestWorkbenchShots(t *testing.T) {
 					}
 					writePNG(t, filepath.Join(dir, name+".png"), tt)
 				}
+				done()
 			}
 		})
 	}
@@ -276,10 +275,10 @@ func populateSampleAssistantChat(a *App) {
 		},
 	}
 	a.assistant.loaded = true
-	a.assistant.snap = snap
+	a.assistant.snap = cloneAssistantSnapshot(snap)
 	if fc, ok := a.client.(*fakeClient); ok {
 		fc.mu.Lock()
-		fc.assistant = snap
+		fc.assistant = cloneAssistantSnapshot(snap)
 		fc.mu.Unlock()
 	}
 }

@@ -18,9 +18,9 @@ import (
 
 func TestModelPoolAndProviderActions(t *testing.T) {
 	f := sampleClient()
-	a, tt := newWindow(f)
+	a, tt := newWindow(t, f)
 	a.jumpSettings("models")
-	tt.Frame()
+	syncFrame(a, tt)
 	tt.Frame()
 	if !poolReferenced(a.cfg.work, "daily") {
 		t.Fatal("default pool could be removed")
@@ -36,7 +36,7 @@ func TestModelPoolAndProviderActions(t *testing.T) {
 	}
 	a.models.name = "rotation"
 	a.models.member = "deepseek/deepseek-reasoner"
-	tt.Frame()
+	syncFrame(a, tt)
 	click(t, tt, a.T("common.add"))
 	click(t, tt, a.T("common.done"))
 	if !slices.Equal(a.cfg.work.Pools["rotation"].Models, []string{"deepseek/deepseek-reasoner"}) {
@@ -47,10 +47,10 @@ func TestModelPoolAndProviderActions(t *testing.T) {
 	}
 	click(t, tt, a.T("common.discard"))
 	a.jumpSettings("models")
-	tt.Frame()
+	syncFrame(a, tt)
 	click(t, tt, a.T("model.test"))
 	a.models.provider.model = "deepseek-chat"
-	tt.Frame()
+	syncFrame(a, tt)
 	click(t, tt, a.T("model.run"))
 	framesUntil(t, tt, func() bool { return !a.isBusy("provider.probe") })
 	if !f.called("probe deepseek deepseek-chat") {
@@ -59,7 +59,7 @@ func TestModelPoolAndProviderActions(t *testing.T) {
 	click(t, tt, a.T("common.close"))
 	click(t, tt, a.T("model.key"))
 	a.models.provider.secret = "sample-sensitive-text"
-	tt.Frame()
+	syncFrame(a, tt)
 	if strings.Contains(strings.Join(tt.Texts(), " "), a.models.provider.secret) {
 		t.Fatal("unmasked key")
 	}
@@ -74,7 +74,7 @@ func TestModelPoolAndProviderActions(t *testing.T) {
 
 func TestDraftExclusionsSurviveNavigation(t *testing.T) {
 	f := sampleClient()
-	a, tt := newWindow(f)
+	a, tt := newWindow(t, f)
 	draft := EventDraftReady{Repo: "klarkxy/dorothy", Number: 7}
 	a.OpenNotification(draft)
 	framesUntil(t, tt, func() bool { return tt.HasText(a.T("severity.critical") + "   1") })
@@ -95,12 +95,12 @@ func TestDraftExclusionsSurviveNavigation(t *testing.T) {
 
 func TestPoolAndDefaultModelDeferredSave(t *testing.T) {
 	f := sampleClient()
-	a, tt := newWindow(f)
+	a, tt := newWindow(t, f)
 	a.jumpSettings("models")
-	tt.Frame()
+	syncFrame(a, tt)
 	tt.Frame()
 	a.cfg.work.Model = "deepseek/deepseek-chat"
-	tt.Frame()
+	syncFrame(a, tt)
 	if !a.cfg.dirty() {
 		t.Fatal("expected dirty draft after changing default model")
 	}
@@ -183,9 +183,9 @@ func TestScopeProjectionFollowsDraft(t *testing.T) {
 }
 
 func TestSettingsOmitsDirectionCapRow(t *testing.T) {
-	app, tester := newWindow(sampleClient())
+	app, tester := newWindow(t, sampleClient())
 	app.jumpSettings("review")
-	tester.Frame()
+	syncFrame(app, tester)
 	if !tester.HasText(app.T("field.intensity")) || !tester.HasText(app.T("field.plan")) {
 		t.Fatal("missing review intensity or plan setting")
 	}
@@ -210,7 +210,7 @@ func TestOlderServiceAndUnknownNotificationTarget(t *testing.T) {
 	if _, err := a.Refresh(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	tt := ui.NewTester(a.View, 1180, 760)
+	tt := openTester(t, a.View, 1180, 760, ui.TesterOptions{})
 	framesUntil(t, tt, func() bool { return a.prs.detail != nil && !a.prs.detail.loading })
 	if !tt.HasText(a.T("alert.oldDesktop")) {
 		t.Fatal("missing service compatibility notice")
@@ -233,14 +233,14 @@ func TestOlderServiceAndUnknownNotificationTarget(t *testing.T) {
 func TestQuotaAlertOpensLimitsWithOptionalAssistant(t *testing.T) {
 	f := sampleClient()
 	f.status.Alerts = []api.Alert{{Code: "dayQuota"}}
-	a, tt := newWindow(f)
+	a, tt := newWindow(t, f)
 	defer a.stopAssistantStream()
 	alerts := a.collectAlerts()
 	if len(alerts) != 1 || alerts[0].text != a.T("alert.dayQuota") {
 		t.Fatalf("alerts = %+v", alerts)
 	}
 	alerts[0].run()
-	tt.Frame()
+	syncFrame(a, tt)
 	if a.page != string(PageSettings) || !tt.HasText(a.T("field.tokens")) {
 		t.Fatal("quota alert did not open limit controls")
 	}
@@ -276,9 +276,9 @@ func TestTimeDisplayAndReceiptLinks(t *testing.T) {
 func TestGitHubAccountActionsAreExplicit(t *testing.T) {
 	f := sampleClient()
 	f.auth.Accounts = append(f.auth.Accounts, api.GitHubManagedAccount{Login: "other", Source: "keyring"})
-	a, tt := newWindow(f)
+	a, tt := newWindow(t, f)
 	a.jumpSettings("github")
-	tt.Frame()
+	syncFrame(a, tt)
 	tt.Frame()
 	click(t, tt, a.T("gh.switch"))
 	if !a.settings.github.confirm || f.called("select other") {

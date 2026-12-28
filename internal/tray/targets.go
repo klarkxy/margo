@@ -27,10 +27,23 @@ func (a *App) invalidateTargets() {
 }
 
 func (a *App) targetButton(b ui.Element, disabled bool) ui.Element {
-	if !a.snap.Status.TargetedActions {
-		return b.Disabled(true).Tooltip(a.T("target.upgrade"))
-	}
-	return b.Disabled(disabled)
+	return a.targetButtonDyn(b, func() bool { return disabled })
+}
+
+func (a *App) targetButtonDyn(b ui.Element, disabled func() bool) ui.Element {
+	return b.Disabled(func() bool {
+		a.watch()
+		if !a.snap.Status.TargetedActions {
+			return true
+		}
+		return disabled != nil && disabled()
+	}).Tooltip(func() string {
+		a.watch()
+		if !a.snap.Status.TargetedActions {
+			return a.T("target.upgrade")
+		}
+		return ""
+	})
 }
 
 func (a *App) invitationLogin() string {

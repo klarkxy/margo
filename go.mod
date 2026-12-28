@@ -6,8 +6,10 @@ toolchain go1.27.4
 
 require (
 	charm.land/fantasy v0.48.6
+	github.com/ELY-Open-Source/CrychicUI v1.1.1
+	github.com/anthropics/anthropic-sdk-go v1.84.0
 	github.com/charmbracelet/openai-go v0.0.0-20260921175203-216db9e71b83
-	github.com/egoist/mygo v0.10.0
+	github.com/egoist/mygo v1.0.0-beta.15
 	github.com/gofrs/flock v0.13.2
 	github.com/kaptinlin/jsonrepair v0.4.10
 	github.com/yuin/goldmark v1.8.7
@@ -21,7 +23,6 @@ require (
 	cloud.google.com/go/auth v0.24.5 // indirect
 	cloud.google.com/go/auth/oauth2adapt v0.3.1 // indirect
 	cloud.google.com/go/compute/metadata v0.10.0 // indirect
-	github.com/anthropics/anthropic-sdk-go v1.84.0 // indirect
 	github.com/aws/aws-sdk-go-v2 v1.49.1 // indirect
 	github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream v1.7.30 // indirect
 	github.com/aws/aws-sdk-go-v2/config v1.33.29 // indirect
@@ -41,6 +42,7 @@ require (
 	github.com/buger/jsonparser v1.1.2 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/charmbracelet/x/exp/slice v0.1.0 // indirect
+	github.com/cloudflare/circl v1.6.2 // indirect
 	github.com/coder/websocket v1.8.15 // indirect
 	github.com/danieljoos/wincred v1.2.3 // indirect
 	github.com/dustin/go-humanize v1.1.0 // indirect

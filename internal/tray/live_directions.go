@@ -3,6 +3,7 @@ package tray
 import (
 	"strings"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/review"
 )
@@ -32,46 +33,49 @@ func (app *App) attemptPlan(pr, attemptID string) []review.LiveDirection {
 	return nil
 }
 
-func (app *App) directionRows(c *ui.Context, detail *prDetails, plan []review.LiveDirection, workers []review.LiveWorker) {
+func (app *App) directionRows(detail *prDetails, plan []review.LiveDirection, workers []review.LiveWorker) {
 	shown := make(map[string]bool)
-	for _, direction := range plan {
-		card(c.Key(direction.WorkerName)).Children(func() {
+	for _, dir := range plan {
+		direction := dir
+		card(func() {
 			matched := false
-			for _, worker := range workers {
-				if worker.Name != direction.WorkerName || worker.Label != "" && worker.Label != direction.Label {
+			for _, w := range workers {
+				if w.Name != direction.WorkerName || w.Label != "" && w.Label != direction.Label {
 					continue
 				}
-				matched, shown[worker.ID] = true, true
+				matched, shown[w.ID] = true, true
+				worker := w
 				worker.Label = direction.Label
-				app.workerRow(c.Key(worker.ID), detail.key, worker)
+				app.workerRow(detail.key, worker).Key(worker.ID)
 			}
 			if !matched {
-				ui.Row(c).FillWidth().Gap(sp2).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, direction.Label).Grow(1).MinWidth(0).FontWeight(600).Selectable()
+				ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Center)).Children(func() {
+					ui.Text(direction.Label).Style(grow1, s.FontWeight(s.Semibold)).Selectable()
 					state := fallback(direction.State, "queued")
-					chip(c, app.stage(state), workerTone(review.WorkerState(state)))
+					chip(app.stage(state), workerTone(review.WorkerState(state)))
 				})
 			}
 			if direction.Focus != "" || len(direction.Questions)+len(direction.Files) > 0 {
-				ui.Collapsible(c.Key(direction.WorkerName), app.T("stream.focus"), detail.expanded("focus-"+direction.WorkerName), func() {
-					ui.Column(c).FillWidth().Gap(sp2).Padding(sp1, 0).Children(func() {
+				app.collapsible("focus-"+direction.WorkerName, app.T("stream.focus"), detail.expanded("focus-"+direction.WorkerName), func() {
+					ui.Column().Style(fillW, s.Gap(sp2), s.Padding(sp1, 0)).Children(func() {
 						if direction.Focus != "" {
-							ui.Text(c, direction.Focus).FillWidth().LineHeight(1.4).Selectable()
+							ui.Text(direction.Focus).Style(fillW, s.LineHeight(1.4)).Selectable()
 						}
 						for _, question := range direction.Questions {
-							ui.Text(c, "• "+question).FillWidth().Selectable()
+							ui.Text("• " + question).Style(fillW).Selectable()
 						}
 						if len(direction.Files) > 0 {
-							muted(c, strings.Join(direction.Files, "\n")).FillWidth().Selectable()
+							muted(strings.Join(direction.Files, "\n")).Style(fillW).Selectable()
 						}
 					})
-				}).FillWidth()
+				})
 			}
-		})
+		}).Key(direction.WorkerName)
 	}
-	for _, worker := range workers {
-		if !shown[worker.ID] {
-			card(c.Key(worker.ID)).Children(func() { app.workerRow(c, detail.key, worker) })
+	for _, w := range workers {
+		if !shown[w.ID] {
+			worker := w
+			card(func() { app.workerRow(detail.key, worker) }).Key(worker.ID)
 		}
 	}
 }

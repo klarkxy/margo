@@ -6,6 +6,9 @@ import (
 	"strings"
 	"time"
 
+	cuiChoice "github.com/ELY-Open-Source/CrychicUI/choice"
+	"github.com/ELY-Open-Source/CrychicUI/input"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/engine"
@@ -20,6 +23,7 @@ func (a *App) showRepoPRs(name string) {
 	a.prs.filter, a.prs.filterChosen = prFilterAll, true
 	a.prs.query, a.prs.selected, a.prs.target = name+"#", "", ""
 	a.prs.scrollToSelected = true
+	a.bump()
 }
 
 func (a *App) visiblePRs() []PRItem {
@@ -83,105 +87,246 @@ func (a *App) pendingTarget() (PRItem, bool) {
 	return it, true
 }
 
-func (a *App) prList(c *ui.Context) {
+func clampFilter(idx, n int) int {
+	if idx < 0 || idx >= n {
+		return 0
+	}
+	return idx
+}
+
+func (a *App) prList() {
 	p := &a.prs
-	ui.Column(c).Fill().Children(func() {
-		ui.Column(c).FillWidth().Gap(sp2).Padding(sp4, sp3, sp3, sp3).Children(func() {
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
-				ui.Text(c, a.T("pr.listTitle")).FontSize(fsTitle).Bold().Grow(1)
-				if ui.PrimaryButton(c, a.T("pr.manual")).Disabled(!a.snap.Online || a.snap.Status.Draining()).Clicked() {
-					p.manual = manualForm{open: true}
-				}
-			})
-			if p.scope != "" {
-				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
-					ui.Text(c, a.T(string(p.scope))).Bold().FontSize(fsSection).Grow(1)
-					if ui.Button(c, a.T("queue.back")).Clicked() {
-						p.scope, p.scrollToSelected = "", true
-					}
-				})
-			} else if ui.Segmented(c, &p.filter, a.T("pr.attention"), a.T("pr.active"), a.T("pr.all")).FillEqually().FillWidth().Label(a.T("nav.prs")).Changed() {
-				p.filterChosen = true
-				p.scrollToSelected = true
-			}
-			ui.Row(c).FillWidth().Gap(sp2).AlignItems(ui.Center).Children(func() {
-				if ui.SearchField(c, &p.query).Placeholder(a.T("pr.search")).Label(a.T("pr.search")).Grow(1).Changed() {
-					p.scrollToSelected = true
-				}
-			})
-		})
-		if p.showHistory() {
-			a.ensureHistory()
-		}
-		list := a.visiblePRs()
-		if p.scope == queueFailed || p.scope == "" && p.filter == prFilterAttention {
-			ids := failedIDs(list)
-			if len(ids) > 1 {
-				ui.Row(c).FillWidth().Padding(sp1, sp3, sp2, sp3).AlignItems(ui.Center).Children(func() {
-					muted(c, a.Tf("pr.failures", len(ids))).Grow(1)
-					if ui.Button(c, a.T("pr.retryAll")).Disabled(!a.canPreviewBatch()).Clicked() {
-						a.previewRetry(ids)
-					}
-				})
-			}
-		}
-		if p.batch.tracking() {
-			if ui.Button(c, a.T("pr.batch")).Margin(0, sp3, sp2, sp3).Clicked() {
-				p.batch.open = true
-			}
-		}
-		pos := slices.IndexFunc(list, func(it PRItem) bool { return it.Key == p.selected })
-		if pos < 0 && len(list) > 0 {
+	filterLabels := []string{a.T("pr.attention"), a.T("pr.active"), a.T("pr.all")}
+	filterSig := bindValue(a, func() string {
+		return filterLabels[clampFilter(p.filter, len(filterLabels))]
+	})
+	querySig := bindSignal(a, &p.query)
+
+	listMemo := ui.NewMemoFunc(func() []PRItem {
+		a.watch()
+		return a.visiblePRs()
+	}, nil)
+
+	selSig := ui.NewSignal(p.selected)
+	var listEl *ui.ListElement[PRItem, string]
+
+	syncSelection := func() {
+		items := listMemo.Peek()
+		pos := slices.IndexFunc(items, func(it PRItem) bool { return it.Key == p.selected })
+		if pos < 0 && len(items) > 0 {
 			pos = 0
 			p.scrollToSelected = true
 		}
-		p.list.Selected = &p.row
-		p.list.Key = func(i int) any { return list[i].Key }
-		p.list.Label = func(i int) string { return list[i].Key + " " + list[i].Title + " " + a.T(kindKey(list[i].Kind)) }
-		if p.scrollToSelected || p.row != pos {
-			p.list.Choose(pos)
-			if pos >= 0 {
-				p.list.ScrollIntoView(pos)
-			}
-			p.scrollToSelected = false
+		wantKey := ""
+		if pos >= 0 && pos < len(items) {
+			wantKey = items[pos].Key
 		}
-		selectionPanel(c).Children(func() {
-			ui.List(c, &p.list, len(list), func(i int) {
-				it := list[i]
-				listRow(c, p.row == i, 82).Children(func() {
-					ui.Row(c).FillWidth().Gap(7).AlignItems(ui.Center).Children(func() {
-						reference := prRef(it.Repo, it.Number)
-						ui.Text(c, reference).Grow(1).SingleLine().TruncateMiddle().Tooltip(reference).FontSize(fsBody).FontWeight(600)
-						muted(c, a.rowTime(it)).SingleLine().Shrink(0)
-					})
-					title := it.Title
-					if title == "" {
-						title = a.reason(it)
-					}
-					ui.Text(c, title).FontSize(fsBody).SingleLine().FillWidth().Tooltip(title)
-					a.queueLine(c, it)
-				})
-			}).FillWidth().Grow(1).Children(func() {
-				if len(list) == 0 {
-					if a.snap.workbenchCurrent() && p.scope == "" && p.filter == prFilterAttention && p.query == "" {
-						emptyState(c, a.T("pr.caughtUp"), a.T("pr.caughtUpHint"))
-					} else {
-						emptyState(c, a.T("pr.noMatches"), "")
-					}
-				}
-			})
-		})
-		if p.row >= 0 && p.row < len(list) {
-			p.selected = list[p.row].Key
-		} else {
-			p.selected = ""
-		}
+		changed := p.row != pos || p.selected != wantKey
+		p.row = pos
+		p.selected = wantKey
 		if p.selected != p.target {
 			p.target = ""
 		}
-		if p.showHistory() {
-			a.historyFooter(c)
+		if selSig.Peek() != wantKey {
+			selSig.Set(wantKey)
 		}
+		if p.scrollToSelected {
+			p.scrollToSelected = false
+			if listEl != nil && pos >= 0 {
+				listEl.ScrollTo(pos, s.Center)
+			}
+		}
+		if changed {
+			a.bump()
+		}
+	}
+
+	ui.Watch(func() uint64 { return a.watch() }, func(_, _ uint64) {
+		syncSelection()
+	})
+	ui.Watch(selSig.Get, func(key, prev string) {
+		if key == prev || key == p.selected {
+			return
+		}
+		items := listMemo.Peek()
+		pos := slices.IndexFunc(items, func(it PRItem) bool { return it.Key == key })
+		if pos >= 0 {
+			p.row = pos
+			p.selected = key
+			if p.selected != p.target {
+				p.target = ""
+			}
+			a.bump()
+		}
+	})
+
+	ui.Column().Style(fillStyle).Children(func() {
+		ui.Column().Style(fillW, s.Gap(sp2), s.Padding(sp4, sp3, sp3, sp3)).Children(func() {
+			ui.Row().Style(fillW, s.Align(s.Center), s.Gap(sp2)).Children(func() {
+				ui.Text(a.T("pr.listTitle")).Style(s.FontSize(fsTitle), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text), grow1)
+				primaryButton(a.T("pr.manual"), func() {
+					p.manual = manualForm{open: true}
+					a.bump()
+				}).Disabled(func() bool {
+					a.watch()
+					return !a.snap.Online || a.snap.Status.Draining()
+				})
+			})
+			ui.Show(func() bool {
+				a.watch()
+				return p.scope != ""
+			}, func() {
+				ui.Row().Style(fillW, s.Align(s.Center), s.Gap(sp2)).Children(func() {
+					ui.Text(func() string {
+						a.watch()
+						if p.scope == "" {
+							return ""
+						}
+						return a.T(string(p.scope))
+					}).Style(s.FontWeight(s.Bold), s.FontSize(fsSection), s.TextColor(s.Palette.Text), grow1)
+					actionButton(a.T("queue.back"), func() {
+						p.scope, p.scrollToSelected = "", true
+						if p.showHistory() {
+							a.ensureHistory()
+						}
+						a.bump()
+					})
+				})
+			}, func() {
+				cuiChoice.Segments(a.T("nav.prs"), filterLabels, filterSig).OnChange(func() {
+					if idx := slices.Index(filterLabels, filterSig.Peek()); idx >= 0 {
+						p.filter = idx
+						p.filterChosen = true
+						p.scrollToSelected = true
+						if p.showHistory() {
+							a.ensureHistory()
+						}
+						a.bump()
+					}
+				})
+			})
+			ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Center)).Children(func() {
+				input.SearchInput(querySig, input.SearchInputOptions{Placeholder: a.T("pr.search")}).
+					Style(grow1).OnChange(func() {
+					p.query = querySig.Peek()
+					p.scrollToSelected = true
+					a.bump()
+				})
+			})
+		})
+
+		ui.Show(func() bool {
+			a.watch()
+			if p.scope != queueFailed && !(p.scope == "" && p.filter == prFilterAttention) {
+				return false
+			}
+			return len(failedIDs(listMemo.Get())) > 1
+		}, func() {
+			ui.Row().Style(fillW, s.Padding(sp1, sp3, sp2, sp3), s.Align(s.Center), s.Gap(sp2)).Children(func() {
+				muted(func() string {
+					return a.Tf("pr.failures", len(failedIDs(listMemo.Get())))
+				}).Style(grow1)
+				actionButton(a.T("pr.retryAll"), func() {
+					ids := failedIDs(listMemo.Peek())
+					if len(ids) > 1 {
+						a.previewRetry(ids)
+					}
+				}).Disabled(func() bool {
+					a.watch()
+					return !a.canPreviewBatch()
+				})
+			})
+		})
+
+		ui.Show(func() bool {
+			a.watch()
+			return p.batch.tracking()
+		}, func() {
+			actionButton(a.T("pr.batch"), func() {
+				p.batch.open = true
+				a.bump()
+			}).Style(s.Margin(0, sp3, sp2, sp3))
+		})
+
+		ui.Show(func() bool {
+			return len(listMemo.Get()) == 0
+		}, func() {
+			ui.Column().Style(fillW, growV).Children(func() {
+				ui.Show(func() bool {
+					a.watch()
+					return a.snap.workbenchCurrent() && p.scope == "" && p.filter == prFilterAttention && p.query == ""
+				}, func() {
+					emptyState(a.T("pr.caughtUp"), a.T("pr.caughtUpHint"))
+				}, func() {
+					emptyState(a.T("pr.noMatches"), "")
+				})
+			})
+		}, func() {
+			selectionPanel().Children(func() {
+				listEl = ui.List(listMemo, func(it PRItem) string { return it.Key }, func(initial PRItem, r ui.ListRow) {
+					key := initial.Key
+					current := func() PRItem {
+						for _, item := range listMemo.Get() {
+							if item.Key == key {
+								return item
+							}
+						}
+						return initial
+					}
+					currentPeek := func() PRItem {
+						for _, item := range listMemo.Peek() {
+							if item.Key == key {
+								return item
+							}
+						}
+						return initial
+					}
+					listRow(r.Selected, 82).Children(func() {
+						ui.Row().Style(fillW, s.Gap(7), s.Align(s.Center)).Children(func() {
+							reference := prRef(initial.Repo, initial.Number)
+							ui.Text(reference).TruncateMiddle().Tooltip(reference).
+								Style(grow1, s.SingleLine(true), s.FontSize(fsBody), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+							muted(func() string {
+								a.watch()
+								return a.rowTime(current())
+							}).Style(s.SingleLine(true), s.NoShrink(true))
+						})
+						ui.Text(func() string {
+							a.watch()
+							it := current()
+							if it.Title != "" {
+								return it.Title
+							}
+							return a.reason(it)
+						}).Tooltip(func() string {
+							a.watch()
+							it := current()
+							if it.Title != "" {
+								return it.Title
+							}
+							return a.reason(it)
+						}).Style(s.FontSize(fsBody), s.SingleLine(true), fillW, s.TextColor(s.Palette.Text))
+						ui.DynamicOn(func() string {
+							a.watch()
+							it := current()
+							st, more := a.rowStatus(it)
+							return string(it.Kind) + "|" + st + "|" + more
+						}, func(_ string) {
+							a.queueLine(currentPeek())
+						})
+					})
+				}).RowHeight(82).Select(selSig).RowLabel(func(it PRItem) string {
+					return it.Key + " " + it.Title + " " + a.T(kindKey(it.Kind))
+				}).Style(fillW, growV)
+			})
+		})
+
+		ui.Show(func() bool {
+			a.watch()
+			return p.showHistory()
+		}, func() {
+			a.historyFooter()
+		})
 	})
 }
 
@@ -302,41 +447,81 @@ func (a *App) chooseDefaultFilter() {
 	}
 }
 
-func (a *App) prsView(c *ui.Context) {
+type prSyncKey struct {
+	snap        *Snapshot
+	showHistory bool
+}
+
+func (a *App) prsView() {
 	p := &a.prs
-	a.chooseDefaultFilter()
-	w, _ := c.Size()
 	if p.split == 0 {
 		p.split = 342
 	}
-	p.split = max(242, min(p.split, w-navWidth(c)-348))
-	if a.snap.Online && !a.snap.workbenchCurrent() {
-		if banner(c, toneWarning, a.T("pr.stale"), a.T("common.refresh")) {
-			a.wake()
+	splitSig := bindSignal(a, &p.split)
+	ui.Watch(splitSig.Get, func(v, prev float32) {
+		if v != prev && p.split != v {
+			p.split = v
 		}
-	}
-	ui.Split(c, &p.split, func() { a.prList(c) }, func() {
-		if it, ok := a.selectedPR(); ok {
-			a.prDetail(c, it)
-		} else {
-			msg := a.T("pr.noSelection")
+	})
+
+	ui.Watch(func() prSyncKey {
+		a.watch()
+		return prSyncKey{snap: a.snap, showHistory: p.showHistory()}
+	}, func(cur, _ prSyncKey) {
+		prevFilter, prevChosen := p.filter, p.filterChosen
+		a.chooseDefaultFilter()
+		if cur.showHistory {
+			a.ensureHistory()
+		}
+		if p.filter != prevFilter || p.filterChosen != prevChosen {
+			a.bump()
+		}
+	})
+
+	ui.Show(func() bool {
+		a.watch()
+		return a.snap.Online && !a.snap.workbenchCurrent()
+	}, func() {
+		banner(toneWarning, a.T("pr.stale"), a.T("common.refresh"), func() { a.wake() })
+	})
+
+	ui.Split(splitSig, func() { a.prList() }, func() {
+		ui.DynamicOn(func() string {
+			a.watch()
+			if it, ok := a.selectedPR(); ok {
+				return "pr:" + it.Key
+			}
 			if a.snap.FetchedAt.IsZero() {
-				msg = a.T("common.loading")
-			} else if a.snap.workbenchCurrent() && len(a.snap.Items) == 0 && p.query == "" && p.scope == "" {
-				emptyState(c, a.T("pr.getStarted"), a.T("pr.startHint"))
-				ui.Row(c).FillWidth().Justify(ui.Center).Children(func() {
-					if ui.Button(c, a.T("pr.pickRepos")).Clicked() {
-						a.jumpRepos(repoFilterAll)
-					}
-				})
+				return "empty:loading"
+			}
+			if a.snap.workbenchCurrent() && len(a.snap.Items) == 0 && p.query == "" && p.scope == "" {
+				return "empty:start"
+			}
+			return "empty:none"
+		}, func(mode string) {
+			if key, ok := strings.CutPrefix(mode, "pr:"); ok {
+				a.prDetail(key)
 				return
 			}
-			emptyState(c, msg, "")
-		}
-	}).SplitReset(342).FillWidth().Grow(1)
-	a.manualDialog(c)
-	a.batchDialog(c)
-	a.prDialogs(c)
+			a.setHint(func(h *fetchHints) { h.live = false })
+			switch mode {
+			case "empty:loading":
+				emptyState(a.T("common.loading"), "")
+			case "empty:start":
+				emptyStateWith("git-pull-request", a.T("pr.getStarted"), a.T("pr.startHint"), a.T("pr.pickRepos"), func() {
+					a.jumpRepos(repoFilterAll)
+				})
+			default:
+				emptyState(a.T("pr.noSelection"), "")
+			}
+		})
+	}).Reset(342).LimitsFunc(func(room float32) ui.SplitLimits {
+		return ui.SplitLimits{FirstMin: 242, SecondMin: 348}
+	}).Style(fillW, growV)
+
+	a.manualDialog()
+	a.batchDialog()
+	a.prDialogs()
 }
 
 func prID(v state.PRKey) string { return fmt.Sprintf("%s#%d", v.FullName(), v.Number) }

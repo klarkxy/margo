@@ -2,9 +2,17 @@ package tray
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/ELY-Open-Source/CrychicUI/button"
+	cuiChoice "github.com/ELY-Open-Source/CrychicUI/choice"
+	"github.com/ELY-Open-Source/CrychicUI/feedback"
+	"github.com/ELY-Open-Source/CrychicUI/input"
+	"github.com/ELY-Open-Source/CrychicUI/layout"
+	"github.com/ELY-Open-Source/CrychicUI/navigation"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -25,249 +33,388 @@ type settingsField struct {
 	view func()
 }
 
-func (a *App) settingsView(c *ui.Context) {
-	state := &a.settings
-	if !a.cfg.loaded {
-		message := a.T("common.loading")
-		if a.snap.ConfigErr != nil {
-			message = firstLine(errText(a.snap.ConfigErr))
-		}
-		emptyState(c, a.T("nav.settings"), message)
-		return
-	}
-	groups := a.sections(c)
-	labels := make([]string, len(groups))
-	for index, group := range groups {
-		labels[index] = a.T("set." + group.id)
-		if group.id == state.jump {
-			state.section, state.search = index, ""
-		}
-	}
-	state.jump = ""
-	pageHeader(c, a.T("nav.settings"), func() {
-		ui.SearchField(c, &state.search).Width(228).Placeholder(a.T("set.search")).Label(a.T("set.search"))
-		if a.snap.Status.Assistant && ui.Button(c, a.T("set.openAssistant")).Disabled(!a.snap.Online).Clicked() {
-			prefill := ""
-			if groups[state.section].id == "limits" {
-				prefill = a.T("asst.prefillLimits")
-			}
-			a.openAssistant(prefill)
-		}
-	})
-	query := strings.ToLower(strings.TrimSpace(state.search))
-	if query == "" {
-		ui.Row(c).FillWidth().Padding(0, sp5, sp3, sp5).Children(func() {
-			ui.Tabs(c, &state.section, labels...).Label(a.T("nav.settings"))
-		})
-	}
-	selected := groups[state.section].id
-	if query != "" {
-		selected = "search"
-	}
-	matches := func(keys string) bool {
-		for _, key := range strings.Fields(keys) {
-			if strings.Contains(strings.ToLower(a.T(key)), query) || strings.Contains(strings.ToLower(key), query) {
-				return true
-			}
-		}
-		return false
-	}
-	ui.Scroll(c.Key("settings-" + selected)).Grow(1).FillWidth().Children(func() {
-		ui.Column(c).FillWidth().Gap(sp4).Padding(0, sp5, sp5, sp5).Children(func() {
-			found := false
-			for index, group := range groups {
-				if query == "" && index != state.section {
-					continue
-				}
-				all := matches("set." + group.id)
-				var fields []settingsField
-				for _, field := range group.fields {
-					if all || matches(field.keys) {
-						fields = append(fields, field)
-					}
-				}
-				if len(fields) == 0 {
-					continue
-				}
-				found = true
-				a.settingsCard(c, group.id, labels[index], a.T("set."+group.id+"Desc"), func() {
-					for _, field := range fields {
-						ui.Column(c.Key(group.id + field.keys)).FillWidth().Children(field.view)
-					}
-				})
-			}
-			if !found {
-				emptyState(c, a.T("set.noResults"), a.T("set.searchHint"))
-			}
-		})
-	})
-	a.accountDialogs(c)
-	a.modelDialogs(c)
+type settingsBodyKey struct {
+	section int
+	query   string
 }
 
-func (a *App) settingsCard(c *ui.Context, id, title, desc string, body func()) {
-	p := pal(c)
-	box := ui.Column(c.Key("section-"+id)).FillWidth().Gap(sp1).Padding(sp4, sp4).Radius(8).
-		Background(p.Bg).BorderWidth(1).BorderColor(p.Divider)
-	box.Children(func() {
-		ui.Column(c).FillWidth().Gap(sp1).Padding(0, 0, sp2, 0).BorderWidth(0, 0, 1, 0).BorderColor(p.Divider).Children(func() {
-			ui.Text(c, title).FontSize(fsSection).Bold().TextColor(p.Text)
+func (a *App) settingsView() {
+	ui.Show(func() bool {
+		a.watch()
+		return !a.cfg.loaded
+	}, func() {
+		ui.Dynamic(func() {
+			a.watch()
+			message := a.T("common.loading")
+			if a.snap.ConfigErr != nil {
+				message = firstLine(errText(a.snap.ConfigErr))
+			}
+			emptyState(a.T("nav.settings"), message)
+		})
+	}, func() {
+		a.settingsLoadedView()
+	})
+}
+
+func (a *App) settingsLoadedView() {
+	state := &a.settings
+	groups := a.sections()
+	labels := make([]string, len(groups))
+	for i, group := range groups {
+		labels[i] = a.T("set." + group.id)
+	}
+
+	applyJump := func(target string) bool {
+		if target == "" {
+			return false
+		}
+		for i, group := range groups {
+			if group.id == target {
+				state.section, state.search = i, ""
+				break
+			}
+		}
+		state.jump = ""
+		return true
+	}
+	// Apply initial jump before mounting tabs (no signal writes during build).
+	applyJump(state.jump)
+
+	ui.Watch(func() string {
+		a.watch()
+		return state.jump
+	}, func(jump, _ string) {
+		if applyJump(jump) {
+			a.bump()
+		}
+	})
+
+	searchSig := bindSignal(a, &state.search)
+	tabSig := bindValue(a, func() string {
+		if state.section >= 0 && state.section < len(labels) {
+			return labels[state.section]
+		}
+		return labels[0]
+	})
+
+	pageHeader(a.T("nav.settings"), func() {
+		input.SearchInput(searchSig, input.SearchInputOptions{
+			Placeholder: a.T("set.search"),
+		}).Style(s.Width(228)).OnChange(func() {
+			state.search = searchSig.Peek()
+			a.bump()
+		})
+		ui.Show(func() bool { a.watch(); return a.snap.Status.Assistant }, func() {
+			button.Outline(a.T("set.openAssistant"), func() {
+				prefill := ""
+				if state.section >= 0 && state.section < len(groups) && groups[state.section].id == "limits" {
+					prefill = a.T("asst.prefillLimits")
+				}
+				a.openAssistant(prefill)
+			}).Disabled(func() bool { a.watch(); return !a.snap.Online })
+		})
+	})
+
+	ui.Show(func() bool {
+		a.watch()
+		return strings.TrimSpace(state.search) == ""
+	}, func() {
+		ui.Row().Style(fillW, s.Padding(0, sp5, sp3, sp5)).Children(func() {
+			navigation.UnderlineTabs(a.T("nav.settings"), labels, tabSig).OnChange(func() {
+				if idx := slices.Index(labels, tabSig.Peek()); idx >= 0 {
+					state.section = idx
+					a.bump()
+				}
+			})
+		})
+	})
+
+	ui.DynamicOn(func() settingsBodyKey {
+		a.watch()
+		q := strings.ToLower(strings.TrimSpace(state.search))
+		sec := state.section
+		if q != "" {
+			sec = -1
+		}
+		return settingsBodyKey{section: sec, query: q}
+	}, func(key settingsBodyKey) {
+		query := key.query
+		matches := func(keys string) bool {
+			for _, k := range strings.Fields(keys) {
+				if strings.Contains(strings.ToLower(a.T(k)), query) || strings.Contains(strings.ToLower(k), query) {
+					return true
+				}
+			}
+			return false
+		}
+		layout.ScrollArea(func() {
+			ui.Column().Style(fillW, s.Gap(sp4), s.Padding(0, sp5, sp5, sp5)).Children(func() {
+				found := false
+				for index, group := range groups {
+					if query == "" && index != key.section {
+						continue
+					}
+					all := query == "" || matches("set."+group.id)
+					var fields []settingsField
+					for _, field := range group.fields {
+						if all || matches(field.keys) {
+							fields = append(fields, field)
+						}
+					}
+					if len(fields) == 0 {
+						continue
+					}
+					found = true
+					a.settingsCard(group.id, labels[index], a.T("set."+group.id+"Desc"), func() {
+						for _, field := range fields {
+							f := field
+							ui.Column().Key(group.id + f.keys).Style(fillW).Children(f.view)
+						}
+					})
+				}
+				if !found {
+					emptyState(a.T("set.noResults"), a.T("set.searchHint"))
+				}
+			})
+		}).Style(growV, fillW)
+	})
+
+	a.accountDialogs()
+	a.modelDialogs()
+}
+
+func (a *App) settingsCard(id, title, desc string, body func()) {
+	cardBox().Key("section-"+id).Style(s.Padding(sp4, sp4), s.Gap(sp1)).Children(func() {
+		ui.Column().Style(
+			fillW, s.Gap(sp1), s.Padding(0, 0, sp2, 0),
+			s.BorderWidth(0, 0, 1, 0), s.BorderColor(colDivider),
+		).Children(func() {
+			ui.Text(title).Style(s.FontSize(fsSection), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text))
 			if desc != "" {
-				muted(c, desc).FillWidth()
+				muted(desc).Style(fillW)
 			}
 		})
 		body()
 	})
 }
 
-func (a *App) sections(c *ui.Context) []settingsSection {
+func (a *App) sections() []settingsSection {
 	cfg := &a.cfg.work
 	w := &cfg.Watch
-	s := &a.settings
-	u := a.snap.Status.Watch
+	st := &a.settings
 	duration := func(key string, v *string, def string) settingsField {
-		return settingsField{key, func() { optText(c, a, key, a.T(key), a.T("field.duration"), v, def) }}
+		return settingsField{key, func() { optText(a, key, a.T(key), a.T("field.duration"), v, def) }}
 	}
 	number := func(key string, v *int, def string) settingsField {
-		return settingsField{key, func() { optInt(c, a, key, a.T(key), "", "", v, def) }}
+		return settingsField{key, func() { optInt(a, key, a.T(key), "", "", v, def) }}
 	}
 	return []settingsSection{
 		{"models", []settingsField{
-			{"set.defaultModel", func() { a.modelField(c, "settings.model", a.T("set.defaultModel"), &cfg.Model, "") }},
-			{"model.providers model.key model.url model.protocol model.test model.magpie", func() { a.providersView(c) }},
-			{"model.pools model.strategy model.overflow", func() { a.poolsView(c) }},
-			{"model.individual model.concurrency", func() { a.individualView(c) }},
+			{"set.defaultModel", func() { a.modelField("settings.model", a.T("set.defaultModel"), &cfg.Model, "") }},
+			{"model.providers model.key model.url model.protocol model.test model.magpie", func() { a.providersView() }},
+			{"model.pools model.strategy model.overflow", func() { a.poolsView() }},
+			{"model.individual model.concurrency", func() { a.individualView() }},
 		}},
 		{"review", []settingsField{
-			{"field.effort", func() { effortField(c, a, &cfg.Effort, "") }},
-			{"field.intensity", func() { intensityField(c, a, &cfg.Intensity, "light") }},
-			{"field.plan", func() { planField(c, a, &cfg.Plan, "survey") }},
-			{"field.lang", func() { languageField(c, a, &cfg.Language, "zh") }},
+			{"field.effort", func() { effortField(a, &cfg.Effort, "") }},
+			{"field.intensity", func() { intensityField(a, &cfg.Intensity, "light") }},
+			{"field.plan", func() { planField(a, &cfg.Plan, "survey") }},
+			{"field.lang", func() { languageField(a, &cfg.Language, "zh") }},
 			number("field.lines", &cfg.MaxLines, a.T("service.unlimited")),
-			{"field.globs", func() { a.tokensField(c, "field.globs", &cfg.GeneratedGlobs, nil) }},
+			{"field.globs", func() { a.tokensField("field.globs", &cfg.GeneratedGlobs, nil) }},
 			duration("field.timeout", &cfg.Timeout, a.T("service.unlimited")),
 			duration("field.idle", &cfg.IdleTimeout, "2m"),
-			{"set.filter", func() { optBool(c, a, a.T("set.filter"), "", &cfg.ConservativeFilter, true) }},
+			{"set.filter", func() { optBool(a, a.T("set.filter"), "", &cfg.ConservativeFilter, true) }},
 		}},
 		{"schedule", []settingsField{
 			duration("set.interval", &w.Interval, "2m"),
 			duration("set.debounce", &w.Debounce, "5m"),
 			number("set.concurrent", &cfg.Concurrency, "2"),
 			number("set.workers", &cfg.WorkerConcurrency, a.T("set.automatic")),
-			{"set.retries", func() { a.retryField(c) }},
-			{"set.ci", func() { optBool(c, a, a.T("set.ci"), "", &w.WaitForChecks, true) }},
+			{"set.retries", func() { a.retryField() }},
+			{"set.ci", func() { optBool(a, a.T("set.ci"), "", &w.WaitForChecks, true) }},
 			duration("set.jobTimeout", &w.JobTimeout, "45m"),
 			{"set.follow", func() {
-				ui.Column(c).FillWidth().Disabled(!a.snap.Status.Workbench).Children(func() { optBool(c, a, a.T("set.follow"), "", &w.FollowUp, true) })
+				ui.Column().Style(fillW).Disabled(func() bool { a.watch(); return !a.snap.Status.Workbench }).Children(func() {
+					optBool(a, a.T("set.follow"), "", &w.FollowUp, true)
+				})
 			}},
-			{"set.priority", func() { optChoice(c, a, a.T("set.priority"), "", &cfg.ProcessPriority, a.choices("low", "normal"), "") }},
+			{"set.priority", func() { optChoice(a, a.T("set.priority"), "", &cfg.ProcessPriority, a.choices("low", "normal"), "") }},
 		}},
 		{"limits", []settingsField{
 			{"service.hourStarts", func() {
 				number("service.hourStarts", &w.Limits.PerHour, "3").view()
-				a.limitBar(c, int64(u.Hour), int64(u.HourLimit), false)
+				a.limitBar(func() (int64, int64) {
+					a.watch()
+					u := a.snap.Status.Watch
+					return int64(u.Hour), int64(u.HourLimit)
+				}, false)
 			}},
 			{"service.dayStarts", func() {
 				number("service.dayStarts", &w.Limits.PerDay, "20").view()
-				a.limitBar(c, int64(u.Day), int64(u.DayLimit), false)
+				a.limitBar(func() (int64, int64) {
+					a.watch()
+					u := a.snap.Status.Watch
+					return int64(u.Day), int64(u.DayLimit)
+				}, false)
 			}},
 			{"field.tokens", func() {
-				a.budgetField(c, "settings.budget", &w.Limits.TokensPerDay, 0)
-				a.limitBar(c, u.DayTokens, u.DayTokenLimit, true)
+				a.budgetField("settings.budget", &w.Limits.TokensPerDay, 0)
+				a.limitBar(func() (int64, int64) {
+					a.watch()
+					u := a.snap.Status.Watch
+					return u.DayTokens, u.DayTokenLimit
+				}, true)
 			}},
 		}},
 		{"github", []settingsField{
-			{"gh.accounts gh.browser gh.import gh.token gh.verify", func() { a.githubAccounts(c); a.githubConnect(c) }},
-			{"field.auto", func() { a.autoPostField(c) }},
-			{"field.threshold", func() { severityField(c, a, &cfg.InlineMinSeverity, store.DefaultInlineMinSeverity) }},
+			{"gh.accounts gh.browser gh.import gh.token gh.verify", func() { a.githubAccounts(); a.githubConnect() }},
+			{"field.auto", func() { a.autoPostField() }},
+			{"field.threshold", func() { severityField(a, &cfg.InlineMinSeverity, store.DefaultInlineMinSeverity) }},
 			{"set.labels set.approved set.changes set.decision set.reReview set.reviewer", func() {
 				fields := func() {
 					labels := &cfg.Labels
 					for _, item := range []struct {
 						k string
 						v *string
-					}{{"set.approved", &labels.Approved}, {"set.changes", &labels.ChangesRequested}, {"set.decision", &labels.NeedsDecision}, {"set.reReview", &labels.ReReview}, {"set.reviewer", &labels.Reviewer}} {
-						optText(c, a, item.k, a.T(item.k), "", item.v, "")
+					}{
+						{"set.approved", &labels.Approved},
+						{"set.changes", &labels.ChangesRequested},
+						{"set.decision", &labels.NeedsDecision},
+						{"set.reReview", &labels.ReReview},
+						{"set.reviewer", &labels.Reviewer},
+					} {
+						optText(a, item.k, a.T(item.k), "", item.v, "")
 					}
 				}
-				if s.search != "" {
+				if strings.TrimSpace(st.search) != "" {
 					fields()
 				} else {
-					ui.Collapsible(c, a.T("set.labels"), &s.labels, fields).FillWidth()
+					labelsOpen := bindSignal(a, &st.labels)
+					ui.Collapsible(a.T("set.labels"), labelsOpen, fields).Style(fillW).OnChange(func() {
+						st.labels = labelsOpen.Peek()
+						a.bump()
+					})
 				}
 			}},
 		}},
 		{"general", []settingsField{
-			{"set.uiLang", func() { a.uiLanguage(c) }},
+			{"set.uiLang", func() { a.uiLanguage() }},
 			{"set.theme", func() {
-				fieldRow(c, a.T("set.theme"), "", func() {
-					mode := a.theme
-					if ui.Segmented(c, &mode, a.T("set.system"), a.T("set.light"), a.T("set.dark")).Label(a.T("set.theme")).Changed() {
-						a.setThemeMode(mode)
+				themeLabels := []string{a.T("set.system"), a.T("set.light"), a.T("set.dark")}
+				themeSig := bindValue(a, func() string {
+					if a.theme >= 0 && a.theme < len(themeLabels) {
+						return themeLabels[a.theme]
 					}
+					return themeLabels[0]
+				})
+				fieldRow(a.T("set.theme"), "", func() {
+					cuiChoice.Segments(a.T("set.theme"), themeLabels, themeSig).OnChange(func() {
+						if mode := slices.Index(themeLabels, themeSig.Peek()); mode >= 0 {
+							a.setThemeMode(mode)
+							a.bump()
+						}
+					})
 				})
 			}},
 			{"set.notify", func() {
-				fieldRow(c, a.T("set.notify"), "", func() {
-					on := a.NotificationsEnabled()
-					if ui.Switch(c, &on).Label(a.T("set.notify")).Changed() {
-						a.SetNotificationsEnabled(on)
-					}
+				notifySig := bindValue(a, a.NotificationsEnabled)
+				ui.Row().Style(fillW, s.Gap(sp2), s.Padding(sp2, 0), s.Align(s.Center)).Children(func() {
+					cuiChoice.Toggle(a.T("set.notify"), notifySig).OnChange(func() {
+						a.SetNotificationsEnabled(notifySig.Peek())
+						a.bump()
+					})
 				})
 			}},
 			{"set.advanced set.keep set.debug set.backend set.debugRuns", func() {
 				advanced := func() {
 					number("set.keep", &cfg.Logs.KeepDays, strconv.Itoa(store.DefaultLogKeepDays)).view()
-					fieldRow(c, a.T("set.debug"), "", func() { ui.Switch(c, &cfg.Logs.Debug).Label(a.T("set.debug")) })
+					debugSig := bindSignal(a, &cfg.Logs.Debug)
+					ui.Row().Style(fillW, s.Gap(sp2), s.Padding(sp2, 0), s.Align(s.Center)).Children(func() {
+						cuiChoice.Toggle(a.T("set.debug"), debugSig).OnChange(func() {
+							cfg.Logs.Debug = debugSig.Peek()
+							a.bump()
+						})
+					})
 					number("set.debugRuns", &cfg.Logs.MaxDebugRuns, strconv.Itoa(store.DefaultMaxDebugLogRuns)).view()
-					optChoice(c, a, a.T("set.backend"), "", &cfg.FS.Backend, a.choices("local", "git-tree", "layerfs"), "")
+					optChoice(a, a.T("set.backend"), "", &cfg.FS.Backend, a.choices("local", "git-tree", "layerfs"), "")
 				}
-				if s.search != "" {
+				if strings.TrimSpace(st.search) != "" {
 					advanced()
 				} else {
-					ui.Collapsible(c, a.T("set.advanced"), &s.advanced, advanced).FillWidth()
+					advOpen := bindSignal(a, &st.advanced)
+					ui.Collapsible(a.T("set.advanced"), advOpen, advanced).Style(fillW).OnChange(func() {
+						st.advanced = advOpen.Peek()
+						a.bump()
+					})
 				}
 			}},
 		}},
 		{"about", []settingsField{
-			{"service.version set.configPath set.logs set.copy set.setup", func() { a.about(c) }},
+			{"service.version set.configPath set.logs set.copy set.setup", func() { a.about() }},
 		}},
 	}
 }
 
-func (a *App) retryField(c *ui.Context) {
+func (a *App) retryField() {
 	m := &a.cfg.work.Watch.MaxRetries
-	fieldRow(c, a.T("set.retries"), a.T("set.zeroRetries"), func() {
-		v := ""
+	format := func() string {
 		if *m != nil {
-			v = strconv.Itoa(**m)
+			return strconv.Itoa(**m)
 		}
-		if ui.TextInput(c, &v).Width(144).Label(a.T("set.retries")).Placeholder(a.Tf("common.defaultV", strconv.Itoa(store.DefaultWatchMaxRetries))).Changed() {
+		return ""
+	}
+	sig := bindValue(a, format)
+	fieldRow(a.T("set.retries"), a.T("set.zeroRetries"), func() {
+		ui.TextInput(sig).Placeholder(a.Tf("common.defaultV", strconv.Itoa(store.DefaultWatchMaxRetries))).
+			Label(a.T("set.retries")).Style(s.Width(144)).OnChange(func() {
+			v := strings.TrimSpace(sig.Peek())
 			if v == "" {
 				*m = nil
+				a.bump()
 			} else if n, err := strconv.Atoi(v); err == nil && n >= 0 {
 				*m = &n
+				a.bump()
 			}
-		}
-		resetMark(c, a, *m != nil, func() { *m = nil })
+		})
+		resetMark(a, func() bool { a.watch(); return *m != nil }, func() {
+			*m = nil
+			a.bump()
+		})
 	})
 }
 
-func (a *App) limitBar(c *ui.Context, used, limit int64, tokens bool) {
-	val := limitText(a, used, limit, tokens)
-	ui.Row(c).FillWidth().Gap(sp3).AlignItems(ui.Center).Padding(0, 0, sp2, 0).Children(func() {
-		if limit > 0 {
-			ui.Progress(c, min(1, float64(used)/float64(limit))).Grow(1).Label(val)
-		}
-		muted(c, val)
+func (a *App) limitBar(read func() (used, limit int64), tokens bool) {
+	valFn := func() string {
+		used, limit := read()
+		return limitText(a, used, limit, tokens)
+	}
+	ui.Row().Style(fillW, s.Gap(sp3), s.Align(s.Center), s.Padding(0, 0, sp2, 0)).Children(func() {
+		ui.Show(func() bool {
+			_, limit := read()
+			return limit > 0
+		}, func() {
+			feedback.ProgressBar(valFn, func() float64 {
+				used, limit := read()
+				if limit <= 0 {
+					return 0
+				}
+				return max(0, min(1, float64(used)/float64(limit)))
+			}).Style(grow1)
+		})
+		muted(valFn)
 	})
 }
 
-func (a *App) autoPostField(c *ui.Context) {
+func (a *App) autoPostField() {
 	cfg := &a.cfg.work
-	fieldRow(c, a.T("field.auto"), a.T("set.autoHelp"), func() {
-		on := cfg.Watch.AutoPost
-		if ui.Switch(c, &on).Label(a.T("field.auto")).Disabled(!a.configReady()).Changed() {
+	autoSig := bindSignal(a, &cfg.Watch.AutoPost)
+	ui.Row().Style(fillW, s.Gap(sp2), s.Padding(sp2, 0), s.Align(s.Center)).Children(func() {
+		cuiChoice.Toggle(a.T("field.auto"), autoSig).Disabled(func() bool {
+			a.watch()
+			return !a.configReady()
+		}).OnChange(func() {
+			on := autoSig.Peek()
 			if on {
 				cfg.Watch.AutoPost = true
 			} else if a.cfg.base.Watch.AutoPost {
@@ -275,34 +422,56 @@ func (a *App) autoPostField(c *ui.Context) {
 			} else {
 				cfg.Watch.AutoPost = false
 			}
-		}
-		if a.cfg.base.AnyAutoPostEnabled() && dangerButton(c, a.T("set.stopAuto")).Disabled(!a.configReady()).Clicked() {
-			a.disablePosting()
-		}
+			a.bump()
+		})
+		infoTip(a.T("set.autoHelp"))
+		ui.Spacer()
+		ui.Show(func() bool { a.watch(); return a.cfg.base.AnyAutoPostEnabled() }, func() {
+			dangerButton(a.T("set.stopAuto"), func() {
+				a.disablePosting()
+			}).Disabled(func() bool { a.watch(); return !a.configReady() })
+		})
 	})
 }
 
-func (a *App) about(c *ui.Context) {
-	s := a.snap
-	kv(c, a.T("service.version"), s.Status.Version)
-	kv(c, "API", fmt.Sprint(s.Status.APIVersion))
-	kv(c, a.T("set.configPath"), s.Config.Path)
-	for _, issue := range s.Config.Issues {
-		ui.Text(c, issue.Field+"  "+issue.Message).TextColor(pal(c).Warning).Selectable().FillWidth()
-	}
-	ui.Row(c).FillWidth().Gap(sp2).Margin(sp2, 0, 0, 0).Children(func() {
-		if ui.Button(c, a.T("set.logs")).Disabled(s.Config.LogDir == "" || a.OpenPath == nil).Clicked() {
-			a.toastErr(a.OpenPath(s.Config.LogDir))
-		}
-		if ui.Button(c, a.T("set.copy")).Clicked() {
-			body := fmt.Sprintf("Margo %s\nAPI %d\nformat %d\nstate %s\npaused %t\nactive %d\nqueued %d\nrepositories %d\nconfig issues %d", s.Status.Version, s.Status.APIVersion, s.Status.FormatVersion, s.Status.Readiness, s.Status.Paused, s.Status.Running, s.Status.Ready, s.Inventory.Summary.InScope, len(s.Config.Issues))
+func (a *App) about() {
+	c := ui.Current()
+	kv(a.T("service.version"), func() string { a.watch(); return a.snap.Status.Version })
+	kv("API", func() string { a.watch(); return fmt.Sprint(a.snap.Status.APIVersion) })
+	kv(a.T("set.configPath"), func() string { a.watch(); return a.snap.Config.Path })
+	ui.Show(func() bool { a.watch(); return len(a.snap.Config.Issues) > 0 }, func() {
+		ui.Dynamic(func() {
+			a.watch()
+			ui.Column().Style(fillW, s.Gap(sp1)).Children(func() {
+				for _, issue := range a.snap.Config.Issues {
+					ui.Text(issue.Field+"  "+issue.Message).
+						Style(s.TextColor(s.Palette.Warning), fillW).Selectable()
+				}
+			})
+		})
+	})
+	ui.Row().Style(fillW, s.Gap(sp2), s.Margin(sp2, 0, 0, 0)).Children(func() {
+		button.Outline(a.T("set.logs"), func() {
+			if a.OpenPath != nil {
+				a.toastErr(a.OpenPath(a.snap.Config.LogDir))
+			}
+		}).Disabled(func() bool {
+			a.watch()
+			return a.snap.Config.LogDir == "" || a.OpenPath == nil
+		})
+		button.Outline(a.T("set.copy"), func() {
+			snap := a.snap
+			body := fmt.Sprintf("Margo %s\nAPI %d\nformat %d\nstate %s\npaused %t\nactive %d\nqueued %d\nrepositories %d\nconfig issues %d",
+				snap.Status.Version, snap.Status.APIVersion, snap.Status.FormatVersion, snap.Status.Readiness,
+				snap.Status.Paused, snap.Status.Running, snap.Status.Ready, snap.Inventory.Summary.InScope, len(snap.Config.Issues))
 			c.WriteClipboard(body)
 			a.toast(a.T("common.copied"))
-		}
-		if ui.Button(c, a.T("set.setup")).Clicked() {
+		})
+		button.Outline(a.T("set.setup"), func() {
 			a.setSetupHidden(false)
 			a.setup.force = true
-		}
+			a.bump()
+		})
 	})
 }
 
