@@ -7,6 +7,9 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/ELY-Open-Source/CrychicUI/icon"
+	"github.com/ELY-Open-Source/CrychicUI/kit"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/store"
@@ -96,15 +99,12 @@ func (a *App) retryKeyCleanup() {
 	})
 }
 
-func (a *App) keyCleanupBar(c *ui.Context) {
+func (a *App) keyCleanupBar() {
 	n := &a.cfg.keyCleanup
-	if len(n.failed)+len(n.check) == 0 {
-		return
+	canRetry := func() bool {
+		_, supported := a.client.(keyCleanupClient)
+		return supported && n.retryable(&a.cfg)
 	}
-	p := pal(c)
-	_, supported := a.client.(keyCleanupClient)
-	retry := supported && n.retryable(&a.cfg)
-	busy := a.isBusy("provider.cleanup")
 	names := func(keys []string) string {
 		out := make([]string, len(keys))
 		for i, k := range keys {
@@ -112,25 +112,76 @@ func (a *App) keyCleanupBar(c *ui.Context) {
 		}
 		return strings.Join(out, ", ")
 	}
-	ui.Row(c.Key("key-cleanup")).FillWidth().Gap(sp2).Padding(sp3, sp4).AlignItems(ui.Center).Background(p.WarningSoft).Children(func() {
-		ui.Column(c).Grow(1).Gap(sp1).Children(func() {
-			line := func(msg string) { ui.Text(c, msg).FillWidth().Selectable().MaxLines(3).Tooltip(msg).TextColor(p.Text) }
-			if len(n.failed) > 0 {
-				line(a.Tf("cleanup.failed", names(n.failed)))
-				if !retry {
-					line(a.T("cleanup.check"))
+	fg, bg := toneColors(toneWarning)
+
+	ui.Show(func() bool {
+		a.watch()
+		return len(n.failed)+len(n.check) > 0
+	}, func() {
+		bar := ui.Row().Key("key-cleanup").Style(
+			fillW, s.Gap(sp3), s.Padding(sp3, sp5), s.Align(s.Center),
+			s.Background(bg), s.BorderWidth(1, 0, 0, 0), s.BorderColor(fg.Alpha(0.25)),
+		).Role(ui.RoleStatus)
+		kit.Arrive(bar, kit.From{Y: 12, Fade: 1}, 0).Children(func() {
+			ui.Icon(icon.Must(toneIconName(toneWarning))).
+				Style(s.Width(16), s.Height(16), s.NoShrink(true), s.TextColor(fg))
+			ui.Column().Style(grow1, s.Gap(sp1)).Children(func() {
+				line := func(get func() string) {
+					ui.Text(get).
+						Style(fillW, s.FontSize(fsBody), s.MaxLines(3), s.TextColor(s.Palette.Text)).
+						Selectable().
+						Tooltip(get)
 				}
-			}
-			if len(n.check) > 0 {
-				line(a.Tf("cleanup.unknown", names(n.check)))
-			}
+				ui.Show(func() bool {
+					a.watch()
+					return len(n.failed) > 0
+				}, func() {
+					line(func() string {
+						a.watch()
+						return a.Tf("cleanup.failed", names(n.failed))
+					})
+					ui.Show(func() bool {
+						a.watch()
+						return !canRetry()
+					}, func() {
+						msg := a.T("cleanup.check")
+						ui.Text(msg).
+							Style(fillW, s.FontSize(fsSmall), s.MaxLines(3), s.TextColor(fg)).
+							Selectable().
+							Tooltip(msg)
+					})
+				})
+				ui.Show(func() bool {
+					a.watch()
+					return len(n.check) > 0
+				}, func() {
+					line(func() string {
+						a.watch()
+						return a.Tf("cleanup.unknown", names(n.check))
+					})
+				})
+			})
+			ui.Row().Style(s.Gap(sp2), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+				ui.Show(func() bool {
+					a.watch()
+					return canRetry()
+				}, func() {
+					actionButton(a.T("cleanup.retry"), func() {
+						a.retryKeyCleanup()
+					}).Disabled(func() bool {
+						a.watch()
+						return a.isBusy("provider.cleanup") || !a.configReady() || a.isBusy("provider.key")
+					})
+				})
+				actionButton(a.T("common.close"), func() {
+					*n = keyCleanupNotice{}
+					a.bump()
+				}).Disabled(func() bool {
+					a.watch()
+					return a.isBusy("provider.cleanup")
+				})
+			})
 		})
-		if retry && ui.Button(c, a.T("cleanup.retry")).Disabled(busy || !a.configReady() || a.isBusy("provider.key")).Clicked() {
-			a.retryKeyCleanup()
-		}
-		if ui.Button(c, a.T("common.close")).Disabled(busy).Clicked() {
-			*n = keyCleanupNotice{}
-		}
 	})
 }
 

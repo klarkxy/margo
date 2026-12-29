@@ -1,30 +1,23 @@
 package review
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
-	"os"
 	pathpkg "path"
-	"path/filepath"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/klarkxy/margo/internal/codefs"
 	"github.com/klarkxy/margo/internal/diff"
-	"github.com/klarkxy/margo/internal/gitx"
-	"github.com/klarkxy/margo/internal/pathx"
+	"github.com/klarkxy/margo/internal/filepeek"
 	"github.com/klarkxy/margo/internal/repopath"
 	"github.com/klarkxy/margo/internal/source"
 	"github.com/klarkxy/margo/prompts"
@@ -34,10 +27,7 @@ import (
 const DefaultChecklistByteCap = 12 * 1024
 
 const (
-	sniffReadLimit         = 64 * 1024
-	sniffGitTimeout        = 5 * time.Second
 	maxBraceExpansions     = source.MaxChecklistBraceExpansions
-	emptyTreeSHA           = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 	checklistTruncateNote  = "\n[checklist truncated due to size limit]"
 	checklistOmittedNotice = "\n[additional checklists omitted due to size limit]"
 )
@@ -849,34 +839,6 @@ func isUnicodeIdentRune(r rune) bool {
 	return unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.IsMark(r) || r == '_'
 }
 
-func firstNonBlankLine(content string) string {
-	content = strings.TrimPrefix(content, "\ufeff")
-	for _, line := range strings.Split(content, "\n") {
-		if trimmed := strings.TrimSpace(line); trimmed != "" {
-			return trimmed
-		}
-	}
-	return ""
-}
-
-func firstNonBlankLineFromReader(r io.Reader) string {
-	br := bufio.NewReader(io.LimitReader(r, sniffReadLimit))
-	first := true
-	for {
-		line, err := br.ReadString('\n')
-		if first {
-			line = strings.TrimPrefix(line, "\ufeff")
-			first = false
-		}
-		if trimmed := strings.TrimSpace(line); trimmed != "" {
-			return trimmed
-		}
-		if err != nil {
-			return ""
-		}
-	}
-}
-
 func newInputPeeker(input *source.ReviewInput) func(ctx context.Context, path string) string {
 	if input == nil {
 		return nil
@@ -936,8 +898,8 @@ func newInputPeeker(input *source.ReviewInput) func(ctx context.Context, path st
 			if gitDir == "" {
 				gitDir = input.RepoDir
 			}
-			if baseRef != "" && baseRef != emptyTreeSHA && gitDir != "" {
-				if line, ok := peekFromGit(ctx, gitDir, baseRef, clean); ok {
+			if baseRef != "" && baseRef != filepeek.EmptyTreeSHA && gitDir != "" {
+				if line, ok := filepeek.FromGit(ctx, gitDir, baseRef, clean); ok {
 					return line
 				}
 			}
@@ -948,13 +910,15 @@ func newInputPeeker(input *source.ReviewInput) func(ctx context.Context, path st
 		// (live worktree mode, detached head worktree, or direct local test fixture).
 		useRepoDir := input.RepoDir != "" && (input.Mode == source.ModeWorktree || input.Head == "" || input.RepoDir != input.MainDir)
 		if useRepoDir {
-			if line, ok := peekFromRoot(input.RepoDir, clean, sensitive); ok {
+			if line, ok := filepeek.FromRoot(input.RepoDir, clean, func(p string) bool {
+				return sensitive[strings.ToLower(p)]
+			}); ok {
 				return line
 			}
 		}
 		// Committed head without a checked-out worktree.
 		if input.Head != "" && input.MainDir != "" {
-			if line, ok := peekFromGit(ctx, input.MainDir, input.Head, clean); ok {
+			if line, ok := filepeek.FromGit(ctx, input.MainDir, input.Head, clean); ok {
 				return line
 			}
 		}
@@ -970,7 +934,7 @@ func peekFromBackend(ctx context.Context, fs codefs.Backend, cleanRel string, ba
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	callCtx, cancel := context.WithTimeout(ctx, sniffGitTimeout)
+	callCtx, cancel := context.WithTimeout(ctx, filepeek.GitTimeout)
 	defer cancel()
 
 	var (
@@ -985,108 +949,7 @@ func peekFromBackend(ctx context.Context, fs codefs.Backend, cleanRel string, ba
 	if err != nil || blob.Binary || (!base && blob.FromBase) {
 		return "", false
 	}
-	return firstNonBlankLine(blob.Content), true
-}
-
-func peekFromRoot(rootDir, cleanRel string, sensitive map[string]bool) (string, bool) {
-	f, err := os.OpenInRoot(rootDir, filepath.FromSlash(cleanRel))
-	if err != nil {
-		return "", false
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() {
-		return "", false
-	}
-	// Fail closed on canonicalization errors, escaping paths, denied/sensitive
-	// symlink targets, or TOCTOU identity mismatch.
-	absRoot, err := filepath.Abs(rootDir)
-	if err != nil {
-		return "", false
-	}
-	canonRoot, err := pathx.EvalLinks(absRoot)
-	if err != nil {
-		return "", false
-	}
-	canonTarget, err := pathx.EvalLinks(filepath.Join(absRoot, filepath.FromSlash(cleanRel)))
-	if err != nil {
-		return "", false
-	}
-	rel, err := filepath.Rel(canonRoot, canonTarget)
-	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		return "", false
-	}
-	slashed := filepath.ToSlash(rel)
-	if repopath.Denied(slashed) || sensitive[strings.ToLower(slashed)] {
-		return "", false
-	}
-	targetInfo, err := os.Stat(canonTarget)
-	if err != nil || !os.SameFile(info, targetInfo) {
-		return "", false
-	}
-	return firstNonBlankLineFromReader(f), true
-}
-
-// peekFromGit reads the first non-blank line of ref:cleanRel via
-// `git cat-file --batch`, which works across all Git versions without
-// `--end-of-options` and passes the spec on stdin instead of CLI flags.
-func peekFromGit(ctx context.Context, dir, ref, cleanRel string) (string, bool) {
-	if ref == "" || strings.HasPrefix(ref, "-") || strings.ContainsAny(ref, "\r\n\x00") {
-		return "", false
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	callCtx, cancel := context.WithTimeout(ctx, sniffGitTimeout)
-	defer cancel()
-
-	cmd, err := gitx.Command(callCtx, dir, "cat-file", "--batch")
-	if err != nil {
-		return "", false
-	}
-	cmd.Stdin = bytes.NewBufferString(ref + ":" + cleanRel + "\n")
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return "", false
-	}
-	if err := cmd.Start(); err != nil {
-		return "", false
-	}
-	br := bufio.NewReader(stdout)
-	header, err := br.ReadString('\n')
-	if err != nil {
-		_ = stdout.Close()
-		cancel()
-		_ = cmd.Wait()
-		return "", false
-	}
-	header = strings.TrimRight(header, "\r\n")
-	fields := strings.Fields(header)
-	if len(fields) != 3 || fields[1] != "blob" {
-		_ = stdout.Close()
-		cancel()
-		_ = cmd.Wait()
-		return "", false
-	}
-	size, err := strconv.ParseInt(fields[2], 10, 64)
-	if err != nil || size < 0 {
-		_ = stdout.Close()
-		cancel()
-		_ = cmd.Wait()
-		return "", false
-	}
-	readCap := min(size, int64(sniffReadLimit))
-	line := firstNonBlankLineFromReader(io.LimitReader(br, readCap))
-	_ = stdout.Close()
-	if line != "" || size > int64(sniffReadLimit) {
-		cancel()
-		_ = cmd.Wait()
-		return line, true
-	}
-	if err := cmd.Wait(); err != nil {
-		return "", false
-	}
-	return line, true
+	return filepeek.FirstNonBlankLine(blob.Content), true
 }
 
 func peekFromDiffFile(f *diff.File) string {
@@ -1169,7 +1032,7 @@ func matchGlob(pattern, target string) bool {
 		if normBranch == "" {
 			continue
 		}
-		if matchSegments(strings.Split(normBranch, "/"), targetSegs) {
+		if codefs.MatchGlobSegmentSlices(strings.Split(normBranch, "/"), targetSegs) {
 			return true
 		}
 	}
@@ -1241,34 +1104,6 @@ func expandBracesRecursive(s string) ([]string, error) {
 		return results, nil
 	}
 	return []string{s}, nil
-}
-
-// matchSegments performs O(len(pat)*len(path)) DP matching where "**" matches
-// zero or more path segments and other segments use path.Match.
-func matchSegments(patSegs, pathSegs []string) bool {
-	pLen, sLen := len(patSegs), len(pathSegs)
-	dp := make([]bool, sLen+1)
-	dp[sLen] = true
-
-	for pi := pLen - 1; pi >= 0; pi-- {
-		next := make([]bool, sLen+1)
-		if patSegs[pi] == "**" {
-			next[sLen] = dp[sLen]
-			for si := sLen - 1; si >= 0; si-- {
-				next[si] = dp[si] || next[si+1]
-			}
-		} else {
-			for si := sLen - 1; si >= 0; si-- {
-				if dp[si+1] {
-					if ok, err := pathpkg.Match(patSegs[pi], pathSegs[si]); err == nil && ok {
-						next[si] = true
-					}
-				}
-			}
-		}
-		dp = next
-	}
-	return dp[0]
 }
 
 func truncateToBytes(s string, maxBytes int, marker string) string {

@@ -36,6 +36,9 @@ func (s *keyCleanupState) save(file *ConfigFile, cfg store.Config, revision stri
 	if file.SaveWithProviderCleanup == nil {
 		// Older injected backends cannot provide an atomic cleanup receipt.
 		rev, err := file.Save(cfg, revision)
+		if err == nil {
+			s.pending, s.id = nil, ""
+		}
 		return rev, nil, err
 	}
 	rev, pending, err := file.SaveWithProviderCleanup(cfg, revision, secret.Delete)

@@ -10,6 +10,8 @@ import (
 	"slices"
 	"sort"
 	"strings"
+
+	"github.com/klarkxy/margo/internal/codefs"
 )
 
 // ---- Go module parsing & GOMODCACHE resolution ----
@@ -768,7 +770,7 @@ func (env Env) walkLocalReplace(ctx context.Context, localDir, logicalBase, full
 				continue
 			}
 			logicalRel := logicalBase + "/" + sub
-			if matchGlobSegments(fullGlob, logicalRel) {
+			if codefs.MatchGlobSegments(fullGlob, logicalRel) {
 				out = append(out, dependencyFile{path: logicalRel, oid: b.oid, fromSnapshot: true})
 			}
 		}
@@ -820,7 +822,7 @@ func (env Env) walkLocalReplace(ctx context.Context, localDir, logicalBase, full
 			continue
 		}
 		logicalRel := logicalBase + "/" + sub
-		if matchGlobSegments(fullGlob, logicalRel) {
+		if codefs.MatchGlobSegments(fullGlob, logicalRel) {
 			out = append(out, dependencyFile{path: logicalRel, repoRel: p, fromSnapshot: true})
 		}
 	}

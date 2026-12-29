@@ -4,15 +4,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/assistant"
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/perf"
 	"github.com/klarkxy/margo/internal/policy"
+	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
@@ -24,22 +27,24 @@ import (
 type fakeClient struct {
 	mu sync.Mutex
 
-	offline   bool
-	status    api.Status
-	prs       []engine.PRView
-	drafts    []store.DraftSummary
-	full      map[string]store.Draft
-	attempts  map[string][]engine.AttemptView // by PR key string
-	config    api.ConfigSnapshot
-	effective api.EffectiveConfig
-	inventory api.WatchInventory
-	auth      api.GitHubAuthStatus
-	providers []api.ProviderStatus
-	models    map[string][]llm.ProviderModel
-	metrics   api.Metrics
-	perfSnap  perf.Snapshot
-	live      api.LiveSnapshot
-	preview   api.WatchPreview
+	offline      bool
+	status       api.Status
+	prs          []engine.PRView
+	drafts       []store.DraftSummary
+	full         map[string]store.Draft
+	attempts     map[string][]engine.AttemptView // by PR key string
+	config       api.ConfigSnapshot
+	effective    api.EffectiveConfig
+	inventory    api.WatchInventory
+	auth         api.GitHubAuthStatus
+	providers    []api.ProviderStatus
+	models       map[string][]llm.ProviderModel
+	metrics      api.Metrics
+	perfSnap     perf.Snapshot
+	live         api.LiveSnapshot
+	streamWorker func(context.Context, string, func(review.LiveStreamPacket)) error
+	preview      api.WatchPreview
+	assistant    assistant.Snapshot
 
 	saveErr error
 	calls   []string
@@ -312,6 +317,13 @@ func (f *fakeClient) Live(context.Context) (api.LiveSnapshot, error) {
 	return f.live, nil
 }
 
+func (f *fakeClient) StreamWorker(ctx context.Context, id string, onPacket func(review.LiveStreamPacket)) error {
+	if f.streamWorker != nil {
+		return f.streamWorker(ctx, id, onPacket)
+	}
+	return &api.Error{Status: 404, Message: "expired"}
+}
+
 func (f *fakeClient) Providers(context.Context) ([]api.ProviderStatus, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -339,6 +351,117 @@ func (f *fakeClient) ProbeProvider(_ context.Context, name, model string) ([]sto
 	return nil, model, nil
 }
 
+func cloneAssistantSnapshot(snap assistant.Snapshot) assistant.Snapshot {
+	out := snap
+	if snap.Messages != nil {
+		out.Messages = make([]assistant.Message, len(snap.Messages))
+		for i, m := range snap.Messages {
+			mc := m
+			if m.Blocks != nil {
+				mc.Blocks = make([]assistant.Block, len(m.Blocks))
+				for j, b := range m.Blocks {
+					bc := b
+					if b.Tool != nil {
+						tb := *b.Tool
+						tb.Args = slices.Clone(tb.Args)
+						tb.Changes = slices.Clone(tb.Changes)
+						if tb.Confirm != nil {
+							cf := *tb.Confirm
+							cf.Details = slices.Clone(cf.Details)
+							tb.Confirm = &cf
+						}
+						bc.Tool = &tb
+					}
+					mc.Blocks[j] = bc
+				}
+			}
+			out.Messages[i] = mc
+		}
+	}
+	return out
+}
+
+func (f *fakeClient) Assistant(context.Context) (assistant.Snapshot, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return cloneAssistantSnapshot(f.assistant), nil
+}
+
+func (f *fakeClient) StreamAssistant(ctx context.Context, onEvent func(assistant.StreamEvent)) error {
+	f.mu.Lock()
+	snap := cloneAssistantSnapshot(f.assistant)
+	f.mu.Unlock()
+	if onEvent != nil {
+		onEvent(assistant.StreamEvent{Op: "snapshot", Snapshot: &snap})
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (f *fakeClient) SendAssistantMessage(_ context.Context, text, model string) (assistant.Snapshot, error) {
+	f.record("assistant send " + text)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if model != "" {
+		f.assistant.Model = model
+	}
+	now := time.Now()
+	f.assistant.Messages = append(f.assistant.Messages,
+		assistant.Message{ID: fmt.Sprintf("u-%d", len(f.assistant.Messages)), Role: "user", CreatedAt: now, Blocks: []assistant.Block{{Kind: assistant.BlockText, Text: text}}},
+		assistant.Message{ID: fmt.Sprintf("a-%d", len(f.assistant.Messages)+1), Role: "assistant", CreatedAt: now, Model: "@daily", Blocks: []assistant.Block{{Kind: assistant.BlockText, Text: "Received: " + text}}},
+	)
+	return cloneAssistantSnapshot(f.assistant), nil
+}
+
+func (f *fakeClient) ConfirmAssistantAction(_ context.Context, id string, approved bool) (assistant.Snapshot, error) {
+	stateLabel := "reject"
+	if approved {
+		stateLabel = "approve"
+	}
+	f.record("assistant " + stateLabel + " " + id)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := range f.assistant.Messages {
+		for j := range f.assistant.Messages[i].Blocks {
+			tb := f.assistant.Messages[i].Blocks[j].Tool
+			if tb != nil && tb.Confirm != nil && tb.Confirm.ID == id {
+				if approved {
+					tb.Status = assistant.ToolStatusDone
+					tb.Confirm.Resolved = "approved"
+				} else {
+					tb.Status = assistant.ToolStatusRejected
+					tb.Confirm.Resolved = "rejected"
+				}
+			}
+		}
+	}
+	return cloneAssistantSnapshot(f.assistant), nil
+}
+
+func (f *fakeClient) StopAssistant(context.Context) (assistant.Snapshot, error) {
+	f.record("assistant stop")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.assistant.Running = false
+	return cloneAssistantSnapshot(f.assistant), nil
+}
+
+func (f *fakeClient) ClearAssistant(context.Context) (assistant.Snapshot, error) {
+	f.record("assistant clear")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.assistant.Messages = nil
+	return cloneAssistantSnapshot(f.assistant), nil
+}
+
+func (f *fakeClient) SetAssistantModel(_ context.Context, model string) (assistant.Snapshot, error) {
+	f.record("assistant model " + model)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.assistant.Model = model
+	return cloneAssistantSnapshot(f.assistant), nil
+}
+
 // Sample data --------------------------------------------------------------
 
 func mustKey(s string) state.PRKey {
@@ -361,12 +484,11 @@ func sampleClient() *fakeClient {
 	}
 	poll := ago(40 * time.Second)
 	f.status = api.Status{
-		Workbench: true, TargetedActions: true,
+		Workbench: true, Assistant: true, TargetedActions: true,
 		Version: "v0.9.0", APIVersion: 3, Language: "zh-CN", Readiness: api.DaemonReady,
 		InventoryVersion: "inv-1", Concurrency: 10, Running: 2,
 		Health: &api.DaemonHealth{Readiness: api.DaemonReady, LastSuccessfulPollAt: &poll},
 	}
-	f.status.DirectionLimits = map[string]api.DirectionRange{"light": {Min: 3, Max: 8}, "medium": {Min: 4, Max: 12}, "heavy": {Min: 6, Max: 12}}
 	f.status.Watch.Hour, f.status.Watch.HourLimit = 13, 1000
 	f.status.Watch.Day, f.status.Watch.DayLimit = 468, 10000
 	f.status.Watch.DayTokens = 5_359_670_000

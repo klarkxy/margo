@@ -20,7 +20,7 @@ var ErrIncompleteText = errors.New("could not complete the final text within the
 // Keep the original limit reason if the agent was already wrapping up. The
 // context fuse is independent of that reason (a deadline can take precedence).
 func prepareTextCompletion(client Streamer, cfg *RunConfig, turn, tokens, reportedInput int, req llm.Request, messages []llm.Message) StopReason {
-	if turn >= cfg.MaxTurns {
+	if cfg.MaxTurns != UnlimitedTurns && turn >= cfg.MaxTurns {
 		return StopReasonTurns
 	}
 	if cfg.MaxTokens > 0 && tokens >= cfg.MaxTokens {

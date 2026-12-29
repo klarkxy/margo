@@ -272,8 +272,8 @@ func TestHistoryFooterFollowsQueueScope(t *testing.T) {
 	f.err = errors.New("history unavailable")
 	a.prs.filter, a.prs.filterChosen = prFilterAll, true
 	a.selectQueue(queueFailed)
-	tt := ui.NewTester(a.View, 1180, 760)
-	tt.Frame()
+	tt := openTester(t, a.View, 1180, 760, ui.TesterOptions{})
+	settleFrames(tt)
 	if a.isBusy("history") || !a.prs.history.checked.IsZero() || tt.HasText(a.T("pr.history")) {
 		t.Fatal("queue shortcut requested or offered historical rows")
 	}
@@ -290,8 +290,8 @@ func TestHistoryFooterFollowsQueueScope(t *testing.T) {
 
 func TestRunBrowserNavigationAndSearch(t *testing.T) {
 	a, _ := newBrowser(t, sampleAttempts())
-	tt := ui.NewTester(a.View, 1180, 760)
-	tt.Frame()
+	tt := openTester(t, a.View, 1180, 760, ui.TesterOptions{})
+	settleFrames(tt)
 	click(t, tt, a.T("nav.history"))
 	framesUntil(t, tt, func() bool { return !a.isBusy("history") })
 	if !tt.HasText("HTTP 429") || !tt.HasText("90.0%") || tt.HasText(a.T("pr.publish")) || len(a.prs.history.matches()) != 4 {

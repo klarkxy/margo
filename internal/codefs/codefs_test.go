@@ -209,6 +209,135 @@ func TestMatchGlobSegments(t *testing.T) {
 	}
 }
 
+func TestMatchGlobSegmentSlices(t *testing.T) {
+	cases := []struct {
+		name     string
+		patSegs  []string
+		pathSegs []string
+		want     bool
+	}{
+		{
+			name:     "empty pattern and path",
+			patSegs:  nil,
+			pathSegs: nil,
+			want:     true,
+		},
+		{
+			name:     "empty pattern non-empty path",
+			patSegs:  nil,
+			pathSegs: []string{"a"},
+			want:     false,
+		},
+		{
+			name:     "doublestar matches empty path",
+			patSegs:  []string{"**"},
+			pathSegs: nil,
+			want:     true,
+		},
+		{
+			name:     "single wildcard does not match empty path",
+			patSegs:  []string{"*"},
+			pathSegs: nil,
+			want:     false,
+		},
+		{
+			name:     "empty segments match literally",
+			patSegs:  []string{"a", "", "b"},
+			pathSegs: []string{"a", "", "b"},
+			want:     true,
+		},
+		{
+			name:     "empty segment does not match missing segment",
+			patSegs:  []string{"a", "", "b"},
+			pathSegs: []string{"a", "b"},
+			want:     false,
+		},
+		{
+			name:     "single empty segment matches empty segment",
+			patSegs:  []string{""},
+			pathSegs: []string{""},
+			want:     true,
+		},
+		{
+			name:     "literal backslash in target segment matched by wildcard",
+			patSegs:  []string{"**", "*.go"},
+			pathSegs: []string{"dir", `a\b.go`},
+			want:     true,
+		},
+		{
+			name:     "literal backslash in target segment is not split as separator",
+			patSegs:  []string{"dir", "a", "b.go"},
+			pathSegs: []string{"dir", `a\b.go`},
+			want:     false,
+		},
+		{
+			name:     "literal leading whitespace in target segment preserved",
+			patSegs:  []string{"*.go"},
+			pathSegs: []string{" leading.go"},
+			want:     true,
+		},
+		{
+			name:     "invalid character class returns false",
+			patSegs:  []string{"[unclosed"},
+			pathSegs: []string{"a"},
+			want:     false,
+		},
+		{
+			name:     "invalid syntax after doublestar returns false",
+			patSegs:  []string{"**", "[unclosed"},
+			pathSegs: []string{"a", "b"},
+			want:     false,
+		},
+		{
+			name:     "trailing escape in pattern returns false",
+			patSegs:  []string{`a\`},
+			pathSegs: []string{"a"},
+			want:     false,
+		},
+		{
+			name:     "trailing doublestar matches zero segments",
+			patSegs:  []string{"a", "**"},
+			pathSegs: []string{"a"},
+			want:     true,
+		},
+		{
+			name:     "multiple non-adjacent doublestars match",
+			patSegs:  []string{"a", "**", "b", "**", "c", "**", "d", "*.js"},
+			pathSegs: []string{"a", "x", "y", "b", "z", "c", "d", "file.js"},
+			want:     true,
+		},
+	}
+	for _, tc := range cases {
+		if got := codefs.MatchGlobSegmentSlices(tc.patSegs, tc.pathSegs); got != tc.want {
+			t.Errorf("%s: MatchGlobSegmentSlices(%q, %q) = %v, want %v", tc.name, tc.patSegs, tc.pathSegs, got, tc.want)
+		}
+	}
+
+	// Regression guard against exponential backtracking on adjacent and non-adjacent "**".
+	patAdjacent := make([]string, 0, 21)
+	for range 20 {
+		patAdjacent = append(patAdjacent, "**")
+	}
+	patAdjacent = append(patAdjacent, "target.go")
+	patInterleaved := []string{"**", "a", "**", "a", "**", "a", "**", "a", "**", "a", "**", "a", "**", "nope.go"}
+	pathSegs := make([]string, 0, 31)
+	for range 30 {
+		pathSegs = append(pathSegs, "a")
+	}
+	pathSegs = append(pathSegs, "other.go")
+
+	start := time.Now()
+	if codefs.MatchGlobSegmentSlices(patAdjacent, pathSegs) {
+		t.Fatal("expected mismatch for adjacent doublestars")
+	}
+	if codefs.MatchGlobSegmentSlices(patInterleaved, pathSegs) {
+		t.Fatal("expected mismatch for interleaved doublestars")
+	}
+	if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
+		t.Fatalf("MatchGlobSegmentSlices took %v; DP backtracking bound broken", elapsed)
+	}
+}
+
 func TestFallbackGrepModesAndContext(t *testing.T) {
 	b := &stubBackend{
 		name:   "mem",

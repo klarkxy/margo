@@ -334,7 +334,7 @@ func (env Env) walkPackageRoot(ctx context.Context, pkgRoot, logicalBase, subPre
 	if !st.IsDir() {
 		if st.Mode().IsRegular() && subPrefix != "" {
 			logicalRel := logicalBase + "/" + subPrefix
-			if !env.deniedPath(subPrefix) && !env.deniedPath(logicalRel) && matchGlobSegments(fullGlob, logicalRel) {
+			if !env.deniedPath(subPrefix) && !env.deniedPath(logicalRel) && codefs.MatchGlobSegments(fullGlob, logicalRel) {
 				return []dependencyFile{{
 					path:   logicalRel,
 					root:   pkgRoot,
@@ -409,7 +409,7 @@ func (env Env) walkPackageRoot(ctx context.Context, pkgRoot, logicalBase, subPre
 			if !info.Mode().IsRegular() {
 				continue
 			}
-			if matchGlobSegments(fullGlob, logicalRel) {
+			if codefs.MatchGlobSegments(fullGlob, logicalRel) {
 				files = append(files, dependencyFile{
 					path:   logicalRel,
 					root:   pkgRoot,
@@ -517,7 +517,7 @@ func (env Env) repoHasNamespaceFiles(ctx context.Context, baseDir, ns, cleanGlob
 				hit = true
 				break
 			}
-			if matchGlobSegments(cleanGlob, b.path) && !env.deniedPath(b.path) {
+			if codefs.MatchGlobSegments(cleanGlob, b.path) && !env.deniedPath(b.path) {
 				files = append(files, b.path)
 			}
 		}

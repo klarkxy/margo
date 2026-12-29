@@ -9,6 +9,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ELY-Open-Source/CrychicUI/button"
+	cuiChoice "github.com/ELY-Open-Source/CrychicUI/choice"
+	"github.com/ELY-Open-Source/CrychicUI/kit"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/store"
@@ -106,100 +110,139 @@ func (a *App) configErrorText(err error) string {
 }
 
 // saveBar shows pending configuration edits at the bottom of the window.
-func (a *App) saveBar(c *ui.Context) {
-	a.keyCleanupBar(c)
-	d := &a.cfg
-	if !d.dirty() {
-		return
-	}
-	p := pal(c)
-	ui.Row(c).FillWidth().Gap(sp2).Padding(sp2, sp5).AlignItems(ui.Center).
-		Background(p.Surface).BorderWidth(1, 0, 0, 0).BorderColor(p.Border).Children(func() {
-		text, color := a.Tf("cfg.changes", d.changes()), p.Text
-		switch {
-		case d.saveErr != "":
-			text, color = d.saveErr, p.Danger
-		case d.remoteRev != "":
-			text, color = a.T("cfg.remoteChanged"), p.Warning
-		}
-		ui.Text(c, text).FontSize(fsBody).TextColor(color).Grow(1).MaxLines(2)
-		if ui.Button(c, a.T("common.discard")).Disabled(a.isBusy("config.save")).Clicked() {
-			d.discard()
-			d.sync(a.snap)
-			a.resetEditors()
-		}
-		if ui.PrimaryButton(c, a.T("common.save")).Disabled(!a.configReady() || a.isBusy("config.preview")).Clicked() {
-			a.saveConfig()
-		}
+func (a *App) saveBar() {
+	a.keyCleanupBar()
+	ui.Show(func() bool {
+		a.watch()
+		return a.cfg.dirty()
+	}, func() {
+		d := &a.cfg
+		bar := ui.Row().Style(fillW, s.Gap(sp2), s.Padding(sp2, sp5), s.Align(s.Center),
+			s.Background(s.Palette.Surface), s.BorderWidth(1, 0, 0, 0), s.BorderColor(s.Palette.Border))
+		kit.Arrive(bar, kit.From{Y: 16, Fade: 1}, 0).Children(func() {
+			ui.Text(func() string {
+				a.watch()
+				switch {
+				case d.saveErr != "":
+					return d.saveErr
+				case d.remoteRev != "":
+					return a.T("cfg.remoteChanged")
+				default:
+					return a.Tf("cfg.changes", d.changes())
+				}
+			}).Style(s.FontSize(fsBody), grow1, s.MaxLines(2), s.TextColor(func() s.Color {
+				a.watch()
+				switch {
+				case d.saveErr != "":
+					return colDangerInk
+				case d.remoteRev != "":
+					return s.Palette.Warning
+				default:
+					return s.Palette.Text
+				}
+			}))
+			button.Outline(a.T("common.discard"), func() {
+				d.discard()
+				d.sync(a.snap)
+				a.resetEditors()
+				a.bump()
+			}).Disabled(func() bool {
+				a.watch()
+				return a.isBusy("config.save")
+			})
+			button.Solid(a.T("common.save"), func() {
+				a.saveConfig()
+			}).Disabled(func() bool {
+				a.watch()
+				return !a.configReady() || a.isBusy("config.preview")
+			})
+		})
 	})
-	a.confirmConfig(c)
+	a.confirmConfig()
 }
 
 // Fields whose empty value means "inherit" -----------------------------------
 
 // fieldRow is a setting: a label with an optional help mark, then the control.
-func fieldRow(c *ui.Context, label, help string, control func()) {
-	p := pal(c)
-	ui.Row(c).FillWidth().Gap(sp4).Padding(sp2, 0).AlignItems(ui.Center).Children(func() {
-		w, _ := c.Size()
-		ui.Row(c).Width(min(182, w*0.18)).Shrink(0).Gap(sp1).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, label).FontSize(fsBody).TextColor(p.Text)
+func fieldRow(label, help string, control func()) {
+	size := ui.Current().Size()
+	ui.Row().Style(fillW, s.Gap(sp4), s.Padding(sp2, 0), s.Align(s.Center)).Children(func() {
+		ui.Row().Style(
+			s.Width(func() s.Length { return s.Px(min(182, size.Get().Width*0.18)) }),
+			s.NoShrink(true), s.Gap(sp1), s.Align(s.Center),
+		).Children(func() {
+			ui.Text(label).Style(s.FontSize(fsBody), s.TextColor(s.Palette.Text))
 			if help != "" {
-				infoTip(c, help)
+				infoTip(help)
 			}
 		})
-		ui.Row(c).Grow(1).Gap(sp2).AlignItems(ui.Center).Children(control)
+		ui.Row().Style(grow1, s.Gap(sp2), s.Align(s.Center)).Children(control)
 	})
 }
 
-// resetMark is a small button that clears an override.
-func resetMark(c *ui.Context, a *App, show bool, clear func()) {
-	if !show {
-		return
-	}
-	if ui.Button(c, "↺").Tooltip(a.T("common.reset")).Label(a.T("common.reset")).Clicked() {
-		clear()
-	}
-}
-
-// optText edits a string whose empty value inherits `inherited`.
-func optText(c *ui.Context, a *App, key, label, help string, value *string, inherited string) {
-	fieldRow(c, label, help, func() {
-		in := ui.TextInput(c.Key(key), value).Label(label).Grow(1).MaxWidth(360)
-		if inherited != "" {
-			in.Placeholder(a.Tf("common.defaultV", inherited))
-		} else {
-			in.Placeholder(a.T("common.default"))
-		}
-		resetMark(c, a, *value != "", func() { *value = "" })
+// resetMark is a small CrychicUI icon button that clears an override.
+func resetMark(a *App, show func() bool, clear func()) {
+	ui.Show(show, func() {
+		button.IconButton(a.T("common.reset"), "rotate-ccw", clear).Tooltip(a.T("common.reset"))
 	})
 }
 
-// optInt edits a positive integer whose zero value inherits `inherited`.
-func optInt(c *ui.Context, a *App, key, label, help, unit string, value *int, inherited string) {
-	fieldRow(c, label, help, func() {
-		text := ""
+// optText edits a string whose empty value inherits inherited.
+func optText(a *App, key, label, help string, value *string, inherited string) {
+	placeholder := a.T("common.default")
+	if inherited != "" {
+		placeholder = a.Tf("common.defaultV", inherited)
+	}
+	sig := bindSignal(a, value)
+	fieldRow(label, help, func() {
+		ui.TextInput(sig).Placeholder(placeholder).Key(key).Label(label).
+			Style(grow1, s.MaxWidth(360)).OnChange(func() {
+			*value = sig.Peek()
+			a.bump()
+		})
+		resetMark(a, func() bool { a.watch(); return *value != "" }, func() {
+			*value = ""
+			a.bump()
+		})
+	})
+}
+
+// optInt edits a positive integer whose zero value inherits inherited.
+func optInt(a *App, key, label, help, unit string, value *int, inherited string) {
+	placeholder := a.T("common.default")
+	if inherited != "" {
+		placeholder = a.Tf("common.defaultV", inherited)
+	}
+	format := func() string {
 		if *value > 0 {
-			text = strconv.Itoa(*value)
+			return strconv.Itoa(*value)
 		}
-		in := ui.TextInput(c.Key(key), &text).Width(140).Label(label)
-		if inherited != "" {
-			in.Placeholder(a.Tf("common.defaultV", inherited))
-		} else {
-			in.Placeholder(a.T("common.default"))
-		}
-		if in.Changed() {
-			n, err := strconv.Atoi(strings.TrimSpace(text))
-			if strings.TrimSpace(text) == "" {
+		return ""
+	}
+	sig := bindValue(a, format)
+	fieldRow(label, help, func() {
+		ui.TextInput(sig).Placeholder(placeholder).Key(key).Label(label).
+			Style(s.Width(140)).OnChange(func() {
+			text := strings.TrimSpace(sig.Peek())
+			if text == "" {
 				*value = 0
-			} else if err == nil && n >= 0 {
+				a.bump()
+			} else if n, err := strconv.Atoi(text); err == nil && n >= 0 {
 				*value = n
+				a.bump()
+			} else {
+				// Reject invalid input immediately, even when the draft did
+				// not change and its binding would otherwise stay silent.
+				sig.Set(format())
 			}
-		}
+		})
 		if unit != "" {
-			muted(c, unit)
+			muted(unit)
 		}
-		resetMark(c, a, *value > 0, func() { *value = 0 })
+		resetMark(a, func() bool { a.watch(); return *value > 0 }, func() {
+			*value = 0
+			a.bump()
+		})
 	})
 }
 
@@ -209,9 +252,9 @@ type choice struct {
 	label string
 }
 
-// optChoice picks one of a few values; the first segment inherits.
-func optChoice(c *ui.Context, a *App, label, help string, value *string, options []choice, inherited string) {
-	fieldRow(c, label, help, func() {
+// optChoice picks one of a few values; the first option inherits.
+func optChoice(a *App, label, help string, value *string, options []choice, inherited string) {
+	fieldRow(label, help, func() {
 		def := a.T("common.default")
 		for _, o := range options {
 			if o.value == inherited {
@@ -222,37 +265,41 @@ func optChoice(c *ui.Context, a *App, label, help string, value *string, options
 		if inherited != "" {
 			def = a.Tf("common.defaultV", inherited)
 		}
-		selectChoice(c, label, value, append([]choice{{"", def}}, options...))
+		selectChoice(a, label, value, append([]choice{{"", def}}, options...))
 	})
 }
 
-// optBool picks inherit, on or off for an optional boolean.
-func optBool(c *ui.Context, a *App, label, help string, value **bool, inherited bool) {
-	fieldRow(c, label, help, func() {
-		inh := a.T("common.off")
-		if inherited {
-			inh = a.T("common.on")
+// optBool picks inherit, on or off for an optional boolean via CrychicUI Segments.
+func optBool(a *App, label, help string, value **bool, inherited bool) {
+	inh := a.T("common.off")
+	if inherited {
+		inh = a.T("common.on")
+	}
+	labels := []string{a.Tf("common.defaultV", inh), a.T("common.on"), a.T("common.off")}
+	current := func() string {
+		if *value == nil {
+			return labels[0]
 		}
-		idx := 0
-		if *value != nil {
-			if **value {
-				idx = 1
-			} else {
-				idx = 2
-			}
+		if **value {
+			return labels[1]
 		}
-		if ui.Segmented(c, &idx, a.Tf("common.defaultV", inh), a.T("common.on"), a.T("common.off")).Label(label).Changed() {
-			switch idx {
-			case 0:
+		return labels[2]
+	}
+	segSig := bindValue(a, current)
+	fieldRow(label, help, func() {
+		cuiChoice.Segments(label, labels, segSig).OnChange(func() {
+			switch segSig.Peek() {
+			case labels[0]:
 				*value = nil
-			case 1:
+			case labels[1]:
 				v := true
 				*value = &v
 			default:
 				v := false
 				*value = &v
 			}
-		}
+			a.bump()
+		})
 	})
 }
 

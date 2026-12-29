@@ -402,3 +402,203 @@ func TestDedupRejectsBatchContainingNewlinePoisonedPath(t *testing.T) {
 		t.Fatalf("batch with newline-poisoned item must not shadow victim.go, got: %q", res[0].ToolResult.Content)
 	}
 }
+
+func TestDedupDiffFoldedSegmentsAndSameRunFoldedRead(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("pkg/changed.go (lines 1-60 of 100)\n")
+	for i := 1; i <= 20; i++ {
+		fmt.Fprintf(&b, "%5d  %s\n", i, strings.Repeat("a", 30))
+	}
+	b.WriteString("[Same as diff: head lines 21-35]\n")
+	for i := 36; i <= 60; i++ {
+		fmt.Fprintf(&b, "%5d  %s\n", i, strings.Repeat("b", 30))
+	}
+	foldedBody := b.String()
+	seg1 := makeBodyRead("pkg/changed.go", 1, 20, 100)
+	seg1 = strings.ReplaceAll(seg1, strings.Repeat("x", 30), strings.Repeat("a", 30))
+	seg2 := makeBodyRead("pkg/changed.go", 36, 60, 100)
+	seg2 = strings.ReplaceAll(seg2, strings.Repeat("x", 30), strings.Repeat("b", 30))
+
+	// Inherited history (frozenEnd=2) indexes non-diff verbatim segments, but NOT the folded full range.
+	history := []llm.Message{
+		{Role: "assistant", Parts: []llm.Part{{Kind: llm.PartToolUse, ToolUse: &llm.ToolUse{ID: "h1", Name: "read_file", Args: json.RawMessage(`{"path":"pkg/changed.go","start_line":1,"end_line":60}`)}}}},
+		{Role: "user", Parts: []llm.Part{{Kind: llm.PartToolResult, ToolResult: &llm.ToolResult{ToolUseID: "h1", Content: foldedBody}}}},
+	}
+	var reads contextReads
+	cfg := RunConfig{
+		ToolOutputCap: 20000,
+		Tools: []Tool{
+			funcTool{name: "read_file", fn: func(_ context.Context, raw json.RawMessage) (string, error) {
+				switch {
+				case strings.Contains(string(raw), `"end_line":20`):
+					return seg1, nil
+				case strings.Contains(string(raw), `"start_line":36`):
+					return seg2, nil
+				default:
+					return foldedBody, nil
+				}
+			}},
+		},
+	}
+	// Against inherited folded read (frozenEnd=2): non-diff segments dedup, full folded read does NOT shadow,
+	// then a second same-run read of the identical folded range DOES dedup.
+	out, _ := executeCallsTimedForTurn(t.Context(), cfg, 1, 2, history, []*llm.ToolUse{
+		{ID: "c1", Name: "read_file", Args: json.RawMessage(`{"path":"pkg/changed.go","start_line":1,"end_line":20}`)},
+		{ID: "c2", Name: "read_file", Args: json.RawMessage(`{"path":"pkg/changed.go","start_line":36,"end_line":60}`)},
+		{ID: "c3", Name: "read_file", Args: json.RawMessage(`{"path":"pkg/changed.go","start_line":1,"end_line":60}`)},
+		{ID: "c4", Name: "read_file", Args: json.RawMessage(`{"path":"pkg/changed.go","start_line":1,"end_line":60}`)},
+	}, nil, &reads)
+	if !IsDedupReceipt(out[0].ToolResult.Content) || !IsDedupReceipt(out[1].ToolResult.Content) {
+		t.Fatalf("non-diff segments did not dedup: c1=%q c2=%q", out[0].ToolResult.Content, out[1].ToolResult.Content)
+	}
+	if out[2].ToolResult.Content != foldedBody {
+		t.Fatalf("inherited folded read shadowed fresh folded read: %q", out[2].ToolResult.Content)
+	}
+	if !IsDedupReceipt(out[3].ToolResult.Content) {
+		t.Fatalf("same-run identical folded read did not dedup: %q", out[3].ToolResult.Content)
+	}
+}
+
+func TestDedupCompactedBatchSalvagesLeadingSections(t *testing.T) {
+	sec1 := makeBodyRead("pkg/first.go", 1, 25, 25)
+	compacted := "=== [1/2] ===\n" + sec1 + "=== [2/2] ===\npkg/second.go (lines 1-50 of 50)\n…tail" + compactedSuffix
+	history := []llm.Message{
+		{Role: "assistant", Parts: []llm.Part{{Kind: llm.PartToolUse, ToolUse: &llm.ToolUse{
+			ID: "b1", Name: "read_files", Args: json.RawMessage(`{"files":[{"path":"pkg/first.go"},{"path":"pkg/second.go"}]}`),
+		}}}},
+		{Role: "user", Parts: []llm.Part{{Kind: llm.PartToolResult, ToolResult: &llm.ToolResult{ToolUseID: "b1", Content: compacted}}}},
+	}
+	sub := makeBodyRead("pkg/first.go", 5, 20, 25)
+	cfg := RunConfig{ToolOutputCap: 20000, Tools: []Tool{stubTool{name: "read_file", out: sub}}}
+	res := executeCalls(t.Context(), cfg, history, []*llm.ToolUse{
+		{ID: "c1", Name: "read_file", Args: json.RawMessage(`{"path":"pkg/first.go","start_line":5,"end_line":20}`)},
+	})
+	if !IsDedupReceipt(res[0].ToolResult.Content) {
+		t.Fatalf("expected leading section of compacted batch to seed dedup, got %q", res[0].ToolResult.Content)
+	}
+}
+
+func TestDedupExactNonReadToolsAndOutline(t *testing.T) {
+	grepBody := "Found 20 matches in 1 files (showing 20, offset 0)\n" + strings.Repeat("a.go:10:func Foo() error { return nil }\n", 20)
+	outlineBody := "a.go [outline] (lines 1-200 of 200)\n" + strings.Repeat("   10  func HandlerExample(ctx context.Context) error\n", 12)
+	changedGrep := grepBody + "a.go:99:new match\n"
+	readResultPage := `{"body":"` + strings.Repeat("z", 500) + `","next_offset":null}`
+
+	callCount := 0
+	cfg := RunConfig{
+		ToolOutputCap: 20000,
+		Tools: []Tool{
+			funcTool{name: "grep", fn: func(context.Context, json.RawMessage) (string, error) {
+				callCount++
+				if callCount == 3 {
+					return changedGrep, nil
+				}
+				return grepBody, nil
+			}},
+			stubTool{name: "read_file", out: outlineBody},
+			stubTool{name: "read_result", out: readResultPage},
+		},
+	}
+	res := executeCalls(t.Context(), cfg, nil, []*llm.ToolUse{
+		{ID: "g1", Name: "grep", Args: json.RawMessage(`{"pattern":"Foo","glob":"*.go"}`)},
+		{ID: "g2", Name: "grep", Args: json.RawMessage(`{"glob": "*.go", "pattern": "Foo"}`)}, // reordered canonical args -> dedup
+		{ID: "g3", Name: "grep", Args: json.RawMessage(`{"pattern":"Foo","glob":"*.go"}`)},    // changed output -> NOT deduped
+		{ID: "o1", Name: "read_file", Args: json.RawMessage(`{"path":"a.go","outline":true}`)},
+		{ID: "o2", Name: "read_file", Args: json.RawMessage(`{"outline":true,"path":"a.go"}`)},
+		{ID: "r1", Name: "read_result", Args: json.RawMessage(`{"id":"ABC","offset":0}`)},
+		{ID: "r2", Name: "read_result", Args: json.RawMessage(`{"id":"ABC","offset":0}`)}, // read_result stays exempt
+	})
+	if res[0].ToolResult.Content != grepBody {
+		t.Fatalf("first grep modified")
+	}
+	if !IsDedupReceipt(res[1].ToolResult.Content) || !strings.Contains(res[1].ToolResult.Content, "identical grep result") {
+		t.Fatalf("identical grep not deduped: %q", res[1].ToolResult.Content)
+	}
+	if res[2].ToolResult.Content != changedGrep {
+		t.Fatalf("changed grep suppressed: %q", res[2].ToolResult.Content)
+	}
+	if res[3].ToolResult.Content != outlineBody || !IsDedupReceipt(res[4].ToolResult.Content) {
+		t.Fatalf("outline not deduped: o1=%q o2=%q", res[3].ToolResult.Content, res[4].ToolResult.Content)
+	}
+	if res[5].ToolResult.Content != readResultPage || res[6].ToolResult.Content != readResultPage {
+		t.Fatalf("read_result must remain exempt from exact dedup")
+	}
+}
+
+func TestDedupBreakShadowingAndPartialOverlapCollapsing(t *testing.T) {
+	full := makeBodyRead("pkg/big.go", 1, 100, 150)
+	tail := makeBodyRead("pkg/big.go", 90, 130, 150)
+	middle := makeBodyRead("pkg/big.go", 10, 95, 150)
+	overlap := makeBodyRead("pkg/big.go", 50, 120, 150)
+
+	// 1. Consistent narrower tail (90-130) must NOT shadow older covering full read (1-100) for middle (10-95).
+	call := &llm.ToolUse{Name: "read_file", Args: json.RawMessage(`{"path":"pkg/big.go"}`)}
+	_, prior := dedupAndRecordCallResult(call, full, nil)
+	gotTail, prior := dedupAndRecordCallResult(call, tail, prior) // 90-100 is only 11 lines (<15), stays verbatim
+	if gotTail != tail {
+		t.Fatalf("11-line overlap below threshold was collapsed: %q", gotTail)
+	}
+	gotMid, _ := dedupAndRecordCallResult(call, middle, prior)
+	if !IsDedupReceipt(gotMid) {
+		t.Fatalf("consistent narrower window shadowed older covering read: %q", gotMid)
+	}
+
+	// 2. Partial overlap >=15 lines and >=400 bytes collapses unchanged lines inline while emitting new lines verbatim.
+	part1 := makeBodyRead("pkg/p.go", 1, 60, 120)
+	part2 := makeBodyRead("pkg/p.go", 30, 90, 120)
+	pCall := &llm.ToolUse{Name: "read_file", Args: json.RawMessage(`{"path":"pkg/p.go"}`)}
+	_, pPrior := dedupAndRecordCallResult(pCall, part1, nil)
+	gotPart2, pPrior := dedupAndRecordCallResult(pCall, part2, pPrior)
+	wantMarker := "[Unchanged in context: pkg/p.go lines 30-60 (of 120) already shown above]\n"
+	if !strings.Contains(gotPart2, wantMarker) || strings.Contains(gotPart2, "   30  ") || !strings.Contains(gotPart2, "   61  ") || !strings.Contains(gotPart2, "   90  ") {
+		t.Fatalf("expected inline collapse of 30-60 with 61-90 verbatim, got:\n%s", gotPart2)
+	}
+	// Newly emitted lines 61-90 are indexed and dedup cleanly on a follow-up read.
+	part3 := makeBodyRead("pkg/p.go", 61, 90, 120)
+	gotPart3, _ := dedupAndRecordCallResult(pCall, part3, pPrior)
+	if !IsDedupReceipt(gotPart3) {
+		t.Fatalf("verbatim tail of partially collapsed read was not indexed: %q", gotPart3)
+	}
+
+	// 3. Union coverage across two prior windows (1-60 and 61-90) collapses entire 50-120 overlap (50-90) cleanly.
+	_ = overlap
+	unionReq := makeBodyRead("pkg/p.go", 40, 100, 120)
+	gotUnion, _ := dedupAndRecordCallResult(pCall, unionReq, pPrior)
+	if !strings.Contains(gotUnion, "[Unchanged in context: pkg/p.go lines 40-90 (of 120) already shown above]\n") || !strings.Contains(gotUnion, "   91  ") {
+		t.Fatalf("expected union collapse of 40-90, got:\n%s", gotUnion)
+	}
+}
+
+func TestResolveHeadReadReceiptsHandlesGap4NarrowerOverlapAndUnionInline(t *testing.T) {
+	// 1. Gap-4 whole-read receipt with a consistent narrower overlap appended after the covering read.
+	full := makeBodyRead("pkg/big.go", 1, 100, 150)
+	narrow := makeBodyRead("pkg/big.go", 90, 130, 150)
+	c1 := &llm.ToolUse{ID: "c1", Name: "read_file", Args: json.RawMessage(`{"path":"pkg/big.go","start_line":1,"end_line":100}`)}
+	c2 := &llm.ToolUse{ID: "c2", Name: "read_file", Args: json.RawMessage(`{"path":"pkg/big.go","start_line":90,"end_line":130}`)}
+	history := []llm.Message{
+		{Role: "assistant", Parts: []llm.Part{{Kind: llm.PartToolUse, ToolUse: c1}, {Kind: llm.PartToolUse, ToolUse: c2}}},
+		{Role: "user", Parts: []llm.Part{toolResultPart(*c1, full, false), toolResultPart(*c2, narrow, false)}},
+	}
+	w1, _ := extractReadWindow("read_file", "pkg/big.go", false, full)
+	receipt := w1.receipt(10, 95)
+	got := ResolveHeadReadReceipts(history, &llm.ToolUse{Name: "read_file", Args: json.RawMessage(`{"path":"pkg/big.go","start_line":10,"end_line":95}`)}, receipt)
+	if len(got) != 1 || got[0].First != 10 || got[0].Last != 95 || got[0].Output != full {
+		t.Fatalf("Gap-4 receipt failed to resolve past consistent narrower overlap: %+v", got)
+	}
+
+	// 2. Union-collapsed inline dedup marker spanning two prior windows (1-60 and 61-90).
+	part1 := makeBodyRead("pkg/p.go", 1, 60, 120)
+	part2 := makeBodyRead("pkg/p.go", 61, 90, 120)
+	p1 := &llm.ToolUse{ID: "p1", Name: "read_file", Args: json.RawMessage(`{"path":"pkg/p.go","start_line":1,"end_line":60}`)}
+	p2 := &llm.ToolUse{ID: "p2", Name: "read_file", Args: json.RawMessage(`{"path":"pkg/p.go","start_line":61,"end_line":90}`)}
+	unionHistory := []llm.Message{
+		{Role: "assistant", Parts: []llm.Part{{Kind: llm.PartToolUse, ToolUse: p1}, {Kind: llm.PartToolUse, ToolUse: p2}}},
+		{Role: "user", Parts: []llm.Part{toolResultPart(*p1, part1, false), toolResultPart(*p2, part2, false)}},
+	}
+	inlineOut := "pkg/p.go (lines 40-100 of 120)\n[Unchanged in context: pkg/p.go lines 40-90 (of 120) already shown above]\n" +
+		makeBodyRead("pkg/p.go", 91, 100, 120)[len("pkg/p.go (lines 91-100 of 120)\n"):]
+	unionGot := ResolveHeadReadReceipts(unionHistory, &llm.ToolUse{Name: "read_file", Args: json.RawMessage(`{"path":"pkg/p.go","start_line":40,"end_line":100}`)}, inlineOut)
+	if len(unionGot) != 2 || unionGot[0].First != 40 || unionGot[0].Last != 60 || unionGot[1].First != 61 || unionGot[1].Last != 90 {
+		t.Fatalf("union inline dedup failed to resolve both backing windows: %+v", unionGot)
+	}
+}

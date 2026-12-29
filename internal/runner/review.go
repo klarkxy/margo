@@ -42,6 +42,7 @@ type ReviewOptions struct {
 	Checkpoints        *review.CheckpointStore
 	Fresh              bool
 	RetriesRemaining   int
+	WorkerRetries      int // 0 uses review.DefaultWorkerRetries; negative disables in-pass retries.
 	ConservativeFilter *bool
 	IsEndpointHealthy  func(model string) bool
 	OnFailover         func(failedModel string, err error)
@@ -164,8 +165,12 @@ func executeReviewPasses(ctx context.Context, cfg store.Config, opts ReviewOptio
 		}
 		r, err := llm.ClientForModel(ctx, cfg, candidate)
 		if err == nil {
-			if r.ContextWindow == 0 && r.Provider.Name != store.LocalMagpieProviderName {
-				r.ContextWindow = llm.LookupRemoteContextWindow(ctx, r.Provider, r.Model)
+			if r.Provider.Name != store.LocalMagpieProviderName &&
+				r.ContextWindowSource != llm.MetadataSourceConfig &&
+				r.ContextWindowSource != llm.MetadataSourceProvider {
+				if cw := llm.LookupRemoteContextWindow(ctx, r.Provider, r.Model); cw > 0 {
+					r.ContextWindow = cw
+				}
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
 				}
@@ -299,6 +304,12 @@ func executeReviewPasses(ctx context.Context, cfg store.Config, opts ReviewOptio
 			if opts.ConservativeFilter != nil {
 				conservativeFilter = *opts.ConservativeFilter
 			}
+			workerRetries := review.DefaultWorkerRetries
+			if opts.WorkerRetries > 0 {
+				workerRetries = opts.WorkerRetries
+			} else if opts.WorkerRetries < 0 {
+				workerRetries = 0
+			}
 			res, err := run(ctx, review.Options{
 				TargetOnly:         opts.TargetOnly,
 				RefreshPrior:       opts.RefreshPrior,
@@ -312,6 +323,8 @@ func executeReviewPasses(ctx context.Context, cfg store.Config, opts ReviewOptio
 				Language:           lang,
 				Plan:               opts.Plan,
 				Intensity:          opts.Intensity,
+				SurveyTurns:        cfg.SurveyTurns,
+				ReviewerTurns:      cfg.ReviewerTurns,
 				Pool:               pool,
 				Priority:           opts.Priority,
 				Live:               opts.Live,
@@ -330,6 +343,7 @@ func executeReviewPasses(ctx context.Context, cfg store.Config, opts ReviewOptio
 				FailoverIncomplete: len(overflow) > 0 || nextHealthyCandidate(i) >= 0,
 				FailoverAvailable:  func() bool { return nextHealthyCandidate(i) >= 0 },
 				RetryIncomplete:    opts.RetriesRemaining > 0,
+				WorkerRetries:      workerRetries,
 				DebugLogs:          logSettings.Debug,
 				Experiments: review.Experiments{
 					ConservativeFilter: conservativeFilter,

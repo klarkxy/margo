@@ -76,6 +76,18 @@ func TestLiveSnapshotAndWorkerStreamSSE(t *testing.T) {
 		t.Fatalf("live snapshot = %+v", snap)
 	}
 
+	// Transitioning to WorkerRetrying exposes retry metadata and keeps the stream open.
+	w.Retrying(1, 3, 5*time.Second, errors.New("stream closed"))
+	retrySnap, err := client.Live(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(retrySnap.Workers) != 1 || retrySnap.Workers[0].State != review.WorkerRetrying || retrySnap.Workers[0].Retry != 1 || retrySnap.Workers[0].MaxRetries != 3 {
+		t.Fatalf("retrying snapshot = %+v", retrySnap.Workers)
+	}
+	w.SlotAcquired("p/model-a", false)
+	w.OnAgentEvent(agent.LiveEvent{Kind: agent.LiveEventTextDelta, Turn: 1, Text: "initial "})
+
 	// Missing worker returns 404.
 	err = client.StreamWorker(ctx, "nonexistent", nil)
 	var apiErr *Error

@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ELY-Open-Source/CrychicUI/layout"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/store"
@@ -78,8 +80,19 @@ func (a *App) saveConfig() {
 	if !a.configReady() || !d.dirty() || a.isBusy("config.preview") {
 		return
 	}
+	if d.work.SurveyTurns.Validate() != nil {
+		d.saveErr = a.T("set.surveyInvalid")
+		a.bump()
+		return
+	}
+	if d.work.ReviewerTurns.Validate() != nil {
+		d.saveErr = a.T("set.reviewerInvalid")
+		a.bump()
+		return
+	}
 	if issues := store.ValidateConfigDraft(d.work); len(issues) > 0 {
 		d.saveErr = issues[0].Field + " " + issues[0].Message
+		a.bump()
 		return
 	}
 	p := saveProposal{config: cloneConfig(d.work), revision: d.revision, identity: a.identity()}
@@ -114,57 +127,71 @@ func (a *App) proposalCurrent(p *saveProposal) bool {
 	return a.configReady() && a.cfg.revision == p.revision && p.identity == a.identity() && reflect.DeepEqual(cloneConfig(a.cfg.work), p.config)
 }
 
-func (a *App) confirmConfig(c *ui.Context) {
+func (a *App) confirmConfig() {
 	d := &a.cfg
-	p := d.confirm
-	if p == nil {
-		return
-	}
-	if !a.proposalCurrent(p) {
-		d.confirm = nil
-		return
-	}
-	ui.Modal(c.Key("post-policy"), &p.open, func() {
-		prev := p.preview
-		ui.Column(c).Width(515).Gap(sp3).Children(func() {
-			ui.Text(c, a.T("cfg.confirm")).FontSize(fsTitle).Bold()
-			login := prev.Login
-			if login == "" {
-				login = p.identity
+	openSig := bindValue(a, func() bool {
+		p := d.confirm
+		return p != nil && p.open && a.proposalCurrent(p)
+	})
+	ui.Watch(openSig.Get, func(v, prev bool) {
+		if !v && prev && d.confirm != nil {
+			d.confirm = nil
+			a.bump()
+		}
+	})
+	size := ui.Current().Size()
+	ui.Dialog(openSig, func(panel ui.Element) {
+		panel.Style(
+			s.MaxWidth(580),
+			s.Width(func() s.Length { return s.Px(min(555, max(320, size.Get().Width-50))) }),
+		)
+		ui.Dynamic(func() {
+			a.watch()
+			p := d.confirm
+			if p == nil || !a.proposalCurrent(p) {
+				return
 			}
-			n := max(0, a.snap.Inventory.Summary.InScope+len(prev.Added)-len(prev.Removed))
-			ui.Text(c, a.Tf("cfg.impact", login, n, len(prev.Added), len(prev.Removed))).FillWidth()
-			if len(prev.UnknownOwners) > 0 {
-				ui.Text(c, a.Tf("cfg.unknown", strings.Join(prev.UnknownOwners, ", "))).TextColor(pal(c).Warning).FillWidth()
-			}
-			if !prev.UnknownCountsKnown || prev.UnknownOpenPRs > 0 {
-				ui.Text(c, a.T("cfg.incomplete")).TextColor(pal(c).Warning)
-			}
-			ui.Scroll(c).FillWidth().MaxHeight(162).Children(func() {
-				ui.Column(c).FillWidth().Gap(sp1).Children(func() {
-					for _, name := range prev.Added {
-						ui.Text(c, "+ "+name)
-					}
-					for _, name := range prev.Removed {
-						ui.Text(c, "− "+name)
-					}
-					for _, rule := range prev.RuleHits {
-						muted(c, fmt.Sprintf("%d  %s   %d PR", rule.Index+1, rule.Name, rule.OpenPRs))
-					}
+			prev := p.preview
+			ui.Column().Style(fillW, s.Gap(sp3)).Children(func() {
+				ui.Text(a.T("cfg.confirm")).Style(s.FontSize(fsTitle), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text))
+				login := prev.Login
+				if login == "" {
+					login = p.identity
+				}
+				n := max(0, a.snap.Inventory.Summary.InScope+len(prev.Added)-len(prev.Removed))
+				ui.Text(a.Tf("cfg.impact", login, n, len(prev.Added), len(prev.Removed))).Style(fillW)
+				if len(prev.UnknownOwners) > 0 {
+					ui.Text(a.Tf("cfg.unknown", strings.Join(prev.UnknownOwners, ", "))).
+						Style(s.TextColor(s.Palette.Warning), fillW)
+				}
+				if !prev.UnknownCountsKnown || prev.UnknownOpenPRs > 0 {
+					ui.Text(a.T("cfg.incomplete")).Style(s.TextColor(s.Palette.Warning))
+				}
+				layout.ScrollArea(func() {
+					ui.Column().Style(fillW, s.Gap(sp1)).Children(func() {
+						for _, name := range prev.Added {
+							ui.Text("+ " + name)
+						}
+						for _, name := range prev.Removed {
+							ui.Text("− " + name)
+						}
+						for _, rule := range prev.RuleHits {
+							muted(fmt.Sprintf("%d  %s   %d PR", rule.Index+1, rule.Name, rule.OpenPRs))
+						}
+					})
+				}).Style(fillW, s.MaxHeight(162))
+				valid := login != "" && strings.EqualFold(login, p.identity) && a.snap.Auth.IdentityError == "" && a.snap.AuthErr == nil
+				if !valid {
+					ui.Text(a.T("cfg.identity")).Style(s.TextColor(colDangerInk))
+				}
+				proposal := *p
+				a.dialogButtons(&p.open, a.T("cfg.approve"), func() bool { return valid }, false, func() {
+					d.confirm = nil
+					a.commitConfig(proposal, false)
 				})
 			})
-			valid := login != "" && strings.EqualFold(login, p.identity) && a.snap.Auth.IdentityError == "" && a.snap.AuthErr == nil
-			if !valid {
-				ui.Text(c, a.T("cfg.identity")).TextColor(pal(c).Danger)
-			}
-			if a.dialogButtons(c, &p.open, a.T("cfg.approve"), valid, false) {
-				a.commitConfig(*p, false)
-			}
 		})
 	})
-	if !p.open {
-		d.confirm = nil
-	}
 }
 
 // Stop automatic publication immediately using only the last saved revision.
@@ -176,6 +203,7 @@ func (a *App) disablePosting() {
 	next := cloneConfig(a.cfg.base)
 	if !next.DisableAllAutoPost() {
 		a.cfg.work.DisableAllAutoPost()
+		a.bump()
 		return
 	}
 	a.commitConfig(saveProposal{config: next, revision: a.cfg.revision}, true)

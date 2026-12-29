@@ -250,6 +250,29 @@ func TestStreamPreservesBlocksAcrossInterleavedDeltas(t *testing.T) {
 	}
 }
 
+func TestStreamBindsLateMessageIDToUnnamedIndexedTextPart(t *testing.T) {
+	stream := &fakeStreamer{responses: [][]llm.Event{{
+		{Kind: llm.EventTextDelta, Index: 0, HasIndex: true, Text: "hello "},
+		{Kind: llm.EventTextDelta, Index: 0, HasIndex: true, MessageID: "msg_1", Text: "world"},
+		{Kind: llm.EventTextDelta, Index: 0, HasIndex: true, MessageID: "msg_1", Phase: "commentary"},
+		{Kind: llm.EventTextDelta, Index: 0, HasIndex: true, MessageID: "msg_2", Text: "second"},
+		{Kind: llm.EventDone, StopReason: "completed"},
+	}}}
+	got, err := consumeStream(t.Context(), stream, llm.Request{}, nil, nil)
+	if err != nil {
+		t.Fatalf("consumeStream failed: %v", err)
+	}
+	if len(got.message.Parts) != 2 {
+		t.Fatalf("parts len = %d, want 2: %+v", len(got.message.Parts), got.message.Parts)
+	}
+	if got.message.Parts[0].Text != "hello world" || got.message.Parts[0].Phase != "commentary" {
+		t.Fatalf("part[0] = %+v, want hello world / commentary", got.message.Parts[0])
+	}
+	if got.message.Parts[1].Text != "second" {
+		t.Fatalf("part[1] = %+v, want second", got.message.Parts[1])
+	}
+}
+
 func BenchmarkAgentStream(b *testing.B) {
 	for _, tc := range []struct {
 		name                     string

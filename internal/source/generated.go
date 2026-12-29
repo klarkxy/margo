@@ -12,6 +12,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/klarkxy/margo/internal/codefs"
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/gitx"
 	"github.com/klarkxy/margo/internal/repopath"
@@ -88,40 +89,7 @@ func matchesGeneratedGlobs(relPath string, globs []string) bool {
 }
 
 func matchGlobPath(pattern, target string) bool {
-	pSegs := strings.Split(pattern, "/")
-	tSegs := strings.Split(target, "/")
-	return matchGlobSegments(pSegs, tSegs)
-}
-
-// matchGlobSegments matches slash-split glob segments using O(len(p)*len(t)) DP
-// so patterns containing multiple non-adjacent "**" wildcards cannot backtrack exponentially.
-func matchGlobSegments(pSegs, tSegs []string) bool {
-	m, n := len(pSegs), len(tSegs)
-	dp := make([]bool, n+1)
-	dp[0] = true
-	for i := 0; i < m; i++ {
-		next := make([]bool, n+1)
-		if pSegs[i] == "**" {
-			seen := false
-			for j := 0; j <= n; j++ {
-				if dp[j] {
-					seen = true
-				}
-				next[j] = seen
-			}
-		} else {
-			for j := 0; j < n; j++ {
-				if !dp[j] {
-					continue
-				}
-				if ok, err := pathpkg.Match(pSegs[i], tSegs[j]); err == nil && ok {
-					next[j+1] = true
-				}
-			}
-		}
-		dp = next
-	}
-	return dp[n]
+	return codefs.MatchGlobSegmentSlices(strings.Split(pattern, "/"), strings.Split(target, "/"))
 }
 
 func isCommentLine(trimmed string) bool {

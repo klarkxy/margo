@@ -67,6 +67,9 @@ func sourceWindows(call *llm.ToolUse, text string) []ReadWindow {
 				}
 				flush()
 				no = last + 1
+			} else if first, last, ok := parseInlineDedupLine(line, s.Path); ok && first == no && last >= first && last <= s.Last {
+				flush()
+				no = last + 1
 			} else if strings.HasPrefix(line, fmt.Sprintf("%5d  ", no)) && strings.HasSuffix(line, "\n") {
 				bounds = append(bounds, pos)
 				no++

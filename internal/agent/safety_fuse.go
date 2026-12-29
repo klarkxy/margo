@@ -17,7 +17,8 @@ const (
 	trimmedToolResultMinTokens   = 16
 	trimmedToolResultNotice      = "\n...[truncated to fit context window for final summary]"
 	trimmedToolResultOmitted     = "[omitted]"
-	limitReminderText            = "You are close to the limit for this task. Stop investigating and give your final reply now, in the format your task asks for."
+	legacyLimitReminderText      = "You are close to the limit for this task. Stop investigating and give your final reply now, in the format your task asks for."
+	limitReminderText            = "You are close to the limit for this task. Stop investigating, do not call any tools, and give your final reply now, in the format your task asks for."
 )
 
 // EstimateTextTokens approximates token count for mixed ASCII and non-ASCII text.
@@ -127,15 +128,26 @@ func outputHeadroom(contextWindow int) int {
 	return avail - margin
 }
 
+func effectiveMaxInputBudget(contextWindow, maxInputTokens int) int {
+	budget := maxInputBudget(effectiveSafetyContextWindow(contextWindow))
+	if maxInputTokens > 0 && maxInputTokens < budget {
+		return maxInputTokens
+	}
+	return budget
+}
+
 func checkWindowSafetyFuse(contextWindow, reportedPromptTokens int, system string, tools []llm.ToolDef, msgs []llm.Message, reportedMsgCount int) (int, bool) {
-	win := effectiveSafetyContextWindow(contextWindow)
+	return checkWindowSafetyFuseWithCap(contextWindow, 0, reportedPromptTokens, system, tools, msgs, reportedMsgCount)
+}
+
+func checkWindowSafetyFuseWithCap(contextWindow, maxInputTokens, reportedPromptTokens int, system string, tools []llm.ToolDef, msgs []llm.Message, reportedMsgCount int) (int, bool) {
 	effective := reportedPromptTokens
 	if effective <= 0 {
 		effective = EstimatePromptTokens(system, tools, msgs)
 	} else if reportedMsgCount >= 0 && reportedMsgCount < len(msgs) {
 		effective += EstimateMessagesTokens(msgs[reportedMsgCount:])
 	}
-	return effective, effective >= maxInputBudget(win)
+	return effective, effective >= effectiveMaxInputBudget(contextWindow, maxInputTokens)
 }
 
 // trimToolResultsForWrapUp works backward from the newest tool results so

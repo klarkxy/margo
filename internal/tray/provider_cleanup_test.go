@@ -9,7 +9,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
@@ -77,22 +76,22 @@ func TestProviderCleanupWarningRetryKeepsUnrelatedEdits(t *testing.T) {
 	}
 	a.drain()
 	a.cfg.work.Effort = "high"
-	tt := ui.NewTester(a.View, 1180, 760)
-	tt.Frame()
+	tt := openTester(t, a.View, 1180, 760, ui.TesterOptions{})
+	settleFrames(tt)
 	if !tt.HasText(a.Tf("cleanup.failed", "staging")) || !tt.HasText(a.T("common.save")) {
 		t.Fatal(tt.Texts())
 	}
 	f.retryErr = errors.New("private credential backend diagnostics")
 	click(t, tt, a.T("cleanup.retry"))
-	settle(t, a, func() bool { return !a.isBusy("provider.cleanup") })
-	tt.Frame()
+	framesUntil(t, tt, func() bool { return !a.isBusy("provider.cleanup") })
+	settleFrames(tt)
 	if !tt.HasText(a.Tf("cleanup.failed", "staging")) || strings.Contains(strings.Join(tt.Texts(), " "), "private credential") {
 		t.Fatal("incorrect failure feedback")
 	}
 	f.retryErr = nil
 	click(t, tt, a.T("cleanup.retry"))
-	settle(t, a, func() bool { return !a.isBusy("provider.cleanup") })
-	tt.Frame()
+	framesUntil(t, tt, func() bool { return !a.isBusy("provider.cleanup") })
+	settleFrames(tt)
 	if tt.HasText(a.T("cleanup.retry")) || len(a.cfg.keyCleanup.failed) != 0 || !a.cfg.dirty() || a.cfg.work.Effort != "high" || a.cfg.base.Effort == "high" || a.cfg.revision != "rev-1+1" {
 		t.Fatal("cleanup lost edits or rewrote config")
 	}
@@ -136,19 +135,26 @@ func TestProviderCleanupFallbackAndStaleReceipt(t *testing.T) {
 					t.Fatal("successful save lost its normal feedback")
 				}
 			}
-			tt := ui.NewTester(a.View, 800, 560)
-			tt.Frame()
+			tt := openTester(t, a.View, 800, 560, ui.TesterOptions{})
+			settleFrames(tt)
 			a.retryKeyCleanup()
+			syncFrame(a, tt)
 			if tt.HasText(a.T("cleanup.retry")) || a.isBusy("provider.cleanup") {
 				t.Fatal("exposed invalid retry", tt.Texts())
 			}
 			if mode == "legacy" && !tt.HasText(a.Tf("cleanup.unknown", "staging")) {
 				t.Fatal(tt.Texts())
 			}
+			if mode == "readded" || mode == "edited elsewhere" || mode == "expired" {
+				if !tt.HasText(a.T("cleanup.check")) {
+					t.Fatalf("missing manual check guidance: %q", tt.Texts())
+				}
+			}
 			if mode == "confirmed" {
 				return
 			}
 			click(t, tt, a.T("common.close"))
+			settleFrames(tt)
 			if tt.HasText(a.Tf("cleanup.failed", "staging")) || tt.HasText(a.Tf("cleanup.unknown", "staging")) || a.cfg.dirty() != (mode == "readded") {
 				t.Fatal("dismissing warning changed draft")
 			}
@@ -173,42 +179,46 @@ func TestProviderCleanupFailedSaveCanStillRetryNormally(t *testing.T) {
 
 func TestWorkbenchShotsKeyCleanup(t *testing.T) {
 	dir := os.Getenv("MARGO_WORKBENCH_SHOTS")
-	if dir == "" {
-		t.Skip("set MARGO_WORKBENCH_SHOTS for screenshots")
-	}
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		t.Fatal(err)
+	if dir != "" {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
 	}
 	for _, tc := range []struct{ mode, lang string }{{"warning", "zh"}, {"legacy", "en"}, {"readded", "ja"}, {"remove", "zh"}} {
-		for _, dark := range []bool{false, true} {
-			a, f := cleanupApp(t)
-			a.mu.Lock()
-			a.lang = tc.lang
-			a.mu.Unlock()
-			if tc.mode == "legacy" {
-				f.saveResult = nil
-			}
-			if tc.mode == "remove" {
-				a.cfg.discard()
-			} else {
-				finishCleanupSave(t, a)
-				if tc.mode == "readded" {
-					a.cfg.work.Providers = append(a.cfg.work.Providers, store.ProviderConfig{Name: "staging", BaseURL: "https://new.invalid/v1"})
+		t.Run(tc.mode, func(t *testing.T) {
+			for _, dark := range []bool{false, true} {
+				a, f := cleanupApp(t)
+				a.mu.Lock()
+				a.lang = tc.lang
+				a.mu.Unlock()
+				if tc.mode == "legacy" {
+					f.saveResult = nil
 				}
+				if tc.mode == "remove" {
+					a.cfg.discard()
+				} else {
+					finishCleanupSave(t, a)
+					a.toasts = nil
+					if tc.mode == "readded" {
+						a.cfg.work.Providers = append(a.cfg.work.Providers, store.ProviderConfig{Name: "staging", BaseURL: "https://new.invalid/v1"})
+					}
+				}
+				a.jumpSettings("models")
+				if tc.mode == "remove" {
+					a.models.provider = providerForm{remove: true, name: "staging", index: 1, rev: a.cfg.revision}
+				}
+				tt, done := newScopedTester(t, a.View, 800, 560, ui.TesterOptions{Dark: dark})
+				settleFrames(tt)
+				a.stopAssistantStream()
+				if dir != "" {
+					name := "key-cleanup-" + tc.mode
+					if dark {
+						name += "-dark"
+					}
+					writePNG(t, filepath.Join(dir, name+".png"), tt)
+				}
+				done()
 			}
-			a.jumpSettings("models")
-			tt := ui.NewTesterWith(a.View, 800, 560, ui.TesterOptions{Dark: dark})
-			tt.Frame()
-			if tc.mode == "remove" {
-				a.models.provider = providerForm{remove: true, name: "staging", index: 1, rev: a.cfg.revision}
-			}
-			tt.Frame()
-			tt.Advance(5 * time.Second)
-			name := "key-cleanup-" + tc.mode
-			if dark {
-				name += "-dark"
-			}
-			writePNG(t, filepath.Join(dir, name+".png"), tt)
-		}
+		})
 	}
 }

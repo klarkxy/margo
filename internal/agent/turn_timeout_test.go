@@ -40,34 +40,26 @@ func TestSlowRepeatedDropsOpenBreakerWithoutReplayingJob(t *testing.T) {
 }
 
 func TestLateSuccessfulReplyStillChargesUsage(t *testing.T) {
-	for _, parentFirst := range []bool{false, true} {
-		synctest.Test(t, func(t *testing.T) {
-			ctx := t.Context()
-			want := error(errModelTurnLimit)
-			if parentFirst {
-				var cancel context.CancelFunc
-				ctx, cancel = context.WithTimeout(ctx, time.Minute)
-				defer cancel()
-				want = context.DeadlineExceeded
-			}
-			stream := &retrySequenceStreamer{attempts: []func(func(llm.Event, error) bool){
-				func(yield func(llm.Event, error) bool) {
-					time.Sleep(maxModelTurn + time.Second)
-					for _, ev := range textEvents("late answer", "stop") {
-						if !yield(ev, nil) {
-							return
-						}
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		stream := &retrySequenceStreamer{attempts: []func(func(llm.Event, error) bool){
+			func(yield func(llm.Event, error) bool) {
+				time.Sleep(time.Minute + time.Second)
+				for _, ev := range textEvents("late answer", "stop") {
+					if !yield(ev, nil) {
+						return
 					}
-				},
-			}}
-			var billed llm.Usage
-			reply, usage, err := callWithRetries(ctx, stream, llm.Request{}, streamOptions{failedUsage: func(u llm.Usage) { billed.Add(u) }})
-			if !errors.Is(err, want) || stream.calls != 1 || assistantText(reply.message) != "" || billed != usage ||
-				usage != (llm.Usage{UncachedInput: 10, Output: 2}) {
-				t.Fatalf("calls=%d reply=%+v billed=%+v usage=%+v err=%v", stream.calls, reply, billed, usage, err)
-			}
-		})
-	}
+				}
+			},
+		}}
+		var billed llm.Usage
+		reply, usage, err := callWithRetries(ctx, stream, llm.Request{}, streamOptions{failedUsage: func(u llm.Usage) { billed.Add(u) }})
+		if !errors.Is(err, context.DeadlineExceeded) || stream.calls != 1 || assistantText(reply.message) != "" || billed != usage ||
+			usage != (llm.Usage{UncachedInput: 10, Output: 2}) {
+			t.Fatalf("calls=%d reply=%+v billed=%+v usage=%+v err=%v", stream.calls, reply, billed, usage, err)
+		}
+	})
 }
 
 func TestReasoningOnlyGatewayErrorReplaysWithoutChangingHistory(t *testing.T) {
@@ -99,8 +91,10 @@ func TestReasoningOnlyGatewayErrorReplaysWithoutChangingHistory(t *testing.T) {
 	})
 }
 
-func TestFlashRecoveryAtTurnDeadlineKeepsUsageAndToolHistory(t *testing.T) {
+func TestFlashRecoveryAtParentDeadlineKeepsUsageAndToolHistory(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
 		cut := &llm.StreamError{Type: "api_error", Summary: reasoningCut}
 		s := scriptedFlash{&scriptedDropStreamer{handlers: []func(int, llm.Request, func(llm.Event, error) bool){
 			func(n int, _ llm.Request, yield func(llm.Event, error) bool) {
@@ -114,9 +108,8 @@ func TestFlashRecoveryAtTurnDeadlineKeepsUsageAndToolHistory(t *testing.T) {
 					yield(llm.Event{}, cut)
 					return
 				default:
-					// The answer would fit a fresh deadline. The first attempt
-					// and backoff have already spent part of this turn.
-					time.Sleep(maxModelTurn - time.Minute)
+					// Backoff pushes the recovery past the parent's deadline.
+					time.Sleep(time.Minute)
 					events = textEvents("late", "stop")
 				}
 				for _, ev := range events {
@@ -131,8 +124,8 @@ func TestFlashRecoveryAtTurnDeadlineKeepsUsageAndToolHistory(t *testing.T) {
 		cfg.Model, cfg.Effort, cfg.MaxTokens = flashModel, "low", 512
 		cfg.OnCheckpoint = func(cp TurnCheckpoint) { saved = cp }
 		task := []llm.Part{{Text: "review", Cache: true}}
-		res, err := Run(t.Context(), s, cfg, task)
-		if !errors.Is(err, errModelTurnLimit) || !llm.IsFailoverEligibleError(err) || res.Text != "" ||
+		res, err := Run(ctx, s, cfg, task)
+		if !errors.Is(err, context.DeadlineExceeded) || llm.IsFailoverEligibleError(err) || res.Text != "" ||
 			len(s.calls) != 3 || res.Stats.StreamDrops != 1 || res.Stats.ToolCalls["read_file"] != 1 {
 			t.Fatalf("calls=%d stats=%+v text=%q err=%v", len(s.calls), res.Stats, res.Text, err)
 		}
@@ -170,43 +163,40 @@ func (s *trickleStreamer) Stream(ctx context.Context, _ llm.Request) iter.Seq2[l
 		}
 		ticker := time.NewTicker(17 * time.Second)
 		defer ticker.Stop()
-		for {
+		for range 36 {
 			select {
 			case <-ctx.Done():
 				yield(llm.Event{}, ctx.Err())
 				return
 			case <-ticker.C:
-				if !yield(llm.Event{Kind: llm.EventTextDelta, Text: "."}, nil) {
+				if !yield(llm.Event{Kind: llm.EventReasoningDelta, Text: "."}, nil) {
 					return
 				}
 			}
 		}
+		if yield(llm.Event{Kind: llm.EventTextDelta, Text: "done"}, nil) {
+			yield(llm.Event{Kind: llm.EventDone, StopReason: "stop"}, nil)
+		}
 	}
 }
 
-func TestTurnTimeoutCoversReplaysAndPreservesUsage(t *testing.T) {
-	for _, parentFirst := range []bool{false, true} {
+func TestActiveReplayOnlyBoundedByParentDeadline(t *testing.T) {
+	for _, timeout := range []time.Duration{3 * time.Minute, 15 * time.Minute} {
 		synctest.Test(t, func(t *testing.T) {
-			want := maxModelTurn
-			parentTimeout := want + time.Minute
-			if parentFirst {
-				want = 3 * time.Minute
-				parentTimeout = want
-			}
-			ctx, cancel := context.WithTimeout(t.Context(), parentTimeout)
+			ctx, cancel := context.WithTimeout(t.Context(), timeout)
 			defer cancel()
 			s := &trickleStreamer{}
 			start := time.Now()
 			res, err := Run(ctx, s, RunConfig{Model: "test"}, []llm.Part{{Text: "review"}})
-			if s.calls != 2 || time.Since(start) != want || res.Usage.Output != 24 || res.Text != "" {
+			if s.calls != 2 || res.Usage.Output != 24 {
 				t.Fatalf("calls=%d elapsed=%s result=%+v err=%v", s.calls, time.Since(start), res, err)
 			}
-			if parentFirst {
-				if !errors.Is(err, context.DeadlineExceeded) || llm.IsFailoverEligibleError(err) {
+			if timeout == 3*time.Minute {
+				if !errors.Is(err, context.DeadlineExceeded) || llm.IsFailoverEligibleError(err) || time.Since(start) != timeout || res.Text != "" {
 					t.Fatalf("parent deadline changed: %v", err)
 				}
-			} else if !errors.Is(err, errModelTurnLimit) || !llm.IsFailoverEligibleError(err) || ctx.Err() != nil {
-				t.Fatalf("turn deadline should permit switching models: %v, parent=%v", err, ctx.Err())
+			} else if err != nil || res.Text != "done" || time.Since(start) < 11*time.Minute {
+				t.Fatalf("active replay ended after %s: text=%q err=%v", time.Since(start), res.Text, err)
 			}
 		})
 	}

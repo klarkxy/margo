@@ -6,6 +6,8 @@ import (
 	"runtime"
 	"testing"
 	"time"
+
+	"github.com/klarkxy/margo/internal/codefs"
 )
 
 func TestSecureJoinBlocksSymlinkUnderUnicodeLowByteDir(t *testing.T) {
@@ -38,10 +40,10 @@ func TestMatchGlobSegmentsNoExponentialBacktracking(t *testing.T) {
 	pattern := "node_modules/**/**/**/**/**/**/**/**/**/**/**/**/nope"
 	name := "node_modules/a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/file.js"
 	start := time.Now()
-	if matchGlobSegments(pattern, name) {
+	if codefs.MatchGlobSegments(pattern, name) {
 		t.Fatal("expected no match")
 	}
 	if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
-		t.Fatalf("matchGlobSegments took too long (%v); backtracking guard missing", elapsed)
+		t.Fatalf("codefs.MatchGlobSegments took too long (%v); backtracking guard missing", elapsed)
 	}
 }

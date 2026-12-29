@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/store"
@@ -87,15 +88,37 @@ func (p *prsPage) showHistory() bool {
 	return p.filter == prFilterAll && p.scope == ""
 }
 
-func (a *App) queueNavigation(c *ui.Context, counts map[queueScope]int) {
-	ui.SidebarSection(c, a.T("queue.title"), nil, func() {
+func (a *App) queueNavigation(stats *ui.Memo[queueStats]) {
+	ui.SidebarSection(a.T("queue.title"), nil, func() {
 		for _, scope := range queueScopes {
-			ui.SidebarItem(c, string(scope), nil, a.T(string(scope))).Children(func() {
-				if counts == nil {
-					ui.Badge(c, "—")
-				} else {
-					ui.Badge(c, fmt.Sprint(counts[scope]))
+			sc := scope
+			ui.SidebarItem(string(sc), nil, a.T(string(sc))).Children(func() {
+				known := func() bool { return stats.Get().counts != nil }
+				accented := func() bool {
+					st := stats.Get()
+					return st.counts != nil && st.counts[sc] > 0 && (sc == queueFailed || sc == queueDraft || sc == queueRunning)
 				}
+				ui.Show(accented, func() {
+					level := toneInfo
+					if sc == queueFailed {
+						level = toneDanger
+					} else if sc == queueDraft {
+						level = toneAccent
+					}
+					chip(func() string {
+						if c := stats.Get().counts; c != nil {
+							return fmt.Sprint(c[sc])
+						}
+						return "0"
+					}, level)
+				}, func() {
+					ui.Badge(func() string {
+						if !known() {
+							return "—"
+						}
+						return fmt.Sprint(stats.Get().counts[sc])
+					})
+				})
 			})
 		}
 	})
@@ -107,6 +130,7 @@ func (a *App) selectQueue(scope queueScope) {
 	p := &a.prs
 	p.scope = scope
 	p.query, p.target, p.scrollToSelected = "", "", true
+	a.bump()
 }
 
 // Display the next scheduled check ahead of the age of the last failure.
@@ -159,18 +183,12 @@ func (a *App) rowStatus(it PRItem) (string, string) {
 	return status, strings.TrimSpace(reason)
 }
 
-func (a *App) queueLine(c *ui.Context, it PRItem, selected bool) {
+func (a *App) queueLine(it PRItem) {
 	status, more := a.rowStatus(it)
-	p := pal(c)
-	fg, _ := p.tone(kindTone(it.Kind))
-	detailColor := p.Muted
-	if selected {
-		fg, detailColor = p.AccentText, p.AccentText
-	}
-	ui.Row(c).FillWidth().Gap(sp2).AlignItems(ui.Center).Children(func() {
-		ui.Text(c, status).FontSize(fsSmall).FontWeight(600).TextColor(fg).SingleLine().Shrink(0)
+	ui.Row().Style(s.Width(s.Fill), s.Gap(sp2), s.Align(s.Center)).Children(func() {
+		chip(status, kindTone(it.Kind)).Style(s.NoShrink(true))
 		if more != "" {
-			muted(c, more).TextColor(detailColor).SingleLine().Grow(1).Tooltip(more)
+			muted(more).Style(s.SingleLine(true), s.Grow(1), s.MinWidth(0)).Tooltip(more)
 		}
 	})
 }

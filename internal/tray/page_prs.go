@@ -1,7 +1,6 @@
 package tray
 
 import (
-	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
@@ -22,7 +21,6 @@ type prsPage struct {
 	target           string
 	receipts         map[string]postReceipt
 	scrollToSelected bool
-	list             ui.ListState
 	row              int
 	split            float32
 	history          historyPage

@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -324,6 +325,43 @@ func TestGeneratedAndMinifiedBundleDetection(t *testing.T) {
 	}
 	if matchGlobPath("**/**/**/**/**/nope.js", strings.Repeat("dir/", 30)+"other.js") {
 		t.Fatal("expected non-matching multi-** glob to return false")
+	}
+}
+
+func TestDetectGeneratedFilesLiteralBackslashPaths(t *testing.T) {
+	// matchGlobPath preserves literal backslashes in target paths on all platforms.
+	if matchGlobPath("gen/a/b.dat", `gen/a\b.dat`) {
+		t.Fatal("matchGlobPath must not split literal backslash in target path")
+	}
+	if !matchGlobPath("gen/a/b.dat", "gen/a/b.dat") {
+		t.Fatal("matchGlobPath should match slash-separated control path")
+	}
+	if !matchGlobPath("gen/*.dat", `gen/a\b.dat`) {
+		t.Fatal("matchGlobPath wildcard should match target segment containing literal backslash")
+	}
+
+	// End-to-end rule comparison through detectGeneratedFiles:
+	// matchesGeneratedGlobs calls filepath.ToSlash, so literal backslashes are
+	// preserved as filename characters on Unix (where filepath.Separator == '/')
+	// and normalized as path separators on Windows.
+	files := []*diff.File{
+		{Path: "gen/a/b.dat", Status: diff.StatusAdded},
+		{Path: `gen/a\b.dat`, Status: diff.StatusAdded},
+	}
+	outExact := make(map[string]bool)
+	detectGeneratedFiles(context.Background(), "", "", files, []string{"gen/a/b.dat"}, outExact, nil)
+	if !outExact["gen/a/b.dat"] {
+		t.Fatal("expected exact slash-separated path to match generated glob")
+	}
+	wantBackslashExact := runtime.GOOS == "windows"
+	if outExact[`gen/a\b.dat`] != wantBackslashExact {
+		t.Fatalf("detectGeneratedFiles exact glob for literal backslash path = %v, want %v (GOOS=%s)", outExact[`gen/a\b.dat`], wantBackslashExact, runtime.GOOS)
+	}
+
+	outWildcard := make(map[string]bool)
+	detectGeneratedFiles(context.Background(), "", "", files, []string{"gen/**/*.dat"}, outWildcard, nil)
+	if !outWildcard["gen/a/b.dat"] || !outWildcard[`gen/a\b.dat`] {
+		t.Fatalf("expected wildcard generated glob to match both paths, got %v", outWildcard)
 	}
 }
 

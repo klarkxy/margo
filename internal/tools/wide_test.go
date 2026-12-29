@@ -297,3 +297,56 @@ func TestOversizeDependencyProvenance(t *testing.T) {
 		}
 	}
 }
+
+func TestPageCapEnablesWaterFillAndClipLineOverProgramOutputCap(t *testing.T) {
+	dir := t.TempDir()
+	longLine := strings.Repeat("a", 3000) + "\n"
+	writeFile(t, dir, "long.txt", longLine)
+	var big strings.Builder
+	for i := 1; i <= 500; i++ {
+		fmt.Fprintf(&big, "line %03d body text for page cap test\n", i)
+	}
+	writeFile(t, dir, "big.txt", big.String())
+	writeFile(t, dir, "small.txt", "small\n")
+
+	env := Env{RepoDir: dir, Worktree: true, OutputCap: agent.ProgramOutputCap, PageCap: 4096}
+
+	// Single read with PageCap > 0 re-enables clipLine and 350-line default cap.
+	longOut := callTool(t, env, "read_file", `{"path":"long.txt"}`)
+	if !strings.Contains(longOut, "... (line truncated to 2000 chars)") {
+		t.Fatalf("expected clipLine with PageCap > 0, got %d bytes", len(longOut))
+	}
+	bigOut := callTool(t, Env{RepoDir: dir, Worktree: true, OutputCap: agent.ProgramOutputCap, PageCap: 64 << 10}, "read_file", `{"path":"big.txt"}`)
+	if !strings.HasPrefix(bigOut, "big.txt (lines 1-350 of 500)\n") {
+		t.Fatalf("expected default 350-line window with PageCap > 0, got %q", strings.SplitN(bigOut, "\n", 2)[0])
+	}
+
+	// Batch read_files water-fills within PageCap even when OutputCap == ProgramOutputCap.
+	batchOut := callTool(t, env, "read_files", `{"files":[{"path":"big.txt"},{"path":"small.txt"}]}`)
+	if len(batchOut) > 4096 {
+		t.Fatalf("read_files exceeded PageCap: %d > 4096", len(batchOut))
+	}
+	if !strings.Contains(batchOut, "=== [2/2] ===\nsmall.txt (lines 1-1 of 1)\n    1  small\n") {
+		t.Fatalf("small file starved under PageCap water-fill:\n%s", batchOut)
+	}
+	if !strings.Contains(batchOut, "Output capped. Showing lines 1-") {
+		t.Fatalf("expected clean continuation hint for capped sibling:\n%s", batchOut)
+	}
+
+	// With OutputStore attached, a single line exceeding PageCap falls back to rawCap so
+	// agent.modelOutput can save the complete line to OutputStore while capping inline output.
+	hugeLine := strings.Repeat("z", 30000) + "TAIL\n"
+	writeFile(t, dir, "huge_line.go", "package p\n"+hugeLine)
+	store := &agent.OutputStore{Dir: t.TempDir()}
+	defer store.Close()
+	withStore := Env{RepoDir: dir, Worktree: true, OutputCap: agent.ProgramOutputCap, PageCap: 24 << 10, Outputs: store}
+	gotHuge := callTool(t, withStore, "read_file", `{"path":"huge_line.go","start_line":2}`)
+	if !strings.Contains(gotHuge, "TAIL") {
+		t.Fatalf("expected oversize single line to preserve full line for OutputStore fallback, got %d bytes", len(gotHuge))
+	}
+	// Normal long lines <= PageCap remain clipped even when OutputStore is attached.
+	gotMed := callTool(t, withStore, "read_file", `{"path":"long.txt"}`)
+	if !strings.Contains(gotMed, "... (line truncated to 2000 chars)") {
+		t.Fatalf("expected <= PageCap long line to remain clipped, got %d bytes", len(gotMed))
+	}
+}

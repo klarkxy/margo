@@ -15,6 +15,7 @@ import (
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/plan"
 	"github.com/klarkxy/margo/internal/source"
+	"github.com/klarkxy/margo/internal/store"
 	"github.com/klarkxy/margo/prompts"
 )
 
@@ -734,7 +735,7 @@ func SurveyTask(input *source.ReviewInput, language string) string {
 		snap := newChecklistSnapshot(context.Background(), input, false, DefaultChecklistByteCap)
 		checklists = snap.RenderSurveySection(reviewedPaths(input))
 	}
-	return surveyTask(renderChangeHints(input), checklists, reviewScaleBudgetFor(input, "").SurveyMaxTurns)
+	return surveyTask(renderChangeHints(input), checklists, store.TurnLimits{})
 }
 
 func surveyTaskForOpts(common CommonPrompts, opts Options, snap *checklistSnapshot) string {
@@ -746,17 +747,17 @@ func surveyTaskForOpts(common CommonPrompts, opts Options, snap *checklistSnapsh
 		}
 		checklists = snap.RenderSurveySection(reviewedPaths(opts.Input))
 	}
-	return surveyTask(hints, checklists, opts.effectiveScaleBudget().SurveyMaxTurns)
+	return surveyTask(hints, checklists, opts.SurveyTurns)
 }
 
-func surveyTask(hints, checklistsSection string, maxTurns int) string {
-	if maxTurns <= 0 {
-		maxTurns = defaultSurveyMaxTurns
-	}
+func surveyTask(hints, checklistsSection string, turns store.TurnLimits) string {
+	turns = turns.Resolved()
 	return collapseBlankLines(render(template("task-survey.md"), map[string]string{
-		"CHANGE_HINTS":       hints,
-		"CHECKLISTS_SECTION": checklistsSection,
-		"SURVEY_MAX_TURNS":   fmt.Sprint(maxTurns),
+		"CHANGE_HINTS":           hints,
+		"CHECKLISTS_SECTION":     checklistsSection,
+		"SURVEY_MAX_TURNS":       fmt.Sprint(turns.Max),
+		"SURVEY_FIRST_REMINDER":  fmt.Sprint(turns.FirstReminder),
+		"SURVEY_SECOND_REMINDER": fmt.Sprint(turns.SecondReminder),
 	}))
 }
 
@@ -765,20 +766,12 @@ func PlanTask(input *source.ReviewInput, language string) string {
 }
 
 func planTaskWithHints(input *source.ReviewInput, hints, language string) string {
-	return planTaskWithHintsAndMax(input, hints, language, reviewScaleBudgetFor(input, "").MaxDirections)
-}
-
-func planTaskWithHintsAndMax(input *source.ReviewInput, hints, language string, maxDirs int) string {
-	if maxDirs <= 0 {
-		maxDirs = maxDirections
-	}
 	scale, tier := changeScale(input)
 	return collapseBlankLines(render(template("task-plan.md"), map[string]string{
 		"LANGUAGE":                languageName(language),
 		"CHANGE_SCALE":            scale,
-		"DIRECTION_TARGET":        directionTarget(tier, maxDirs),
+		"CHANGE_TIER":             tier,
 		"CHANGE_HINTS":            hints,
-		"MAX_DIRECTIONS":          fmt.Sprint(maxDirs),
 		"ASSESSMENT_INSTRUCTIONS": assessmentInstructions(language),
 	}))
 }
@@ -811,7 +804,7 @@ func plural(n int, word string) string {
 }
 
 func DirectionTask(directions []Direction, index int, language string) string {
-	return directionTask(directions, index, language, "", defaultDirectionMaxTurns)
+	return directionTaskWithOptions(directions, index, language, "", false)
 }
 
 func DirectionTaskForInput(input *source.ReviewInput, directions []Direction, index int, language string) string {
@@ -822,26 +815,29 @@ func DirectionTaskForInput(input *source.ReviewInput, directions []Direction, in
 	snap := newChecklistSnapshot(context.Background(), input, false, DefaultChecklistByteCap)
 	directions = slices.Clone(directions)
 	directions[index-1] = scopedDirection(directions[index-1], reviewed)
-	return directionTask(directions, index, language, snap.RenderDirectionSection(directions[index-1], reviewed), reviewScaleBudgetFor(input, "").DirectionMaxTurns)
+	return directionTaskWithOptions(directions, index, language, snap.RenderDirectionSection(directions[index-1], reviewed), false)
 }
 
-func directionTask(directions []Direction, index int, language, checklistsSection string, maxTurns int) string {
-	if maxTurns <= 0 {
-		maxTurns = defaultDirectionMaxTurns
+func directionTaskWithBudget(directions []Direction, index int, language, checklistsSection string, reasoningFirst bool, turns store.ReviewerTurns) string {
+	turns = turns.Resolved()
+	format := strings.TrimSpace(template("format-findings.md"))
+	if reasoningFirst {
+		format = reasoningFirstFindingsFormat
 	}
 	d := directions[index-1]
 	task := render(template("task-direction.md"), map[string]string{
-		"DIRECTION_INDEX":     fmt.Sprint(index),
-		"DIRECTION_COUNT":     fmt.Sprint(len(directions)),
-		"DIRECTION_NAME":      d.Name,
-		"DIRECTION_FOCUS":     d.Focus,
-		"DIRECTION_FILES":     directionFiles(d),
-		"DIRECTION_QUESTIONS": directionQuestions(d),
-		"OTHER_DIRECTIONS":    otherDirections(directions, index),
-		"CHECKLISTS_SECTION":  checklistsSection,
-		"DIRECTION_MAX_TURNS": fmt.Sprint(maxTurns),
-		"FINDINGS_FORMAT":     strings.TrimSpace(template("format-findings.md")),
-		"LANGUAGE":            languageName(language),
+		"DIRECTION_INDEX":             fmt.Sprint(index),
+		"DIRECTION_COUNT":             fmt.Sprint(len(directions)),
+		"DIRECTION_NAME":              d.Name,
+		"DIRECTION_FOCUS":             d.Focus,
+		"DIRECTION_FILES":             directionFiles(d),
+		"DIRECTION_QUESTIONS":         directionQuestions(d),
+		"OTHER_DIRECTIONS":            otherDirections(directions, index),
+		"CHECKLISTS_SECTION":          checklistsSection,
+		"DIRECTION_FIRST_REMINDER":    fmt.Sprint(turns.FirstReminder),
+		"DIRECTION_REMINDER_INTERVAL": fmt.Sprint(turns.Interval),
+		"FINDINGS_FORMAT":             format,
+		"LANGUAGE":                    languageName(language),
 	})
 	return collapseBlankLines(task)
 }

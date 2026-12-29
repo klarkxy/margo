@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
@@ -282,7 +283,8 @@ func TestConservativeFilterDefaultOffAndOptInRun(t *testing.T) {
 				return ev
 			}
 			// Both bug and investigate findings must appear in the filter task prompt.
-			taskText := req.Messages[0].Parts[2].Text
+			lastMsg := req.Messages[len(req.Messages)-1]
+			taskText := lastMsg.Parts[len(lastMsg.Parts)-1].Text
 			if !strings.Contains(taskText, "Check logging") {
 				t.Errorf("investigate finding missing from conservative filter prompt:\n%s", taskText)
 			}
@@ -331,6 +333,9 @@ func TestConservativeFilterDefaultOffAndOptInRun(t *testing.T) {
 		}
 		if reviewerReq.Messages[0].Parts[1].Text != filterReq.Messages[0].Parts[1].Text {
 			t.Fatal("L2 change prompt differed between reviewer and conservative filter")
+		}
+		if len(filterReq.Messages) != len(reviewerReq.Messages) || filterReq.Messages[1].Parts[0].Text != reviewerReq.Messages[1].Parts[0].Text {
+			t.Fatalf("conservative filter did not inherit warm survey history: filter=%d reviewer=%d", len(filterReq.Messages), len(reviewerReq.Messages))
 		}
 		if res.FilterReport == nil || res.FilterReport.EvaluatedCount != 2 || len(res.FilterReport.Removed) != 1 || len(res.FilterReport.SkippedInvestigate) != 0 {
 			t.Fatalf("unexpected FilterReport: %+v", res.FilterReport)
@@ -697,8 +702,11 @@ func TestConservativeFilterZeroLLMNoopWhenEligibleCountZeroAndLowEffortWhenActiv
 				return terminalEvents("", "survey summary")
 			}
 		}}
+		live := NewLiveTracker()
 		res, err := Run(t.Context(), Options{
 			Input:       twoLineInput,
+			Live:        live,
+			AttemptID:   "filter-test",
 			Plan:        "survey",
 			Client:      stream,
 			Model:       "fake",
@@ -710,6 +718,13 @@ func TestConservativeFilterZeroLLMNoopWhenEligibleCountZeroAndLowEffortWhenActiv
 		}
 		if !filterCalled {
 			t.Fatal("expected conservative filter to evaluate investigate-only findings")
+		}
+		for _, name := range []string{"survey", "planner", "reviewer-d1", "conservative-filter"} {
+			worker, replay, _, unsubscribe, found := live.Subscribe("filter-test:" + name)
+			if !found || worker.State != WorkerDone || len(replay) < 4 {
+				t.Fatalf("missing %s output: %+v, %d events", name, worker, len(replay))
+			}
+			unsubscribe()
 		}
 		if len(res.Findings) != 1 || res.Findings[0].ID != keepID {
 			t.Fatalf("expected only repo-grounded investigate kept, got %+v", res.Findings)
@@ -1060,4 +1075,179 @@ func TestConservativeFilterHardGuardBlocksModelMislabeledRepoBugs(t *testing.T) 
 			t.Errorf("expected %q to be removed via Ground C", wantRemoved)
 		}
 	}
+}
+
+func TestConservativeFilterRunsConcurrentlyWithRecheckAndSkipsHistoryCoveredDiff(t *testing.T) {
+	t.Run("historyCoveredDiffFiles skips re-embedding folded diff read in survey", func(t *testing.T) {
+		folded := diff.NewAddedFile("folded.go", []byte(strings.Repeat("foldedLine()\n", 300)))
+		input := &source.ReviewInput{Mode: source.ModeRange, Diff: &diff.Set{Files: []*diff.File{folded}}}
+		common := BuildCommonWithBudget(input, "en", 4096)
+		if common.FullDiff || !common.FoldedFiles[folded.Path] {
+			t.Fatal("fixture must fold folded.go")
+		}
+		history := []llm.Message{
+			{Role: "user", Parts: surveyInitialParts(common, "survey")},
+			{Role: "assistant", Parts: []llm.Part{{Kind: llm.PartToolUse, ToolUse: &llm.ToolUse{ID: "d1", Name: "read_diff", Args: json.RawMessage(`{"paths":["folded.go"]}`)}}}},
+			{Role: "user", Parts: []llm.Part{{Kind: llm.PartToolResult, ToolResult: &llm.ToolResult{ToolUseID: "d1", Content: diff.NumberedFile(folded, nil)}}}},
+			llm.TextMessage("assistant", "summary"),
+		}
+		covered := historyCoveredDiffFiles(history)
+		if !covered["folded.go"] {
+			t.Fatalf("expected folded.go covered by survey read_diff, got %v", covered)
+		}
+		findings := []finding.Finding{{ID: "f1", Kind: finding.KindBug, Path: "folded.go", StartLine: 1, EndLine: 1}}
+		task, cov := buildConservativeFilterTaskWithHistory(findings, nil, input, common, "en", true, covered)
+		if strings.Contains(task, "foldedLine()") || !cov.hasFullDiffFor(findings[0]) {
+			t.Fatalf("expected history-covered folded diff omitted from filter task with full coverage, cov=%+v", cov)
+		}
+		if !strings.Contains(task, "and the survey context above") || !strings.Contains(task, "do not call any tools") {
+			t.Fatalf("missing history/tool-free guidance in filter task:\n%s", task)
+		}
+	})
+
+	t.Run("filter executes while recheck is still running", func(t *testing.T) {
+		input := testInput()
+		input.RepoDir = t.TempDir()
+		input.MainDir = input.RepoDir
+		if err := os.WriteFile(filepath.Join(input.RepoDir, "x.go"), []byte("fmt.Println(1)\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		input.Prior = []source.PriorFinding{{Finding: findingForTest("prior-1")}}
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		filterDone := make(chan struct{})
+		recheckStarted := make(chan struct{})
+		var closeFilterDone, closeRecheckStarted sync.Once
+		bugID := finding.Fingerprint(finding.KindBug, "x.go", "Bug")
+		stream := &routeStreamer{handler: func(req llm.Request) []llm.Event {
+			last := req.Messages[len(req.Messages)-1]
+			task := last.Parts[len(last.Parts)-1].Text
+			switch {
+			case req.ToolChoice == llm.ToolChoiceNone || strings.Contains(task, "conservative filter"):
+				defer closeFilterDone.Do(func() { close(filterDone) })
+				return terminalEvents("", `{"analysis":[{"id":"`+bugID+`","protected_category":"none","repo_grounded_contradiction":true,"ground":"keep","reasoning":"valid"}],"comment_ids":[]}`)
+			case strings.Contains(task, "rechecker"):
+				closeRecheckStarted.Do(func() { close(recheckStarted) })
+				// Block recheck until conservative-filter has finished to prove concurrency.
+				select {
+				case <-filterDone:
+				case <-ctx.Done():
+				}
+				return terminalEvents("", `{"rechecks":[{"id":"prior-1","status":"open","note":"still open"}]}`)
+			case strings.Contains(task, "plan the review"):
+				return terminalEvents("", `{"assessment":{"verdict":"changes-requested","summary":"issues","direction":""},"directions":[{"name":"check","focus":"x.go","questions":["ok?"]}]}`)
+			case strings.Contains(task, "review direction"):
+				return terminalEvents("", `{"findings":[{"kind":"bug","severity":"error","path":"x.go","start_line":1,"end_line":1,"title":"Bug","scenario":"s","evidence":[{"path":"x.go","start_line":1,"end_line":1,"note":"line 1"}]}]}`)
+			default:
+				return terminalEvents("", "1. Purpose\nTest.\n2. Facts\nx.go:1.\n3. Open questions\nNone.")
+			}
+		}}
+		res, err := Run(ctx, Options{
+			Input:       input,
+			Plan:        "survey",
+			Language:    "en",
+			Client:      stream,
+			Model:       "fake",
+			Concurrency: 4,
+			Experiments: Experiments{ConservativeFilter: true},
+		})
+		if err != nil {
+			t.Fatalf("Run failed (likely filter deadlocked waiting on recheck): %v", err)
+		}
+		select {
+		case <-recheckStarted:
+		default:
+			t.Fatal("recheck did not run")
+		}
+		if len(res.Findings) != 1 || len(res.Rechecks) != 1 || res.FilterReport == nil || res.FilterReport.EvaluatedCount != 1 {
+			t.Fatalf("unexpected concurrent result: findings=%d rechecks=%d filter=%+v", len(res.Findings), len(res.Rechecks), res.FilterReport)
+		}
+	})
+
+	t.Run("historyCoveredDiffFiles ignores safety-fuse truncated, compacted, omitted, and excluded read_diff results", func(t *testing.T) {
+		history := []llm.Message{
+			{Role: "user", Parts: []llm.Part{{Kind: llm.PartText, Text: "survey"}}},
+			{Role: "assistant", Parts: []llm.Part{
+				{Kind: llm.PartToolUse, ToolUse: &llm.ToolUse{ID: "d-fuse", Name: "read_diff", Args: json.RawMessage(`{"paths":["a.go"]}`)}},
+				{Kind: llm.PartToolUse, ToolUse: &llm.ToolUse{ID: "d-compact", Name: "read_diff", Args: json.RawMessage(`{"paths":["b.go"]}`)}},
+				{Kind: llm.PartToolUse, ToolUse: &llm.ToolUse{ID: "d-excluded", Name: "read_diff", Args: json.RawMessage(`{"paths":["c.bin"]}`)}},
+				{Kind: llm.PartToolUse, ToolUse: &llm.ToolUse{ID: "d-omitted", Name: "read_diff", Args: json.RawMessage(`{"paths":["d.go"]}`)}},
+				{Kind: llm.PartToolUse, ToolUse: &llm.ToolUse{ID: "d-ok", Name: "read_diff", Args: json.RawMessage(`{"paths":["ok.go"]}`)}},
+			}},
+			{Role: "user", Parts: []llm.Part{
+				{Kind: llm.PartToolResult, ToolResult: &llm.ToolResult{ToolUseID: "d-fuse", Content: "=== a.go (modified, +10 -0) ===\n+1  x()\n...[truncated to fit context window for final summary]"}},
+				{Kind: llm.PartToolResult, ToolResult: &llm.ToolResult{ToolUseID: "d-compact", Content: "=== b.go (modified, +10 -0) ===\n+1  y()\n[compacted]\n"}},
+				{Kind: llm.PartToolResult, ToolResult: &llm.ToolResult{ToolUseID: "d-excluded", Content: "=== c.bin (excluded: binary) ===\nDiff omitted because this file is excluded (binary).\n"}},
+				{Kind: llm.PartToolResult, ToolResult: &llm.ToolResult{ToolUseID: "d-omitted", Content: "[omitted]"}},
+				{Kind: llm.PartToolResult, ToolResult: &llm.ToolResult{ToolUseID: "d-ok", Content: "=== ok.go (added, +1 -0) ===\n+1  ok()\n"}},
+			}},
+			llm.TextMessage("assistant", "summary"),
+		}
+		covered := historyCoveredDiffFiles(history)
+		for _, bad := range []string{"a.go", "b.go", "c.bin", "d.go"} {
+			if covered[bad] {
+				t.Fatalf("expected %q NOT to be marked diff-covered, got %v", bad, covered)
+			}
+		}
+		if !covered["ok.go"] {
+			t.Fatalf("expected ok.go to be marked diff-covered, got %v", covered)
+		}
+	})
+
+	t.Run("preFiltered preserves filtered findings when recheck later fails incomplete", func(t *testing.T) {
+		input := testInput()
+		input.RepoDir = t.TempDir()
+		input.MainDir = input.RepoDir
+		if err := os.WriteFile(filepath.Join(input.RepoDir, "x.go"), []byte("fmt.Println(1)\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		input.Prior = []source.PriorFinding{{Finding: findingForTest("prior-1")}}
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		filterDone := make(chan struct{})
+		var closeFilterDone sync.Once
+		keepID := finding.Fingerprint(finding.KindBug, "x.go", "Real Bug")
+		dropID := finding.Fingerprint(finding.KindInvestigate, "x.go", "Speculative external lib note")
+		stream := &routeErrStreamer{handler: func(req llm.Request) ([]llm.Event, error) {
+			last := req.Messages[len(req.Messages)-1]
+			task := last.Parts[len(last.Parts)-1].Text
+			switch {
+			case req.ToolChoice == llm.ToolChoiceNone || strings.Contains(task, "conservative filter"):
+				defer closeFilterDone.Do(func() { close(filterDone) })
+				return terminalEvents("", `{"analysis":[{"id":"`+keepID+`","protected_category":"none","repo_grounded_contradiction":true,"ground":"keep","reasoning":"valid"},{"id":"`+dropID+`","protected_category":"none","repo_grounded_contradiction":false,"ground":"ground_c_unverified_external_speculation","reasoning":"pure external dep speculation"}],"comment_ids":["`+dropID+`"]}`), nil
+			case strings.Contains(task, "rechecker"):
+				select {
+				case <-filterDone:
+				case <-ctx.Done():
+				}
+				return nil, &llm.HTTPError{StatusCode: 429, RetryAfter: 5 * time.Minute, Body: "rate limited"}
+			case strings.Contains(task, "plan the review"):
+				return terminalEvents("", `{"assessment":{"verdict":"changes-requested","summary":"issues","direction":""},"directions":[{"name":"check","focus":"x.go","questions":["ok?"]}]}`), nil
+			case strings.Contains(task, "review direction"):
+				return terminalEvents("", `{"findings":[{"kind":"bug","severity":"error","path":"x.go","start_line":1,"end_line":1,"title":"Real Bug","scenario":"s","evidence":[{"path":"x.go","start_line":1,"end_line":1,"note":"line 1"}]},{"kind":"investigate","severity":"warning","path":"x.go","start_line":1,"end_line":1,"title":"Speculative external lib note","scenario":"speculates about external lib","evidence":[{"path":"x.go","start_line":1,"end_line":1,"note":"line 1"}]}]}`), nil
+			default:
+				return terminalEvents("", "1. Purpose\nTest.\n2. Facts\nx.go:1.\n3. Open questions\nNone."), nil
+			}
+		}}
+		res, err := Run(ctx, Options{
+			Input:           input,
+			Plan:            "survey",
+			Language:        "en",
+			Client:          stream,
+			Model:           "fake",
+			Concurrency:     4,
+			RetryIncomplete: true,
+			Experiments:     Experiments{ConservativeFilter: true},
+		})
+		var inc *IncompleteRetryableError
+		if !errors.As(err, &inc) {
+			t.Fatalf("expected IncompleteRetryableError from failed recheck, got err=%v", err)
+		}
+		if res.FilterReport == nil || len(res.FilterReport.Removed) != 1 {
+			t.Fatalf("expected FilterReport to record 1 removed finding, got %+v", res.FilterReport)
+		}
+		if len(res.Findings) != 1 || res.Findings[0].ID != keepID {
+			t.Fatalf("preFiltered findings were overwritten after recheck failure: got %+v, want only %s", res.Findings, keepID)
+		}
+	})
 }

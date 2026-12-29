@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/klarkxy/margo/internal/codefs"
 	"github.com/klarkxy/margo/internal/perf"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -241,7 +242,7 @@ func TestDependencyGlobMatcher(t *testing.T) {
 		{"vendor/?oo/bar.go", "vendor/foo/bar.go", true},
 	}
 	for _, tc := range cases {
-		if got := matchGlobSegments(tc.pattern, tc.path); got != tc.want {
+		if got := codefs.MatchGlobSegments(tc.pattern, tc.path); got != tc.want {
 			t.Fatalf("match %q %q = %v want %v", tc.pattern, tc.path, got, tc.want)
 		}
 	}
@@ -635,10 +636,10 @@ func TestReadShowsWindowAndContinuation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(out, "big.txt (lines 1-2000 of 2500)\n") {
+	if !strings.HasPrefix(out, "big.txt (lines 1-350 of 2500)\n") {
 		t.Fatalf("unexpected header %q", strings.SplitN(out, "\n", 2)[0])
 	}
-	if !strings.HasSuffix(out, "Output capped. Showing lines 1-2000 of 2500. Use start_line=2001 to continue.\n") {
+	if !strings.HasSuffix(out, "Output capped. Showing lines 1-350 of 2500. Use start_line=351 to continue.\n") {
 		t.Fatalf("unexpected footer %q", out[len(out)-120:])
 	}
 	small := Env{RepoDir: dir, MainDir: dir, Worktree: true, OutputCap: 500}
@@ -708,7 +709,7 @@ func TestRepairsOutOfRangeArguments(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(grepOut, "[adjusted: max_results 0 -> 100]\n") {
+	if !strings.HasPrefix(grepOut, "[adjusted: max_results 0 -> 40]\n") {
 		t.Fatalf("missing repair note %q", grepOut)
 	}
 	grepOut, err = env.grep(context.Background(), json.RawMessage(`{"pattern":"one","max_results":900}`))
@@ -1158,10 +1159,10 @@ func TestReadStartLineOnlyCapsContinuationWindow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(out, "big.txt (lines 2001-4000 of 4500)\n") {
+	if !strings.HasPrefix(out, "big.txt (lines 2001-2350 of 4500)\n") {
 		t.Fatalf("unexpected header %q", strings.SplitN(out, "\n", 2)[0])
 	}
-	if !strings.HasSuffix(out, "Output capped. Showing lines 2001-4000 of 4500. Use start_line=4001 to continue.\n") {
+	if !strings.HasSuffix(out, "Output capped. Showing lines 2001-2350 of 4500. Use start_line=2351 to continue.\n") {
 		t.Fatalf("unexpected footer %q", out[len(out)-120:])
 	}
 }
@@ -1352,7 +1353,7 @@ func TestRepairRangeRejectsEndBeforeStartAcrossTools(t *testing.T) {
 
 func TestGrepAdaptiveContextBehavior(t *testing.T) {
 	dir := initRepo(t)
-	// File with 2 matches spaced far apart (<= 20 matches -> adaptive context=2).
+	// File with 2 matches spaced far apart (<= 12 matches -> adaptive context=1).
 	var small strings.Builder
 	for i := 1; i <= 15; i++ {
 		if i == 4 || i == 12 {
@@ -1364,23 +1365,23 @@ func TestGrepAdaptiveContextBehavior(t *testing.T) {
 	writeFile(t, dir, "small.txt", small.String())
 	writeFile(t, dir, "vendor/pkg/dep.txt", small.String())
 
-	// File with 20 matches (exact adaptive threshold) and 21 matches (> threshold).
-	var at20, over20 strings.Builder
-	for i := 1; i <= 20; i++ {
-		fmt.Fprintf(&at20, "before_%d\nhit20_%d\nafter_%d\n", i, i, i)
+	// File with 12 matches (exact adaptive threshold) and 13 matches (> threshold).
+	var at12, over12 strings.Builder
+	for i := 1; i <= 12; i++ {
+		fmt.Fprintf(&at12, "before_%d\nhit12_%d\nafter_%d\n", i, i, i)
 	}
-	for i := 1; i <= 21; i++ {
-		fmt.Fprintf(&over20, "before_%d\nhit21_%d\nafter_%d\n", i, i, i)
+	for i := 1; i <= 13; i++ {
+		fmt.Fprintf(&over12, "before_%d\nhit13_%d\nafter_%d\n", i, i, i)
 	}
-	writeFile(t, dir, "twenty.txt", at20.String())
-	writeFile(t, dir, "twentyone.txt", over20.String())
-	gitRun(t, dir, "add", "-f", "small.txt", "twenty.txt", "twentyone.txt")
+	writeFile(t, dir, "twelve.txt", at12.String())
+	writeFile(t, dir, "thirteen.txt", over12.String())
+	gitRun(t, dir, "add", "-f", "small.txt", "twelve.txt", "thirteen.txt")
 	gitRun(t, dir, "commit", "-m", "initial")
 	base := strings.TrimSpace(gitRun(t, dir, "rev-parse", "HEAD"))
 
 	env := Env{RepoDir: dir, MainDir: dir, Base: base, Worktree: true}
 
-	// 1. Omitted context with <= 20 matches attaches context=2 on head, base, and dependency grep.
+	// 1. Omitted context with <= 12 matches attaches context=1 on head, base, and dependency grep.
 	for _, tc := range []struct {
 		name string
 		args string
@@ -1392,13 +1393,13 @@ func TestGrepAdaptiveContextBehavior(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			out := callTool(t, env, "grep", tc.args)
-			for _, want := range []string{"ctx line 2", "ctx line 3", "needle_small line 4", "ctx line 5", "ctx line 6", "ctx line 10", "ctx line 11", "needle_small line 12", "ctx line 13", "ctx line 14"} {
+			for _, want := range []string{"ctx line 3", "needle_small line 4", "ctx line 5", "ctx line 11", "needle_small line 12", "ctx line 13"} {
 				if !strings.Contains(out, want) {
 					t.Errorf("%s missing adaptive context line %q:\n%s", tc.name, want, out)
 				}
 			}
-			if strings.Contains(out, "ctx line 1\n") || strings.Contains(out, "ctx line 7\n") {
-				t.Errorf("%s attached more than 2 context lines:\n%s", tc.name, out)
+			if strings.Contains(out, "ctx line 2\n") || strings.Contains(out, "ctx line 6\n") {
+				t.Errorf("%s attached more than 1 context line:\n%s", tc.name, out)
 			}
 		})
 	}
@@ -1418,17 +1419,17 @@ func TestGrepAdaptiveContextBehavior(t *testing.T) {
 		}
 	}
 
-	// 3. Exact boundary 20 matches gets adaptive context; 21 matches drops adaptive context.
-	out20 := callTool(t, env, "grep", `{"pattern":"hit20_","glob":"twenty.txt"}`)
-	if !strings.Contains(out20, "before_1") || !strings.Contains(out20, "after_20") {
-		t.Fatalf("20 matches should attach adaptive context:\n%s", out20)
+	// 3. Exact boundary 12 matches gets adaptive context; 13 matches drops adaptive context.
+	out12 := callTool(t, env, "grep", `{"pattern":"hit12_","glob":"twelve.txt"}`)
+	if !strings.Contains(out12, "before_1") || !strings.Contains(out12, "after_12") {
+		t.Fatalf("12 matches should attach adaptive context:\n%s", out12)
 	}
-	out21 := callTool(t, env, "grep", `{"pattern":"hit21_","glob":"twentyone.txt"}`)
-	if strings.Contains(out21, "before_1") || strings.Contains(out21, "after_21") {
-		t.Fatalf("21 matches should NOT attach adaptive context:\n%s", out21)
+	out13 := callTool(t, env, "grep", `{"pattern":"hit13_","glob":"thirteen.txt"}`)
+	if strings.Contains(out13, "before_1") || strings.Contains(out13, "after_13") {
+		t.Fatalf("13 matches should NOT attach adaptive context:\n%s", out13)
 	}
-	if !strings.Contains(out21, "Found 21 matches in 1 files (showing 21, offset 0)") {
-		t.Fatalf("21 matches header unexpected:\n%s", out21)
+	if !strings.Contains(out13, "Found 13 matches in 1 files (showing 13, offset 0)") {
+		t.Fatalf("13 matches header unexpected:\n%s", out13)
 	}
 
 	// 4. Tight output budget falls back cleanly to match-only when adaptive context would push matches off the page.

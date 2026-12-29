@@ -13,21 +13,9 @@ import (
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/policy"
-	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
-
-// Return every intensity so the desktop can preview unsaved edits using
-// the running service's actual limits, even when the builds differ.
-func directionLimits() map[string]DirectionRange {
-	limits := make(map[string]DirectionRange, 3)
-	for _, level := range []string{store.IntensityLight, store.IntensityMedium, store.IntensityHeavy} {
-		lo, hi := review.DirectionLimitRange(level)
-		limits[level] = DirectionRange{Min: lo, Max: hi}
-	}
-	return limits
-}
 
 // ReviewState keeps the GitHub open/closed state and the review lifecycle
 // separate. Reason and Attention are stable codes localized by clients.
@@ -297,6 +285,9 @@ func (h *Handler) registerWorkbench() {
 		snap := h.engine.Snapshot()
 		if snap.Readiness == DaemonStarting {
 			writeJSON(w, 503, map[string]string{"error": "service is starting"})
+			return
+		}
+		if checkETagMatch(w, r, fmt.Sprintf(`"pr-t-%d-%s-%s"`, snap.Version, before, key)) {
 			return
 		}
 		if before == "" {

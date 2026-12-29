@@ -10,7 +10,9 @@
 
 ## Connect a model
 
-In **Models**, open the provider section, add a provider, and enter its API key or the name of an environment variable that holds it. Run the connection check, then choose a default model with tool-calling support. Apply pending settings before running a review. To change the interface and review language, use the language setting in **Settings** (`en`, `zh`, or `ja`).
+Install `margo` and `margo-tray` together. Run `margo gui` to open the window. The tray connects to a running service or starts one. Closing the window hides it. The first quit option stops a service started by this tray and leaves an independently started service running. Choose the other option to override this behavior. `margo serve stop` preserves queued requests and compatible checkpoints. An unfinished model call may repeat on the next start.
+
+In **Settings → Models**, add and save a provider. Set its API key or key environment variable, test the connection and choose a default model with tool support. Choose the interface language in **Settings → General** and the review language in **Settings → Review**. You can also ask **Assistant** for help with saved settings. Selecting a suggestion fills the composer so you can edit it before sending.
 
 | Built-in preset | Base URL | Protocol |
 | --- | --- | --- |
@@ -28,9 +30,9 @@ For another provider or gateway, such as OpenRouter, use a custom base URL and s
 
 ## Review and publish a PR
 
-1. In **Settings → Publishing**, connect a GitHub account by signing in or importing an existing `gh` login. Use an account with access to the PR and permission to post if you plan to publish. A dedicated Margo login leaves your default `gh` account unchanged.
-2. From **Review**, choose **Review a PR** and paste the GitHub PR URL or `owner/repo#123`. The repository can be outside your watch scope. In **Runs**, check the attempt and see any failure or incomplete coverage.
-3. Back in **Review**, open the local draft. Read the review summary, findings, coverage, and direction assessment. `investigate` entries are unverified and stay local. The inline severity threshold controls which publishable findings become inline comments; findings below it go in the summary.
+1. In **Settings → GitHub**, sign in or import an existing `gh` login. Use an account with access to the PR and permission to post if you plan to publish. A dedicated Margo login leaves your default `gh` account unchanged.
+2. In **PR reviews → Review a PR**, paste a GitHub PR URL or `owner/repo#123`, or enter the repository and number separately. Check the target before starting. The repository can be outside your watch scope.
+3. Select a PR under **Running**. Expand **Review focus** to see questions and paths. Use **View stream** to switch workers, filter steps or copy output. Scroll up to pause following. The service normally retains up to 32 finished workers for 90 seconds. Later, use **Runs** or open a draft to inspect findings, directions and the design assessment. Unverified `investigate` entries stay local. Publishable findings below the inline threshold appear in the summary.
 4. Preview the outgoing review. Omit any finding you do not want to publish, verify the target and account, and confirm posting to GitHub. To keep the draft off GitHub, leave it open or discard it. If publication was interrupted and its outcome is unknown, reconcile it instead of publishing again.
 
 ## Set up automatic reviews

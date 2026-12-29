@@ -18,9 +18,9 @@ import (
 
 func TestModelPoolAndProviderActions(t *testing.T) {
 	f := sampleClient()
-	a, tt := newWindow(f)
+	a, tt := newWindow(t, f)
 	a.jumpSettings("models")
-	tt.Frame()
+	syncFrame(a, tt)
 	tt.Frame()
 	if !poolReferenced(a.cfg.work, "daily") {
 		t.Fatal("default pool could be removed")
@@ -36,7 +36,7 @@ func TestModelPoolAndProviderActions(t *testing.T) {
 	}
 	a.models.name = "rotation"
 	a.models.member = "deepseek/deepseek-reasoner"
-	tt.Frame()
+	syncFrame(a, tt)
 	click(t, tt, a.T("common.add"))
 	click(t, tt, a.T("common.done"))
 	if !slices.Equal(a.cfg.work.Pools["rotation"].Models, []string{"deepseek/deepseek-reasoner"}) {
@@ -47,10 +47,10 @@ func TestModelPoolAndProviderActions(t *testing.T) {
 	}
 	click(t, tt, a.T("common.discard"))
 	a.jumpSettings("models")
-	tt.Frame()
+	syncFrame(a, tt)
 	click(t, tt, a.T("model.test"))
 	a.models.provider.model = "deepseek-chat"
-	tt.Frame()
+	syncFrame(a, tt)
 	click(t, tt, a.T("model.run"))
 	framesUntil(t, tt, func() bool { return !a.isBusy("provider.probe") })
 	if !f.called("probe deepseek deepseek-chat") {
@@ -59,7 +59,7 @@ func TestModelPoolAndProviderActions(t *testing.T) {
 	click(t, tt, a.T("common.close"))
 	click(t, tt, a.T("model.key"))
 	a.models.provider.secret = "sample-sensitive-text"
-	tt.Frame()
+	syncFrame(a, tt)
 	if strings.Contains(strings.Join(tt.Texts(), " "), a.models.provider.secret) {
 		t.Fatal("unmasked key")
 	}
@@ -74,7 +74,7 @@ func TestModelPoolAndProviderActions(t *testing.T) {
 
 func TestDraftExclusionsSurviveNavigation(t *testing.T) {
 	f := sampleClient()
-	a, tt := newWindow(f)
+	a, tt := newWindow(t, f)
 	draft := EventDraftReady{Repo: "klarkxy/dorothy", Number: 7}
 	a.OpenNotification(draft)
 	framesUntil(t, tt, func() bool { return tt.HasText(a.T("severity.critical") + "   1") })
@@ -93,30 +93,19 @@ func TestDraftExclusionsSurviveNavigation(t *testing.T) {
 	}
 }
 
-func TestTypedSettingsAndDeferredSave(t *testing.T) {
+func TestPoolAndDefaultModelDeferredSave(t *testing.T) {
 	f := sampleClient()
-	a, tt := newWindow(f)
-	a.jumpSettings("schedule")
+	a, tt := newWindow(t, f)
+	a.jumpSettings("models")
+	syncFrame(a, tt)
 	tt.Frame()
-	tt.Frame()
-	a.settings.search = a.T("set.retries")
-	tt.Frame()
-	if !tt.HasText(a.T("set.retries")) {
-		t.Fatal("missing retry field")
-	}
-	// The first matching text is the field label. Focus its editor to the right.
-	r, ok := tt.Find(a.T("set.retries"))
-	if !ok {
-		t.Fatal("missing field")
-	}
-	tt.ClickAt(r.X+220, r.Y+r.H/2)
-	tt.Type("0")
-	tt.Frame()
-	if a.cfg.work.Watch.MaxRetries == nil || *a.cfg.work.Watch.MaxRetries != 0 || !a.cfg.dirty() {
-		t.Fatalf("explicit zero not retained %q", tt.Texts())
+	a.cfg.work.Model = "deepseek/deepseek-chat"
+	syncFrame(a, tt)
+	if !a.cfg.dirty() {
+		t.Fatal("expected dirty draft after changing default model")
 	}
 	if f.called("save config") {
-		t.Fatal("typing saved configuration")
+		t.Fatal("editing saved configuration immediately")
 	}
 	click(t, tt, a.T("common.save"))
 	framesUntil(t, tt, func() bool { return !a.isBusy("config.save") })
@@ -163,7 +152,7 @@ func TestApprovalInvalidatedByScopeChange(t *testing.T) {
 	}
 }
 
-func TestScopeProjectionAndRemovingLastLocalOverride(t *testing.T) {
+func TestScopeProjectionFollowsDraft(t *testing.T) {
 	f := sampleClient()
 	f.inventory.Repos = append(f.inventory.Repos, engine.WatchRepo{Name: "klarkxy/fork", Sources: []string{"owner"}, Flags: []string{"fork"}})
 	a := newTestApp(f)
@@ -174,7 +163,13 @@ func TestScopeProjectionAndRemovingLastLocalOverride(t *testing.T) {
 	if before[repoFilterWatched]+1 != after[repoFilterWatched] {
 		t.Fatalf("scope did not update %v -> %v", before, after)
 	}
-	a.cfg.work.Watch.IncludeForks = false
+	if a.cfg.base.Watch.IncludeForks {
+		t.Fatal("preview changed saved scope")
+	}
+	a.cfg.discard()
+	if _, restored := a.repoRows(); before != restored {
+		t.Fatal("discard did not restore scope")
+	}
 	row := store.RepoConfig{Name: "klarkxy/doro", MaxLines: 42}
 	a.storeRepo(row)
 	if store.FindRepo(a.cfg.work, row.Name) == nil {
@@ -184,6 +179,20 @@ func TestScopeProjectionAndRemovingLastLocalOverride(t *testing.T) {
 	a.storeRepo(row)
 	if a.cfg.dirty() {
 		t.Fatal("reset left a shadow repository")
+	}
+}
+
+func TestSettingsOmitsDirectionCapRow(t *testing.T) {
+	app, tester := newWindow(t, sampleClient())
+	app.jumpSettings("review")
+	syncFrame(app, tester)
+	if !tester.HasText(app.T("field.intensity")) || !tester.HasText(app.T("field.plan")) {
+		t.Fatal("missing review intensity or plan setting")
+	}
+	for _, removed := range []string{"审查方向上限", "Review direction cap", "レビュー項目数の上限"} {
+		if tester.HasText(removed) {
+			t.Fatalf("unexpected direction cap row %q in settings", removed)
+		}
 	}
 }
 
@@ -201,7 +210,7 @@ func TestOlderServiceAndUnknownNotificationTarget(t *testing.T) {
 	if _, err := a.Refresh(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	tt := ui.NewTester(a.View, 1180, 760)
+	tt := openTester(t, a.View, 1180, 760, ui.TesterOptions{})
 	framesUntil(t, tt, func() bool { return a.prs.detail != nil && !a.prs.detail.loading })
 	if !tt.HasText(a.T("alert.oldDesktop")) {
 		t.Fatal("missing service compatibility notice")
@@ -221,24 +230,23 @@ func TestOlderServiceAndUnknownNotificationTarget(t *testing.T) {
 	}
 }
 
-func TestSettingsDirectionLimitsFollowService(t *testing.T) {
+func TestQuotaAlertOpensLimitsWithOptionalAssistant(t *testing.T) {
 	f := sampleClient()
-	f.status.DirectionLimits = map[string]api.DirectionRange{"light": {Min: 2, Max: 5}, "heavy": {Min: 4, Max: 9}}
-	a, tt := newWindow(f)
-	a.navigate(PageSettings)
-	tt.Frame()
-	if !tt.HasText("2 – 5") {
-		t.Fatal("missing service default")
+	f.status.Alerts = []api.Alert{{Code: "dayQuota"}}
+	a, tt := newWindow(t, f)
+	defer a.stopAssistantStream()
+	alerts := a.collectAlerts()
+	if len(alerts) != 1 || alerts[0].text != a.T("alert.dayQuota") {
+		t.Fatalf("alerts = %+v", alerts)
 	}
-	a.cfg.work.Intensity = "heavy"
-	tt.Frame()
-	if !tt.HasText("4 – 9") || tt.HasText("2 – 5") {
-		t.Fatal("unsaved intensity used the wrong limits")
+	alerts[0].run()
+	syncFrame(a, tt)
+	if a.page != string(PageSettings) || !tt.HasText(a.T("field.tokens")) {
+		t.Fatal("quota alert did not open limit controls")
 	}
-	a.cfg.work.Intensity = "medium"
-	tt.Frame()
-	if !tt.HasText(a.T("set.automatic")) {
-		t.Fatal("no fallback for older service")
+	click(t, tt, a.T("set.openAssistant"))
+	if a.page != string(PageAssistant) || a.assistant.input != a.T("asst.prefillLimits") {
+		t.Fatalf("quota alert did not open assistant with prefill: page=%s input=%q", a.page, a.assistant.input)
 	}
 }
 
@@ -268,9 +276,9 @@ func TestTimeDisplayAndReceiptLinks(t *testing.T) {
 func TestGitHubAccountActionsAreExplicit(t *testing.T) {
 	f := sampleClient()
 	f.auth.Accounts = append(f.auth.Accounts, api.GitHubManagedAccount{Login: "other", Source: "keyring"})
-	a, tt := newWindow(f)
+	a, tt := newWindow(t, f)
 	a.jumpSettings("github")
-	tt.Frame()
+	syncFrame(a, tt)
 	tt.Frame()
 	click(t, tt, a.T("gh.switch"))
 	if !a.settings.github.confirm || f.called("select other") {

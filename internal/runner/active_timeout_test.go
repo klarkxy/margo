@@ -45,6 +45,8 @@ func TestActiveTimeoutAcrossOverflowRetryAndHomeFailover(t *testing.T) {
 	server := httptest.NewServer(http.NotFoundHandler())
 	defer server.Close()
 	cfg := store.DefaultConfig()
+	cfg.SurveyTurns = store.TurnLimits{FirstReminder: 4, SecondReminder: 7, Max: 12}
+	cfg.ReviewerTurns = store.ReviewerTurns{FirstReminder: 5, Interval: 3}
 	const home, peer, backup = "home/gpt-4.1", "peer/gpt-4.1", "backup/gpt-4.1"
 	for _, provider := range []string{"home", "peer", "backup"} {
 		if err := secret.Set(provider, "test"); err != nil {
@@ -79,6 +81,12 @@ func TestActiveTimeoutAcrossOverflowRetryAndHomeFailover(t *testing.T) {
 			// charges must advance without consuming the fresh request.
 			opts.Fresh = tc.name == "fresh before first save"
 			run := func(ctx context.Context, pass review.Options) (review.Result, error) {
+				if pass.ReviewerTurns != cfg.ReviewerTurns {
+					t.Fatalf("reviewer turns lost on pass %d: %+v", len(limits)+1, pass.ReviewerTurns)
+				}
+				if pass.SurveyTurns != cfg.SurveyTurns {
+					t.Fatalf("survey turns lost on pass %d: %+v", len(limits)+1, pass.SurveyTurns)
+				}
 				if pass.Fresh != opts.Fresh || review.FreshCheckpointPending(ctx) != opts.Fresh {
 					t.Fatalf("pass %d: fresh=%v pending=%v", len(limits)+1, pass.Fresh, review.FreshCheckpointPending(ctx))
 				}

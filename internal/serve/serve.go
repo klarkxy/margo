@@ -221,7 +221,7 @@ func runService(ctx context.Context, logw io.Writer, predecessor string, newGitH
 			gitx.SetGitHubUser(ghCfg.User)
 			w.SetGitHub(client)
 		},
-		Config: loadRuntimeConfig, ConfigFile: configFile, Sampler: sampler, Pool: pool, Live: live,
+		Config: loadRuntimeConfig, ConfigFile: configFile, Sampler: sampler, Pool: pool, Live: live, StateDir: stateDir,
 	})
 	addr, stopServer, err := api.Listen(ctx, handler, "")
 	if err != nil {

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,9 +24,6 @@ const (
 	stageConservativeFilter reviewStage = "conservative-filter"
 	stageReviewer           reviewStage = "reviewer"
 	stageRecheck            reviewStage = "recheck"
-
-	defaultSurveyMaxTurns    = 60
-	defaultDirectionMaxTurns = 45
 )
 
 // defaultStageEffort returns the stage-tiered reasoning effort used when the
@@ -60,9 +56,6 @@ func resolveStageEffort(explicitEffort string, stage reviewStage, intensity stri
 
 type reviewScaleBudget struct {
 	Tier                 string
-	MaxDirections        int
-	SurveyMaxTurns       int
-	DirectionMaxTurns    int
 	SoftOutputTokenLimit int
 }
 
@@ -86,17 +79,11 @@ func diffScaleMetrics(input *source.ReviewInput) (reviewedFiles int, changedLine
 	return reviewedFiles, changedLines
 }
 
-// reviewScaleBudgetFor adapts maxDirections, survey/direction turn caps, and
-// the soft output-token budget to diff size and review intensity.
+// reviewScaleBudgetFor adapts the soft
+// output-token budget to diff size and review intensity.
 func reviewScaleBudgetFor(input *source.ReviewInput, intensity string) reviewScaleBudget {
 	files, lines := diffScaleMetrics(input)
 	return reviewScaleBudgetForSize(files, lines, intensity)
-}
-
-// DirectionLimitRange describes the smallest and largest direction caps
-// across diff sizes for the given intensity. Individual plans can use fewer.
-func DirectionLimitRange(intensity string) (int, int) {
-	return reviewScaleBudgetForSize(0, 0, intensity).MaxDirections, reviewScaleBudgetForSize(math.MaxInt, math.MaxInt, intensity).MaxDirections
 }
 
 func reviewScaleBudgetForSize(files, lines int, intensity string) reviewScaleBudget {
@@ -107,33 +94,21 @@ func reviewScaleBudgetForSize(files, lines int, intensity string) reviewScaleBud
 	case lines <= 100 && files <= 3:
 		b = reviewScaleBudget{
 			Tier:                 "small",
-			MaxDirections:        3,
-			SurveyMaxTurns:       12,
-			DirectionMaxTurns:    16,
 			SoftOutputTokenLimit: 24_000,
 		}
 	case lines <= 400 && files <= 10:
 		b = reviewScaleBudget{
 			Tier:                 "medium",
-			MaxDirections:        5,
-			SurveyMaxTurns:       20,
-			DirectionMaxTurns:    24,
 			SoftOutputTokenLimit: 48_000,
 		}
 	case lines <= 1200 && files <= 25:
 		b = reviewScaleBudget{
 			Tier:                 "large",
-			MaxDirections:        6,
-			SurveyMaxTurns:       30,
-			DirectionMaxTurns:    35,
 			SoftOutputTokenLimit: 80_000,
 		}
 	default:
 		b = reviewScaleBudget{
 			Tier:                 "xlarge",
-			MaxDirections:        8,
-			SurveyMaxTurns:       40,
-			DirectionMaxTurns:    45,
 			SoftOutputTokenLimit: 120_000,
 		}
 	}
@@ -142,55 +117,25 @@ func reviewScaleBudgetForSize(files, lines int, intensity string) reviewScaleBud
 	case store.IntensityMedium:
 		switch b.Tier {
 		case "small":
-			b.MaxDirections = 4
-			b.SurveyMaxTurns = 16
-			b.DirectionMaxTurns = 22
 			b.SoftOutputTokenLimit = 36_000
 		case "medium":
-			b.MaxDirections = 6
-			b.SurveyMaxTurns = 26
-			b.DirectionMaxTurns = 32
 			b.SoftOutputTokenLimit = 64_000
 		case "large":
-			b.MaxDirections = 9
-			b.SurveyMaxTurns = 40
-			b.DirectionMaxTurns = 45
 			b.SoftOutputTokenLimit = 100_000
 		default:
-			b.MaxDirections = 12
-			b.SurveyMaxTurns = 50
-			b.DirectionMaxTurns = 45
 			b.SoftOutputTokenLimit = 150_000
 		}
 	case store.IntensityHeavy:
 		switch b.Tier {
 		case "small":
-			b.MaxDirections = 6
-			b.SurveyMaxTurns = 24
-			b.DirectionMaxTurns = 30
 			b.SoftOutputTokenLimit = 60_000
 		case "medium":
-			b.MaxDirections = 8
-			b.SurveyMaxTurns = 36
-			b.DirectionMaxTurns = 40
 			b.SoftOutputTokenLimit = 100_000
 		case "large":
-			b.MaxDirections = 12
-			b.SurveyMaxTurns = 50
-			b.DirectionMaxTurns = 45
 			b.SoftOutputTokenLimit = 160_000
 		default:
-			b.MaxDirections = 12
-			b.SurveyMaxTurns = 60
-			b.DirectionMaxTurns = 45
 			b.SoftOutputTokenLimit = 220_000
 		}
-	}
-	if b.MaxDirections < minDirections {
-		b.MaxDirections = minDirections
-	}
-	if b.MaxDirections > maxDirections {
-		b.MaxDirections = maxDirections
 	}
 	return b
 }

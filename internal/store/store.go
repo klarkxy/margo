@@ -359,6 +359,8 @@ type ModelSettings struct {
 	Effort         string `json:"effort,omitempty"`
 	IdleTimeout    string `json:"idle_timeout,omitempty"`
 	MaxConcurrency int    `json:"max_concurrency,omitempty"`
+	ContextWindow  int    `json:"context_window,omitempty"`
+	MaxOutput      int    `json:"max_output,omitempty"`
 }
 
 const DefaultWorkerConcurrency = 8
@@ -386,6 +388,48 @@ func ModelConcurrency(cfg Config, selection string) int {
 		}
 	}
 	return 0
+}
+
+// LookupModelLimits resolves explicit per-model context_window and max_output
+// overrides field-by-field across the original selection, canonical endpoint,
+// and safe bare model ID (skipping bare keys that resolve to another configured
+// provider).
+func LookupModelLimits(cfg Config, selection, bareModelID string) (contextWindow, maxOutput int) {
+	if len(cfg.Models) == 0 {
+		return 0, 0
+	}
+	canon := CanonicalModelEndpoint(cfg, selection)
+	keys := make([]string, 0, 3)
+	addKey := func(k string) {
+		if k == "" || slices.Contains(keys, k) {
+			return
+		}
+		keys = append(keys, k)
+	}
+	addKey(selection)
+	addKey(canon)
+	if bareModelID != "" && bareModelID != selection {
+		collides := ValidateModelSelection(cfg, bareModelID) == nil && CanonicalModelEndpoint(cfg, bareModelID) != canon
+		if !collides {
+			addKey(bareModelID)
+		}
+	}
+	for _, key := range keys {
+		ms, ok := cfg.Models[key]
+		if !ok {
+			continue
+		}
+		if contextWindow <= 0 && ms.ContextWindow > 0 {
+			contextWindow = ms.ContextWindow
+		}
+		if maxOutput <= 0 && ms.MaxOutput > 0 {
+			maxOutput = ms.MaxOutput
+		}
+		if contextWindow > 0 && maxOutput > 0 {
+			break
+		}
+	}
+	return contextWindow, maxOutput
 }
 
 func LookupModelSettings(models map[string]ModelSettings, selection, bareModelID string) (ModelSettings, string) {
@@ -420,6 +464,8 @@ type Config struct {
 	Plan               string                   `json:"plan"`
 	ProcessPriority    string                   `json:"process_priority,omitempty"`
 	Intensity          string                   `json:"intensity,omitempty"`
+	SurveyTurns        TurnLimits               `json:"survey_turns,omitzero"`
+	ReviewerTurns      ReviewerTurns            `json:"reviewer_turns,omitzero"`
 	IdleTimeout        string                   `json:"idle_timeout,omitempty"`
 	Timeout            string                   `json:"timeout,omitempty"`
 	MaxLines           int                      `json:"max_lines,omitempty"`
@@ -1171,6 +1217,12 @@ func ValidCLIFSBackend(s string) bool {
 }
 
 func validateConfig(cfg Config) error {
+	if err := cfg.SurveyTurns.Validate(); err != nil {
+		return fmt.Errorf("survey_turns: %w", err)
+	}
+	if err := cfg.ReviewerTurns.Validate(); err != nil {
+		return fmt.Errorf("reviewer_turns: %w", err)
+	}
 	if cfg.FS.Backend != "" && !ValidFSBackend(cfg.FS.Backend) {
 		return fmt.Errorf("invalid fs.backend %q (must be local, git-tree, or layerfs)", cfg.FS.Backend)
 	}
@@ -1297,8 +1349,14 @@ func validateConfig(cfg Config) error {
 		if settings.MaxConcurrency < 0 {
 			return fmt.Errorf("models[%q]: max_concurrency must not be negative", model)
 		}
-		if IsPoolSyntax(model) && (settings.Protocol != "" || settings.MaxConcurrency != 0) {
-			return fmt.Errorf("models[%q]: protocol and max_concurrency apply to concrete models, not @pool references", model)
+		if settings.ContextWindow < 0 {
+			return fmt.Errorf("models[%q]: context_window must not be negative", model)
+		}
+		if settings.MaxOutput < 0 {
+			return fmt.Errorf("models[%q]: max_output must not be negative", model)
+		}
+		if IsPoolSyntax(model) && (settings.Protocol != "" || settings.MaxConcurrency != 0 || settings.ContextWindow != 0 || settings.MaxOutput != 0) {
+			return fmt.Errorf("models[%q]: protocol, max_concurrency, context_window, and max_output apply to concrete models, not @pool references", model)
 		}
 	}
 	if cfg.Timeout != "" {

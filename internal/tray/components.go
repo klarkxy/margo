@@ -5,140 +5,313 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ELY-Open-Source/CrychicUI/button"
+	"github.com/ELY-Open-Source/CrychicUI/data"
+	"github.com/ELY-Open-Source/CrychicUI/display"
+	"github.com/ELY-Open-Source/CrychicUI/feedback"
+	"github.com/ELY-Open-Source/CrychicUI/icon"
+	"github.com/ELY-Open-Source/CrychicUI/kit"
+	"github.com/ELY-Open-Source/CrychicUI/layout"
+	"github.com/ELY-Open-Source/CrychicUI/overlay"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
-// Shared building blocks. Pages compose these and mygo widgets; nothing here
-// draws a widget mygo already has.
+// Shared building blocks built on CrychicUI and MyGo 1.0 primitives.
 
-// pageHeader is the title row of a page, with actions at its right.
-func pageHeader(c *ui.Context, title string, actions func()) {
-	p := pal(c)
-	ui.Row(c).FillWidth().Gap(sp2).Padding(sp4, sp5, sp3, sp5).AlignItems(ui.Center).Children(func() {
-		ui.Text(c, title).FontSize(fsTitle).Bold().TextColor(p.Text)
-		ui.Spacer(c)
-		if actions != nil {
-			actions()
+var (
+	fillStyle = s.Of(s.Width(s.Fill), s.Height(s.Fill))
+	fillW     = s.Width(s.Fill)
+	fillH     = s.Height(s.Fill)
+	grow1     = s.Of(s.Grow(1), s.MinWidth(0))
+	growV     = s.Of(s.Grow(1), s.MinHeight(0))
+)
+
+// sortedTable holds sort and selection state shared by usage and repo tables.
+// Its zero value is ready to use (account_identity resets it with sortedTable{}).
+type sortedTable struct {
+	order    ui.SortOrder
+	selected string
+}
+
+// sortedDataTable renders a CrychicUI data.DataTable synced to t.order.
+// When onPick is non-nil, clicking a row calls onPick with the row's key and
+// clears selection so it behaves as a drill-down action.
+func sortedDataTable[T any, K comparable, V ui.ListValue[T]](a *App, label string, items V, key func(T) K, cols []ui.TableColumn, cell func(item T, col int), t *sortedTable, height float32, onPick func(K)) ui.Element {
+	sortSig := bindSort(a, &t.order)
+	opts := data.DataTableOptions[K]{
+		Empty:  a.T("common.empty"),
+		Height: height,
+		Sort:   sortSig,
+	}
+	var rows *ui.Set[K]
+	if onPick != nil {
+		rows = ui.NewSet[K]()
+		opts.Rows = rows
+	}
+	el := data.DataTable(label, items, key, cols, cell, opts).Style(fillW)
+	el.OnChange(func() {
+		changed := false
+		if next := sortSig.Peek(); next != t.order {
+			t.order = next
+			changed = true
+		}
+		if onPick != nil && rows.PeekLen() > 0 {
+			keys := rows.PeekKeys()
+			rows.Clear()
+			if len(keys) > 0 {
+				onPick(keys[0])
+				changed = true
+			}
+		}
+		if changed {
+			a.bump()
 		}
 	})
+	return el
+}
+
+func readBool[B ui.BoolValue](v B) func() bool {
+	switch x := any(v).(type) {
+	case bool:
+		return func() bool { return x }
+	case func() bool:
+		return x
+	case ui.Reader[bool]:
+		return x.Get
+	default:
+		return func() bool { return false }
+	}
+}
+
+// pageHeader is the title row of a page, with actions at its right.
+func pageHeader[V ui.StringValue](title V, actions func()) ui.Element {
+	return layout.PageHeader(title, layout.PageHeaderOptions{Actions: actions}).
+		Style(s.Padding(sp4, sp5, sp3, sp5))
+}
+
+// selectionPanel themes a list container so selected rows use Margo's soft
+// accent surface and normal ink.
+func selectionPanel() ui.Element {
+	c := ui.Current()
+	return ui.Themed(func() *ui.Theme {
+		t := *c.Theme()
+		p := &lightPalette
+		if t.Dark {
+			p = &darkPalette
+		}
+		t.Accent, t.InactiveAccent, t.AccentText = p.AccentSoft, p.AccentSoft, p.Text
+		return &t
+	}).Style(fillW, growV, s.Background(s.Transparent))
+}
+
+// listRow renders one row in a master list, with an accent bar when selected.
+func listRow[B ui.BoolValue](selected B, height float32) ui.Element {
+	isSelected := readBool(selected)
+	return ui.Column().Style(
+		fillW, s.Height(height), s.Gap(sp1), s.Justify(s.Center),
+		s.Dynamic(func() s.Attr {
+			if isSelected() {
+				return s.Of(s.BorderWidth(0, 0, 0, 3), s.BorderColor(colAccentInk), s.Padding(sp2, sp3, sp2, sp3-3))
+			}
+			return s.Padding(sp2, sp3)
+		}),
+	)
 }
 
 // sectionTitle heads a group of content inside a page.
-func sectionTitle(c *ui.Context, title string, extra func()) {
-	p := pal(c)
-	ui.Row(c).FillWidth().Gap(sp2).AlignItems(ui.Center).Margin(sp4, 0, sp1, 0).Children(func() {
-		ui.Text(c, title).FontSize(fsSection).FontWeight(600).TextColor(p.Text)
+func sectionTitle[V ui.StringValue](title V, extra func()) ui.Element {
+	return ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Center), s.Margin(sp4, 0, sp1, 0)).Children(func() {
+		ui.Text(title).Style(s.FontSize(fsSection), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 		if extra != nil {
 			extra()
 		}
 	})
 }
 
-// chip is a short status label in a pill.
-func chip(c *ui.Context, text string, t tone) ui.Element {
-	fg, bg := pal(c).tone(t)
-	return ui.Text(c, text).FontSize(fsSmall).FontWeight(600).TextColor(fg).Background(bg).
-		Padding(1, 7).Radius(999).NoWrap()
+// chip is a short status label in a CrychicUI tinted pill.
+func chip[V ui.StringValue](text V, t tone) ui.Element {
+	fg, _ := toneColors(t)
+	return kit.Chip(text, fg)
+}
+
+// chipDyn is a chip whose text and tone both follow reactive getters.
+func chipDyn(text func() string, t func() tone) ui.Element {
+	return kit.Chip(text, func() s.Color {
+		fg, _ := toneColors(t())
+		return fg
+	})
+}
+
+// badge is a filled CrychicUI display.Badge mapped from margo's tone.
+func badge[V ui.StringValue](text V, t tone) ui.Element {
+	return display.Badge(text, display.BadgeOptions{Variant: toneBadge(t)})
 }
 
 // dot is a small colored circle.
-func dot(c *ui.Context, t tone) ui.Element {
-	fg, _ := pal(c).tone(t)
-	return ui.Box(c).Size(8, 8).Radius(4).Background(fg).Shrink(0)
+func dot(t tone) ui.Element {
+	fg, _ := toneColors(t)
+	return ui.Box().Style(s.Width(8), s.Height(8), s.Radius(4), s.Background(fg), s.NoShrink(true))
+}
+
+// dotDyn is a small colored circle whose tone follows a getter.
+func dotDyn(t func() tone) ui.Element {
+	return ui.Box().Style(s.Width(8), s.Height(8), s.Radius(4), s.NoShrink(true),
+		s.Background(func() s.Color {
+			fg, _ := toneColors(t())
+			return fg
+		}))
 }
 
 // muted is secondary text.
-func muted(c *ui.Context, text string) ui.Element {
-	return ui.Text(c, text).FontSize(fsSmall).TextColor(pal(c).Muted)
+func muted[V ui.StringValue](text V) ui.Element {
+	return kit.Muted(text).Style(s.FontSize(fsSmall))
 }
 
 // infoTip is a small help mark whose explanation shows on hover.
-func infoTip(c *ui.Context, text string) ui.Element {
-	return ui.Text(c, "ⓘ").FontSize(fsSmall).TextColor(pal(c).Faint).Tooltip(text).Label(text).Cursor(ui.CursorHelp)
+func infoTip[V ui.StringValue](text V) ui.Element {
+	return ui.Icon(icon.Must("info")).
+		Style(s.Width(13), s.Height(13), s.NoShrink(true), s.TextColor(colFaint), s.Cursor(s.CursorHelp)).
+		Tooltip(text).Label(text)
 }
 
-// emptyState is the placeholder of an empty page or list.
-func emptyState(c *ui.Context, title, body string) {
-	p := pal(c)
-	ui.Column(c).FillWidth().Padding(48, sp5).Gap(sp2).AlignItems(ui.Center).Children(func() {
-		ui.Text(c, title).FontSize(fsSection).FontWeight(600).TextColor(p.Muted)
-		if body != "" {
-			ui.Text(c, body).FontSize(fsBody).TextColor(p.Faint).TextAlign(ui.Center).MaxWidth(420)
+// emptyState is the placeholder of an empty page or list, built on CrychicUI.
+func emptyState(title, body string) ui.Element {
+	return emptyStateWith("inbox", title, body, "", nil)
+}
+
+// emptyStateWith renders a CrychicUI feedback.EmptyState with a custom Lucide
+// glyph and optional primary action button.
+func emptyStateWith(glyph, title, body, action string, onAction func()) ui.Element {
+	if title == "" {
+		title = " "
+	}
+	return ui.Column().Style(fillW, s.Padding(sp5, sp5), s.Align(s.Center)).Children(func() {
+		feedback.EmptyState(glyph, title, body, action, onAction)
+	})
+}
+
+// kv is one label and selectable value line.
+func kv[K, V ui.StringValue](label K, value V) ui.Element {
+	return ui.Row().Style(fillW, s.Gap(sp3), s.Align(s.Center)).Children(func() {
+		kit.Muted(label).Style(s.FontSize(fsBody), s.Width(140), s.NoShrink(true))
+		ui.Text(value).Style(s.FontSize(fsBody), s.TextColor(s.Palette.Text), grow1).Selectable()
+	})
+}
+
+func toneIconName(t tone) string {
+	switch t {
+	case toneSuccess:
+		return "check-circle"
+	case toneWarning:
+		return "alert-triangle"
+	case toneDanger:
+		return "alert-circle"
+	default:
+		return "info"
+	}
+}
+
+// banner is a full-width semantic notice strip with an optional CrychicUI action button.
+func banner(t tone, text, action string, onAction func()) ui.Element {
+	fg, bg := toneColors(t)
+	row := ui.Row().Style(fillW, s.Gap(sp3), s.Padding(sp2, sp5), s.Background(bg),
+		s.BorderWidth(0, 0, 1, 0), s.BorderColor(fg.Alpha(0.25)), s.Align(s.Center)).
+		Role(ui.RoleStatus)
+	return kit.Arrive(row, kit.From{Y: -6, Fade: 1}, 0).Children(func() {
+		ui.Icon(icon.Must(toneIconName(t))).Style(s.Width(15), s.Height(15), s.NoShrink(true), s.TextColor(fg))
+		ui.Text(text).Style(s.FontSize(fsBody), s.TextColor(fg), grow1)
+		if action != "" && onAction != nil {
+			button.Outline(action, onAction)
 		}
 	})
 }
 
-// kv is one label and value line.
-func kv(c *ui.Context, label, value string) {
-	p := pal(c)
-	ui.Row(c).FillWidth().Gap(sp3).Children(func() {
-		ui.Text(c, label).FontSize(fsBody).TextColor(p.Muted).Width(140).Shrink(0)
-		ui.Text(c, value).FontSize(fsBody).TextColor(p.Text).Grow(1).Selectable()
-	})
+// primaryButton is a CrychicUI solid accent button.
+func primaryButton[L ui.StringValue](label L, onClick func()) ui.Element {
+	return button.Solid(label, onClick)
 }
 
-// banner is a one-line notice with an optional action. It returns true when
-// the action is clicked.
-func banner(c *ui.Context, t tone, text, action string) bool {
-	fg, bg := pal(c).tone(t)
-	clicked := false
-	ui.Row(c).FillWidth().Gap(sp3).Padding(sp2, sp5).Background(bg).AlignItems(ui.Center).Children(func() {
-		dot(c, t)
-		ui.Text(c, text).FontSize(fsBody).TextColor(fg).Grow(1)
-		if action != "" && ui.Button(c, action).Clicked() {
-			clicked = true
+// actionButton is a CrychicUI outlined secondary button.
+func actionButton[L ui.StringValue](label L, onClick func()) ui.Element {
+	return button.Outline(label, onClick)
+}
+
+// ghostButton is a CrychicUI borderless tertiary button.
+func ghostButton[L ui.StringValue](label L, onClick func()) ui.Element {
+	return button.Ghost(label, onClick)
+}
+
+// dangerButton is a CrychicUI destructive button for actions that lose state.
+func dangerButton[L ui.StringValue](label L, onClick func()) ui.Element {
+	return button.Destructive(label, onClick)
+}
+
+// cardBox returns a CrychicUI card surface container for grouped content.
+func cardBox() ui.Element {
+	return kit.Card().BaseStyle(s.Padding(sp3, sp4), s.Gap(sp2)).Style(fillW)
+}
+
+// card renders content inside a CrychicUI card surface.
+func card(content func()) ui.Element {
+	return cardBox().Children(content)
+}
+
+// confirm mounts a CrychicUI ConfirmDialog or DangerDialog bound to *open.
+// onConfirm runs on confirmation; closing or cancelling clears *open and bumps.
+func confirm(a *App, open *bool, title, message, action string, danger bool, onConfirm func()) {
+	openSig := bindSignal(a, open)
+	cancelFn := func() {
+		*open = false
+		a.bump()
+	}
+	confirmFn := func(string) {
+		*open = false
+		if onConfirm != nil {
+			onConfirm()
 		}
-	})
-	return clicked
-}
-
-// dangerButton is a button for an action that loses something.
-func dangerButton(c *ui.Context, label string) ui.Element {
-	return ui.Button(c, label).TextColor(pal(c).Danger)
-}
-
-// card is a raised box for list items and grouped content.
-func card(c *ui.Context) ui.Element {
-	p := pal(c)
-	return ui.Column(c).FillWidth().Padding(sp3, sp4).Gap(sp2).Radius(radius).Background(p.Surface)
-}
-
-// confirm shows a modal question. It returns true in the frame the user
-// confirms; open is cleared on any answer.
-func confirm(c *ui.Context, a *App, open *bool, title, message, action string, danger bool) bool {
-	confirmed := false
-	ui.Modal(c, open, func() {
-		p := pal(c)
-		ui.Column(c).Width(420).Gap(sp3).Children(func() {
-			ui.Text(c, title).FontSize(fsSection).Bold().TextColor(p.Text)
-			if message != "" {
-				ui.Text(c, message).FontSize(fsBody).TextColor(p.Muted).LineHeight(1.45)
-			}
-			ui.Row(c).FillWidth().Gap(sp2).Justify(ui.End).Margin(sp2, 0, 0, 0).Children(func() {
-				if ui.Button(c, a.T("common.cancel")).Clicked() {
-					*open = false
-				}
-				var b ui.Element
-				if danger {
-					b = dangerButton(c, action)
-				} else {
-					b = ui.PrimaryButton(c, action)
-				}
-				if b.Clicked() {
-					*open = false
-					confirmed = true
-				}
-			})
+		a.bump()
+	}
+	if danger {
+		overlay.DangerDialog(title, message, openSig, overlay.DangerDialogOptions{
+			Cancel:   a.T("common.cancel"),
+			Confirm:  action,
+			OnAction: confirmFn,
+			OnClose:  cancelFn,
 		})
+		return
+	}
+	overlay.ConfirmDialog(title, message, openSig, overlay.ConfirmDialogOptions{
+		Cancel:   a.T("common.cancel"),
+		Confirm:  action,
+		OnAction: confirmFn,
+		OnClose:  cancelFn,
 	})
-	return confirmed
 }
 
-// scrollPage is the scrolling body of a page with the standard margins.
-func scrollPage(c *ui.Context, fn func()) {
-	ui.Scroll(c).Grow(1).FillWidth().Children(func() {
-		ui.Column(c).FillWidth().Padding(0, sp5, sp5, sp5).Gap(sp2).Children(fn)
+// confirmDynamic mounts a CrychicUI ConfirmDialog or DangerDialog whose title,
+// message, action label, and danger flag are computed when *open becomes true.
+func confirmDynamic(a *App, open *bool, title, message, action func() string, danger func() bool, onConfirm func()) {
+	ui.Show(func() bool {
+		a.watch()
+		return *open
+	}, func() {
+		t, m, act, d := title(), message(), action(), danger()
+		if t == "" {
+			t = a.T("common.confirm")
+		}
+		if act == "" {
+			act = a.T("common.confirm")
+		}
+		confirm(a, open, t, m, act, d, onConfirm)
 	})
+}
+
+// scrollPage is the scrolling body of a page with CrychicUI edge fade shadows.
+func scrollPage(fn func()) ui.Element {
+	return layout.ScrollArea(func() {
+		ui.Column().Style(fillW, s.Padding(0, sp5, sp5, sp5), s.Gap(sp2)).Children(fn)
+	}).Style(growV, fillW)
 }
 
 // Formatting ----------------------------------------------------------------

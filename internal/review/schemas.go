@@ -66,17 +66,10 @@ type Direction struct {
 }
 
 func directionsSchema() json.RawMessage {
-	return directionsSchemaWithMax(maxDirections)
+	return planSchema(assessmentPropertyJSON)
 }
 
-func directionsSchemaWithMax(maxDirs int) json.RawMessage {
-	return planSchema(maxDirs, assessmentPropertyJSON)
-}
-
-func planSchema(maxDirs int, assessment string) json.RawMessage {
-	if maxDirs <= 0 {
-		maxDirs = maxDirections
-	}
+func planSchema(assessment string) json.RawMessage {
 	return json.RawMessage(fmt.Sprintf(`{
   "type": "object",
   "required": ["directions"],
@@ -84,7 +77,6 @@ func planSchema(maxDirs int, assessment string) json.RawMessage {
     "directions": {
       "type": "array",
       "minItems": 1,
-      "maxItems": %d,
       "items": {
         "type": "object",
         "required": ["name", "focus", "questions"],
@@ -98,7 +90,7 @@ func planSchema(maxDirs int, assessment string) json.RawMessage {
     },
     "assessment": %s
   }
-}`, maxDirs, assessment))
+}`, assessment))
 }
 
 func rechecksSchema() json.RawMessage {

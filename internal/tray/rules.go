@@ -7,6 +7,9 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/ELY-Open-Source/CrychicUI/button"
+	"github.com/ELY-Open-Source/CrychicUI/layout"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/store"
@@ -32,6 +35,7 @@ func (a *App) editRule(i int) {
 	if i >= 0 {
 		e.draft = store.CloneRouteConfig(a.cfg.work.Routes[i])
 	}
+	a.bump()
 }
 
 func (a *App) editPerson(i int) {
@@ -41,19 +45,7 @@ func (a *App) editPerson(i int) {
 	if i >= 0 {
 		e.user = a.cfg.work.People[i]
 	}
-}
-
-func moveItem[T any](rows []T, from, to int) {
-	if from < 0 || to < 0 || from >= len(rows) || to >= len(rows) || from == to {
-		return
-	}
-	item := rows[from]
-	if from < to {
-		copy(rows[from:to], rows[from+1:to+1])
-	} else {
-		copy(rows[to+1:from+1], rows[to:from])
-	}
-	rows[to] = item
+	a.bump()
 }
 
 func (a *App) ruleAction(action string) string {
@@ -82,128 +74,190 @@ func (a *App) ruleSummary(r store.RouteConfig) string {
 	return strings.Join(conditions, ", ") + "  →  " + strings.Join(outcome, " · ")
 }
 
-func (a *App) rulesView(c *ui.Context) {
+func (a *App) rulesView() {
 	cfg := &a.cfg.work
 	e := &a.repos.rule
-	scrollPage(c, func() {
-		sectionTitle(c, a.T("rule.ordered"), func() { infoTip(c, a.T("rule.orderHint")) })
-		from, to, remove := -1, -1, -1
-		for j, rule := range cfg.Routes {
-			row := ui.Row(c.Key(j)).FillWidth().Gap(sp2).Padding(sp2, 0).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(pal(c).Divider)
-			row.Children(func() {
-				ui.Text(c, fmt.Sprintf("%02d", j+1)).TextColor(pal(c).Muted).Drag(draggedRule(j)).Padding(sp2).Tooltip(a.T("rule.move"))
-				ui.Column(c).Grow(1).Gap(sp1).Children(func() {
-					ui.Text(c, fallback(rule.Name, a.T("rule.unnamed"))).FontWeight(600).SingleLine()
-					summary := a.ruleSummary(rule)
-					muted(c, summary).MaxLines(2).Tooltip(summary)
-				})
-				if ui.Button(c, "↑").Label(a.T("rule.up")).Disabled(j == 0).Clicked() {
-					from, to = j, j-1
-				}
-				if ui.Button(c, "↓").Label(a.T("rule.down")).Disabled(j == len(cfg.Routes)-1).Clicked() {
-					from, to = j, j+1
-				}
-				if ui.Button(c, a.T("common.edit")).Clicked() {
-					a.editRule(j)
-				}
-				if dangerButton(c, a.T("common.remove")).Clicked() {
-					remove = j
+
+	refSig := bindSignal(a, &e.ref)
+	authorSig := bindSignal(a, &e.author)
+
+	scrollPage(func() {
+		sectionTitle(a.T("rule.ordered"), func() { infoTip(a.T("rule.orderHint")) })
+		ui.Dynamic(func() {
+			a.watch()
+			if len(cfg.Routes) == 0 {
+				muted(a.T("rule.noRules"))
+				return
+			}
+			ui.Column().Style(fillW).Children(func() {
+				for j, rule := range cfg.Routes {
+					idx := j
+					cur := rule
+					dragOver := ui.NewSignal(false)
+					row := ui.Row().Key(idx).Style(
+						fillW, s.Gap(sp2), s.Padding(sp2, 0), s.Align(s.Center),
+						s.BorderWidth(0, 0, 1, 0), s.BorderColor(colDivider),
+						s.When(dragOver, s.Background(colAccentSoft)),
+					)
+					row.OnDragOver(func(_ draggedRule, over bool) {
+						dragOver.Set(over)
+					}).OnDrop(func(source draggedRule, _ ui.Point) {
+						dragOver.Set(false)
+						moveItem(cfg.Routes, int(source), idx)
+						a.bump()
+					}).Children(func() {
+						ui.Text(fmt.Sprintf("%02d", idx+1)).
+							Style(s.TextColor(s.Palette.TextMuted), s.Padding(sp2), s.Cursor(s.CursorGrab)).
+							Drag(draggedRule(idx)).Tooltip(a.T("rule.move"))
+						ui.Column().Style(grow1, s.Gap(sp1)).Children(func() {
+							ui.Text(fallback(cur.Name, a.T("rule.unnamed"))).Style(s.FontWeight(s.Semibold), s.SingleLine(true))
+							summary := a.ruleSummary(cur)
+							muted(summary).Style(s.MaxLines(2)).Tooltip(summary)
+						})
+						button.IconButton(a.T("rule.up"), "chevron-up", func() {
+							moveItem(cfg.Routes, idx, idx-1)
+							a.bump()
+						}).Disabled(idx == 0)
+						button.IconButton(a.T("rule.down"), "chevron-down", func() {
+							moveItem(cfg.Routes, idx, idx+1)
+							a.bump()
+						}).Disabled(idx == len(cfg.Routes)-1)
+						button.Outline(a.T("common.edit"), func() {
+							a.editRule(idx)
+						})
+						dangerButton(a.T("common.remove"), func() {
+							if idx < len(cfg.Routes) {
+								cfg.Routes = slices.Delete(cfg.Routes, idx, idx+1)
+								a.bump()
+							}
+						})
+					})
 				}
 			})
-			if _, yes := ui.DragOver[draggedRule](row); yes {
-				row.Background(pal(c).AccentSoft)
-			}
-			if source, ok := ui.Drop[draggedRule](row); ok {
-				from, to = int(source), j
-			}
-		}
-		if remove >= 0 {
-			cfg.Routes = slices.Delete(cfg.Routes, remove, remove+1)
-		} else {
-			moveItem(cfg.Routes, from, to)
-		}
-		if len(cfg.Routes) == 0 {
-			muted(c, a.T("rule.noRules"))
-		}
-		sectionTitle(c, a.T("rule.people"), func() {
-			ui.Spacer(c)
-			if ui.Button(c, a.T("rule.addPerson")).Clicked() {
+		})
+
+		sectionTitle(a.T("rule.people"), func() {
+			ui.Spacer()
+			button.Outline(a.T("rule.addPerson"), func() {
 				a.editPerson(-1)
-			}
+			})
 		})
-		remove = -1
-		for j, p := range cfg.People {
-			ui.Row(c.Key("person" + p.Login)).FillWidth().Gap(sp3).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "@"+p.Login).Grow(1)
-				muted(c, p.Model+"  "+p.Effort)
-				if ui.Button(c, a.T("common.edit")).Clicked() {
-					a.editPerson(j)
-				}
-				if dangerButton(c, a.T("common.remove")).Clicked() {
-					remove = j
+		ui.Dynamic(func() {
+			a.watch()
+			if len(cfg.People) == 0 {
+				muted(a.T("rule.noPeople"))
+				return
+			}
+			ui.Column().Style(fillW, s.Gap(sp1)).Children(func() {
+				for j, p := range cfg.People {
+					idx := j
+					person := p
+					ui.Row().Key("person"+person.Login).Style(fillW, s.Gap(sp3), s.Align(s.Center)).Children(func() {
+						ui.Text("@" + person.Login).Style(grow1)
+						muted(person.Model + "  " + person.Effort)
+						button.Outline(a.T("common.edit"), func() {
+							a.editPerson(idx)
+						})
+						dangerButton(a.T("common.remove"), func() {
+							if idx < len(cfg.People) {
+								cfg.People = slices.Delete(cfg.People, idx, idx+1)
+								a.bump()
+							}
+						})
+					})
 				}
 			})
-		}
-		if remove >= 0 {
-			cfg.People = slices.Delete(cfg.People, remove, remove+1)
-		}
-		if len(cfg.People) == 0 {
-			muted(c, a.T("rule.noPeople"))
-		}
-		sectionTitle(c, a.T("rule.test"), func() { infoTip(c, a.T("rule.testHint")) })
-		ui.Row(c).FillWidth().Gap(sp2).AlignItems(ui.Center).Children(func() {
-			if ui.TextInput(c, &e.ref).Placeholder(a.T("rule.ref")).Grow(1).Label(a.T("rule.ref")).Changed() {
-				e.result = nil
-				e.errorText = ""
-			}
-			if ui.TextInput(c, &e.author).Placeholder(a.T("rule.author")).Width(142).Label(a.T("rule.author")).Changed() {
-				e.result = nil
-				e.errorText = ""
-			}
-			if ui.PrimaryButton(c, a.T("rule.run")).Disabled(!a.snap.Online || !a.snap.Status.Workbench || a.isBusy("rule.test") || strings.TrimSpace(e.ref) == "").Clicked() {
-				a.testRule()
-			}
 		})
-		if e.errorText != "" {
-			ui.Text(c, e.errorText).TextColor(pal(c).Danger).FillWidth().Selectable()
-		}
-		if len(e.result) > 0 && e.resultConfig != nil {
-			if !reflect.DeepEqual(*e.resultConfig, cloneConfig(*cfg)) {
-				muted(c, a.T("rule.changed"))
-			} else {
-				a.ruleResults(c, e.result)
-			}
-		}
+
+		sectionTitle(a.T("rule.test"), func() { infoTip(a.T("rule.testHint")) })
+		ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Center)).Children(func() {
+			ui.TextInput(refSig).Placeholder(a.T("rule.ref")).Label(a.T("rule.ref")).Style(grow1).OnChange(func() {
+				e.ref = refSig.Peek()
+				e.result = nil
+				e.errorText = ""
+				a.bump()
+			})
+			ui.TextInput(authorSig).Placeholder(a.T("rule.author")).Label(a.T("rule.author")).Style(s.Width(142)).OnChange(func() {
+				e.author = authorSig.Peek()
+				e.result = nil
+				e.errorText = ""
+				a.bump()
+			})
+			button.Solid(a.T("rule.run"), func() {
+				a.testRule()
+			}).Disabled(func() bool {
+				a.watch()
+				return !a.snap.Online || !a.snap.Status.Workbench || a.isBusy("rule.test") || strings.TrimSpace(e.ref) == ""
+			})
+		})
+
+		ui.Show(func() bool { a.watch(); return e.errorText != "" }, func() {
+			ui.Text(func() string { a.watch(); return e.errorText }).
+				Style(s.TextColor(colDangerInk), fillW).Selectable()
+		})
+		ui.Show(func() bool { a.watch(); return len(e.result) > 0 && e.resultConfig != nil }, func() {
+			ui.Dynamic(func() {
+				a.watch()
+				if len(e.result) == 0 || e.resultConfig == nil {
+					return
+				}
+				if !reflect.DeepEqual(*e.resultConfig, cloneConfig(*cfg)) {
+					muted(a.T("rule.changed"))
+				} else {
+					a.ruleResults(e.result)
+				}
+			})
+		})
 	})
-	if e.rev != a.cfg.revision {
-		e.edit = false
-		e.person = false
-		e.showPreview = false
-	}
-	a.ruleDialogs(c)
+
+	a.ruleDialogs()
 }
 
-func (a *App) ruleDialogs(c *ui.Context) {
+func (a *App) ruleDialogs() {
 	cfg := &a.cfg.work
 	e := &a.repos.rule
 	r := &e.draft
-	a.formDialog(c.Key("edit-rule"), a.T("rule.edit"), &e.edit, func() {
-		textField(c, "rule.name", a.T("rule.name"), &r.Name, "")
-		a.tokensField(c, "rule.repos", &r.Repos, nil)
-		a.tokensField(c, "rule.authors", &r.Authors, []string{"OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR", "FIRST_TIMER", "NONE"})
-		a.tokensField(c, "rule.who", &r.Who, []string{"me", "requested", "!me", "!requested"})
-		fieldRow(c, a.T("rule.action"), a.T("rule.orderHint"), func() {
-			selectChoice(c, a.T("rule.action"), &r.Action, []choice{{store.RouteActionReview, a.ruleAction("review")}, {store.RouteActionSkip, a.ruleAction("skip")}, {"", a.ruleAction("")}})
-		})
-		a.modelField(c, "rule.model", a.T("field.model"), &r.Model, cfg.Model)
-		effortField(c, a, &r.Effort, cfg.Effort)
-		intensityField(c, a, &r.Intensity, cfg.Intensity)
-		planField(c, a, &r.Plan, cfg.Plan)
-		optText(c, a, "rule.timeout", a.T("field.timeout"), a.T("field.duration"), &r.Timeout, cfg.Timeout)
-		optBool(c, a, a.T("field.auto"), "", &r.AutoPost, cfg.Watch.AutoPost)
-		if err := store.ValidateRoutes([]store.RouteConfig{*r}, cfg.Pools); err != nil {
-			ui.Text(c, err.Error()).TextColor(pal(c).Danger).FillWidth()
+
+	ui.Watch(func() bool {
+		a.watch()
+		return (e.edit || e.person || e.showPreview) && e.rev != a.cfg.revision
+	}, func(stale, _ bool) {
+		if stale {
+			e.edit = false
+			e.person = false
+			e.showPreview = false
+			a.bump()
 		}
+	})
+
+	a.formDialog(a.T("rule.edit"), &e.edit, func() {
+		textField(a, "rule.name", a.T("rule.name"), &r.Name, "")
+		a.tokensField("rule.repos", &r.Repos, nil)
+		a.tokensField("rule.authors", &r.Authors, []string{"OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR", "FIRST_TIMER", "NONE"})
+		a.tokensField("rule.who", &r.Who, []string{"me", "requested", "!me", "!requested"})
+		fieldRow(a.T("rule.action"), a.T("rule.orderHint"), func() {
+			selectChoice(a, a.T("rule.action"), &r.Action, []choice{
+				{store.RouteActionReview, a.ruleAction("review")},
+				{store.RouteActionSkip, a.ruleAction("skip")},
+				{"", a.ruleAction("")},
+			})
+		})
+		a.modelField("rule.model", a.T("field.model"), &r.Model, cfg.Model)
+		effortField(a, &r.Effort, cfg.Effort)
+		intensityField(a, &r.Intensity, cfg.Intensity)
+		planField(a, &r.Plan, cfg.Plan)
+		optText(a, "rule.timeout", a.T("field.timeout"), a.T("field.duration"), &r.Timeout, cfg.Timeout)
+		optBool(a, a.T("field.auto"), "", &r.AutoPost, cfg.Watch.AutoPost)
+		ruleErr := ui.NewMemo(func() string {
+			a.watch()
+			if err := store.ValidateRoutes([]store.RouteConfig{*r}, cfg.Pools); err != nil {
+				return err.Error()
+			}
+			return ""
+		})
+		ui.Show(func() bool { return ruleErr.Get() != "" }, func() {
+			ui.Text(ruleErr).Style(s.TextColor(colDangerInk), fillW)
+		})
 	}, a.T("common.done"), func() bool { return store.ValidateRoutes([]store.RouteConfig{*r}, cfg.Pools) == nil }, func() {
 		rule := store.CloneRouteConfig(*r)
 		if e.index < 0 {
@@ -212,6 +266,7 @@ func (a *App) ruleDialogs(c *ui.Context) {
 			cfg.Routes[e.index] = rule
 		}
 	})
+
 	okPerson := func() bool {
 		if !store.ValidOwner(e.user.Login) {
 			return false
@@ -223,13 +278,16 @@ func (a *App) ruleDialogs(c *ui.Context) {
 		}
 		return true
 	}
-	a.formDialog(c.Key("edit-person"), a.T("rule.people"), &e.person, func() {
-		textField(c, "person.login", a.T("rule.author"), &e.user.Login, "GitHub")
-		a.modelField(c, "person.model", a.T("field.model"), &e.user.Model, cfg.Model)
-		effortField(c, a, &e.user.Effort, cfg.Effort)
-		if !okPerson() && e.user.Login != "" {
-			ui.Text(c, a.T("rule.invalid")).TextColor(pal(c).Danger)
-		}
+	a.formDialog(a.T("rule.people"), &e.person, func() {
+		textField(a, "person.login", a.T("rule.author"), &e.user.Login, "GitHub")
+		a.modelField("person.model", a.T("field.model"), &e.user.Model, cfg.Model)
+		effortField(a, &e.user.Effort, cfg.Effort)
+		ui.Show(func() bool {
+			a.watch()
+			return !okPerson() && e.user.Login != ""
+		}, func() {
+			ui.Text(a.T("rule.invalid")).Style(s.TextColor(colDangerInk))
+		})
 	}, a.T("common.done"), okPerson, func() {
 		if e.index < 0 {
 			cfg.People = append(cfg.People, e.user)
@@ -237,28 +295,46 @@ func (a *App) ruleDialogs(c *ui.Context) {
 			cfg.People[e.index] = e.user
 		}
 	})
-	ui.Modal(c.Key("rule-preview"), &e.showPreview, func() {
-		_, h := c.Size()
-		ui.Column(c).Width(550).Gap(sp3).Children(func() {
-			ui.Text(c, a.T("rule.preview")).FontSize(fsSection).Bold()
-			ui.Scroll(c).FillWidth().MaxHeight(h - 220).Children(func() {
-				ui.Column(c).FillWidth().Gap(sp2).Children(func() {
-					p := e.preview
-					for _, hit := range p.RuleHits {
-						ui.Text(c, a.Tf("rule.hits", hit.Index+1, hit.Name, hit.OpenPRs, hit.UnknownPRs)).FillWidth()
-					}
-					muted(c, a.Tf("rule.unmatched", p.UnmatchedOpenPRs, p.UnknownOpenPRs))
-					if !p.UnknownCountsKnown {
-						ui.Text(c, a.T("cfg.incomplete")).TextColor(pal(c).Warning)
-					}
-					for _, r := range p.RepoHits {
-						muted(c, a.Tf("rule.repoHit", r.Name, r.ReviewPRs, r.SkipPRs, r.UnknownPRs)).FillWidth()
-					}
+
+	previewOpen := bindSignal(a, &e.showPreview)
+	ui.Watch(previewOpen.Get, func(v, prev bool) {
+		if !v && prev && e.showPreview {
+			e.showPreview = false
+			a.bump()
+		}
+	})
+	size := ui.Current().Size()
+	ui.Dialog(previewOpen, func(panel ui.Element) {
+		panel.Style(
+			s.MaxWidth(600),
+			s.Width(func() s.Length { return s.Px(min(590, max(320, size.Get().Width-50))) }),
+		)
+		ui.Dynamic(func() {
+			a.watch()
+			p := e.preview
+			ui.Column().Style(fillW, s.Gap(sp3)).Children(func() {
+				ui.Text(a.T("rule.preview")).Style(s.FontSize(fsSection), s.FontWeight(s.Bold))
+				layout.ScrollArea(func() {
+					ui.Column().Style(fillW, s.Gap(sp2)).Children(func() {
+						for _, hit := range p.RuleHits {
+							ui.Text(a.Tf("rule.hits", hit.Index+1, hit.Name, hit.OpenPRs, hit.UnknownPRs)).Style(fillW)
+						}
+						muted(a.Tf("rule.unmatched", p.UnmatchedOpenPRs, p.UnknownOpenPRs))
+						if !p.UnknownCountsKnown {
+							ui.Text(a.T("cfg.incomplete")).Style(s.TextColor(s.Palette.Warning))
+						}
+						for _, rh := range p.RepoHits {
+							muted(a.Tf("rule.repoHit", rh.Name, rh.ReviewPRs, rh.SkipPRs, rh.UnknownPRs)).Style(fillW)
+						}
+					})
+				}).Style(fillW, s.MaxHeight(func() s.Length { return s.Px(max(180, size.Get().Height-220)) }))
+				ui.Row().Style(fillW, s.Justify(s.End)).Children(func() {
+					button.Outline(a.T("common.close"), func() {
+						e.showPreview = false
+						a.bump()
+					})
 				})
 			})
-			if ui.Button(c, a.T("common.close")).Clicked() {
-				e.showPreview = false
-			}
 		})
 	})
 }
@@ -289,6 +365,7 @@ func (a *App) testRule() {
 	in := api.RuleTest{Ref: e.ref, Author: e.author, Config: cloneConfig(a.cfg.work)}
 	var results []store.EffectiveSetting
 	e.result, e.errorText = nil, ""
+	a.bump()
 	a.query("rule.test", func(ctx context.Context) error {
 		var err error
 		results, err = a.client.TestRules(ctx, in)
@@ -305,22 +382,25 @@ func (a *App) testRule() {
 	})
 }
 
-func (a *App) ruleResults(c *ui.Context, settings []store.EffectiveSetting) {
-	for _, key := range []string{"review.rule", "review.decision", "review.auto_post", "model", "effort", "intensity", "plan", "timeout", "idle_timeout", "max_lines", "language", "inline_min_severity"} {
-		for _, s := range settings {
-			if key != s.Key {
-				continue
-			}
-			ui.Row(c.Key(s.Key)).FillWidth().Gap(sp2).Padding(sp1, 0).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, s.Key).Width(158)
-				ui.Text(c, fallback(s.Value, "—")).Selectable().Grow(1)
-				muted(c, s.Source).Selectable().MaxWidth(230)
-				if s.Note != "" {
-					infoTip(c, s.Note)
+func (a *App) ruleResults(settings []store.EffectiveSetting) {
+	ui.Column().Style(fillW).Children(func() {
+		for _, key := range []string{"review.rule", "review.decision", "review.auto_post", "model", "effort", "intensity", "plan", "timeout", "idle_timeout", "max_lines", "language", "inline_min_severity"} {
+			for _, st := range settings {
+				if key != st.Key {
+					continue
 				}
-			})
+				cur := st
+				ui.Row().Key(cur.Key).Style(fillW, s.Gap(sp2), s.Padding(sp1, 0), s.Align(s.Center)).Children(func() {
+					ui.Text(cur.Key).Style(s.Width(158), s.NoShrink(true))
+					ui.Text(fallback(cur.Value, "—")).Style(grow1).Selectable()
+					muted(cur.Source).Style(s.MaxWidth(230)).Selectable()
+					if cur.Note != "" {
+						infoTip(cur.Note)
+					}
+				})
+			}
 		}
-	}
+	})
 }
 
 func init() {
