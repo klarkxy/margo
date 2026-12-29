@@ -101,7 +101,7 @@ go build -o margo-tray ./cmd/margo-tray
 ./margo-tray
 ```
 
-Place both binaries in the same directory and run `margo gui` to open the window. Choose **Running** and a PR to see its review directions and each worker's live output. Closing the window hides it. The tray menu lets you quit and either stop the service or keep it running. Use `margo serve stop` to stop the service from a terminal.
+Place both binaries in the same directory and run `margo gui` to open the window. Choose **Active** (or filter by **Reviewing**) and select a PR to see its review directions and each worker's live output. Closing the window hides it. The tray menu lets you quit and either stop the service or keep it running. Use `margo serve stop` to stop the service from a terminal.
 
 ## Offline model metadata snapshot
 

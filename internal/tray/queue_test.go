@@ -102,6 +102,43 @@ func TestEmptiedScopeCanBeCleared(t *testing.T) {
 	}
 }
 
+func TestScopeCountsMatchActiveQuery(t *testing.T) {
+	a, tt := newWindow(t, sampleClient())
+	click(t, tt, a.T("pr.all"))
+	a.prs.query = "fei-craft/ds-bot"
+	syncFrame(a, tt)
+	want := []scopeCount{{queueWaiting, 2}, {queueFailed, 1}}
+	got := a.scopeCounts()
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("scope counts under query = %v, want %v", got, want)
+	}
+	click(t, tt, scopeButton(a, queueWaiting))
+	if rows := a.visiblePRs(); a.prs.scope != queueWaiting || len(rows) != 2 {
+		t.Fatalf("waiting scope under query: scope=%q rows=%d", a.prs.scope, len(rows))
+	}
+	click(t, tt, scopeButton(a, queueFailed))
+	if rows := a.visiblePRs(); a.prs.scope != queueFailed || len(rows) != 1 || rows[0].Key != "fei-craft/ds-bot#4616" {
+		t.Fatalf("failed scope under query: scope=%q rows=%v", a.prs.scope, rows)
+	}
+	// When the query excludes every item in the active scope, the chip stays
+	// visible at count 0 so the user can clear it.
+	a.prs.query = "klarkxy/margo"
+	syncFrame(a, tt)
+	if rows := a.visiblePRs(); len(rows) != 0 {
+		t.Fatalf("expected 0 visible rows under mismatched query+scope, got %d", len(rows))
+	}
+	click(t, tt, a.T(string(queueFailed))+" 0")
+	if a.prs.scope != "" {
+		t.Fatalf("active scope did not clear at count 0: %q", a.prs.scope)
+	}
+	if rows := a.visiblePRs(); len(rows) != 1 || rows[0].Key != "klarkxy/margo#414" {
+		t.Fatalf("clearing scope under query showed unexpected rows: %v", rows)
+	}
+	if scopes := a.scopeCounts(); len(scopes) != 0 {
+		t.Fatalf("single matching state should hide scope bar when unscoped, got %v", scopes)
+	}
+}
+
 func TestQueueMatchesTrayAndExplainsBudget(t *testing.T) {
 	f := sampleClient()
 	v := f.prs[6]

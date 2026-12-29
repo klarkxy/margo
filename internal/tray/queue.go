@@ -108,12 +108,14 @@ type scopeCount struct {
 	count int
 }
 
-// scopeCounts lists the states in the chosen view. The chosen scope stays in
-// the list when its last pull request leaves, so it can always be cleared.
+// scopeCounts lists the states matching the chosen view and search query. The
+// chosen scope stays in the list when its last pull request leaves, so it can
+// always be cleared.
 func (a *App) scopeCounts() []scopeCount {
+	q := strings.ToLower(strings.TrimSpace(a.prs.query))
 	counts := map[queueScope]int{}
 	for _, it := range a.snap.Items {
-		if inFilter(it, a.prs.filter) {
+		if inFilter(it, a.prs.filter) && matchesPRQuery(it, q) {
 			counts[queueFor(it)]++
 		}
 	}
