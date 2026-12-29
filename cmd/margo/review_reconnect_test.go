@@ -139,7 +139,12 @@ func (s *receiptServices) server(t *testing.T, original bool, progress func(http
 
 func restarting(w http.ResponseWriter, _ *http.Request) {
 	w.WriteHeader(503)
-	_ = json.NewEncoder(w).Encode(map[string]string{"code": "restarting", "error": "service is restarting"})
+	_ = json.NewEncoder(w).Encode(map[string]string{"code": api.DaemonRestarting, "error": "service is restarting"})
+}
+
+func stopping(w http.ResponseWriter, _ *http.Request) {
+	w.WriteHeader(http.StatusServiceUnavailable)
+	_ = json.NewEncoder(w).Encode(map[string]string{"code": api.DaemonStopping, "error": "service is stopping"})
 }
 
 func TestReceiptWaitFollowsReplacement(t *testing.T) {
@@ -361,7 +366,7 @@ func TestReceiptReconnectServeFileGap(t *testing.T) {
 }
 
 func TestReceiptReconnectBound(t *testing.T) {
-	for _, mode := range []string{"no-service", "old-handoff", "restarting", "identity", "starting", "recovery-failed", "unauthorized", "legacy"} {
+	for _, mode := range []string{"no-service", "old-handoff", "restarting", "identity", "starting", "stopping", "stopping-read", "recovery-failed", "unauthorized", "legacy"} {
 		t.Run(mode, func(t *testing.T) {
 			s := receiptSetup(t)
 			old := reviewReconnectTimeout
@@ -372,6 +377,9 @@ func TestReceiptReconnectBound(t *testing.T) {
 				if mode == "starting" {
 					s.readiness = api.DaemonStarting
 				}
+				if mode == "stopping" {
+					s.readiness = api.DaemonStopping
+				}
 				if mode == "recovery-failed" {
 					s.readiness = api.DaemonRecoveryFailed
 				}
@@ -381,6 +389,8 @@ func TestReceiptReconnectBound(t *testing.T) {
 						_ = json.NewEncoder(w).Encode(transferProgress("finished"))
 					case "restarting":
 						restarting(w, r)
+					case "stopping-read":
+						stopping(w, r)
 					case "identity":
 						w.WriteHeader(503)
 						_ = json.NewEncoder(w).Encode(map[string]string{"code": "identity_pending"})
@@ -389,7 +399,7 @@ func TestReceiptReconnectBound(t *testing.T) {
 					case "legacy":
 						http.NotFound(w, r)
 					default:
-						t.Error("read partial journal during recovery failure")
+						t.Error("read partial journal during non-ready service state")
 					}
 				})
 			}
@@ -401,9 +411,16 @@ func TestReceiptReconnectBound(t *testing.T) {
 				t.Fatalf("exit %d out=%q stderr=%q", code, out, stderr)
 			}
 			switch mode {
-			case "unauthorized", "legacy":
+			case "unauthorized", "legacy", "stopping-read":
 				if s.reads.Load() != 2 {
 					t.Fatalf("retried fatal response %d times", s.reads.Load()-1)
+				}
+				if mode == "stopping-read" && !strings.Contains(stderr, "service is stopping") {
+					t.Fatalf("missing stopping error: %s", stderr)
+				}
+			case "stopping":
+				if s.reads.Load() != 1 || !strings.Contains(stderr, api.DaemonStopping) {
+					t.Fatalf("stopping state reads=%d stderr=%q", s.reads.Load(), stderr)
 				}
 			case "recovery-failed":
 				if !strings.Contains(stderr, "recovery_failed") {
@@ -416,6 +433,67 @@ func TestReceiptReconnectBound(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestReceiptWaitStopsOnDaemonStopping(t *testing.T) {
+	t.Run("pr-wait", func(t *testing.T) {
+		s := receiptSetup(t)
+		var n atomic.Int32
+		s.server(t, true, func(w http.ResponseWriter, r *http.Request) {
+			if n.Add(1) == 1 {
+				_ = json.NewEncoder(w).Encode(requestProgress("queued", nil))
+				return
+			}
+			stopping(w, r)
+		})
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		var code int
+		out, stderr := captureOutput(t, func() { code = runPRContext(ctx, []string{"o/r#7", "--json"}) })
+		if code != 1 || ctx.Err() != nil || out != "" || s.reads.Load() != 2 || !strings.Contains(stderr, "service is stopping") || s.cancels.Load()+s.blind.Load() != 0 {
+			t.Fatalf("pr-wait stopping: exit=%d reads=%d out=%q stderr=%q", code, s.reads.Load(), out, stderr)
+		}
+	})
+
+	t.Run("jobs-wait", func(t *testing.T) {
+		s := receiptSetup(t)
+		s.server(t, true, stopping)
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		var code int
+		out, stderr := captureOutput(t, func() {
+			code = runJobsActionContext(ctx, "wait", []string{receiptID, "--json", "--timeout", "2s"})
+		})
+		if code != 1 || ctx.Err() != nil || !json.Valid([]byte(out)) || s.reads.Load() != 1 || !strings.Contains(out, "service is stopping") || s.cancels.Load()+s.blind.Load() != 0 {
+			t.Fatalf("jobs-wait stopping: exit=%d reads=%d out=%q stderr=%q", code, s.reads.Load(), out, stderr)
+		}
+	})
+
+	t.Run("draft-fetch", func(t *testing.T) {
+		receiptSetup(t)
+		var drafts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/drafts/d1" {
+				drafts.Add(1)
+				stopping(w, r)
+				return
+			}
+			t.Errorf("unexpected request during stopping draft fetch: %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}))
+		t.Cleanup(srv.Close)
+		w := reviewWait{
+			client:  api.NewClient(srv.URL, "old-test-token"),
+			receipt: engine.ReviewReceipt{PR: state.NewPRKey("o", "r", 7), RequestID: receiptID, AttemptID: newReviewID, Account: "me"},
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		_, _, err := w.Draft(ctx, "d1")
+		var apiErr *api.Error
+		if !errors.As(err, &apiErr) || apiErr.Status != http.StatusServiceUnavailable || apiErr.Code != api.DaemonStopping || drafts.Load() != 1 {
+			t.Fatalf("draft stopping: drafts=%d err=%v", drafts.Load(), err)
+		}
+	})
 }
 
 func TestReceiptReopenInterruptedManual(t *testing.T) {

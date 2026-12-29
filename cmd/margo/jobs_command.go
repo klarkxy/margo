@@ -57,7 +57,7 @@ func runJobs(args []string) int {
 		return reportJobError(*asJSON, "", "", 2, errors.New("expected at most one attempt ID or request ID"))
 	}
 	if fs.NArg() == 1 && !state.ValidAttemptID(fs.Arg(0)) && !state.ValidRequestID(fs.Arg(0)) {
-		return reportJobError(*asJSON, fs.Arg(0), "", 2, fmt.Errorf("invalid attempt ID %q", fs.Arg(0)))
+		return reportJobError(*asJSON, fs.Arg(0), "", 2, fmt.Errorf("invalid attempt ID or request ID %q", fs.Arg(0)))
 	}
 	ctx := context.Background()
 	reqID := ""
@@ -237,6 +237,9 @@ func runJobsActionContext(ctx context.Context, action string, args []string) int
 	id := fs.Arg(0)
 	byRequest := action == "wait" && state.ValidRequestID(id)
 	if !byRequest && !state.ValidAttemptID(id) {
+		if action == "wait" {
+			return reportJobError(*asJSON, id, "", 2, fmt.Errorf("invalid attempt ID or request ID %q", id))
+		}
 		return reportJobError(*asJSON, id, "", 2, fmt.Errorf("invalid attempt ID %q", id))
 	}
 	var timeout time.Duration

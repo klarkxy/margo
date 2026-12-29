@@ -36,6 +36,8 @@ func isFatalPollError(err error) bool {
 		switch apiErr.Status {
 		case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusConflict:
 			return true
+		case http.StatusServiceUnavailable:
+			return apiErr.Code == api.DaemonStopping
 		}
 	}
 	return false

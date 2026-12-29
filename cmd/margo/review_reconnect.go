@@ -61,9 +61,10 @@ func reviewConnectionLost(err error) bool {
 	}
 	var failure *api.Error
 	if errors.As(err, &failure) {
-		// Draining services can reject writes with "restarting" while a
-		// read on their stopped actor still returns the old engine error.
-		return failure.Status == http.StatusServiceUnavailable && (failure.Code == "restarting" || failure.Code == "identity_pending") ||
+		// Draining restarts reject requests with DaemonRestarting while a
+		// read on a stopped actor can still return engine.ErrStopped.
+		// DaemonStopping is terminal and must not trigger reconnection.
+		return failure.Status == http.StatusServiceUnavailable && (failure.Code == api.DaemonRestarting || failure.Code == "identity_pending") ||
 			failure.Status == http.StatusInternalServerError && failure.Message == engine.ErrStopped.Error()
 	}
 	var network net.Error
@@ -81,7 +82,7 @@ func discoverReviewService(ctx context.Context) (*api.Client, error) {
 		return nil, err
 	}
 	switch status.Readiness {
-	case api.DaemonStarting, "restarting":
+	case api.DaemonStarting, api.DaemonRestarting:
 		return nil, errHandoff
 	case api.DaemonReady, "":
 		return c, nil

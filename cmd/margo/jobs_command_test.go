@@ -194,8 +194,20 @@ func TestJobsShowsStageAndJSONContracts(t *testing.T) {
 	}
 	out, _ = captureOutput(t, func() { code = runJobs([]string{"missing", "--json"}) })
 	var failure struct{ Error string }
-	if err := json.Unmarshal([]byte(out), &failure); err != nil || code != 2 || !strings.Contains(failure.Error, "invalid attempt ID") {
+	if err := json.Unmarshal([]byte(out), &failure); err != nil || code != 2 || !strings.Contains(failure.Error, "invalid attempt ID or request ID") {
 		t.Fatalf("usage json exit=%d out=%q err=%v", code, out, err)
+	}
+	out, _ = captureOutput(t, func() { code = runJobs([]string{"wait", "missing", "--json"}) })
+	failure.Error = ""
+	if err := json.Unmarshal([]byte(out), &failure); err != nil || code != 2 || !strings.Contains(failure.Error, "invalid attempt ID or request ID") {
+		t.Fatalf("wait usage json exit=%d out=%q err=%v", code, out, err)
+	}
+	for _, badRetry := range []string{"missing", receiptID} {
+		out, _ = captureOutput(t, func() { code = runJobs([]string{"retry", badRetry, "--json"}) })
+		failure.Error = ""
+		if err := json.Unmarshal([]byte(out), &failure); err != nil || code != 2 || !strings.Contains(failure.Error, "invalid attempt ID") || strings.Contains(failure.Error, "request ID") {
+			t.Fatalf("retry %q usage json exit=%d out=%q err=%v", badRetry, code, out, err)
+		}
 	}
 }
 
