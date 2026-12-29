@@ -111,7 +111,7 @@ func (a *App) submitReview(m manualForm, repo string, num int) {
 	m.params.Timeout = strings.TrimSpace(m.params.Timeout)
 	m.params.FollowAutoPost = false
 	if !validManualTimeout(m.params.Timeout) {
-		a.toast(a.T("trial.invalid"))
+		a.toast(a.T("pr.timeoutHint"))
 		return
 	}
 	if !a.canAct() || m.retryID != "" && !a.retryCurrent(m, repo, num) {

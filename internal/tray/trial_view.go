@@ -135,7 +135,7 @@ func (a *App) trialScope(t *reviewTrial) {
 				t.errorText = ""
 				t.loading = false
 				t.effects = nil
-				if !validManualTimeout(t.duration) {
+				if dur, err := time.ParseDuration(strings.TrimSpace(t.duration)); strings.TrimSpace(t.duration) != "" && (err != nil || dur <= 0) {
 					t.errorText = a.T("trial.invalid")
 				}
 				a.bump()

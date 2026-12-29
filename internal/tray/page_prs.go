@@ -56,7 +56,7 @@ func (d *prDetails) disclosure(key string, open bool) *bool {
 
 type manualForm struct {
 	retryID, lastAttemptID, head, account string
-	open                                  bool
+	open, advanced                        bool
 	repo, number                          string
 	params                                state.ReviewParams
 }
