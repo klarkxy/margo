@@ -61,6 +61,17 @@ func (h *Handler) activeGitHubUser() string {
 	return strings.TrimSpace(c.User)
 }
 
+// The file may already name the target while the live client still uses
+// another account. Without a client, activating a dedicated login always
+// requires fresh consent, even when the configured name matches.
+func (h *Handler) githubAccountChanges(configured, target string) bool {
+	target = strings.TrimSpace(target)
+	if cur := h.currentGitHub(); cur != nil {
+		return !strings.EqualFold(strings.TrimSpace(cur.User), target)
+	}
+	return target != "" || strings.TrimSpace(configured) != ""
+}
+
 func (h *Handler) restartRequiredFor(cfg store.Config) bool {
 	configured := strings.TrimSpace(cfg.GitHub.User)
 	cur := h.currentGitHub()
@@ -306,12 +317,11 @@ func (h *Handler) activateDedicatedAccountLocked(ctx context.Context, configFile
 		return err
 	}
 	saved, err := h.saveGitHubConfigLocked(configFile, func(cfg *store.Config) {
-		switching := !strings.EqualFold(strings.TrimSpace(cfg.GitHub.User), verifiedLogin)
-		cfg.GitHub.User = verifiedLogin
-		cfg.GitHub.Accounts = store.AddGitHubAccount(cfg.GitHub.Accounts, verifiedLogin)
-		if switching && cfg.AnyAutoPostEnabled() {
+		if h.githubAccountChanges(cfg.GitHub.User, verifiedLogin) {
 			cfg.DisableAllAutoPost()
 		}
+		cfg.GitHub.User = verifiedLogin
+		cfg.GitHub.Accounts = store.AddGitHubAccount(cfg.GitHub.Accounts, verifiedLogin)
 	})
 	if err != nil {
 		rollbackSecret()
@@ -597,7 +607,7 @@ func (h *Handler) registerGitHubAuth(configFile *ConfigFile) {
 			}
 			var saved store.Config
 			saved, err = h.saveGitHubConfigLocked(configFile, func(cfg *store.Config) {
-				if strings.TrimSpace(cfg.GitHub.User) != "" && cfg.AnyAutoPostEnabled() {
+				if h.githubAccountChanges(cfg.GitHub.User, "") {
 					cfg.DisableAllAutoPost()
 				}
 				cfg.GitHub.User = ""
