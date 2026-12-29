@@ -553,15 +553,21 @@ func (c *Client) doRawTracked(ctx context.Context, method, path string, payload 
 	if pullPage {
 		// Numeric pagination URLs belong to the original repository admission key.
 		displayPath = listing.first
+		if listing.attempt != nil {
+			*listing.attempt = pullAttemptState{}
+		}
 	}
 	var record func(error)
 	var admitted bool
 	read := !writeRequest(method, displayPath, body)
 	limits, limited := ctx.Value(limitsKey{}).(readLimits)
+	parent := ctx
 	if read {
-		parent := ctx
 		defer func() {
 			if err != nil {
+				if pullPage && listing.attempt != nil && !listing.attempt.observed {
+					listing.attempt.observe(parent, nil, err)
+				}
 				if !admitted && parent.Value(checksBudgetKey{}) != nil && errors.Is(err, context.DeadlineExceeded) {
 					err = errors.Join(ErrReadHeld, err)
 				}
@@ -710,8 +716,19 @@ func (c *Client) doRawTracked(ctx context.Context, method, path string, payload 
 	}
 	if read && (limited || pullPage) {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, limits.timeout)
-		defer cancel()
+		if pullPage {
+			ctx, cancel = context.WithTimeoutCause(ctx, limits.timeout, errPullPageTimeout)
+			pageCtx := ctx
+			defer func() {
+				if err != nil && listing.attempt != nil {
+					listing.attempt.observe(parent, pageCtx, err)
+				}
+				cancel()
+			}()
+		} else {
+			ctx, cancel = context.WithTimeout(ctx, limits.timeout)
+			defer cancel()
+		}
 		req = req.WithContext(ctx)
 	}
 	probe, _ := ctx.Value(prAttemptKey{}).(*bool)

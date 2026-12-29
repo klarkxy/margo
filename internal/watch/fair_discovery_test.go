@@ -102,11 +102,183 @@ func TestFairDiscoveryAndSlowPullPages(t *testing.T) {
 		if len(order) == 0 || len(order) >= 4 || s.ErrorCode != "partial_timeout" || !second.LastFullCoverageAt.Equal(first.LastFullCoverageAt) || s.LastOpenCount != 4 || second.AutoHolds["o/r00"] == "" || second.Scans["o/r19"].State != "not_attempted" {
 			t.Fatalf("order=%v scan=%+v tail=%+v", order, s, second.Scans["o/r19"])
 		}
+		if s.Metrics.Failure != gh.PullFailureRoundBudget || s.Metrics.FailedPage != 3 || s.Metrics.Pages != 2 || s.Metrics.HTTP < 52*time.Second || s.Metrics.FailedHTTP >= 30*time.Second {
+			t.Fatalf("expected round_budget on page 3, got metrics=%+v", s.Metrics)
+		}
 		order = nil
 		slow = 0
 		third := poll()
 		if order[0] == "/repos/o/r00/pulls" || third.Scans["o/r19"].State != "success" || !third.LastFullCoverageAt.After(first.LastFullCoverageAt) {
 			t.Fatalf("recovery order=%v tail=%+v", order, third.Scans["o/r19"])
+		}
+	})
+}
+
+func TestMultiRoundOverlapSlowPagesAndFairRotation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := scanConfig(4)
+		cache := NewMemoryPullsCache()
+		var mode string
+		var order []string
+		client := &gh.Client{BaseURL: "https://fixture.invalid", HTTP: &http.Client{Transport: accessTransport(func(r *http.Request) (*http.Response, error) {
+			h := http.Header{}
+			body := "[]"
+			switch {
+			case r.URL.Path == "/user":
+				body = `{"login":"o"}`
+			case r.URL.Path == "/graphql":
+				body = `{"data":{"viewer":{"login":"o"},"repository":null}}`
+			case strings.HasSuffix(r.URL.Path, "/pulls"):
+				order = append(order, r.URL.Path)
+				if r.URL.Path == "/repos/o/r00/pulls" {
+					page := 1
+					fmt.Sscan(r.URL.Query().Get("page"), &page)
+					switch mode {
+					case "overlap":
+						time.Sleep(150 * time.Millisecond)
+						if page < 4 {
+							h.Set("Link", fmt.Sprintf(`</repos/o/r00/pulls?page=%d>; rel="next"`, page+1))
+						}
+						prNum := 100 + page
+						if page == 4 {
+							prNum = 103 // Overlap between pages 3 and 4.
+						}
+						h.Set("ETag", fmt.Sprintf("overlap-%d", page))
+						body = fmt.Sprintf(`[{"number":%d,"state":"open","head":{"sha":"h%d"}}]`, prNum, prNum)
+					case "page_timeout":
+						delay := 200 * time.Millisecond
+						if page == 2 {
+							delay = 40 * time.Second // Exceeds 30s single-page limit while round budget remains.
+						}
+						select {
+						case <-time.After(delay):
+						case <-r.Context().Done():
+							return nil, r.Context().Err()
+						}
+						if page < 4 {
+							h.Set("Link", fmt.Sprintf(`</repos/o/r00/pulls?page=%d>; rel="next"`, page+1))
+						}
+						h.Set("ETag", fmt.Sprintf("slow-%d", page))
+						body = fmt.Sprintf(`[{"number":%d,"state":"open","head":{"sha":"h%d"}}]`, 100+page, 100+page)
+					case "round_budget":
+						select {
+						case <-time.After(26 * time.Second):
+						case <-r.Context().Done():
+							return nil, r.Context().Err()
+						}
+						if page < 4 {
+							h.Set("Link", fmt.Sprintf(`</repos/o/r00/pulls?page=%d>; rel="next"`, page+1))
+						}
+						h.Set("ETag", fmt.Sprintf("budget-%d", page))
+						body = fmt.Sprintf(`[{"number":%d,"state":"open","head":{"sha":"h%d"}}]`, 100+page, 100+page)
+					default:
+						time.Sleep(100 * time.Millisecond)
+						etag := fmt.Sprintf("ok-%d", page)
+						h.Set("ETag", etag)
+						if page < 4 {
+							h.Set("Link", fmt.Sprintf(`</repos/o/r00/pulls?page=%d>; rel="next"`, page+1))
+						}
+						if r.Header.Get("If-None-Match") == etag {
+							return &http.Response{StatusCode: http.StatusNotModified, Header: h, Body: http.NoBody}, nil
+						}
+						body = fmt.Sprintf(`[{"number":%d,"state":"open","head":{"sha":"h%d"}}]`, 100+page, 100+page)
+					}
+				} else {
+					body = `[{"number":1,"state":"open","head":{"sha":"other"}}]`
+				}
+			}
+			return &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader(body))}, nil
+		})}}
+		client.Scheduler = gh.NewReadScheduler()
+		defer client.Scheduler.Close()
+		w := New(Options{GitHub: client, Pulls: cache})
+		ctx := scanContext(t.Context(), policy.NewGitHubReadGate(time.Now, nil))
+		poll := func() (Result, DiscoverySnapshot) {
+			t.Helper()
+			order = nil
+			res, err := w.Poll(ctx, cfg, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, repoRes := range res.Repos {
+				if err := w.SavePullsCache(repoRes); err != nil {
+					t.Fatal(err)
+				}
+			}
+			w.RecordPoll(t.Context(), *res.Outcome)
+			return res, w.DiscoverySnapshot()
+		}
+
+		// Round 1: healthy baseline establishes trusted 4-page cache and coverage.
+		mode = "ok"
+		_, round1 := poll()
+		trustedCache, _ := cache.GetPullsCache("o/r00")
+		if trustedCache == "" || round1.LastFullCoverageAt.IsZero() || round1.Scans["o/r00"].LastOpenCount != 4 || len(round1.AutoHolds) != 0 {
+			t.Fatalf("round 1 baseline = %+v cache=%q", round1, trustedCache)
+		}
+
+		// Round 2: adjacent-page overlap on pages 3 and 4 preserves cache and scans other repos.
+		mode = "overlap"
+		_, round2 := poll()
+		afterOverlap, _ := cache.GetPullsCache("o/r00")
+		s2 := round2.Scans["o/r00"]
+		if afterOverlap != trustedCache || s2.State != "failed" || s2.ErrorCode != "partial_overlapping_pages" ||
+			s2.Metrics.Failure != gh.PullFailureOverlap || s2.Metrics.FailedPage != 4 || s2.Metrics.OverlapPage != 3 ||
+			s2.Metrics.Pages != 3 || s2.Metrics.Requests != 4 || s2.Metrics.FailedQueue <= 0 || s2.Metrics.FailedHTTP <= 0 ||
+			s2.Metrics.Queue <= s2.Metrics.FailedQueue || s2.Metrics.HTTP <= s2.Metrics.FailedHTTP ||
+			s2.LastOpenCount != 4 || !s2.LastSuccessAt.Equal(round1.LastFullCoverageAt) ||
+			round2.AutoHolds["o/r00"] != string(policy.ReasonScanUnverified) || !round2.LastFullCoverageAt.Equal(round1.LastFullCoverageAt) {
+			t.Fatalf("round 2 overlap scan=%+v holds=%v", s2, round2.AutoHolds)
+		}
+		for _, other := range []string{"o/r01", "o/r02", "o/r03"} {
+			if round2.Scans[other].State != "success" || round2.AutoHolds[other] != "" {
+				t.Fatalf("round 2 starved %s: %+v", other, round2.Scans[other])
+			}
+		}
+
+		// Round 3: single-page 30s timeout on page 2 while round budget remains; other repos still scan.
+		mode = "page_timeout"
+		_, round3 := poll()
+		afterPageTimeout, _ := cache.GetPullsCache("o/r00")
+		s3 := round3.Scans["o/r00"]
+		if afterPageTimeout != trustedCache || s3.State != "failed" || s3.ErrorCode != "partial_timeout" ||
+			s3.Metrics.Failure != gh.PullFailurePageTimeout || s3.Metrics.FailedPage != 2 || s3.Metrics.Pages != 1 ||
+			s3.Metrics.Requests != 2 || s3.Metrics.FailedHTTP != 30*time.Second || s3.Metrics.FailedQueue <= 0 ||
+			s3.LastOpenCount != 4 || round3.AutoHolds["o/r00"] != string(policy.ReasonScanUnverified) ||
+			!round3.LastFullCoverageAt.Equal(round1.LastFullCoverageAt) {
+			t.Fatalf("round 3 page timeout scan=%+v holds=%v", s3, round3.AutoHolds)
+		}
+		for _, other := range []string{"o/r01", "o/r02", "o/r03"} {
+			if round3.Scans[other].State != "success" {
+				t.Fatalf("round 3 starved %s after single-page timeout: %+v", other, round3.Scans[other])
+			}
+		}
+
+		// Round 4: multi-page slow requests exhaust the outer round budget on page 3.
+		mode = "round_budget"
+		res4, round4 := poll()
+		afterBudget, _ := cache.GetPullsCache("o/r00")
+		s4 := round4.Scans["o/r00"]
+		if afterBudget != trustedCache || s4.State != "failed" || s4.ErrorCode != "partial_timeout" ||
+			s4.Metrics.Failure != gh.PullFailureRoundBudget || s4.Metrics.FailedPage != 3 || s4.Metrics.Pages != 2 ||
+			s4.Metrics.Requests != 3 || s4.Metrics.FailedHTTP <= 0 || s4.Metrics.FailedHTTP >= 30*time.Second ||
+			res4.Outcome.Summary.FailureKind != "timeout" || s4.LastOpenCount != 4 ||
+			round4.Scans["o/r01"].State != "not_attempted" || round4.Scans["o/r03"].State != "not_attempted" ||
+			!round4.LastFullCoverageAt.Equal(round1.LastFullCoverageAt) {
+			t.Fatalf("round 4 budget scan=%+v outcome=%+v r01=%+v", s4, res4.Outcome.Summary, round4.Scans["o/r01"])
+		}
+
+		// Round 5: recovery rotates previously unattempted repos first and clears auto-holds.
+		mode = "ok"
+		_, round5 := poll()
+		if len(order) < 4 || order[0] == "/repos/o/r00/pulls" {
+			t.Fatalf("round 5 did not rotate unattempted repos ahead of slow repo: order=%v", order)
+		}
+		s5 := round5.Scans["o/r00"]
+		if s5.State != "success" || s5.ErrorCode != "" || s5.Metrics.Failure != "" || s5.Metrics.FailedPage != 0 ||
+			s5.Metrics.Pages != 4 || s5.LastOpenCount != 4 || len(round5.AutoHolds) != 0 ||
+			!round5.LastFullCoverageAt.After(round1.LastFullCoverageAt) || w.Health().PollSummary != nil {
+			t.Fatalf("round 5 recovery scan=%+v holds=%v health=%+v", s5, round5.AutoHolds, w.Health())
 		}
 	})
 }

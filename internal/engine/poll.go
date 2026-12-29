@@ -399,10 +399,15 @@ func (e *Engine) handlePollResult(ctx context.Context, result watch.Result, prob
 			watched[res.Repo] = true
 		}
 		if res.Skipped {
+			if res.Metrics.Failure == gh.PullFailureRoundBudget || res.Metrics.Pages > 0 {
+				sig, msg := pullScanSkippedLog(res)
+				e.logOnceSignature("pulls:"+res.Repo, sig, msg)
+			}
 			continue
 		}
 		if res.Err != nil {
-			e.logOnce("pulls:"+res.Repo, "poll %s: %v", res.Repo, res.Err)
+			sig, msg := pullScanFailureLog(res)
+			e.logOnceSignature("pulls:"+res.Repo, sig, msg)
 			outcome.RepoFailure(res.Repo, res.Err, now)
 			continue
 		}
@@ -417,6 +422,15 @@ func (e *Engine) handlePollResult(ctx context.Context, result watch.Result, prob
 		if err := e.watcher.SavePullsCache(res); err != nil {
 			e.logf("save pulls cache %s: %v", res.Repo, err)
 		}
+	}
+	if outcome.Summary.FailureKind == "timeout" {
+		sig := fmt.Sprintf("timeout|%d|%d|%d", outcome.Summary.FailedRepos, outcome.Summary.SkippedRepos, outcome.Summary.FailedOwners)
+		msg := fmt.Sprintf("poll round budget exhausted [elapsed=%s budget=%s failed_repos=%d skipped_repos=%d failed_owners=%d]",
+			formatDiagDuration(outcome.Elapsed), formatDiagDuration(outcome.RoundBudget),
+			outcome.Summary.FailedRepos, outcome.Summary.SkippedRepos, outcome.Summary.FailedOwners)
+		e.logOnceSignature("poll:timeout", sig, msg)
+	} else {
+		delete(e.loggedOnce, "poll:timeout")
 	}
 	vanishedSet := map[string]bool{}
 	failed := map[string]error{}
@@ -463,6 +477,86 @@ func (e *Engine) handlePollResult(ctx context.Context, result watch.Result, prob
 	e.schedulePoll(ctx)
 	e.startReplies()
 	e.decideAndDispatch(nil)
+}
+
+func (e *Engine) logOnceSignature(key, sig, msg string) {
+	if e.loggedOnce[key] == sig {
+		return
+	}
+	e.loggedOnce[key] = sig
+	e.logf("%s", msg)
+}
+
+func formatDiagDuration(d time.Duration) string {
+	if d <= 0 {
+		return "0s"
+	}
+	if d < time.Millisecond {
+		return d.String()
+	}
+	return d.Round(time.Millisecond).String()
+}
+
+func pullScanMetrics(res watch.RepoPulls) gh.PullMetrics {
+	m := res.Metrics
+	if m.FailedPage == 0 && m.Failure == "" {
+		if pe, ok := gh.PullPageErrorOf(res.Err); ok {
+			m.FailedPage = pe.Page
+			m.Pages = pe.Pages
+			m.OverlapPage = pe.OverlapPage
+			m.Requests = pe.Requests
+			m.Failure = pe.Failure
+			m.Queue = pe.Queue
+			m.HTTP = pe.HTTP
+			m.FailedQueue = pe.FailedQueue
+			m.FailedHTTP = pe.FailedHTTP
+		}
+	}
+	return m
+}
+
+func pullMetricsLogFields(m gh.PullMetrics) string {
+	var parts []string
+	if m.Failure != "" {
+		parts = append(parts, "cause="+string(m.Failure))
+	}
+	if m.FailedPage > 0 {
+		parts = append(parts, fmt.Sprintf("failed_page=%d", m.FailedPage))
+	}
+	if m.OverlapPage > 0 {
+		parts = append(parts, fmt.Sprintf("overlap_page=%d", m.OverlapPage))
+	}
+	parts = append(parts,
+		fmt.Sprintf("pages_ok=%d", m.Pages),
+		fmt.Sprintf("requests=%d", m.Requests),
+		"queue="+formatDiagDuration(m.Queue),
+		"http="+formatDiagDuration(m.HTTP),
+		"page_queue="+formatDiagDuration(m.FailedQueue),
+		"page_http="+formatDiagDuration(m.FailedHTTP),
+	)
+	return strings.Join(parts, " ")
+}
+
+func pullScanFailureLog(res watch.RepoPulls) (sig, msg string) {
+	m := pullScanMetrics(res)
+	if m.FailedPage == 0 && m.Failure == "" && m.Pages == 0 && m.Requests == 0 && m.Queue == 0 && m.HTTP == 0 {
+		msg = fmt.Sprintf("poll %s: %v", res.Repo, res.Err)
+		return msg, msg
+	}
+	sig = fmt.Sprintf("%v|%s|%d|%d|%d", res.Err, m.Failure, m.FailedPage, m.OverlapPage, m.Pages)
+	msg = fmt.Sprintf("poll %s: %v [%s]", res.Repo, res.Err, pullMetricsLogFields(m))
+	return sig, msg
+}
+
+func pullScanSkippedLog(res watch.RepoPulls) (sig, msg string) {
+	m := res.Metrics
+	reason := res.WaitReason
+	if reason == "" {
+		reason = "skipped"
+	}
+	sig = fmt.Sprintf("skipped|%s|%s|%d|%d", reason, m.Failure, m.FailedPage, m.Pages)
+	msg = fmt.Sprintf("poll %s: skipped (%s) [%s]", res.Repo, reason, pullMetricsLogFields(m))
+	return sig, msg
 }
 
 func (e *Engine) hasOpenWork(key state.PRKey) bool {
