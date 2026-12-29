@@ -242,8 +242,8 @@ func banner(t tone, text, action string, onAction func()) ui.Element {
 	})
 }
 
-// solidEdge gives solid buttons the border box of outlined ones, so both kinds
-// share a height and baseline in one row.
+// solidEdge gives borderless buttons the border box of outlined ones, so all
+// button kinds share a height and baseline in one row.
 var solidEdge = s.Of(s.BorderWidth(1), s.BorderColor(s.Transparent))
 
 // primaryButton is a CrychicUI solid accent button.
@@ -258,13 +258,17 @@ func actionButton[L ui.StringValue](label L, onClick func()) ui.Element {
 
 // ghostButton is a CrychicUI borderless tertiary button.
 func ghostButton[L ui.StringValue](label L, onClick func()) ui.Element {
-	return button.Ghost(label, onClick)
+	return button.Ghost(label, onClick).Style(solidEdge)
 }
 
 // dangerButton offers an action that loses state. It stays quiet on a page;
 // only the button that commits the loss is filled, see dangerConfirmButton.
 func dangerButton[L ui.StringValue](label L, onClick func()) ui.Element {
-	return button.Outline(label, onClick).Style(s.TextColor(colDangerInk), s.Hover(s.BorderColor(colDangerInk)))
+	return button.Outline(label, onClick).Style(
+		s.TextColor(colDangerInk),
+		s.Hover(s.BorderColor(colDangerInk)),
+		s.Pressed(s.BorderColor(colDangerInk)),
+	)
 }
 
 // dangerConfirmButton is the filled button that commits a destructive or

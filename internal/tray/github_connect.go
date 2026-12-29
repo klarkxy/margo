@@ -307,7 +307,7 @@ func (a *App) accountDialogs() {
 			})
 			muted(a.T("gh.tokenHelp")).Style(fillW)
 			ui.Row().Style(fillW, s.Justify(s.End), s.Align(s.Center), s.Gap(sp2), s.Margin(sp2, 0, 0, 0)).Children(func() {
-				button.Ghost(a.T("common.cancel"), func() {
+				ghostButton(a.T("common.cancel"), func() {
 					g.tokenOpen = false
 					g.token = ""
 					a.bump()
