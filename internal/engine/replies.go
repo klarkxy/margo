@@ -20,6 +20,7 @@ type replySchedule struct {
 	cond       *sync.Cond
 	writing    map[string]bool
 	writeSeq   map[string]uint64
+	writeDone  map[string]uint64
 	actorBusy  map[string]int
 	afterWrite map[string][]func()
 	onPassDone []func()
@@ -167,22 +168,50 @@ func (e *Engine) beginReplyWrite(ctx context.Context, epoch uint64, repo string)
 	return seq, true
 }
 
+func (e *Engine) clearReplyWrite(repo string, seq uint64) ([]func(), uint64) {
+	r := &e.replies
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var flush []func()
+	if r.writeSeq[repo] == seq {
+		delete(r.writing, repo)
+		delete(r.writeDone, repo)
+		flush = r.afterWrite[repo]
+		delete(r.afterWrite, repo)
+	}
+	return flush, r.epoch
+}
+
+// clearCompletedWrites releases any already-finished local writes whose actor
+// delivery was stranded when the actor loop exited.
+func (r *replySchedule) clearCompletedWrites() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for repo, seq := range r.writeDone {
+		if r.writeSeq[repo] == seq {
+			delete(r.writing, repo)
+			delete(r.afterWrite, repo)
+		}
+		delete(r.writeDone, repo)
+	}
+}
+
 func (e *Engine) finishReplyWrite(repo string, seq, epoch uint64, c *gh.Client, login string, viewer int64, queued map[state.PRKey][]followup.Recheck, quarantined []quarantinedLog) {
-	e.send(func() {
-		r := &e.replies
+	r := &e.replies
+	r.mu.Lock()
+	if r.writeSeq[repo] == seq {
+		if r.writeDone == nil {
+			r.writeDone = make(map[string]uint64)
+		}
+		r.writeDone[repo] = seq
+	}
+	r.mu.Unlock()
+	work := func() {
 		for _, q := range quarantined {
 			key := fmt.Sprintf("reply-quarantine:%s#%d", q.repo, q.prNum)
 			e.logOnce(key, "reply discovery %s#%d quarantined (%s, failures=%d, next_try=%s)", q.repo, q.prNum, q.failure.Code, q.failure.Count, q.failure.NextTryAt.Format(time.RFC3339))
 		}
-		r.mu.Lock()
-		var flush []func()
-		if r.writeSeq[repo] == seq {
-			delete(r.writing, repo)
-			flush = r.afterWrite[repo]
-			delete(r.afterWrite, repo)
-		}
-		currentEpoch := r.epoch
-		r.mu.Unlock()
+		flush, currentEpoch := e.clearReplyWrite(repo, seq)
 		if epoch == currentEpoch && c.ViewerID(login) == viewer {
 			for k, requests := range queued {
 				if pr := e.prs[k]; pr != nil {
@@ -196,7 +225,17 @@ func (e *Engine) finishReplyWrite(repo string, seq, epoch uint64, c *gh.Client, 
 		// Resume due full reviews first, including those whose poll produced no commands.
 		e.dispatch(e.clock.Now())
 		e.publishSnapshot("")
-	})
+	}
+	select {
+	case e.events <- work:
+		select {
+		case <-e.loopDone:
+			e.clearReplyWrite(repo, seq)
+		default:
+		}
+	case <-e.loopDone:
+		e.clearReplyWrite(repo, seq)
+	}
 }
 
 func (e *Engine) deliverReplyInbox(epoch uint64, c *gh.Client, login string, viewer int64, queued map[state.PRKey][]followup.Recheck, quarantined []quarantinedLog) {

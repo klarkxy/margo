@@ -756,7 +756,7 @@ func TestReplySyncPerRepoCommitExclusivity(t *testing.T) {
 }
 
 func TestReplySyncShutdownAndPauseDeadlockFree(t *testing.T) {
-	for _, mode := range []string{"shutdown_poll", "shutdown_queue", "shutdown_commit", "pause_commit"} {
+	for _, mode := range []string{"shutdown_poll", "shutdown_queue", "shutdown_commit_idle", "shutdown_commit", "shutdown_after_begin_during_commit", "pause_commit"} {
 		t.Run(mode, func(t *testing.T) {
 			h := newHarness(t)
 			e := h.engine
@@ -851,15 +851,21 @@ func TestReplySyncShutdownAndPauseDeadlockFree(t *testing.T) {
 			<-pass0
 
 			var runningAttemptID string
-			if mode == "shutdown_commit" || mode == "pause_commit" {
+			if mode == "shutdown_commit_idle" || mode == "shutdown_commit" || mode == "shutdown_after_begin_during_commit" || mode == "pause_commit" {
 				actor(func() {
 					e.cfg.Watch.AutoPost = true
 					pause := sync.OnceFunc(func() { close(entered); <-release })
 					e.replies.onCommit = func(string) { pause() }
-					e.startAttempt(e.pr(k), h.clock.Now(), nil)
+					if mode != "shutdown_commit_idle" {
+						pr := e.pr(k)
+						pr.decision = policy.Decision{Action: policy.ActionRun, Trigger: policy.TriggerWatch, Head: "head0"}
+						e.startAttempt(pr, h.clock.Now(), nil)
+					}
 				})
-				a := h.awaitStarted()
-				runningAttemptID = a.ID
+				if mode != "shutdown_commit_idle" {
+					a := h.awaitStarted()
+					runningAttemptID = a.ID
+				}
 			}
 
 			stage.Store(1)
@@ -875,20 +881,36 @@ func TestReplySyncShutdownAndPauseDeadlockFree(t *testing.T) {
 				t.Fatalf("%s: never entered barrier", mode)
 			}
 
-			if runningAttemptID != "" {
-				h.exec.finish(runningAttemptID, ExecResult{Draft: draftFor("o", "r0", 1, "head0")})
+			waitAwaitingHandoff := func() {
+				t.Helper()
 				deadline := time.Now().Add(4 * time.Second)
 				for {
 					waiting := false
-					actor(func() { waiting = e.prs[k].running != nil && e.prs[k].running.awaitingHandoff })
+					done := make(chan struct{})
+					e.send(func() {
+						waiting = e.prs[k].running != nil && e.prs[k].running.awaitingHandoff
+						close(done)
+					})
+					select {
+					case <-done:
+					case <-e.loopDone:
+						t.Fatalf("%s: actor loop exited before awaitingHandoff", mode)
+					case <-time.After(time.Second):
+						t.Fatalf("%s: actor event timed out", mode)
+					}
 					if waiting {
-						break
+						return
 					}
 					if time.Now().After(deadline) {
 						t.Fatalf("%s: finishAttempt did not defer into awaitingHandoff", mode)
 					}
 					time.Sleep(time.Millisecond)
 				}
+			}
+
+			if mode == "shutdown_commit" || mode == "pause_commit" {
+				h.exec.finish(runningAttemptID, ExecResult{Draft: draftFor("o", "r0", 1, "head0")})
+				waitAwaitingHandoff()
 			}
 
 			if mode == "pause_commit" {
@@ -913,8 +935,14 @@ func TestReplySyncShutdownAndPauseDeadlockFree(t *testing.T) {
 				return
 			}
 
-			// Shutdown modes: beginShutdown must not deadlock, and any deferred draft must still save.
+			// Shutdown modes: beginShutdown must not deadlock, must not leak writing, and any
+			// completed review arriving before or after beginShutdown must serialize with commit.
 			actor(func() { e.beginShutdown() })
+			if mode == "shutdown_after_begin_during_commit" {
+				h.exec.waitCanceled(t, runningAttemptID)
+				h.exec.finish(runningAttemptID, ExecResult{Draft: draftFor("o", "r0", 1, "head0")})
+				waitAwaitingHandoff()
+			}
 			unblock()
 			select {
 			case <-e.loopDone:
@@ -928,10 +956,16 @@ func TestReplySyncShutdownAndPauseDeadlockFree(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatalf("%s: background reply sync deadlocked on shutdown", mode)
 			}
+			if e.replies.hasWriters() {
+				t.Fatalf("%s: reply writer reservation leaked after shutdown", mode)
+			}
 			if runningAttemptID != "" {
 				v, ok := e.Attempt(runningAttemptID)
 				if !ok || v.Outcome != state.OutcomeSucceeded || v.DraftID == "" {
-					t.Fatalf("shutdown_commit: deferred draft lost: ok=%v %+v", ok, v)
+					t.Fatalf("%s: deferred draft lost: ok=%v %+v", mode, ok, v)
+				}
+				if v.Publish == nil || v.Publish.Status != PublicationDeferred || v.Publish.Reason != ReasonShutdown {
+					t.Fatalf("%s: expected ReasonShutdown deferral, got %+v", mode, v.Publish)
 				}
 			}
 		})

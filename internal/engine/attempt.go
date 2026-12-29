@@ -229,7 +229,8 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	}
 	repo := key.FullName()
 	var leaveRepo func()
-	if result.Err == nil && (ra.cause == "" || ra.awaitingHandoff) {
+	willSaveShutdownDraft := ra.cause == causeShutdown && ra.target == nil && result.Draft != nil && (!e.handoff || result.completedReview())
+	if result.Err == nil && (ra.cause == "" || ra.awaitingHandoff || willSaveShutdownDraft) {
 		if !e.enterActorOrAfterWrite(repo, func() { e.finishAttempt(key, id, result) }) {
 			// Whole-review execution is complete. A later cancellation can stop
 			// publication but cannot revoke the draft while the inbox drains.
