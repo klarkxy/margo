@@ -99,7 +99,10 @@ var (
 	transientHTTP5xx = regexp.MustCompile(`the requested url returned error:\s*5\d\d`)
 )
 
-type TransientError struct{ Err error }
+type TransientError struct {
+	Err         error
+	Interrupted bool // A dropped transfer, eligible for one in-place fetch retry.
+}
 
 func (e *TransientError) Error() string { return e.Err.Error() }
 func (e *TransientError) Unwrap() error { return e.Err }
@@ -107,6 +110,21 @@ func (e *TransientError) Unwrap() error { return e.Err }
 func IsTransient(err error) bool {
 	var transient *TransientError
 	return errors.As(err, &transient)
+}
+
+// Classify the original stderr, never the command line or a wrapped error.
+// A timeout or HTTP rejection can also end with a disconnect diagnostic.
+var (
+	transferInterrupted = regexp.MustCompile(`\bcurl 56\b|\bssl_error_syscall\b|connection (?:was )?reset|(?:ssl|tls).*unexpected eof|tls connection was non-properly terminated`)
+	deferToPolicy       = regexp.MustCompile(`\bcurl (?:22|28)\b|timed out|time-?out|operation too slow|certificate|(?:http(?:/[\d.]+)?|returned error:)\s*[45]\d\d\b|rate limit|too many requests|retry-after`)
+)
+
+func WrapNetworkError(err error, stderr string) error {
+	if !IsTransientOutput(stderr) {
+		return err
+	}
+	s := strings.ToLower(stderr)
+	return &TransientError{Err: err, Interrupted: transferInterrupted.MatchString(s) && !deferToPolicy.MatchString(s)}
 }
 
 func IsTransientOutput(output string) bool {

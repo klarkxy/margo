@@ -79,6 +79,40 @@ func TestIsTransientOutput(t *testing.T) {
 	}
 }
 
+func TestWrapNetworkErrorDistinguishesInterruptedTransfers(t *testing.T) {
+	const dropped = "error: RPC failed; curl 56 Recv failure: Connection was reset"
+	for _, tc := range []struct {
+		stderr      string
+		transient   bool
+		interrupted bool
+	}{
+		{dropped, true, true},
+		{"error: RPC failed; curl 56 Failure when receiving data from the peer", true, true},
+		{"fatal: OpenSSL SSL_connect: SSL_ERROR_SYSCALL", true, true},
+		{"fatal: TLS connect error: unexpected EOF while reading", true, true},
+		{"fatal: GnuTLS recv error: The TLS connection was non-properly terminated.", true, true},
+		{"fatal: TLS handshake failed", true, false},
+		{"error: RPC failed; curl 560", true, false},
+		{"error: RPC failed; curl 28\n" + dropped, true, false},
+		{"Operation too slow\n" + dropped, true, false},
+		{"Connection timed out\n" + dropped, true, false},
+		{"HTTP 429\n" + dropped, true, false},
+		{"remote: rate limit exceeded\n" + dropped, true, false},
+		{"The requested URL returned error: 503\n" + dropped, true, false},
+		{"HTTP 403\n" + dropped, false, false},
+		{"Authentication failed\n" + dropped, false, false},
+		{"SSL certificate problem\n" + dropped, false, false},
+	} {
+		cause := errors.New("git fetch: " + dropped)
+		err := WrapNetworkError(cause, tc.stderr)
+		var transient *TransientError
+		if !errors.Is(err, cause) || errors.As(err, &transient) != tc.transient ||
+			(transient != nil && transient.Interrupted) != tc.interrupted {
+			t.Errorf("stderr %q: got %#v, want transient=%v interrupted=%v", tc.stderr, err, tc.transient, tc.interrupted)
+		}
+	}
+}
+
 func TestTransientErrorUnwrapsAndMatches(t *testing.T) {
 	base := errors.New("network failed")
 	err := fmt.Errorf("outer: %w", &TransientError{Err: base})
