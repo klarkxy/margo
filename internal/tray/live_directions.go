@@ -77,7 +77,8 @@ func liveRows(attempt string, plan []review.LiveDirection, workers []review.Live
 			// Legacy services only supply names. Reused directions never
 			// launch, and a queued direction cannot own a finished stream.
 			if (w.Label != "" && w.Label != d.Label) || d.State == "reused" ||
-				(d.State == "" || d.State == "queued") && w.State.Terminal() || d.State == "done" && w.State != review.WorkerDone {
+				(d.State == "" || d.State == "queued") && w.State.Terminal() ||
+				d.State == "done" && w.State.Terminal() && w.State != review.WorkerDone {
 				continue
 			}
 			if best < 0 || workers[best].State.Terminal() && !w.State.Terminal() ||
@@ -89,6 +90,11 @@ func liveRows(attempt string, plan []review.LiveDirection, workers []review.Live
 			shown[best] = true
 			r.worker = workers[best]
 			r.worker.Label = d.Label
+			// The service reads the plan after taking the worker snapshot.
+			if d.State == "done" && !r.worker.State.Terminal() {
+				r.worker.State = review.WorkerDone
+				r.worker.ActiveTools = nil
+			}
 			// A completed stream does not guarantee complete coverage.
 			if d.State == "failed" && r.worker.State == review.WorkerDone {
 				r.worker.State = review.WorkerFailed
@@ -107,15 +113,20 @@ func liveRows(attempt string, plan []review.LiveDirection, workers []review.Live
 func (app *App) directionRows(d *prDetails, attempt string, plan []review.LiveDirection, workers []review.LiveWorker, running bool) {
 	var current, waiting, finished, earlier []liveRow
 	for _, r := range liveRows(attempt, plan, workers) {
-		// A legacy plan can hand its name to a different worker. Follow
-		// the opened replay if it moves to a separate row or is replaced.
-		if d.liveReplay != "" && (r.key == d.liveReplay ||
-			r.key == d.liveRow && r.worker.ID != "" && workerRowKey(attempt, r.worker) != d.liveReplay) {
-			d.liveRow = d.liveReplay
+		// Follow a legacy replay as it leaves or rejoins its plan row.
+		if d.liveReplay != "" && r.worker.ID != "" {
+			if workerRowKey(attempt, r.worker) == d.liveReplay {
+				d.liveRow = r.key
+			} else if r.key == d.liveRow {
+				d.liveRow = d.liveReplay
+			}
 		}
-		if len(plan) > 0 && r.direction.WorkerName == "" && r.worker.Kind == "reviewer" && r.worker.State.Terminal() {
-			earlier = append(earlier, r)
-			continue
+		if len(plan) > 0 && r.direction.WorkerName == "" && r.worker.Kind == "reviewer" {
+			pass := plan[0].PassID
+			if r.worker.State.Terminal() || pass != 0 && r.worker.PassID != 0 && r.worker.PassID != pass {
+				earlier = append(earlier, r)
+				continue
+			}
 		}
 		switch r.worker.State {
 		case review.WorkerDone, "reused":

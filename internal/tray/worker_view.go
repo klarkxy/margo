@@ -324,7 +324,14 @@ func (app *App) workerUsage(usage llm.Usage) {
 }
 
 func (app *App) workerPicker(pr string, viewMemo *ui.Memo[streamSnapshot]) {
-	computeChoices := func(worker review.LiveWorker) ([]review.LiveWorker, []string, string) {
+	type workerMenu struct {
+		workers  []review.LiveWorker
+		choices  []string
+		selected string
+	}
+	menu := ui.NewMemoFunc(func() workerMenu {
+		app.watch()
+		worker := viewMemo.Get().worker
 		workers := app.attemptWorkers(pr, worker.AttemptID)
 		if !slices.ContainsFunc(workers, func(item review.LiveWorker) bool { return sameLiveWorker(item, worker) }) {
 			workers = append(workers, worker)
@@ -344,30 +351,34 @@ func (app *App) workerPicker(pr string, viewMemo *ui.Memo[streamSnapshot]) {
 		if selected == "" && len(choices) > 0 {
 			selected = choices[0]
 		}
-		return workers, choices, selected
-	}
+		return workerMenu{workers, choices, selected}
+	}, func(a, b workerMenu) bool {
+		return a.selected == b.selected && slices.Equal(a.choices, b.choices) && slices.EqualFunc(a.workers, b.workers, sameLiveWorker)
+	})
 
-	ui.DynamicOn(func() string {
-		app.watch()
-		_, choices, selected := computeChoices(viewMemo.Get().worker)
-		return selected + "\x00" + strings.Join(choices, "\x01")
-	}, func(_ string) {
-		worker := viewMemo.Peek().worker
-		_, choices, selected := computeChoices(worker)
-		if len(choices) == 0 {
+	ui.Dynamic(func() {
+		m := menu.Get()
+		if len(m.choices) == 0 {
 			return
 		}
-		selSig := ui.NewSignal(selected)
-		cuiChoice.Dropdown(app.T("stream.switch"), choices, selSig).
+		selSig := ui.NewSignal(m.selected)
+		cuiChoice.Dropdown(app.T("stream.switch"), m.choices, selSig).
 			Key("switch-worker").
-			Tooltip(selected).
-			Disabled(len(choices) < 2).
+			Tooltip(m.selected).
+			Disabled(len(m.choices) < 2).
 			Style(grow1).
 			OnChange(func() {
-				// The labels can stay the same across a model change.
-				workers, choices, _ := computeChoices(worker)
-				if index := slices.Index(choices, selSig.Peek()); index >= 0 && !sameLiveWorker(workers[index], worker) {
-					app.openWorkerStream(pr, workers[index])
+				// Resolve the displayed label before consulting the latest order.
+				index := slices.Index(m.choices, selSig.Peek())
+				if index < 0 || selSig.Peek() == m.selected {
+					return
+				}
+				target := m.workers[index]
+				for _, w := range app.attemptWorkers(pr, target.AttemptID) {
+					if sameLiveWorker(w, target) {
+						app.openWorkerStream(pr, w)
+						return
+					}
 				}
 			})
 	})

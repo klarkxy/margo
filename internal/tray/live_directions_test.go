@@ -84,6 +84,107 @@ func TestLiveDirectionsStayReadableOnRefresh(t *testing.T) {
 	}
 }
 
+func TestLiveDirectionLegacyCompletion(t *testing.T) {
+	a, tt := newWindow(t, sampleClient())
+	showManyDirections(a)
+	d := &a.snap.Live.PRs[0].Directions[1]
+	syncFrame(a, tt)
+	click(t, tt, d.Label)
+	// The worker can finish one refresh before the direction does.
+	a.snap.Live.Workers[0].State = review.WorkerDone
+	syncFrame(a, tt)
+	if !tt.HasText(a.T("stream.view")) {
+		t.Fatal("lost the standalone replay")
+	}
+	d.State = "done"
+	syncFrame(a, tt)
+	if !tt.HasText(d.Focus) || !tt.HasText(a.T("stream.view")) {
+		t.Fatal("lost the selected replay when it rejoined the plan")
+	}
+	click(t, tt, d.Label)
+	syncFrame(a, tt)
+	if tt.HasText(a.T("stream.view")) {
+		t.Fatal("explicitly closed replay reopened")
+	}
+}
+
+func TestLiveDirectionCompletedSnapshot(t *testing.T) {
+	d := review.LiveDirection{WorkerName: "reviewer-d1", Label: "1. Scope", State: "done"}
+	w := review.LiveWorker{ID: "first", Name: d.WorkerName, Label: d.Label, State: review.WorkerRunning, ActiveTools: []string{"read_file"}}
+	for _, pass := range []uint64{0, 1} {
+		d.PassID, w.PassID = pass, pass
+		workers := []review.LiveWorker{w}
+		rows := liveRows("run", []review.LiveDirection{d}, workers)
+		if len(rows) != 1 || rows[0].worker.ID != w.ID || rows[0].worker.State != review.WorkerDone || len(rows[0].worker.ActiveTools) != 0 {
+			t.Errorf("pass %d: stale worker outlived completion: %+v", pass, rows)
+		}
+		if workers[0].State != w.State || len(workers[0].ActiveTools) != 1 {
+			t.Fatal("modified the service snapshot")
+		}
+	}
+}
+
+func TestLiveDirectionEarlierSnapshot(t *testing.T) {
+	a, tt := newWindow(t, sampleClient())
+	showManyDirections(a)
+	live := &a.snap.Live
+	for i := range live.PRs[0].Directions {
+		live.PRs[0].Directions[i].PassID = 2
+	}
+	live.Workers[0].PassID, live.Workers[1].PassID = 1, 2
+	for _, state := range []review.WorkerState{review.WorkerRunning, review.WorkerQueued} {
+		live.Workers[0].State = state
+		syncFrame(a, tt)
+		if !tt.HasText(a.Tf("stream.earlier", 1)) {
+			t.Errorf("previous pass still grouped as %s", state)
+		}
+	}
+}
+
+func TestLiveDirectionPicker(t *testing.T) {
+	for _, change := range []string{"reorder", "replace", "refresh"} {
+		t.Run(change, func(t *testing.T) {
+			a, tt := newWindow(t, sampleClient())
+			defer a.closeWorkerStream()
+			showSampleWorkerStream(a)
+			current := review.LiveWorker{AttemptID: "att-run", ID: "plan", Kind: "planner", State: review.WorkerDone}
+			a.workerFeed.worker = current
+			old := review.LiveWorker{AttemptID: current.AttemptID, ID: "first", PassID: 1, Kind: "reviewer",
+				Name: "reviewer-d1", Label: "1. Scope", State: review.WorkerFailed}
+			next := old
+			next.ID, next.PassID, next.State = "second", 2, review.WorkerRunning
+			a.snap.Live.Workers = []review.LiveWorker{next, old, current}
+			syncFrame(a, tt)
+			click(t, tt, a.T("stream.switch"))
+			option := old.Label + " (2)"
+			a.snap.Live.Workers[0].Turn++
+			syncFrame(a, tt)
+			if !tt.HasText(option) {
+				t.Fatal("ordinary progress closed the menu")
+			}
+			next.State = review.WorkerFailed
+			a.snap.Live.Workers = []review.LiveWorker{old, next, current}
+			if change == "refresh" {
+				syncFrame(a, tt)
+				if tt.HasText(option) {
+					t.Fatal("stale menu remained open after same-label workers swapped")
+				}
+				return
+			}
+			want := old
+			if change == "replace" {
+				a.snap.Live.Workers[0].PassID = 3
+				want = current
+			}
+			// A click may arrive before the next frame rebuilds the menu.
+			click(t, tt, option)
+			if got := a.activeWorkerFeed().snapshot().worker; !sameLiveWorker(got, want) {
+				t.Fatalf("opened %s pass %d, want %s pass %d", got.ID, got.PassID, want.ID, want.PassID)
+			}
+		})
+	}
+}
+
 func TestLiveDirectionFollowsQueuedRowAcrossGroups(t *testing.T) {
 	a, tt := newWindow(t, sampleClient())
 	showManyDirections(a)
@@ -235,7 +336,7 @@ func TestLiveDirectionReplayAcrossPasses(t *testing.T) {
 		t.Fatalf("selection jumped between passes: %+v", rows)
 	}
 	d.PassID, old.PassID = 0, 0 // Older services do not identify the current pass.
-	for _, state := range []string{"", "reused"} {
+	for _, state := range []string{"", "reused", "done"} {
 		d.State = state
 		rows = liveRows("run", []review.LiveDirection{d}, []review.LiveWorker{old})
 		if len(rows) != 2 || rows[0].worker.ID != "" || rows[1].worker.ID != old.ID {
