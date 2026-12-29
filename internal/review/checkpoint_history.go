@@ -16,16 +16,16 @@ import (
 // restart the workers they don't recognize without ever resuming a bare tail.
 type checkpointRecord struct {
 	Checkpoint
-	SurveyToolArgs []checkpointToolArgs            `json:"survey_tool_args,omitempty"`
-	WorkerToolArgs map[string][]checkpointToolArgs `json:"worker_tool_args,omitempty"`
-	Shared         []checkpointHistory             `json:"shared_histories,omitempty"`
+	SurveyToolArgs checkpointArgList    `json:"survey_tool_args,omitempty"`
+	WorkerToolArgs checkpointWorkerArgs `json:"worker_tool_args,omitempty"`
+	Shared         []checkpointHistory  `json:"shared_histories,omitempty"`
 }
 
 type checkpointHistory struct {
 	Model    string                          `json:"model"`
 	Survey   bool                            `json:"survey,omitempty"`
 	Messages []llm.Message                   `json:"messages,omitempty"`
-	ToolArgs []checkpointToolArgs            `json:"tool_args,omitempty"`
+	ToolArgs checkpointArgList               `json:"tool_args,omitempty"`
 	Tails    map[string]agent.TurnCheckpoint `json:"tails"`
 }
 
@@ -35,6 +35,37 @@ type checkpointToolArgs struct {
 	Message int    `json:"message"`
 	Part    int    `json:"part"`
 	Args    string `json:"args"`
+}
+
+// Argument spellings are optional. Isolate errors per worker and per entry
+// so a bad spelling cannot invalidate the checkpoint or its other histories.
+type checkpointWorkerArgs map[string]checkpointArgList
+type checkpointArgList []checkpointToolArgs
+
+func (w *checkpointWorkerArgs) UnmarshalJSON(data []byte) error {
+	var workers map[string]checkpointArgList
+	if err := json.Unmarshal(data, &workers); err != nil {
+		workers = nil
+	}
+	*w = workers
+	return nil
+}
+
+func (a *checkpointArgList) UnmarshalJSON(data []byte) error {
+	*a = nil
+	var entries []json.RawMessage
+	if err := json.Unmarshal(data, &entries); err != nil {
+		return nil
+	}
+	for _, raw := range entries {
+		// Missing or null indices must not default to the first call.
+		entry := checkpointToolArgs{Message: -1, Part: -1}
+		if err := json.Unmarshal(raw, &entry); err != nil || entry.Message < 0 || entry.Part < 0 || entry.Args == "" {
+			continue
+		}
+		*a = append(*a, entry)
+	}
+	return nil
 }
 
 func captureToolArgs(messages []llm.Message) []checkpointToolArgs {
@@ -139,7 +170,7 @@ func marshalCheckpointRecord(cp *Checkpoint) ([]byte, error) {
 	addArgs := func(name string, turn agent.TurnCheckpoint) {
 		if saved := captureToolArgs(turn.Messages); len(saved) > 0 {
 			if record.WorkerToolArgs == nil {
-				record.WorkerToolArgs = make(map[string][]checkpointToolArgs)
+				record.WorkerToolArgs = make(checkpointWorkerArgs)
 			}
 			record.WorkerToolArgs[name] = saved
 		}
