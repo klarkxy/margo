@@ -30,9 +30,9 @@ func (a *App) changeSetting(change func()) {
 	before := a.currentEdit()
 	change()
 	if !a.matchesEdit(before) {
-		// Remember only the edit that introduced a possible expansion.
-		// Canceling it must not discard unrelated earlier changes.
-		if affectsScope(before.work, a.cfg.work) && a.cfg.work.AnyAutoPostEnabled() {
+		// Edits coalesced during preview share one confirmation. A second
+		// expansion must not become the rollback point for the first one.
+		if a.cfg.rollback == nil && affectsScope(before.work, a.cfg.work) && a.cfg.work.AnyAutoPostEnabled() {
 			a.cfg.rollback = before
 		}
 		a.applyConfigEdits()

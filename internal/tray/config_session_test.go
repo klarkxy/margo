@@ -16,11 +16,71 @@ func TestCancelPostingPreservesUnrelatedInput(t *testing.T) {
 	a, tt := newWindow(t, f)
 	a.cfg.work.Timeout = "17m"
 	a.changeSetting(func() { a.cfg.work.Watch.AutoPost = true })
+	a.changeSetting(func() { a.cfg.work.Watch.IncludeForks = true })
 	framesUntil(t, tt, func() bool { return a.cfg.confirm != nil })
 	settleFrames(tt)
 	click(t, tt, a.T("common.cancel"))
-	if a.cfg.work.Timeout != "17m" || !a.cfg.dirty() || a.cfg.work.Watch.AutoPost || f.called("save config") {
+	if a.cfg.work.Timeout != "17m" || !a.cfg.dirty() || a.cfg.work.Watch.AutoPost || a.cfg.work.Watch.IncludeForks || f.called("save config") {
 		t.Fatal("cancel lost unrelated edits or enabled automatic posting")
+	}
+}
+
+func TestCancelPostingKeepsPreviouslyApprovedScope(t *testing.T) {
+	f := sampleClient()
+	f.config.Config.Watch.AutoPost = false
+	f.preview = api.WatchPreview{Login: "reviewer", RequiresConfirmation: true, InventoryVersion: "inv-1", UnknownCountsKnown: true}
+	a, tt := newWindow(t, f)
+	c := &orderedConfigClient{fakeClient: f, start: make(chan store.Config, 2), release: make(chan struct{})}
+	a.client = c
+	a.changeSetting(func() { a.cfg.work.Watch.AutoPost = true })
+	framesUntil(t, tt, func() bool { return a.cfg.confirm != nil })
+	settleFrames(tt)
+	click(t, tt, a.T("cfg.approve"))
+	select {
+	case <-c.start:
+	case <-time.After(3 * time.Second):
+		t.Fatal("approved write did not start")
+	}
+	a.changeSetting(func() { a.cfg.work.Timeout = "17m" })
+	a.changeSetting(func() { a.cfg.work.Watch.IncludeForks = true })
+	close(c.release)
+	framesUntil(t, tt, func() bool { return a.cfg.confirm != nil })
+	settleFrames(tt)
+	click(t, tt, a.T("common.cancel"))
+	if !a.cfg.work.Watch.AutoPost || a.cfg.work.Watch.IncludeForks || a.cfg.work.Timeout != "17m" || a.cfg.revision != "rev-1+1" || len(c.start) != 0 {
+		t.Fatal("cancel crossed the approved write or lost the next input")
+	}
+}
+
+func TestPendingWriteCannotReviveUndoAfterReconnect(t *testing.T) {
+	a, f := identityFixture(t)
+	c := &orderedConfigClient{fakeClient: f.fakeClient, start: make(chan store.Config, 2), release: make(chan struct{})}
+	a.client = c
+	a.changeSetting(func() { a.cfg.work.Timeout = "14m" })
+	select {
+	case <-c.start:
+	case <-time.After(3 * time.Second):
+		t.Fatal("no initial write")
+	}
+	reconnectIdentity(t, a, f)
+	a.cfg.discard()
+	a.changeSetting(func() { a.cfg.work.Timeout = "21m" })
+	a.changeSetting(func() { a.cfg.work.Timeout = a.cfg.base.Timeout })
+	undo := a.cfg.queued
+	if undo == nil || undo.epoch != a.snap.accountEpoch || a.cfg.dirty() {
+		t.Fatal("no reverted edit in the new session")
+	}
+	close(c.release)
+	settle(t, a, func() bool { return !a.isBusy("config.save") })
+	// A fresh read from the new connection still has its original revision.
+	// It can release the queue, but must not replay an already reverted edit.
+	next := *a.snap
+	next.FetchedAt = time.Now().Add(time.Second)
+	a.cfg.sync(&next)
+	a.flushConfigEdits()
+	settle(t, a, func() bool { return !a.isBusy("config.save") })
+	if a.cfg.dirty() || a.cfg.queued != nil || len(c.start) != 0 {
+		t.Fatal("a late write turned another session's reverted edit into a pending change")
 	}
 }
 

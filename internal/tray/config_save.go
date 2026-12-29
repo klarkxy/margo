@@ -242,6 +242,12 @@ func (a *App) commitConfig(p saveProposal, stop bool) {
 	receipt := &configReceipt{proposed: p.config, stop: stop}
 	changed := errors.New(a.T("cfg.changed"))
 	confirmed := p.preview.RequiresConfirmation || store.AutoPostMayExpand(d.base, p.config)
+	// Start a separate batch for edits made during this write. An emergency
+	// stop uses the saved config and leaves the current draft pending.
+	var rollback *configEdit
+	if !stop {
+		rollback, d.rollback = d.rollback, nil
+	}
 	d.writing = true
 	a.do("config.save", func(ctx context.Context) error {
 		if confirmed {
@@ -271,13 +277,16 @@ func (a *App) commitConfig(p saveProposal, stop bool) {
 				a.flushConfigEdits()
 				return
 			}
+			if rollback != nil {
+				d.rollback = rollback
+			}
 			d.queued = nil
 			d.saveErr = a.configErrorText(err)
 			a.toast(d.saveErr)
 			return
 		}
 		if !current || d.remoteRev != "" && d.remoteRev != saved.Revision {
-			if d.queued != nil && reflect.DeepEqual(d.work, d.base) && !reflect.DeepEqual(receipt.proposed, cloneConfig(d.work)) {
+			if d.queued != nil && d.queued.epoch == epoch && reflect.DeepEqual(d.work, d.base) && !reflect.DeepEqual(receipt.proposed, cloneConfig(d.work)) {
 				d.retainUndo = true
 			}
 			if d.queued != nil && (current || d.queued.epoch == epoch) {
