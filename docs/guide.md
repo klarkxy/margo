@@ -12,9 +12,17 @@
 
 Install `margo` and `margo-tray` together. Run `margo gui` to open the window. The tray connects to a running service or starts one. Closing the window hides it. The first quit option stops a service started by this tray and leaves an independently started service running. Choose the other option to override this behavior. `margo serve stop` preserves queued requests and compatible checkpoints. An unfinished model call may repeat on the next start.
 
-In **Settings → Models**, add and save a provider. Set its API key or key environment variable, choose **More → Test provider**, then select a default model with tool support. Choose the interface language in **Settings → General** and the review language in **Settings → Review**.
+The setup wizard uses the same GitHub and model editors as **Settings**. In **Settings**, you can open several rows at once. Search and shortcuts open the matching fields in place. Each summary updates as you edit.
 
-Use **Settings → Overview** to describe your goals or try the rules on a PR. **Ask Assistant** opens a message for you to check before sending. Proposed changes build on your current edits. Choose **Add to settings draft**, check the effects on sample PRs and save when ready. A sample only covers known facts about that PR. The selected model can receive the conversation and tool results, including unsaved settings. Enter credentials in the dedicated forms.
+The seven main rows are **Watch scope**, **Which PRs**, **Default model**, **Default review**, **When to start**, **Publishing** and **Review limits**. Below them are **GitHub connection**, **General**, **Advanced** and **About**.
+
+1. Expand **Default model** and select **Add provider**. Enter the provider details, including the variable name if you use an environment variable for the key. Choose **Done**.
+2. To store a key in the OS credential store, wait for the provider settings to take effect, then select **API key** on its row and confirm separately. Choose **More → Test provider**, then select a default model with tool support.
+3. Choose the display language in **General** and the review language in **Default review**.
+
+Press Enter or leave an ordinary text field to apply it. Switches and selections apply immediately. For providers, pools and rules, confirm the dialog with **Done** or **Add**. Credentials require separate confirmation in their own forms.
+
+To ask for help, describe your goal in **Settings** and select **Ask Assistant**. Check the message before choosing **Send**. The assistant previews changes based on your current edits. Choose **Dismiss proposal** to leave settings alone or **Apply changes** to run the same checks and automatic updates as a direct edit. The selected model can receive the conversation and tool results, including pending settings. Keep credentials out of chat.
 
 | Built-in preset | Base URL | Protocol |
 | --- | --- | --- |
@@ -31,16 +39,25 @@ For another provider or gateway, such as OpenRouter, use a custom base URL and s
 
 ## Review and publish a PR
 
-1. In **Settings → GitHub**, sign in or import an existing `gh` login. Use an account with access to the PR and permission to post if you plan to publish. A dedicated Margo login leaves your default `gh` account unchanged.
+1. In **Settings**, expand **GitHub connection** and sign in or import an existing `gh` login. Use an account with access to the PR and permission to post if you plan to publish. A dedicated Margo login leaves your default `gh` account unchanged.
 2. In **PR reviews → Review a PR**, paste a GitHub PR URL or `owner/repo#123`, or enter the repository and number separately. Check the target before starting. The repository can be outside your watch scope.
-3. Select a running PR under **Active** (or filter by **Reviewing**). Expand **Review focus** to see questions and paths. Use **View stream** to switch workers, filter steps or copy output. Scroll up to pause following. The service normally retains up to 32 finished workers for 90 seconds. Later, use **Runs** or open a draft to inspect findings, directions and the design assessment. Unverified `investigate` entries stay local. Publishable findings below the inline threshold appear in the summary.
+3. Select a running PR under **Active**. **Live progress** lists current tasks first, followed by queued and completed tasks. Expand a row with an arrow to see the review focus, questions, files and reported usage. When available, choose **View stream** to switch workers, filter steps or copy output. Scroll up to pause following. The service normally retains up to 32 finished workers for 90 seconds. Later, use **Runs** or open a draft to inspect findings, directions and the design assessment. Unverified `investigate` entries stay local. Publishable findings below the inline threshold appear in the summary.
 4. Preview the outgoing review. Omit any finding you do not want to publish, verify the target and account, and confirm posting to GitHub. To keep the draft off GitHub, leave it open or choose **More → Discard draft**. If publication was interrupted and its outcome is unknown, reconcile it instead of publishing again.
 
 ## Set up automatic reviews
 
-On a PR, **More → Effective settings** shows where each value comes from. **Try a time limit** compares a one-off retry, repository defaults and matching rules. A one-off change opens the retry form and still requires confirmation. The background job deadline still applies. **Usage → Breakdown** identifies repeated reviews, failure streaks and missing reports.
+Start with one repository. Check that reviews will stay local before enabling monitoring.
 
-Start with one repository and local drafts. In **Repositories**, include that repository in the watch scope and check the review rules that determine which PRs are eligible. On a fresh configuration the default rule selects PRs authored by your connected account. Pick a matching PR for your first watch run, and check the effective auto-post policy before including the repository. Keep the background service running to discover and review eligible PRs. Monitor initial results in **Review** and **Runs**; use **Usage** to check model consumption.
+1. In **Settings**, expand **Which PRs** to edit ordered rules and author settings. On a fresh configuration, the default rule selects PRs authored by your connected account. Check **Publishing** and any applicable repository and rule overrides. To check the result before enabling monitoring, open **Repositories → Test rules**, enter a PR URL or a repository and author, then select **Test**.
+2. Expand **Watch scope** to specify users or organizations for discovery. You can also select or enter `owner/repo` and choose **Follow discovery**, **Always watch** or **Excluded**. Explicit exclusions take precedence over discovery.
+3. Keep the service running. Use **Repositories** to check actual watch status, choose **Scan now** or adjust per-repository review overrides. Check **PR reviews** and **Runs** for results. **Usage → Breakdown** shows repeated reviews, failure streaks and missing reports.
+
+Once Margo knows about a PR, you can also pick it under **Try a PR** in **Settings** and choose **Preview**. On a PR, use **More → Effective settings** to inspect values and their sources. A preview uses local information, leaves settings unchanged and never starts a review or posts to GitHub. The examples cover only the selected PRs.
+
+After a timeout, choose **Try a time limit**. Select a scope, enter a duration such as `15m` and choose **Preview**.
+
+- For **Repository default** or **Matching rule**, choose **Apply changes** to update the setting for future reviews. The same checks apply as for direct edits. A rule can override the repository limit. Applying a change does not start a retry.
+- For **This retry only**, select **Review retry options**, check the target and click **Start review**. The retry uses the applied settings with a temporary time limit. The job deadline still applies. The draft stays local with no automatic posting.
 
 | How the review starts | What happens when it finishes |
 | --- | --- |
@@ -49,7 +66,7 @@ Start with one repository and local drafts. In **Repositories**, include that re
 | Background watch, auto-post off for that PR | The service can run the review and save a local draft. |
 | Background watch, auto-post on for that PR | Eligible reviews post automatically if the account can publish. Upstream failures, including a stalled model stream (`StreamIdle`), fail the attempt without a draft. If active review time runs out after some directions finish, Margo may keep an incomplete draft locally. |
 
-Enable auto-post only after confirming the scope and publishing identity. Where applicable, a matching rule's `auto_post` overrides the repository setting (`repos[].auto_post`), which overrides the global default (`watch.auto_post`). To stay draft-only, check all three levels. `margo config explain` can show effective settings and their sources. Targeted replies triggered by `/margo recheck` have separate eligibility checks; see the [advanced reference](reference.md#inline-recheck-commands-and-requirement-discussions).
+The switch in **Publishing** changes only the global default. A matching rule's `auto_post` takes precedence over the repository setting (`repos[].auto_post`), which overrides the global default (`watch.auto_post`). Even with the default off, Margo can post automatically when a rule or repository explicitly allows it. Choose **Stop all now** to turn off the default and clear all opt-ins. Any change that could expand automatic posting requires a verified GitHub identity and your confirmation of the scope. `margo config explain` can show effective settings and their sources. Targeted replies triggered by `/margo recheck` have separate eligibility checks. See the [advanced reference](reference.md#inline-recheck-commands-and-requirement-discussions).
 
 ## CLI for agents and scripts
 
@@ -121,6 +138,7 @@ For automation setup or diagnosis, `margo repos set owner/repo --watch include -
 
 - **The tray is hidden or offline.** Open Margo from the tray menu. If the service cannot start, run `margo serve status` to check the running build and locate the service log. Build the tray and CLI at the same revision. For an upgrade, stop both the tray and the service and back up state before replacing binaries.
 - **The provider check fails.** Verify the base URL, protocol and model ID. Check that the service sees the key and that the model supports tool calls. Use `margo doctor --quick` for connectivity or `margo doctor` for the fuller probe. Use `margo config path` to locate settings and `margo config validate` to check them.
+- **Settings did not apply.** Validation errors, an offline service or a version conflict leave your input intact. Correct the field or choose **Retry** once the service is ready. If settings changed elsewhere, note the edits you want to keep before choosing **Discard** to load the latest version. Then reapply those edits.
 - **A PR has no result.** Open the attempt in **Runs** (or `margo jobs REQUEST_ID --json`). Check GitHub access and, for automatic work, watch scope, matching rules, CI gates, and budgets. For an incomplete attempt, inspect the coverage and failure details before deciding whether to retry or publish.
 - **Posting may already have happened.** Reconcile the existing publication from the draft instead of sending a second review.
 

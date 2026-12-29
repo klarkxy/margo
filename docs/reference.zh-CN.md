@@ -27,7 +27,7 @@ margo pools add heavy upstream/claude-opus-4-1 --strategy failover --effort high
 margo doctor --quick @daily
 ```
 
-`concurrency` 限制最多同时进行的 PR 审查数（默认 2），`worker_concurrency` 限制全局最多同时运行的 Worker 数（默认 8，与模型无关）。待审查的 PR 只有在 PR 名额与 Worker 池均有空位时才会启动，池满时不会强行启动新 PR；只要空出 1–2 个 Worker，下一 PR 即可提前启动 survey 与 planner 阶段以降低等待时间。本机直接手动发布的审查（`margo pr`、`margo jobs retry`、托盘手动提交/单条重试及本地 `POST /api/reviews`，不含后台 `watch`、`batch_retry` 批量重试和 `/margo recheck`）享有插队优先级：当后台任务占满 `concurrency` 槽位且 Worker 池有空位时，本机直接任务可立即借用 1 个快车道槽位（`+1`）启动而不中断在途后台审查，并在 Worker 并发池与 GitHub 只读调度队列中优先于所有后台任务抢槽。单模型并发 `max_concurrency` 默认不限流，可按需在 `margo-tray`（模型池 / 默认模型 / 供应商详情）或通过 `margo models --model <provider/model> --max-concurrency <N>` 单独设置，且不会覆盖默认 `@pool`。为模型池开启 `overflow`（`margo pools add --overflow`）后，当本轮审查的模型触发单模型并发上限且全局 Worker 仍有空位时，reviewer 与 recheck 会改在池里靠后的成员上启动；该 Agent 全程留在这个成员上并从 survey 摘要开始，survey 与 planner 始终留在本轮审查的模型上：
+`concurrency` 限制最多同时进行的 PR 审查数（默认 2），`worker_concurrency` 限制全局最多同时运行的 Worker 数（默认 8，与模型无关）。待审查的 PR 只有在 PR 名额与 Worker 池均有空位时才会启动，池满时不会强行启动新 PR；只要空出 1–2 个 Worker，下一 PR 即可提前启动 survey 与 planner 阶段以降低等待时间。本机直接手动发布的审查（`margo pr`、`margo jobs retry`、托盘手动提交/单条重试及本地 `POST /api/reviews`，不含后台 `watch`、`batch_retry` 批量重试和 `/margo recheck`）享有插队优先级：当后台任务占满 `concurrency` 槽位且 Worker 池有空位时，本机直接任务可立即借用 1 个快车道槽位（`+1`）启动而不中断在途后台审查，并在 Worker 并发池与 GitHub 只读调度队列中优先于所有后台任务抢槽。单模型并发 `max_concurrency` 默认不限流，在 `margo-tray` 的 **设置** 中展开 **默认模型**，可通过 **单模型设置** 调整。也可用 `margo models --model <provider/model> --max-concurrency <N>` 单独设置，且不会覆盖默认 `@pool`。为模型池开启 `overflow`（`margo pools add --overflow`）后，当本轮审查的模型触发单模型并发上限且全局 Worker 仍有空位时，reviewer 与 recheck 会改在池里靠后的成员上启动；该 Agent 全程留在这个成员上并从 survey 摘要开始，survey 与 planner 始终留在本轮审查的模型上：
 
 ```json
 {
@@ -87,6 +87,10 @@ margo config explain --repo my-org/service --author guest-dev --role CONTRIBUTOR
 
 ## 仓库级审查配置与每日 Token 预算
 
+在桌面端的 **设置** 中展开 **监控范围**，编辑自动发现和单仓监控方式（`repos[].watch_mode`）。展开 **哪些 PR**，编辑规则（`routes`）和人员设置（`people`）。**仓库** 页显示实际监控状态，可发起扫描、调整单仓审查覆盖项。这里的监控和规则快捷入口会打开 **设置** 中的对应行。
+
+**发布方式** 中的开关只改 `watch.auto_post`，无论开启还是关闭，都保留 `repos[].auto_post` 和 `routes[].auto_post` 的明确设置。**立即全部停用** 会关闭默认自动发布，清除所有允许自动发布的例外，保留明确要求只生成草稿的设置。扩大自动发布范围需要核实 GitHub 身份并确认范围。
+
 可在 `repos[]` 或通过 `margo repos` CLI 为单个仓库配置覆盖项（`model`、`effort`、`intensity`、`plan`、`timeout`、`idle_timeout`、`language`、`tokens_per_day`、`max_lines`、`inline_min_severity`、`auto_post`、`generated_globs`）。命中 `routes` 规则时以 `routes` 优先，`repos[]` 覆盖全局默认项：
 
 ```sh
@@ -123,7 +127,9 @@ margo config explain --repo my-org/service
 
 `--max-lines unlimited`、`--max-lines default` 与 `--max-lines 0` 都是清除单仓覆盖、让该仓库跟随全局 `max_lines`，都不是让该仓库豁免全局上限。全局为 100、单仓覆盖为 5000 时，清除覆盖后该仓库回到 100，`margo config explain --repo` 显示 `source=config`。
 
-`inline_min_severity` 设置仍会发行内评论的最低严重程度，取值为 `critical`、`error`、`warning` 或 `info`，默认 `warning`：低于门槛的 `info` 意见不再产生行内评论和通知，而是统一放进评审总结里的 `<details>` 折叠区块；设为 `info` 可恢复所有意见都发行内评论的行为。可在 `config.json` 中全局设置，也可在 `repos[]` 为单个仓库覆盖，仓库级覆盖全局，`margo config explain --repo` 会显示生效值及其来源。评审结论仍会计入全部意见；本地草稿、托盘详情和 `margo drafts preview` 会标明哪些意见将放入折叠区块。已发布的审查会保留发布当时生效的门槛，之后修改配置不会改变历史记录的展示与对账预览。托盘的 **设置 -> 发布** 提供全局选择框，单仓编辑器提供按仓库覆盖的选择框。从已有仓库复制审查设置时，`inline_min_severity` 会与其他审查覆盖项一并复制，`auto_post` 则恢复为跟随全局；裁决重复的 `repos[]` 条目时，待应用结果摘要会列出该门槛及其来源；暂存的全局门槛变更在待应用更改中归入 **发布**。
+`inline_min_severity` 设置仍会发行内评论的最低严重程度，取值为 `critical`、`error`、`warning` 或 `info`，默认 `warning`：低于门槛的 `info` 意见不再产生行内评论和通知，而是统一放进评审总结里的 `<details>` 折叠区块；设为 `info` 可恢复所有意见都发行内评论的行为。可在 `config.json` 中全局设置，也可在 `repos[]` 为单个仓库覆盖，仓库级覆盖全局，`margo config explain --repo` 会显示生效值及其来源。评审结论仍会计入全部意见；本地草稿、托盘详情和 `margo drafts preview` 会标明哪些意见将放入折叠区块。已发布的审查会保留发布当时生效的门槛，之后修改配置不会改变历史记录的展示与对账预览。
+
+在 **设置** 中展开 **发布方式**，选择全局的 **行内评论最低级别**。如需为单个仓库覆盖该值，在 **仓库** 中选择目标仓库，展开 **模型与审查方式**。选定级别后自动应用。
 
 ```sh
 # 对噪音较多的仓库，把 warning 与 info 意见都收入折叠区块
@@ -136,7 +142,7 @@ margo config explain --repo my-org/service
 
 `conservative_filter` 控制去重后的轻量级保守二次校验，统一评估 `bug`、`security` 与 `investigate` 意见，默认开启（`true`）。当不存在任何候选意见时不消耗额外模型调用，默认将推理档位限制在 `low`，出错时 fail-open 保留原结果，对核心安全/兼容性类别保留删除否决权；对完全缺乏仓库内矛盾依据的纯外部依赖/二进制产物猜测会直接移除（同时硬性禁止对有仓库内矛盾依据的问题执行外部依赖删除或降级），并可将部分依赖外部环境核实或仅涉及未改动旧代码的意见降级为 `investigate`。可在 `config.json` 中设为 `"conservative_filter": false` 关闭（可通过 `margo config explain` 查看）。
 
-只有 `margo pr` 与 `margo post` 必需预置 GitHub 凭据；`margo serve` 与 `margo-tray` 支持无凭据启动，启动后可在 `margo-tray`（**设置 -> 发布**）或 CLI（`margo github login --web`、`margo github import [login]`、`printf '%s\n' "$TOKEN" | margo github login --token-stdin`）中登录或直接从默认 `gh` 导入专属账号。专属凭据保存在 Margo 独立的系统凭据库命名空间中，不会修改终端默认 `gh` 的当前账号，通过托盘或 `margo github use` 切换账号会实时热生效，无需重启 `margo serve`。未设置 `github.user` 时按 `GH_TOKEN`、`GITHUB_TOKEN`、`gh auth token` 顺序读取；设置 `github.user` 且未写入 Margo 凭据库时回退到 `gh auth token --hostname github.com --user <user>`。
+只有 `margo pr` 与 `margo post` 必需预置 GitHub 凭据；`margo serve` 与 `margo-tray` 支持无凭据启动，启动后可在 `margo-tray` 的 **设置** 中展开 **GitHub 连接**，登录或从 `gh` 导入专属账号。也可使用 CLI（`margo github login --web`、`margo github import [login]`、`printf '%s\n' "$TOKEN" | margo github login --token-stdin`）。专属凭据保存在 Margo 独立的系统凭据库命名空间中，不会修改终端默认 `gh` 的当前账号，通过托盘或 `margo github use` 切换账号会实时热生效，无需重启 `margo serve`。未设置 `github.user` 时按 `GH_TOKEN`、`GITHUB_TOKEN`、`gh auth token` 顺序读取；设置 `github.user` 且未写入 Margo 凭据库时回退到 `gh auth token --hostname github.com --user <user>`。
 
 自动初筛中，省略 `watch.authors` 或设为 `null` 时，默认允许 `OWNER`、`MEMBER` 和 `COLLABORATOR`。`CONTRIBUTOR` 是合法角色，但并非默认值。显式空列表不匹配任何人。角色未知或首尾带空白时，自动初筛暂停，直至修正并确认；托盘不会静默丢弃角色。
 
@@ -154,9 +160,9 @@ Margo 将新增行和删除行相加，单个文件的变更超过 3,000 行时�
 
 变基后，若新增了因大小超限而排除的文件，或这类文件的补丁发生变化，Margo 不会按无变化跳过审查。已排除文件的补丁完全相同时，单凭该文件不会触发审查。无论普通推送还是变基，只要上次已发布审查因大小超限而排除的文件重新进入审查范围，Margo 就会执行全量审查。增量审查可以覆盖一次小改动，而完整 PR 补丁仍然超限。Margo 在已发布的草稿中单独记录这些待审补丁，并跟踪 Git 识别出的改名。即使文件暂时被标记为生成文件，重新符合条件时也会审查完整补丁。如果旧版草稿缺少可靠的覆盖记录，Margo 会全量审查该 PR 以确认覆盖范围。发布这次审查后即可恢复增量审查。
 
-调查默认在完成第 10 轮后提醒收尾，第 15 轮后要求停止调用工具并提交总结，最多 20 轮，包含回答和补全。无论变更规模和审查强度如何，调查都使用这组全局设置。可在托盘的「设置 → 审查 → 高级」中修改，也可在配置文件顶层设置 `"survey_turns": {"first_reminder": 10, "second_reminder": 15, "max": 20}`。留空或填 0 使用默认值。单独修改上限时，两次提醒按上限的一半和四分之三安排。首次提醒须早于二次提醒，二次提醒至少比上限早 3 轮，上限最小为 5。最后两轮保留给无工具回答。时间和上下文限制仍可提前结束调查。
+调查默认在完成第 10 轮后提醒收尾，第 15 轮后要求停止调用工具并提交总结，最多 20 轮，包含回答和补全。无论变更规模和审查强度如何，调查都使用这组全局设置。可在托盘的 **设置** 中展开 **高级** 修改，也可在配置文件顶层设置 `"survey_turns": {"first_reminder": 10, "second_reminder": 15, "max": 20}`。留空或填 0 使用默认值。单独修改上限时，两次提醒按上限的一半和四分之三安排。首次提醒须早于二次提醒，二次提醒至少比上限早 3 轮，上限最小为 5。最后两轮保留给无工具回答。时间和上下文限制仍可提前结束调查。
 
-每个方向独立计数。Reviewer 默认在第 10 轮后首次提醒，此后每 5 轮提醒一次。提醒只要求核对进度和集中验证关键证据，不限制轮数或禁用工具。可在「设置 → 审查 → 高级」或配置文件顶层设置 `"reviewer_turns": {"first_reminder": 10, "interval": 5}`。省略或填 0 使用默认值。断点续跑沿用已完成轮数，审查时限、上下文和取消机制仍生效。
+每个方向独立计数。Reviewer 默认在第 10 轮后首次提醒，此后每 5 轮提醒一次。提醒只要求核对进度和集中验证关键证据，不限制轮数或禁用工具。可在 **设置** 中展开 **高级** 修改，也可在配置文件顶层设置 `"reviewer_turns": {"first_reminder": 10, "interval": 5}`。省略或填 0 使用默认值。断点续跑沿用已完成轮数，审查时限、上下文和取消机制仍生效。
 
 调研结尾的 **Open questions** 章节为空或正文疑似截断时，Margo 会在剩余轮次和上下文容量内尝试一次禁用工具的补全。最后一个同名章节必须有正文，明确写出 `N/A` 也算完整。补全时会按供应商实际采用的输出上限预留空间，包括必需的推理预算。若剩余容量不足或补全后仍不完整，审查会在规划前返回可重试错误。
 
