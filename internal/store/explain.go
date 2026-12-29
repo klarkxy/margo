@@ -500,7 +500,7 @@ func LegacyConfigNotices(data []byte) ([]ConfigNotice, error) {
 	}
 	// Show the same exclusions before the first save as after a legacy
 	// migration, without relying on a preceding write from LoadConfig.
-	if raw["rules_migrated"] != true && raw["repos"] != nil {
+	if raw["config_version"] == nil && raw["rules_migrated"] != true && raw["repos"] != nil {
 		converted, _, err := migrateLegacyRules(data)
 		if err != nil {
 			return nil, err
