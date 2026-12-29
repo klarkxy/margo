@@ -162,7 +162,7 @@ func deliveryWindowScoped(t *testing.T, f Client, w, h int, dark bool) (*App, *u
 		t.Fatal(err)
 	}
 	a.drain()
-	a.openPR("klarkxy/dorothy", 7)
+	a.openPR("example/chat", 7)
 	tt, done := newScopedTester(t, a.View, float32(w), float32(h), ui.TesterOptions{Dark: dark})
 	framesUntil(t, tt, func() bool { return a.prs.detail != nil && !a.prs.detail.loading && !a.prs.detail.fetching })
 	settleFrames(tt)
@@ -188,19 +188,19 @@ func TestDeferredSelectionRequiresSuccessfulTransfer(t *testing.T) {
 			}
 			tt.Advance(time.Second)
 			click(t, tt, a.T("pr.include"))
-			if !a.prs.dialog.open || a.prs.dialog.action != "takeover" || len(a.prs.detail.drops()) != 0 || f.called("takeover draft-dorothy-7") {
+			if !a.prs.dialog.open || a.prs.dialog.action != "takeover" || len(a.prs.detail.drops()) != 0 || f.called("takeover draft-chat-7") {
 				t.Fatal("edit committed before withdrawal was confirmed")
 			}
 			if mode == "cancel" {
 				click(t, tt, a.T("common.cancel"))
-				if len(a.prs.detail.drops()) != 0 || f.called("takeover draft-dorothy-7") {
+				if len(a.prs.detail.drops()) != 0 || f.called("takeover draft-chat-7") {
 					t.Fatal("cancel mutated the draft")
 				}
 				return
 			}
 			click(t, tt, a.T("delivery.confirm.takeover"))
 			settle(t, a, func() bool { return !a.isBusy("pr.action") })
-			if !f.called("takeover draft-dorothy-7") || f.called("post draft-dorothy-7") {
+			if !f.called("takeover draft-chat-7") || f.called("post draft-chat-7") {
 				t.Fatalf("transfer must not publish, calls=%v dialog=%+v", f.calls, a.prs.dialog)
 			}
 			if _, err := a.Refresh(t.Context()); err != nil {
@@ -239,7 +239,7 @@ func TestDeferredAllowsImmediateManualPostAndLegacyFallback(t *testing.T) {
 		framesUntil(t, tt, func() bool { return a.prs.dialog.open })
 		a.executeReview(a.prs.dialog)
 		settle(t, a, func() bool { return !a.isBusy("pr.action") })
-		if !f.called("post draft-dorothy-7") || f.called("takeover draft-dorothy-7") || f.called("confirmed review-v1") != (mode == "deferred") {
+		if !f.called("post draft-chat-7") || f.called("takeover draft-chat-7") || f.called("confirmed review-v1") != (mode == "deferred") {
 			t.Fatalf("invalid %s path", mode)
 		}
 	}
@@ -310,7 +310,7 @@ func TestReconciliationStaysWithOriginalHead(t *testing.T) {
 	click(t, tt, a.T("delivery.confirm.reconcile"))
 	settle(t, a, func() bool { return !a.isBusy("pr.action") })
 	r := a.prs.receipts[it.Key]
-	if !f.called("reconcile draft-dorothy-7 intent") || r.result.ReviewID != 42 || !r.matches(it, a.identity()) || r.head != original {
+	if !f.called("reconcile draft-chat-7 intent") || r.result.ReviewID != 42 || !r.matches(it, a.identity()) || r.head != original {
 		t.Fatalf("wrong receipt %+v", r)
 	}
 	it.Draft = nil

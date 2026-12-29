@@ -330,7 +330,7 @@ var helpFlagText = map[string]helpText{
 	"web":                      {"", "在浏览器中通过隔离的临时 gh 流程登录。", "分離された一時的な gh フローでブラウザーから認証します。"},
 	"token-stdin":              {"", "从标准输入读取个人访问令牌。", "標準入力から個人アクセストークンを読み取ります。"},
 	"default":                  {"", "恢复使用默认 GitHub 凭据。", "既定の GitHub 認証情報に戻します。"},
-	"preset":                   {"", "内置预设：openai、anthropic、deepseek、gemini、magpie。", "組み込みプリセット: openai、anthropic、deepseek、gemini、magpie。"},
+	"preset":                   {"", "内置预设：openai、anthropic、deepseek、gemini。", "組み込みプリセット: openai、anthropic、deepseek、gemini。"},
 	"url":                      {"", "供应商的 API 基础地址（如 https://api.example.com/v1）。", "プロバイダーの API ベース URL（例: https://api.example.com/v1）。"},
 	"protocol":                 {"", "协议：auto、openai-chat、openai-responses 或 anthropic。", "プロトコル: auto、openai-chat、openai-responses、anthropic。"},
 	"key-env":                  {"", "保存 API 密钥的环境变量名。", "API キーを格納した環境変数の名前。"},

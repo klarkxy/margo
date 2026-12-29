@@ -129,16 +129,16 @@ func TestAccountSharedJournalSurvivesSwitch(t *testing.T) {
 	a, f := identityFixture(t)
 	oldKey := state.NewPRKey("old", "private", 1)
 	shared := state.NewPRKey("org", "app", 2)
-	old := engine.AttemptView{ID: "old", PR: oldKey.String(), ReviewLogin: "margorita", DraftID: "old-draft"}
-	other := engine.AttemptView{ID: "other", PR: shared.String(), ReviewLogin: "margorita", DraftID: "other-draft", Publish: &state.Publication{Status: "failed", Error: "private"}}
+	old := engine.AttemptView{ID: "old", PR: oldKey.String(), ReviewLogin: "reviewer", DraftID: "old-draft"}
+	other := engine.AttemptView{ID: "other", PR: shared.String(), ReviewLogin: "reviewer", DraftID: "other-draft", Publish: &state.Publication{Status: "failed", Error: "private"}}
 	own := engine.AttemptView{ID: "own", PR: shared.String(), ReviewLogin: "BOB", DraftID: "own-draft", Outcome: state.OutcomeSucceeded}
 	f.prs = []engine.PRView{
 		{Key: oldKey, State: "open", Last: &old},
 		{Key: shared, State: "open", Last: &other, Current: &engine.RunStatus{State: "done", Latest: &own}},
 	}
 	f.drafts = []store.DraftSummary{
-		{ID: old.DraftID, Owner: "old", Repo: "private", Number: 1, Status: store.DraftOpen, ReviewLogin: "margorita"},
-		{ID: other.DraftID, Owner: "org", Repo: "app", Number: 2, Status: store.DraftOpen, ReviewLogin: "margorita", HasPublishIntent: true},
+		{ID: old.DraftID, Owner: "old", Repo: "private", Number: 1, Status: store.DraftOpen, ReviewLogin: "reviewer"},
+		{ID: other.DraftID, Owner: "org", Repo: "app", Number: 2, Status: store.DraftOpen, ReviewLogin: "reviewer", HasPublishIntent: true},
 		{ID: own.DraftID, Owner: "org", Repo: "app", Number: 2, Status: store.DraftOpen, ReviewLogin: "bob"},
 		{ID: "unpaired", Owner: "old", Repo: "private", Number: 3, Status: store.DraftOpen},
 	}
@@ -164,7 +164,7 @@ func TestAccountSharedJournalSurvivesSwitch(t *testing.T) {
 			t.Fatalf("mixed account data: rows=%d pulls=%d drafts=%d", len(s.Items), len(s.PRs), len(s.Drafts))
 		}
 	}
-	f.drafts = append(f.drafts, store.DraftSummary{ID: "late", Owner: "org", Repo: "app", Number: 4, Status: store.DraftOpen, ReviewLogin: "margorita"})
+	f.drafts = append(f.drafts, store.DraftSummary{ID: "late", Owner: "org", Repo: "app", Number: 4, Status: store.DraftOpen, ReviewLogin: "reviewer"})
 	if events := refreshIdentity(t, a); len(events) != 0 || len(a.snap.Items) != 1 {
 		t.Fatalf("announced a late old draft: %v", events)
 	}

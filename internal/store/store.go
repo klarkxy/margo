@@ -27,7 +27,6 @@ const (
 	ProtocolOpenAIChat      = "openai-chat"
 	ProtocolOpenAIResponses = "openai-responses"
 	ProtocolAnthropic       = "anthropic"
-	LocalMagpieProviderName = "magpie"
 )
 
 type ProviderConfig struct {
@@ -475,7 +474,6 @@ type Config struct {
 	Models             map[string]ModelSettings `json:"models,omitempty"`
 	Pools              map[string]PoolConfig    `json:"pools,omitempty"`
 	Providers          []ProviderConfig         `json:"providers,omitempty"`
-	AllowLocalMagpie   bool                     `json:"allow_local_magpie,omitempty"`
 	Routes             []RouteConfig            `json:"routes,omitempty"`
 	Repos              []RepoConfig             `json:"repos,omitempty"`
 	People             []PersonConfig           `json:"people,omitempty"`
@@ -887,9 +885,6 @@ func migrateLegacyModelSelections(data []byte, providers []ProviderConfig) ([]by
 			return model
 		}
 		found = true
-		if len(providers) == 0 && prefix == LocalMagpieProviderName {
-			return model
-		}
 		for _, provider := range providers {
 			if prefix == provider.Name {
 				return model

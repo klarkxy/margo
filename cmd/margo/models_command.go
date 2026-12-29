@@ -176,9 +176,6 @@ func concreteModelBareKey(cfg store.Config, model, canon string) string {
 	}
 	if canon != "" {
 		if prefix, rest, ok := strings.Cut(canon, "/"); ok && prefix != "" && rest != "" {
-			if prefix == store.LocalMagpieProviderName && len(cfg.Providers) == 0 {
-				return rest
-			}
 			for _, p := range cfg.Providers {
 				if p.Name == prefix {
 					return rest

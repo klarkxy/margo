@@ -9,19 +9,16 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/klarkxy/margo/internal/llm"
 )
 
-const flashModel = "remote-magpie/group/deepseek-v4.1-flash"
+const flashModel = "gateway/deepseek-v4.1-flash"
 
 func TestFlashChatAgentOutputBudget(t *testing.T) {
-	// Exercise the real Chat encoder and SSE parser, including a billed
-	// failure before any answer. The replay must still be able to use tools.
-	old := retryBaseDelay
-	retryBaseDelay = time.Millisecond
-	t.Cleanup(func() { retryBaseDelay = old })
+	// Exercise the real Chat encoder and SSE parser across a tool turn and a
+	// length-truncated reply, verifying bounded max_tokens, stable tool_choice,
+	// and the one-shot compact recovery instruction.
 	type request struct {
 		Model      string
 		Limit      int    `json:"max_tokens"`
@@ -49,9 +46,9 @@ func TestFlashChatAgentOutputBudget(t *testing.T) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		switch len(requests) {
 		case 1:
-			fmt.Fprint(w, `data: {"error":{"type":"api_error","message":"an empty reply - cut at its length, the whole output spent on reasoning"},"usage":{"completion_tokens":2048,"completion_tokens_details":{"reasoning_tokens":2048}}}`+"\n\n")
-		case 2:
 			fmt.Fprint(w, `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"noop","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":170000,"completion_tokens":8}}`+"\n\ndata: [DONE]\n\n")
+		case 2:
+			fmt.Fprint(w, `data: {"choices":[{"delta":{"reasoning_content":"thinking"},"finish_reason":"length"}],"usage":{"completion_tokens":2048,"completion_tokens_details":{"reasoning_tokens":2048}}}`+"\n\ndata: [DONE]\n\n")
 		default:
 			fmt.Fprint(w, `data: {"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}],"usage":{"completion_tokens":2}}`+"\n\ndata: [DONE]\n\n")
 		}
@@ -60,29 +57,27 @@ func TestFlashChatAgentOutputBudget(t *testing.T) {
 	client := &llm.Client{Provider: llm.Provider{Protocol: llm.ProtocolOpenAIChat, BaseURL: server.URL}, HTTPClient: server.Client()}
 	cfg := RunConfig{Model: flashModel, ContextWindow: 1 << 19, Effort: "low", System: "system", SessionID: "cache-id", Tools: []Tool{dummyTool{}}}
 	res, err := Run(t.Context(), client, cfg, []llm.Part{{Text: "task"}})
-	if err != nil || res.Text != "done" || res.Stats.ToolCalls["noop"] != 1 || res.Stats.FormatRetries != 0 || res.Stats.Turns != 2 ||
+	if err != nil || res.Text != "done" || res.Stats.ToolCalls["noop"] != 1 || res.Stats.FormatRetries != 1 || res.Stats.Turns != 3 ||
 		res.Usage != (llm.Usage{UncachedInput: 170000, Output: 2058, Reasoning: 2048}) {
 		t.Fatalf("stats=%+v usage=%+v err=%v", res.Stats, res.Usage, err)
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(requests) != 3 || len(requests[0].Messages) != 2 || len(requests[1].Messages) != 2 || len(requests[2].Messages) != 4 ||
-		!reflect.DeepEqual(requests[0].Messages[0], requests[1].Messages[0]) {
+	if len(requests) != 3 || len(requests[0].Messages) != 2 || len(requests[1].Messages) != 4 || len(requests[2].Messages) != 6 ||
+		!reflect.DeepEqual(requests[0].Messages[0], requests[1].Messages[0]) || !reflect.DeepEqual(requests[0].Messages[0], requests[2].Messages[0]) {
 		t.Fatal("unexpected request count or changed system message")
 	}
 	for i, req := range requests {
 		if req.Session != "cache-id" || len(req.Tools) != 1 || !reflect.DeepEqual(req.Tools, requests[0].Tools) || req.Thinking != nil {
 			t.Errorf("request %d changed session, tools or provider settings", i)
 		}
-		if strings.Contains(string(req.Messages[1]), "Output limit reached") != (i == 1) {
-			t.Errorf("expected compact instruction only on the actual stream replay, request %d", i)
+		lastMsg := string(req.Messages[len(req.Messages)-1])
+		if strings.Contains(lastMsg, "Output limit reached") != (i == 2) {
+			t.Errorf("expected compact instruction only on the length-recovery retry, request %d", i)
 		}
 		if req.Limit != maxOutputTokenReserve || req.OtherLimit != nil || req.Model != flashModel || req.Choice != "" || req.Effort != "low" {
 			t.Errorf("request %d: limit=%d other=%v model=%s choice=%q effort=%q", i, req.Limit, req.OtherLimit, req.Model, req.Choice, req.Effort)
 		}
-	}
-	if !reflect.DeepEqual(requests[0].Messages, requests[2].Messages[:2]) || len(res.Messages) != 4 {
-		t.Fatal("replay leaked into later turns")
 	}
 }
 

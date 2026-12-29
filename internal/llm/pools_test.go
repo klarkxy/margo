@@ -77,7 +77,7 @@ func TestPoolValidateAndCandidateOrdering(t *testing.T) {
 	if !IsFailoverEligibleError(&TransportError{Err: errors.New("connection refused")}) {
 		t.Fatal("transport error should be failover-eligible")
 	}
-	if !IsFailoverEligibleError(&StreamError{Prefix: "openai responses stream error", Type: "server_error", Summary: "the reply ended before it was complete"}) {
+	if !IsFailoverEligibleError(&StreamError{Prefix: "openai responses stream error", Type: "server_error", Summary: "upstream stream failed"}) {
 		t.Fatal("stream error should be failover-eligible")
 	}
 	if !IsFailoverEligibleError(&StreamBreakerError{Drops: 3, Cause: &StreamClosedError{Truncated: true}}) {

@@ -182,34 +182,6 @@ func TestApplyConservativeFilterDecisionProtectedVetoAndGrounds(t *testing.T) {
 	}
 }
 
-type scopedRouteStreamer struct{ *routeStreamer }
-
-func (s scopedRouteStreamer) EffortScopedCache(model string) bool {
-	return model == "codex/gpt-6.3-astra"
-}
-
-func TestEffortScopedStagesUseActualEndpoint(t *testing.T) {
-	home := &llm.Client{Provider: llm.Provider{Name: "magpie"}}
-	other := &llm.Client{Provider: llm.Provider{Name: "other"}}
-	opts := Options{Client: home, Model: "codex/gpt-6.3-astra", EndpointModel: "//codex/gpt-6.3-astra", Intensity: "heavy"}
-	for _, tc := range []struct{ explicit, want string }{{"", "high"}, {"low", "low"}, {"medium", "medium"}} {
-		opts.Effort = tc.explicit
-		for _, stage := range []reviewStage{stageSurvey, stagePlanner, stageReviewer, stageRecheck} {
-			if got := opts.stageEffort(tc.explicit, stage); got != tc.want {
-				t.Fatalf("stage %s with %q got %s, want %s", stage, tc.explicit, got, tc.want)
-			}
-		}
-		slot := agentSlot{Endpoint: opts.homeEndpoint()}
-		if got := opts.filterEffort(slot); got != tc.want {
-			t.Fatalf("filter with %q got %s, want %s", tc.explicit, got, tc.want)
-		}
-		slot.Client = other
-		if got := opts.filterEffort(slot); got != "low" {
-			t.Fatalf("other provider inherited cache policy: %q", got)
-		}
-	}
-}
-
 func TestConservativeFilterDefaultOffAndOptInRun(t *testing.T) {
 	input := testInput()
 	input.RepoDir = t.TempDir()
@@ -296,9 +268,9 @@ func TestConservativeFilterDefaultOffAndOptInRun(t *testing.T) {
 		res, err := Run(t.Context(), Options{
 			Input:         input,
 			Plan:          "groups",
-			Client:        scopedRouteStreamer{stream},
-			Model:         "codex/gpt-6.3-astra",
-			EndpointModel: "//codex/gpt-6.3-astra",
+			Client:        stream,
+			Model:         "test-model",
+			EndpointModel: "provider/test-model",
 			Experiments:   Experiments{ConservativeFilter: true},
 		})
 		if err != nil {
@@ -309,8 +281,8 @@ func TestConservativeFilterDefaultOffAndOptInRun(t *testing.T) {
 		}
 		reviewerReq, filterReq := reqs[2], reqs[3]
 		for i, req := range reqs {
-			if req.Effort != "medium" || req.SessionID == "" || req.SessionID != filterReq.SessionID {
-				t.Fatalf("stage %d changed effort or cache key: %q, %q", i, req.Effort, req.SessionID)
+			if req.SessionID == "" || req.SessionID != filterReq.SessionID {
+				t.Fatalf("stage %d changed session cache key: %q", i, req.SessionID)
 			}
 		}
 		// Verify L0 (tools + system), L1, and L2 are 100% byte-identical between reviewer and filter!
@@ -778,15 +750,15 @@ func TestConservativeFilterZeroLLMNoopWhenEligibleCountZeroAndLowEffortWhenActiv
 
 func TestConservativeFilterHardGuardProtectsRepoGroundedBugs(t *testing.T) {
 	findings := []finding.Finding{
-		// Repo-internal regex bug (like PR-03-D4) with incidental external host mention.
+		// Repo-internal regex bug with incidental external host mention.
 		{
 			ID: "pr03-d4", Kind: finding.KindBug, Severity: finding.SeverityError,
-			Path: "packages/dsh-editor-shell/src/client/settings-mcp-store.ts", StartLine: 256, EndLine: 258,
+			Path: "packages/editor-shell/src/client/settings-mcp-store.ts", StartLine: 256, EndLine: 258,
 			Title:    "URL validation regex is unanchored and accepts spaces or hostless URLs",
 			Scenario: "isValidHttpUrl uses /^https?:\\/\\/\\S+/i without end anchor, contradicting sibling isValidEndpointBaseURL; whether host mcp-manager rejects it is unknown.",
 			Evidence: []finding.Ref{
-				{Path: "packages/dsh-editor-shell/src/client/settings-mcp-store.ts", StartLine: 256, EndLine: 258, Note: "regex lacks $ anchor"},
-				{Path: "packages/dsh-editor-shell/src/client/settings-models-store.ts", StartLine: 578, EndLine: 585, Note: "sibling uses new URL() + hostname"},
+				{Path: "packages/editor-shell/src/client/settings-mcp-store.ts", StartLine: 256, EndLine: 258, Note: "regex lacks $ anchor"},
+				{Path: "packages/editor-shell/src/client/settings-models-store.ts", StartLine: 578, EndLine: 585, Note: "sibling uses new URL() + hostname"},
 			},
 		},
 		// Repo-internal RequestURI vs CleanPath mismatch (like PR-10-N4) with external package mention.
@@ -821,14 +793,14 @@ func TestConservativeFilterHardGuardProtectsRepoGroundedBugs(t *testing.T) {
 				{Path: "src/bin/bat/app.rs", StartLine: 62, EndLine: 67, Note: "scans raw args without stopping at --"},
 			},
 		},
-		// Pure external dependency speculation (like PR-01 DSH 0.2.3) with zero repo contradiction.
+		// Pure external dependency speculation with zero repo contradiction.
 		{
 			ID: "pr01-spec", Kind: finding.KindInvestigate, Severity: finding.SeverityWarning,
-			Path: "ds-bot/src/host/dsh-tools-compat.js", StartLine: 11, EndLine: 21,
-			Title:    "If external DSH 0.2.3 getAll returns wrapped objects, tool masking silently fails",
+			Path: "app/src/host/tools-compat.js", StartLine: 11, EndLine: 21,
+			Title:    "If external SDK 0.2.3 getAll returns wrapped objects, tool masking silently fails",
 			Scenario: "Local repo pins 0.2.2-rc.5 and 0.2.3 dependency source is not installed to verify return shape.",
 			Evidence: []finding.Ref{
-				{Path: "ds-bot/src/host/dsh-tools-compat.js", StartLine: 11, EndLine: 21, Note: "reads tool.name directly"},
+				{Path: "app/src/host/tools-compat.js", StartLine: 11, EndLine: 21, Note: "reads tool.name directly"},
 			},
 		},
 		// Pure unreadable binary asset speculation (like PR-18 syntaxes.bin).
@@ -1012,8 +984,8 @@ func TestConservativeFilterHardGuardBlocksModelMislabeledRepoBugs(t *testing.T) 
 		// Genuine investigate speculation with explicit uninspectable phrase -> still allowed to remove.
 		{
 			ID: "inv-spec", Kind: finding.KindInvestigate, Severity: finding.SeverityWarning,
-			Path: "ds-bot/src/host/dsh-tools-compat.js", StartLine: 11, EndLine: 21,
-			Title:    "If DSH 0.2.3 getAll returns wrapped objects, masking fails",
+			Path: "app/src/host/tools-compat.js", StartLine: 11, EndLine: 21,
+			Title:    "If SDK 0.2.3 getAll returns wrapped objects, masking fails",
 			Scenario: "仓库未安装依赖，0.2.3 的返回形状无法在本地核对。",
 		},
 	}
@@ -1031,7 +1003,7 @@ func TestConservativeFilterHardGuardBlocksModelMislabeledRepoBugs(t *testing.T) 
 			{ID: "single-file-bug-rm", ProtectedCategory: ProtectedNone, RepoGroundedContradiction: false, Ground: GroundSpeculativeExternalDepOrAsset, Reasoning: "External dependency not vendored"},
 			{ID: "affirmative-zh-dg", ProtectedCategory: ProtectedNone, RepoGroundedContradiction: false, Ground: GroundUnverifiedDependencyOrAsset, Reasoning: "External dependency not vendored"},
 			{ID: "vendored-spec", ProtectedCategory: ProtectedNone, RepoGroundedContradiction: false, Ground: GroundSpeculativeExternalDepOrAsset, Reasoning: "Pure external vendored library speculation."},
-			{ID: "inv-spec", ProtectedCategory: ProtectedNone, RepoGroundedContradiction: false, Ground: GroundSpeculativeExternalDepOrAsset, Reasoning: "Pure unseen external DSH 0.2.3 speculation."},
+			{ID: "inv-spec", ProtectedCategory: ProtectedNone, RepoGroundedContradiction: false, Ground: GroundSpeculativeExternalDepOrAsset, Reasoning: "Pure unseen external SDK 0.2.3 speculation."},
 		},
 		CommentIDs:             []string{"pr10-n4-rm", "pkg-json-bug", "generic-kw-bug", "cross-file-bug-rm", "single-file-bug-rm", "vendored-spec", "inv-spec"},
 		DowngradeToInvestigate: []string{"pr10-n4-dg", "go-mod-bug", "cross-file-bug-dg", "test-vs-code-dg", "affirmative-zh-dg"},

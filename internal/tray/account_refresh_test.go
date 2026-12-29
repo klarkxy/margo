@@ -64,7 +64,7 @@ func TestHiddenFirstPollSeedsDefaultAccount(t *testing.T) {
 		t.Fatalf("hidden baseline: login=%q inventory=%v events=%v", a.identity(), a.snap.InventoryLoaded, events)
 	}
 	f.inventory.InventoryVersion, f.status.InventoryVersion = "inv-2", "inv-2"
-	f.drafts = []store.DraftSummary{{ID: "fresh", Owner: "klarkxy", Repo: "margo", Number: 44, Status: store.DraftOpen}}
+	f.drafts = []store.DraftSummary{{ID: "fresh", Owner: "example", Repo: "core", Number: 44, Status: store.DraftOpen}}
 	if events := refreshIdentity(t, a); len(events) != 1 {
 		t.Fatalf("new draft missed: %v", events)
 	}
@@ -81,7 +81,7 @@ func TestHiddenInventoryFailureRequiresIdentity(t *testing.T) {
 	f.auth.VerifiedLogin = "bob"
 	f.inventory.Login = "bob"
 	f.inventory.InventoryVersion, f.status.InventoryVersion = "inv-2", "inv-2"
-	f.drafts = []store.DraftSummary{{ID: "other", Owner: "klarkxy", Repo: "margo", Number: 44, Status: store.DraftOpen}}
+	f.drafts = []store.DraftSummary{{ID: "other", Owner: "example", Repo: "core", Number: 44, Status: store.DraftOpen}}
 	f.inventoryErr = errors.New("watch timeout")
 	f.authErr = errors.New("auth timeout")
 	for range 2 {
@@ -176,7 +176,7 @@ func TestExplicitAuthOutranksOldPoll(t *testing.T) {
 				a.drain()
 				f.reading = nil
 				f.authErr = errors.New("temporarily unavailable")
-				f.drafts = append(f.drafts, store.DraftSummary{ID: "new", Owner: "klarkxy", Repo: "margo", Number: 1, Status: store.DraftOpen})
+				f.drafts = append(f.drafts, store.DraftSummary{ID: "new", Owner: "example", Repo: "core", Number: 1, Status: store.DraftOpen})
 				a.requestReload(func(r *reloadFlags) { r.auth = true })
 				if events := refreshIdentity(t, a); len(events) != 1 {
 					t.Errorf("reset notification baseline: %v", events)
@@ -197,7 +197,7 @@ func TestHiddenVersionRecoveryKeepsSameLoginNotifications(t *testing.T) {
 	f.status.InventoryVersion = "inv-2"
 	f.inventory.InventoryVersion = "inv-2"
 	f.inventoryErr = errors.New("transient read")
-	f.drafts = []store.DraftSummary{{ID: "new", Owner: "klarkxy", Repo: "margo", Number: 8, Status: store.DraftOpen}}
+	f.drafts = []store.DraftSummary{{ID: "new", Owner: "example", Repo: "core", Number: 8, Status: store.DraftOpen}}
 	if ev := refreshIdentity(t, a); len(ev) != 0 || !a.snap.accountPending || a.canAct() {
 		t.Fatal("admitted a version without discovery")
 	}
@@ -220,7 +220,7 @@ func TestDefaultAccountRejectsStaleDedicatedAuth(t *testing.T) {
 			t.Fatal("accepted previous dedicated credentials as default")
 		}
 	}
-	f.auth = api.GitHubAuthStatus{VerifiedLogin: "margorita"}
+	f.auth = api.GitHubAuthStatus{VerifiedLogin: "reviewer"}
 	refreshIdentity(t, a)
 	if !a.canAct() || !a.snap.InventoryLoaded {
 		t.Fatal("matching default account failed to recover")
@@ -368,7 +368,7 @@ func TestAccountSwitchWithQueuedReview(t *testing.T) {
 	f := &identityClient{fakeClient: sampleClient()}
 	f.live = sampleLiveWorkers()
 	a, tt := newWindow(t, f.fakeClient)
-	a.openPR("klarkxy/margo", 414)
+	a.openPR("example/core", 414)
 	syncFrame(a, tt)
 	refreshIdentity(t, a)
 	syncFrame(a, tt)
@@ -387,7 +387,7 @@ func TestAccountSwitchWithQueuedReview(t *testing.T) {
 	f.status.InventoryVersion, f.inventory.InventoryVersion, f.inventory.Login = "inv-2", "inv-2", "second"
 	p := &f.prs[0]
 	old := *p.Running
-	old.ReviewLogin = "margorita"
+	old.ReviewLogin = "reviewer"
 	p.Running = &old
 	p.Current = &engine.RunStatus{State: "candidate"}
 	p.Request = &state.Request{ID: "queued", BatchAccount: "second"}
@@ -402,7 +402,7 @@ func TestAccountSwitchWithQueuedReview(t *testing.T) {
 		t.Fatal("previous review survived account transition")
 	}
 	refreshIdentity(t, a)
-	a.openPR("klarkxy/margo", 414)
+	a.openPR("example/core", 414)
 	syncFrame(a, tt)
 	queued, ok := a.selectedPR()
 	if !ok || queued.Kind != kindQueued || queued.View.Request == nil || queued.View.Request.ID != "queued" ||
@@ -417,7 +417,7 @@ func TestAccountSwitchWithQueuedReview(t *testing.T) {
 
 func TestAccountPendingBlocksActionsWithFreshPulls(t *testing.T) {
 	a, f := identityFixture(t)
-	a.openPR("klarkxy/margo", 414)
+	a.openPR("example/core", 414)
 	it, _ := a.selectedPR()
 	a.askReview(it, "stop")
 	q := a.prs.dialog

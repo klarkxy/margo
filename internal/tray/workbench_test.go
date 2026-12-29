@@ -68,7 +68,7 @@ func settle(t *testing.T, a *App, ok func() bool) {
 func TestPRSelectionAndFilters(t *testing.T) {
 	f := sampleClient()
 	a, tt := newWindow(t, f)
-	if a.prs.filter != prFilterAttention || a.prs.selected != "fei-craft/ds-bot#4616" {
+	if a.prs.filter != prFilterAttention || a.prs.selected != "acme/web-app#4616" {
 		t.Fatalf("initial selection %d %q", a.prs.filter, a.prs.selected)
 	}
 	click(t, tt, a.T("pr.active"))
@@ -77,30 +77,30 @@ func TestPRSelectionAndFilters(t *testing.T) {
 	}
 	click(t, tt, a.T("pr.all"))
 	click(t, tt, a.T("pr.search"))
-	tt.Type("dorothy")
+	tt.Type("chat")
 	tt.Frame()
-	if a.prs.selected != "klarkxy/dorothy#7" {
+	if a.prs.selected != "example/chat#7" {
 		t.Fatalf("search selected %q, texts %q", a.prs.selected, tt.Texts())
 	}
-	a.OpenNotification(EventReviewError{Repo: "fei-craft/ds-bot", Number: 4616})
+	a.OpenNotification(EventReviewError{Repo: "acme/web-app", Number: 4616})
 	tt.Frame()
-	if a.prs.query != "" || a.prs.selected != "fei-craft/ds-bot#4616" {
+	if a.prs.query != "" || a.prs.selected != "acme/web-app#4616" {
 		t.Fatalf("notification not selected: %q", a.prs.selected)
 	}
 	click(t, tt, a.T("common.openGH"))
-	if !f.called("url https://github.com/fei-craft/ds-bot/pull/4616") {
+	if !f.called("url https://github.com/acme/web-app/pull/4616") {
 		t.Fatal("wrong external link")
 	}
 }
 
 func TestDraftKeepsPlanAndAssessmentAfterWorkerExpiry(t *testing.T) {
 	client := sampleClient()
-	draft := client.full["draft-dorothy-7"]
+	draft := client.full["draft-chat-7"]
 	draft.ReviewDirections = []string{"1. Canceling a response", "2. Retry boundaries"}
 	draft.Assessment.Direction = "Keep cancellation scoped to one response."
 	client.full[draft.ID] = draft
 	app, tester := newWindow(t, client)
-	app.openPR("klarkxy/dorothy", 7)
+	app.openPR("example/chat", 7)
 	syncFrame(app, tester)
 	framesUntil(t, tester, func() bool { return tester.HasText(app.T("stream.assessment")) })
 	click(t, tester, app.Tf("stream.planned", 2))
@@ -113,14 +113,14 @@ func TestDraftKeepsPlanAndAssessmentAfterWorkerExpiry(t *testing.T) {
 func TestDraftPreviewGuardsAndPublish(t *testing.T) {
 	f := sampleClient()
 	a, tt := newWindow(t, f)
-	a.OpenNotification(EventDraftReady{Repo: "klarkxy/dorothy", Number: 7})
-	framesUntil(t, tt, func() bool { return a.prs.detail != nil && a.prs.detail.draft.ID == "draft-dorothy-7" })
+	a.OpenNotification(EventDraftReady{Repo: "example/chat", Number: 7})
+	framesUntil(t, tt, func() bool { return a.prs.detail != nil && a.prs.detail.draft.ID == "draft-chat-7" })
 	if !tt.HasText(a.T("pr.conclusion")) {
 		t.Fatal(tt.Texts())
 	}
 	click(t, tt, a.T("pr.publish"))
 	framesUntil(t, tt, func() bool { return a.prs.dialog.open })
-	if f.called("post draft-dorothy-7") {
+	if f.called("post draft-chat-7") {
 		t.Fatal("preview posted without confirmation")
 	}
 	q := a.prs.dialog
@@ -137,16 +137,16 @@ func TestDraftPreviewGuardsAndPublish(t *testing.T) {
 		}
 		a.executeReview(bad)
 	}
-	if f.called("post draft-dorothy-7") || a.isBusy("pr.action") {
+	if f.called("post draft-chat-7") || a.isBusy("pr.action") {
 		t.Fatal("started a stale publication")
 	}
 	click(t, tt, a.T("common.cancel"))
-	if f.called("post draft-dorothy-7") {
+	if f.called("post draft-chat-7") {
 		t.Fatal("cancel posted a draft")
 	}
 	a.executeReview(q)
 	settle(t, a, func() bool { return !a.isBusy("pr.action") })
-	if !f.called("post draft-dorothy-7") {
+	if !f.called("post draft-chat-7") {
 		t.Fatalf("publish did not reach service, toasts %q", a.toasts)
 	}
 }
@@ -155,7 +155,7 @@ func TestChangedAccountBlocksPostEvenBeforeRefresh(t *testing.T) {
 	f := sampleClient()
 	a := newTestApp(f)
 	a.drain()
-	a.openPR("klarkxy/dorothy", 7)
+	a.openPR("example/chat", 7)
 	it, ok := a.selectedPR()
 	if !ok {
 		t.Fatal("missing draft")
@@ -169,7 +169,7 @@ func TestChangedAccountBlocksPostEvenBeforeRefresh(t *testing.T) {
 	f.mu.Unlock()
 	a.executeReview(a.prs.dialog)
 	settle(t, a, func() bool { return !a.isBusy("pr.action") })
-	if f.called("post draft-dorothy-7") {
+	if f.called("post draft-chat-7") {
 		t.Fatal("publication crossed accounts")
 	}
 }
@@ -177,20 +177,20 @@ func TestChangedAccountBlocksPostEvenBeforeRefresh(t *testing.T) {
 func TestDiscardNeedsConfirmation(t *testing.T) {
 	f := sampleClient()
 	a, tt := newWindow(t, f)
-	a.OpenNotification(EventDraftReady{Repo: "klarkxy/dorothy", Number: 7})
+	a.OpenNotification(EventDraftReady{Repo: "example/chat", Number: 7})
 	tt.Frame()
 	click(t, tt, a.T("pr.discard"))
-	if !a.prs.dialog.open || f.called("discard draft-dorothy-7") {
+	if !a.prs.dialog.open || f.called("discard draft-chat-7") {
 		t.Fatal("missing confirmation")
 	}
 	click(t, tt, a.T("common.cancel"))
-	if f.called("discard draft-dorothy-7") {
+	if f.called("discard draft-chat-7") {
 		t.Fatal("cancel discarded draft")
 	}
 }
 
 func TestPastePRForSearchAndManualReview(t *testing.T) {
-	for _, input := range []string{"https://github.com/klarkxy/margo/pull/414/files#diff-abcd", "klarkxy/margo#414"} {
+	for _, input := range []string{"https://github.com/example/core/pull/414/files#diff-abcd", "example/core#414"} {
 		client := sampleClient()
 		app, tester := newWindow(t, client)
 		app.prs.filter, app.prs.filterChosen, app.prs.query = prFilterAll, true, input
@@ -224,12 +224,12 @@ func TestManualReviewAndBatchPreview(t *testing.T) {
 	if !a.prs.manual.open {
 		t.Fatal("manual dialog closed")
 	}
-	a.prs.manual.repo = "klarkxy/doro"
+	a.prs.manual.repo = "example/cli"
 	a.prs.manual.number = "12"
 	syncFrame(a, tt)
 	click(t, tt, a.T("pr.start"))
 	framesUntil(t, tt, func() bool { return !a.isBusy("pr.action") })
-	if !f.called("review klarkxy/doro#12") {
+	if !f.called("review example/cli#12") {
 		t.Fatalf("manual review not started: %q", tt.Texts())
 	}
 	if ids := failedIDs(a.snap.Items); !slices.Equal(ids, []string{"att-fail"}) {
@@ -263,7 +263,7 @@ func TestRepositorySummaryAndAssistantHandoff(t *testing.T) {
 	a, tt := newWindow(t, f)
 	defer a.stopAssistantStream()
 	click(t, tt, a.T("nav.repos"))
-	click(t, tt, "Fei-Craft/DS-Bot")
+	click(t, tt, "Acme/Web-App")
 	if !tt.HasText(a.T("repo.mode")) || !tt.HasText(a.T("repo.adjustOne")) {
 		t.Fatalf("missing repo detail: %q", tt.Texts())
 	}
@@ -271,7 +271,7 @@ func TestRepositorySummaryAndAssistantHandoff(t *testing.T) {
 		t.Fatal("opening a repository changed the draft")
 	}
 	click(t, tt, a.T("repo.adjustOne"))
-	if a.page != string(PageAssistant) || !strings.Contains(a.assistant.input, "Fei-Craft/DS-Bot") {
+	if a.page != string(PageAssistant) || !strings.Contains(a.assistant.input, "Acme/Web-App") {
 		t.Fatalf("adjust button did not hand off to assistant: page=%s input=%q", a.page, a.assistant.input)
 	}
 	if f.called("save config") {
@@ -285,9 +285,9 @@ func TestRepositoryAndRuleInteraction(t *testing.T) {
 	showScope(app, queueRunning)
 	syncFrame(app, tester)
 	click(t, tester, app.T("nav.repos"))
-	click(t, tester, "Fei-Craft/DS-Bot")
+	click(t, tester, "Acme/Web-App")
 	click(t, tester, app.T("repo.viewPRs"))
-	if app.page != string(PagePRs) || app.prs.scope != "" || app.prs.filter != prFilterAll || !strings.EqualFold(app.prs.query, "fei-craft/ds-bot#") {
+	if app.page != string(PagePRs) || app.prs.scope != "" || app.prs.filter != prFilterAll || !strings.EqualFold(app.prs.query, "acme/web-app#") {
 		t.Fatalf("lost repository filter or kept an old queue filter: %s %s", app.prs.scope, app.prs.query)
 	}
 	click(t, tester, app.T("nav.repos"))
@@ -320,8 +320,8 @@ func TestUsageDrillDownAndWindowChange(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt.Frame()
-	click(t, tt, "fei-craft/ds-bot")
-	if a.page != string(PagePRs) || a.prs.query != "fei-craft/ds-bot#" || a.prs.filter != prFilterAll {
+	click(t, tt, "acme/web-app")
+	if a.page != string(PagePRs) || a.prs.query != "acme/web-app#" || a.prs.filter != prFilterAll {
 		t.Fatalf("navigation %s %q", a.page, a.prs.query)
 	}
 }
@@ -422,7 +422,7 @@ func TestSaveIndependentTurnLimits(t *testing.T) {
 func TestConfigSavePreviewAndStop(t *testing.T) {
 	f := sampleClient()
 	f.config.Config.Watch.AutoPost = false
-	f.preview = api.WatchPreview{Login: "margorita", RequiresConfirmation: true, InventoryVersion: "inv-1", UnknownCountsKnown: true}
+	f.preview = api.WatchPreview{Login: "reviewer", RequiresConfirmation: true, InventoryVersion: "inv-1", UnknownCountsKnown: true}
 	a := newTestApp(f)
 	a.drain()
 	a.cfg.work.Watch.AutoPost = true
@@ -569,7 +569,7 @@ func TestDraftClassificationIsolation(t *testing.T) {
 	d.PublishIntentID = "intent"
 	extra := store.DraftSummary{Owner: "o", Repo: "r", Number: 4, ID: "old-open", Status: store.DraftOpen, HeadSHA: "x"}
 	rows := classifyPRs(f.prs, []store.DraftSummary{d, extra})
-	at := slices.IndexFunc(rows, func(it PRItem) bool { return it.Key == "klarkxy/dorothy#7" })
+	at := slices.IndexFunc(rows, func(it PRItem) bool { return it.Key == "example/chat#7" })
 	if rows[at].Attention != attnReconcile {
 		t.Fatal("lost older receipt")
 	}

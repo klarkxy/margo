@@ -176,29 +176,6 @@ func writeSSE(w http.ResponseWriter, data string) {
 	}
 }
 
-func TestChatReasoningOnlyTruncationRequiresExplicitGatewayFailure(t *testing.T) {
-	const msg = "an empty reply (the model answered nothing) - cut at its length, the whole output spent on reasoning"
-	for _, tt := range []struct {
-		typ, code, message string
-		want               bool
-	}{
-		{"api_error", "", msg, true},
-		{"api_error", "", "an empty reply", false},
-		{"api_error", "", "the whole output spent on reasoning", false},
-		{"api_error", "context_length_exceeded", msg, false},
-		{"invalid_request_error", "", msg, false},
-		{"api_error", "authentication_error", msg, false},
-		{"api_error", "insufficient_quota", msg, false},
-		{"rate_limit_error", "", msg, false},
-	} {
-		data := fmt.Sprintf(`{"error":{"type":%q,"code":%q,"message":%q}}`, tt.typ, tt.code, tt.message)
-		err := chatStreamError(data, "")
-		if got := err.ReasoningOnlyTruncation(); got != tt.want {
-			t.Errorf("%s: reasoning-only drop = %t, want %t", err, got, tt.want)
-		}
-	}
-}
-
 func TestChatStreamReportsGatewayErrorsBeforeDone(t *testing.T) {
 	const key = "synthetic-provider-secret"
 	for _, tc := range []struct {
@@ -246,49 +223,33 @@ func TestChatStreamReportsGatewayErrorsBeforeDone(t *testing.T) {
 	}
 }
 
-func TestChatReasoningCutRespectsBufferedOutput(t *testing.T) {
+func TestChatStreamErrorPreservesUsageAndRedactsKey(t *testing.T) {
 	const key = "synthetic-provider-secret"
-	const cut = "an empty reply - cut at its length, the whole output spent on reasoning"
-	for _, tc := range []struct {
-		name, delta   string
-		onlyReasoning bool
-	}{
-		{"empty stub", `{"tool_calls":[{"index":0,"type":"function"}]}`, true},
-		{"reasoning", `{"reasoning_content":"partial"}`, true},
-		{"text", `{"content":"answer"}`, false},
-		{"pending id", `{"tool_calls":[{"index":0,"id":"call"}]}`, false},
-		{"pending name", `{"tool_calls":[{"index":0,"function":{"name":"read_file"}}]}`, false},
-		{"pending arguments", `{"tool_calls":[{"index":0,"function":{"arguments":"{"}}]}`, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "text/event-stream")
-				writeSSE(w, `{"choices":[{"delta":`+tc.delta+`}]}`)
-				writeSSE(w, `{"error":{"type":"api_error","code":"api_error","message":"`+cut+" "+key+`"},"usage":{"completion_tokens":17}}`)
-			}))
-			defer srv.Close()
-			client := &Client{Provider: Provider{Protocol: ProtocolOpenAIChat, BaseURL: srv.URL, APIKey: key}}
-			var failure *StreamError
-			var usage Usage
-			for ev, err := range client.Stream(t.Context(), Request{Model: "deepseek-v4.1-flash"}) {
-				if err != nil {
-					if !errors.As(err, &failure) || usage.Output != 17 {
-						t.Fatalf("missing diagnostic or prior usage: %+v, %v", usage, err)
-					}
-					break
-				}
-				switch ev.Kind {
-				case EventToolCallStart, EventToolCallArgsDelta, EventToolCallEnd, EventDone:
-					t.Fatalf("premature event %v", ev.Kind)
-				case EventUsage:
-					usage.Add(*ev.Usage)
-				}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		writeSSE(w, `{"choices":[{"delta":{"reasoning_content":"partial"}}]}`)
+		writeSSE(w, `{"error":{"type":"api_error","code":"api_error","message":"upstream error `+key+`"},"usage":{"completion_tokens":17}}`)
+	}))
+	defer srv.Close()
+	client := &Client{Provider: Provider{Protocol: ProtocolOpenAIChat, BaseURL: srv.URL, APIKey: key}}
+	var failure *StreamError
+	var usage Usage
+	for ev, err := range client.Stream(t.Context(), Request{Model: "deepseek-v4.1-flash"}) {
+		if err != nil {
+			if !errors.As(err, &failure) || usage.Output != 17 {
+				t.Fatalf("missing diagnostic or prior usage: %+v, %v", usage, err)
 			}
-			if failure == nil || failure.Type != "api_error" || failure.Code != "api_error" || !failure.Retryable() ||
-				failure.ReasoningOnlyTruncation() != tc.onlyReasoning || !strings.Contains(failure.Summary, cut) || strings.Contains(failure.Error(), key) {
-				t.Fatalf("wrong stream diagnostic: %+v", failure)
-			}
-		})
+			break
+		}
+		switch ev.Kind {
+		case EventToolCallStart, EventToolCallArgsDelta, EventToolCallEnd, EventDone:
+			t.Fatalf("premature event %v", ev.Kind)
+		case EventUsage:
+			usage.Add(*ev.Usage)
+		}
+	}
+	if failure == nil || failure.Type != "api_error" || failure.Code != "api_error" || !failure.Retryable() || strings.Contains(failure.Error(), key) {
+		t.Fatalf("wrong stream diagnostic: %+v", failure)
 	}
 }
 
@@ -392,7 +353,7 @@ func TestGrokChatCacheRouting(t *testing.T) {
 		status      int
 		body        string
 	}{
-		{"accepted", "auto/grok-4.6", 0, ""},
+		{"accepted", "vendor/grok-4.6", 0, ""},
 		{"message", "grok-4.6", 400, `{"error":{"message":"unknown parameter prompt_cache_key"}}`},
 		{"loc", "grok-4.6", 400, `{"detail":[{"loc":["body","prompt_cache_key"],"msg":"extra field"}]}`},
 		{"param", "grok-4.6", 422, `{"error":{"param":"prompt_cache_key","message":"unsupported field"}}`},
@@ -443,7 +404,7 @@ func TestGrokChatCacheRouting(t *testing.T) {
 	}
 }
 
-func TestFlashAndMagpieChatCacheRouting(t *testing.T) {
+func TestFlashChatCacheRouting(t *testing.T) {
 	ResetRejectedFieldsForTest()
 	t.Cleanup(ResetRejectedFieldsForTest)
 
@@ -452,10 +413,9 @@ func TestFlashAndMagpieChatCacheRouting(t *testing.T) {
 		status                         int
 		body                           string
 	}{
-		{"flash accepted", "external", "remote-magpie/group/deepseek-v4.1-flash", "deepseek-v4.1-flash", 0, ""},
-		{"magpie generic accepted", "magpie", "vendor/custom-chat-model", "vendor/other-model", 0, ""},
-		{"flash 400 rejected persists across clients", "external", "group/deepseek-v4.1-flash", "grok-4.6", 400, `{"error":{"message":"unknown parameter prompt_cache_key"}}`},
-		{"magpie 422 rejected isolated per model", "magpie", "vendor/strict-model", "remote-magpie/group/deepseek-v4.1-flash", 422, `{"error":{"param":"prompt_cache_key","message":"unsupported field"}}`},
+		{"flash accepted", "external", "gateway/vendor/deepseek-v4.1-flash", "deepseek-v4.1-flash", 0, ""},
+		{"flash 400 rejected persists across clients", "external", "vendor/deepseek-v4.1-flash", "grok-4.6", 400, `{"error":{"message":"unknown parameter prompt_cache_key"}}`},
+		{"flash 422 rejected isolated per model", "external", "alt/deepseek-v4.1-flash", "grok-4.6", 422, `{"error":{"param":"prompt_cache_key","message":"unsupported field"}}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls atomic.Int32

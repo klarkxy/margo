@@ -76,25 +76,15 @@ func TestAllowanceDoesNotShortenOrSpreadAcrossPool(t *testing.T) {
 func TestAllowanceBreakerFromProviderResponse(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		now := time.Now().UTC()
-		const label = "out of its allowance: not asked again before "
-		reset := func(d time.Duration) string { return label + now.Add(d).Format("Jan 2 15:04 UTC") }
 		for _, tc := range []struct {
 			name, message, header string
 			want                  time.Duration // measured from receipt, including delayed reporting
 		}{
-			{"no date", "ChatGPT: The usage limit has been reached", "30", 2*time.Minute + DefaultQuotaCooldown},
-			{"invalid date", label + "Feb 30 10:52 UTC", "1", 2*time.Minute + DefaultQuotaCooldown},
-			{"expired date", reset(-time.Minute), "30", 2*time.Minute + DefaultQuotaCooldown},
-			{"short reset", reset(3 * time.Minute), "30", 3 * time.Minute},
-			{"elapsed reset", reset(time.Minute), "30", 0},
-			{"long reset", reset(10 * 24 * time.Hour), "30", 7 * 24 * time.Hour},
-			{"long reset without header", reset(10 * 24 * time.Hour), "", 7 * 24 * time.Hour},
+			{"no date", "The usage limit has been reached", "30", 2*time.Minute + DefaultQuotaCooldown},
+			{"no header", "The usage limit has been reached", "", 2*time.Minute + DefaultQuotaCooldown},
 			{"below fallback", "Usage limit reached", "1199", 2*time.Minute + DefaultQuotaCooldown},
 			{"at fallback", "Usage limit reached", "1200", 2*time.Minute + DefaultQuotaCooldown},
 			{"just over fallback", "Usage limit reached", "1201", 2*time.Minute + DefaultQuotaCooldown},
-			{"invalid zone", reset(10*24*time.Hour) + "+14.5", "", 2*time.Minute + DefaultQuotaCooldown},
-			{"expired date at fallback", reset(-time.Minute), "1200", 2*time.Minute + DefaultQuotaCooldown},
-			{"explicit at fallback", reset(20 * time.Minute), "1200", 20 * time.Minute},
 			{"one second beyond delayed fallback", "Usage limit reached", "1321", 22*time.Minute + time.Second},
 			{"longer header", "Usage limit reached", "3600", time.Hour},
 			{"long header", "Usage limit reached", "864000", 7 * 24 * time.Hour},

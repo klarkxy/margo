@@ -25,7 +25,6 @@ type providerPreset struct {
 }
 
 var builtinProviderPresets = []providerPreset{
-	{Name: "magpie", Protocol: "", BaseURL: "http://127.0.0.1:3425/v1"},
 	{Name: "openai", Protocol: store.ProtocolOpenAIResponses, BaseURL: "https://api.openai.com/v1", APIKeyEnv: "OPENAI_API_KEY"},
 	{Name: "anthropic", Protocol: store.ProtocolAnthropic, BaseURL: "https://api.anthropic.com", APIKeyEnv: "ANTHROPIC_API_KEY"},
 	{Name: "deepseek", Protocol: store.ProtocolOpenAIChat, BaseURL: "https://api.deepseek.com/v1", APIKeyEnv: "DEEPSEEK_API_KEY"},
@@ -80,7 +79,7 @@ type providerListEntry struct {
 	Default   bool   `json:"default,omitempty"`
 }
 
-func inspectProviderKeySource(ctx context.Context, cfg store.Config, p store.ProviderConfig) (string, string) {
+func inspectProviderKeySource(p store.ProviderConfig) (string, string) {
 	keySource := "none"
 	baseURL := p.BaseURL
 	if p.APIKeyEnv != "" && strings.TrimSpace(os.Getenv(p.APIKeyEnv)) != "" {
@@ -88,16 +87,6 @@ func inspectProviderKeySource(ctx context.Context, cfg store.Config, p store.Pro
 	}
 	if key, err := secret.Get(p.Name); err == nil && strings.TrimSpace(key) != "" {
 		keySource = "keyring"
-	}
-	if keySource == "none" && p.Name == store.LocalMagpieProviderName && strings.TrimSpace(p.APIKeyEnv) == "" {
-		if resolved, ok := llm.ApplyLocalMagpieAuth(ctx, cfg, llm.Provider{
-			Name: p.Name, Protocol: p.Protocol, BaseURL: p.BaseURL, APIKeyEnv: p.APIKeyEnv,
-		}); ok {
-			keySource = "magpie"
-			if baseURL == "" {
-				baseURL = resolved.BaseURL
-			}
-		}
 	}
 	return keySource, baseURL
 }
@@ -118,8 +107,6 @@ func runProvidersList(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
 
 	defaultProv := ""
 	if cfg.Model != "" {
@@ -134,7 +121,7 @@ func runProvidersList(args []string, stdout, stderr io.Writer) int {
 			defaultProv = cfg.Providers[0].Name
 		}
 		for i, p := range cfg.Providers {
-			keySource, baseURL := inspectProviderKeySource(ctx, cfg, p)
+			keySource, baseURL := inspectProviderKeySource(p)
 			proto := p.Protocol
 			if proto == "" {
 				proto = "auto"
@@ -149,20 +136,6 @@ func runProvidersList(args []string, stdout, stderr io.Writer) int {
 				Default:   isDef,
 			})
 		}
-	} else if providers, derr := llm.ProvidersForConfig(ctx, cfg); derr == nil {
-		for _, p := range providers {
-			proto := p.Protocol
-			if proto == "" {
-				proto = "auto"
-			}
-			entries = append(entries, providerListEntry{
-				Name:      p.Name,
-				Protocol:  proto,
-				BaseURL:   p.BaseURL,
-				KeySource: "magpie",
-				Default:   true,
-			})
-		}
 	}
 
 	if *jsonOut {
@@ -174,7 +147,7 @@ func runProvidersList(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	if len(entries) == 0 {
-		fmt.Fprintln(stdout, "no providers configured (run: margo providers add <name> --url <https://...> --key-stdin, or --preset <deepseek|openai|anthropic|gemini|magpie>)")
+		fmt.Fprintln(stdout, "no providers configured (run: margo providers add <name> --url <https://...> --key-stdin, or --preset <deepseek|openai|anthropic|gemini>)")
 		return 0
 	}
 	for _, e := range entries {
@@ -212,7 +185,7 @@ func readKeyFromStdin(stdin io.Reader) (string, error) {
 func runProvidersAdd(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("providers add", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	presetName := fs.String("preset", "", "built-in preset: openai, anthropic, deepseek, gemini, magpie")
+	presetName := fs.String("preset", "", "built-in preset: openai, anthropic, deepseek, gemini")
 	baseURL := fs.String("url", "", "provider base URL (e.g. https://api.example.com/v1)")
 	protocol := fs.String("protocol", "", "wire protocol: auto, openai-chat, openai-responses, or anthropic")
 	keyEnv := fs.String("key-env", "", "environment variable holding API key")
@@ -236,7 +209,7 @@ func runProvidersAdd(args []string, stdin io.Reader, stdout, stderr io.Writer) i
 	if *presetName != "" {
 		preset, hasPreset = findProviderPreset(*presetName)
 		if !hasPreset {
-			fmt.Fprintf(stderr, "unknown preset %q (available: openai, anthropic, deepseek, gemini, magpie)\n", *presetName)
+			fmt.Fprintf(stderr, "unknown preset %q (available: openai, anthropic, deepseek, gemini)\n", *presetName)
 			return 2
 		}
 		if name == "" {
@@ -307,9 +280,6 @@ func runProvidersAdd(args []string, stdin io.Reader, stdout, stderr io.Writer) i
 	} else {
 		cfg.Providers = append(cfg.Providers, entry)
 	}
-	if entry.Name == store.LocalMagpieProviderName && keyToStore == "" && entry.APIKeyEnv == "" {
-		cfg.AllowLocalMagpie = true
-	}
 	if m := strings.TrimSpace(*defaultModel); m != "" {
 		cfg.Model = llm.FormatModelSelection(entry.Name, m)
 	}
@@ -323,7 +293,6 @@ func runProvidersAdd(args []string, stdin io.Reader, stdout, stderr io.Writer) i
 			return 1
 		}
 	}
-	llm.ResetMagpieCache()
 	fmt.Fprintf(stdout, "provider saved: %s (%s)\n", entry.Name, entry.BaseURL)
 	if cfg.Model != "" && strings.TrimSpace(*defaultModel) != "" {
 		fmt.Fprintf(stdout, "default model saved: %s\n", cfg.Model)
@@ -366,7 +335,6 @@ func runProvidersRemove(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	llm.ResetMagpieCache()
 	if pending != nil && len(pending.Check()) != 0 {
 		msg := helpText{
 			"Provider %q was removed. Its stored API key was kept because a provider with the same name in a different case remains. Check the OS credential store before reusing the old name.\n",
@@ -422,7 +390,6 @@ func runProvidersSetKey(args []string, stdin io.Reader, stdout, stderr io.Writer
 		fmt.Fprintf(stderr, "could not store API key in OS credential store: %v\n", err)
 		return 1
 	}
-	llm.ResetMagpieCache()
 	fmt.Fprintf(stdout, "API key stored in OS credential store for provider %s\n", exactName)
 	return 0
 }
@@ -450,7 +417,6 @@ func runProvidersClearKey(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "could not delete API key from OS credential store: %v\n", err)
 		return 1
 	}
-	llm.ResetMagpieCache()
 	fmt.Fprintf(stdout, "API key cleared for provider %s\n", exactName)
 	return 0
 }

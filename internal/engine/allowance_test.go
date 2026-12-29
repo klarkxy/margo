@@ -24,8 +24,13 @@ func TestAllowanceStopsWatchAndManualRetriesButAllowsNewRequests(t *testing.T) {
 	h.advance(2 * time.Millisecond)
 
 	first := h.awaitStarted()
-	quota := &llm.HTTPError{StatusCode: 429, Body: "usage_limit_reached: ChatGPT: The usage limit has been reached (out of its allowance: not asked again before Jan 2 10:52 UTC+8)"}
 	reset := time.Date(2027, 1, 2, 2, 52, 0, 0, time.UTC)
+	quota := &llm.HTTPError{
+		StatusCode:   429,
+		Body:         "usage_limit_reached: The usage limit has been reached",
+		RetryAfter:   reset.Sub(h.clock.now),
+		RetryAfterAt: reset,
+	}
 	checkFailure := func(a Attempt) {
 		t.Helper()
 		view := h.finishAndWait(a.ID, ExecResult{Model: model, Err: quota})

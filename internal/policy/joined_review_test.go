@@ -38,7 +38,6 @@ func TestJoinedReviewFailurePriority(t *testing.T) {
 		{auth, review.ErrReviewTimeout, ErrClassProviderRejected},
 		{auth, transient, ErrClassProviderRejected},
 		{&llm.RequestError{Err: errors.New("redirect blocked")}, transient, ErrClassProviderRejected},
-		{&llm.MagpieIdentityError{Err: errors.New("gateway mismatch")}, transient, ErrClassProviderRejected},
 		{&llm.StreamProtocolError{Err: errors.New("bad event")}, review.ErrReviewTimeout, ErrClassProviderTransient},
 		{&llm.StreamError{Type: "invalid_request_error"}, &llm.StreamError{Type: "server_error"}, ErrClassProviderRejected},
 		{quota, auth, ErrClassProviderQuota},

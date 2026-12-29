@@ -76,10 +76,10 @@ func refreshIdentity(t *testing.T, a *App) []Event {
 func identityFixture(t *testing.T) (*App, *identityClient) {
 	t.Helper()
 	f := &identityClient{fakeClient: sampleClient()}
-	f.inventory.Login = "Margorita"
+	f.inventory.Login = "Reviewer"
 	f.inventory.Refresh = &api.WatchRefresh{RefreshID: "old-scan", State: "running"}
 	f.inventory.Repos = append(f.inventory.Repos, api.WatchRepo{Name: "old/private", Sources: []string{"invitation"}, WriteReview: "pending_invitation"})
-	f.status.RepoAccess = []gh.RepoAccess{{Repo: "old/private", Reviewer: "margorita"}}
+	f.status.RepoAccess = []gh.RepoAccess{{Repo: "old/private", Reviewer: "reviewer"}}
 	f.status.WatchedRepos = []string{"old/private"}
 	a := NewApp(f)
 	a.SetWindowVisible(true)
@@ -323,7 +323,7 @@ func TestAccountRejectsOldPullGenerationAndRecovers(t *testing.T) {
 
 func TestAccountCaseOnlyRetainsConfirmation(t *testing.T) {
 	a, f := identityFixture(t)
-	f.useAccount("MARGORITA")
+	f.useAccount("REVIEWER")
 	a.requestReload(func(r *reloadFlags) { r.auth, r.inventory = true, true })
 	refreshIdentity(t, a)
 	if !a.repos.invite || !a.prs.manual.open || !a.snap.InventoryLoaded || !a.canAct() {

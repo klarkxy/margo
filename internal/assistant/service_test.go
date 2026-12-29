@@ -40,9 +40,9 @@ func newFakeBackend() *fakeBackend {
 		cfg: cfg,
 		rev: "rev-1",
 		preview: WatchPreview{
-			Login:                "margorita",
+			Login:                "reviewer",
 			InventoryVersion:     "inv-1",
-			Added:                []string{"klarkxy/margo"},
+			Added:                []string{"acme/app"},
 			UnknownCountsKnown:   true,
 			RequiresConfirmation: true,
 		},
@@ -93,7 +93,7 @@ func (b *fakeBackend) ListRepos(context.Context, string, string) (any, error) {
 }
 
 func (b *fakeBackend) ListPulls(context.Context, string, string, string, int) (any, error) {
-	return []map[string]any{{"pr": "klarkxy/margo#12", "state": "draft", "draft_id": "draft-1"}}, nil
+	return []map[string]any{{"pr": "acme/app#12", "state": "draft", "draft_id": "draft-1"}}, nil
 }
 
 func (b *fakeBackend) GetPRDetail(_ context.Context, pr string) (any, error) {
@@ -150,9 +150,9 @@ func (b *fakeBackend) RefreshWatch(context.Context) (any, error) {
 func (b *fakeBackend) PreparePostDraft(_ context.Context, draftID string, drop []string) (*PreparedPost, error) {
 	return &PreparedPost{
 		DraftID:        draftID,
-		PR:             "klarkxy/margo#12",
+		PR:             "acme/app#12",
 		Drop:           drop,
-		ExpectedLogin:  "margorita",
+		ExpectedLogin:  "reviewer",
 		ExpectedHead:   "abc123",
 		ExpectedReview: "digest-1",
 		FindingsCount:  2,
@@ -168,7 +168,7 @@ func (b *fakeBackend) ExecutePostDraft(_ context.Context, p PreparedPost) (any, 
 }
 
 func (b *fakeBackend) PrepareDiscardDraft(_ context.Context, draftID string) (*PreparedDiscard, error) {
-	return &PreparedDiscard{DraftID: draftID, PR: "klarkxy/margo#12", Status: "open"}, nil
+	return &PreparedDiscard{DraftID: draftID, PR: "acme/app#12", Status: "open"}, nil
 }
 
 func (b *fakeBackend) ExecuteDiscardDraft(_ context.Context, draftID string) error {
@@ -179,7 +179,7 @@ func (b *fakeBackend) ExecuteDiscardDraft(_ context.Context, draftID string) err
 }
 
 func (b *fakeBackend) PrepareAcceptInvitation(_ context.Context, repo string) (*PreparedInvitation, error) {
-	return &PreparedInvitation{Repo: repo, ExpectedLogin: "margorita", InventoryVersion: "inv-1"}, nil
+	return &PreparedInvitation{Repo: repo, ExpectedLogin: "reviewer", InventoryVersion: "inv-1"}, nil
 }
 
 func (b *fakeBackend) ExecuteAcceptInvitation(_ context.Context, p PreparedInvitation) (any, error) {
@@ -298,7 +298,7 @@ func TestLowRiskSettingsAndReposApplyImmediatelyWithDiff(t *testing.T) {
 			[]llm.Event{
 				{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{
 					Index: 0, ID: "tc-2", Name: "manage_repos",
-					Args: `{"add_owners":["klarkxy"],"upsert_repos":[{"name":"klarkxy/margo","watch_mode":"include","effort":"high"}]}`,
+					Args: `{"add_owners":["acme"],"upsert_repos":[{"name":"acme/app","watch_mode":"include","effort":"high"}]}`,
 				}},
 			},
 			[]llm.Event{
@@ -307,14 +307,14 @@ func TestLowRiskSettingsAndReposApplyImmediatelyWithDiff(t *testing.T) {
 		),
 	})
 
-	if _, err := svc.SendMessage("Lower concurrency to 1 and watch klarkxy/margo", ""); err != nil {
+	if _, err := svc.SendMessage("Lower concurrency to 1 and watch acme/app", ""); err != nil {
 		t.Fatal(err)
 	}
 	snap := waitIdle(t, svc)
 	if b.cfg.Concurrency != 1 || b.cfg.Intensity != "medium" || b.cfg.Watch.Debounce != "2m" {
 		t.Fatalf("settings not saved: %+v", b.cfg)
 	}
-	if !slices.Contains(b.cfg.Watch.Owners, "klarkxy") || len(b.cfg.Repos) != 1 || b.cfg.Repos[0].Effort != "high" {
+	if !slices.Contains(b.cfg.Watch.Owners, "acme") || len(b.cfg.Repos) != 1 || b.cfg.Repos[0].Effort != "high" {
 		t.Fatalf("repos not saved: owners=%v repos=%+v", b.cfg.Watch.Owners, b.cfg.Repos)
 	}
 	asst := snap.Messages[1]
@@ -326,7 +326,7 @@ func TestLowRiskSettingsAndReposApplyImmediatelyWithDiff(t *testing.T) {
 			}
 		}
 	}
-	if !slices.Contains(changes, "concurrency") || !slices.Contains(changes, "watch.debounce") || !slices.Contains(changes, "repo:klarkxy/margo") {
+	if !slices.Contains(changes, "concurrency") || !slices.Contains(changes, "watch.debounce") || !slices.Contains(changes, "repo:acme/app") {
 		t.Fatalf("missing diff fields: %v", changes)
 	}
 }

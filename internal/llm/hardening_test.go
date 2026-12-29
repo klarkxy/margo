@@ -6,7 +6,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestListProviderModelsRedactsActiveAPIKeyWithCustomPrefix(t *testing.T) {
@@ -30,18 +29,5 @@ func TestListProviderModelsRedactsActiveAPIKeyWithCustomPrefix(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "[REDACTED]") {
 		t.Fatalf("expected [REDACTED] marker in error: %v", err)
-	}
-}
-
-func TestVerifyMagpieIdentityCapsResponseBody(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"name":"` + strings.Repeat("a", 128<<10) + `"}`))
-	}))
-	defer srv.Close()
-
-	err := verifyMagpieIdentityWithTimeout(context.Background(), srv.URL, "", srv.Client(), 2*time.Second)
-	if err == nil {
-		t.Fatal("expected oversized /api/hello response to fail decoding")
 	}
 }

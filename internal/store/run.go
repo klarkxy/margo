@@ -493,9 +493,6 @@ func bareModelIDForSettings(selection string, providers []ProviderConfig) string
 	if !ok || prefix == "" || rest == "" {
 		return selection
 	}
-	if prefix == LocalMagpieProviderName && len(providers) == 0 {
-		return rest
-	}
 	for _, p := range providers {
 		if p.Name == prefix {
 			return rest

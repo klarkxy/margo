@@ -300,7 +300,7 @@ func testRunnerCheckpointResume(t *testing.T, mode checkpointResumeMode) {
 					fmt.Fprint(w, `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"read-f2","function":{"name":"read_file","arguments":"{\"path\":\"pkg/f2.go\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":2}}`+"\n\ndata: [DONE]\n\n")
 					return
 				case 2, 4:
-					fmt.Fprint(w, `data: {"error":{"type":"api_error","message":"an empty reply - cut at its length, the whole output spent on reasoning"},"usage":{"prompt_tokens":20,"prompt_cache_hit_tokens":8,"completion_tokens":14,"completion_tokens_details":{"reasoning_tokens":14}}}`+"\n\n")
+					fmt.Fprint(w, `data: {"choices":[{"delta":{"reasoning_content":"thinking"},"finish_reason":"length"}],"usage":{"prompt_tokens":20,"prompt_cache_hit_tokens":8,"completion_tokens":14,"completion_tokens_details":{"reasoning_tokens":14}}}`+"\n\ndata: [DONE]\n\n")
 					return
 				}
 			}

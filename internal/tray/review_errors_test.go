@@ -31,7 +31,7 @@ func TestReviewFailureExplanations(t *testing.T) {
 		t.Fatalf("missing model action: %q", tt.Texts())
 	}
 	click(t, tt, a.T("failure.models"))
-	if a.page != string(PageSettings) || !tt.HasText(a.T("model.new")) || f.called("review fei-craft/ds-bot#4616") {
+	if a.page != string(PageSettings) || !tt.HasText(a.T("model.new")) || f.called("review acme/web-app#4616") {
 		t.Fatal("model remediation did not navigate safely")
 	}
 }

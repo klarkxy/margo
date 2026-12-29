@@ -19,11 +19,11 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
-const sampleStreamPR = "klarkxy/margo#414"
+const sampleStreamPR = "example/core#414"
 
 func showSampleDirections(app *App) {
 	app.drain()
-	app.openPR("klarkxy/margo", 414)
+	app.openPR("example/core", 414)
 	snapshot := *app.snap
 	snapshot.Live, snapshot.LiveLoaded = sampleLiveWorkers(), true
 	plan := []review.LiveDirection{
@@ -161,7 +161,7 @@ func TestWorkerStreamThroughLocalAPI(t *testing.T) {
 	client.streamWorker = service.StreamWorker
 	app, tester := newWindow(t, client)
 	defer app.closeWorkerStream()
-	app.openPR("klarkxy/margo", 414)
+	app.openPR("example/core", 414)
 	syncFrame(app, tester)
 	client.live, err = service.Live(t.Context())
 	if err != nil {
@@ -313,7 +313,7 @@ func TestWorkerStreamModalScrollAndTranscript(t *testing.T) {
 	if !tester.HasText(app.T("stream.ended")) {
 		t.Fatal(tester.Texts())
 	}
-	app.openPR("klarkxy/dorothy", 7)
+	app.openPR("example/chat", 7)
 	syncFrame(app, tester)
 	if app.activeWorkerFeed() != nil {
 		t.Fatal("navigation retained stream")

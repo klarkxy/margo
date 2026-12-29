@@ -29,8 +29,8 @@ func TestProviderCatalogRejectsInvalidSuccess(t *testing.T) {
 			}))
 			defer s.Close()
 			p := Provider{Name: "stub", BaseURL: s.URL, APIKey: "test-key"}
-			if _, err := listMagpieModelsOnce(t.Context(), p); err == nil {
-				t.Error("accepted invalid local catalog")
+			if _, err := ListProviderModels(t.Context(), p, true); err == nil {
+				t.Error("accepted invalid catalog")
 			}
 			if n := LookupRemoteContextWindow(t.Context(), p, "m"); n != 0 {
 				t.Errorf("unexpected window %d", n)
@@ -44,9 +44,6 @@ func TestProviderCatalogRejectsInvalidSuccess(t *testing.T) {
 			}
 			if list, err := ListProviderModels(t.Context(), p, false); err != nil || len(list) != 0 || calls.Load() != 4 {
 				t.Fatal("valid empty catalog not cached")
-			}
-			if list, err := listMagpieModelsOnce(t.Context(), p); err != nil || len(list) != 0 {
-				t.Fatal("valid empty local catalog rejected")
 			}
 		})
 	}
@@ -105,8 +102,7 @@ func TestProviderErrorSignalsBeforeRedaction(t *testing.T) {
 				}
 			}
 			_, remoteErr := listRemoteProviderModels(t.Context(), p)
-			_, localErr := listMagpieModelsOnce(t.Context(), p)
-			for name, err := range map[string]error{"post": postErr, "remote": remoteErr, "local": localErr} {
+			for name, err := range map[string]error{"post": postErr, "remote": remoteErr} {
 				var e *HTTPError
 				if !errors.As(err, &e) {
 					t.Errorf("%s did not classify HTTP status: %v", name, err)

@@ -8,11 +8,7 @@ import (
 	"github.com/klarkxy/margo/internal/llm"
 )
 
-type scopedStreamer struct{ *fakeStreamer }
-
-func (s scopedStreamer) EffortScopedCache(model string) bool { return model == "codex/gpt-6.3-astra" }
-
-func TestAstraWrapUpPreservesCacheAndBoundsLatestResult(t *testing.T) {
+func TestWrapUpPreservesCacheAndBoundsLatestResult(t *testing.T) {
 	big := strings.Repeat("first cached tool output\n", 200)
 	newer := strings.Repeat("第二条工具结果\n", 200)
 	first := toolEvents("earlier", `{}`)
@@ -22,16 +18,16 @@ func TestAstraWrapUpPreservesCacheAndBoundsLatestResult(t *testing.T) {
 	}
 	stream := &fakeStreamer{responses: [][]llm.Event{addUsage(first, 1000), addUsage(next, 8800), textEvents("ok", "stop")}}
 	cfg := RunConfig{
-		Model: "codex/gpt-6.3-astra", CheckpointModel: "magpie/codex/gpt-6.3-astra",
+		Model: "test-model", CheckpointModel: "provider/test-model",
 		Effort: "medium", ContextWindow: 11000, MaxTurns: 8,
 		Tools: []Tool{testTool{name: "earlier", schema: `{"type":"object"}`, out: big}, testTool{name: "later", schema: `{"type":"object"}`, out: newer}},
 	}
-	res, err := Run(t.Context(), scopedStreamer{stream}, cfg, []llm.Part{{Text: "review"}})
+	res, err := Run(t.Context(), stream, cfg, []llm.Part{{Text: "review"}})
 	if err != nil || res.Stats.StopReason != StopReasonContextWindow || len(stream.requests) != 3 {
 		t.Fatalf("stats=%+v requests=%d err=%v", res.Stats, len(stream.requests), err)
 	}
 	last := stream.requests[2]
-	if last.Effort != "medium" || last.ToolChoice != llm.ToolChoiceNone || last.MaxTokens != wrapUpMaxTokens(cfg.ContextWindow) {
+	if last.Effort != "" || last.ToolChoice != llm.ToolChoiceNone || last.MaxTokens != wrapUpMaxTokens(cfg.ContextWindow) {
 		t.Fatalf("wrap-up effort=%s choice=%s max=%d", last.Effort, last.ToolChoice, last.MaxTokens)
 	}
 	if got := last.Messages[2].Parts[0].ToolResult.Content; got != big {

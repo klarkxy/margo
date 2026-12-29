@@ -87,20 +87,20 @@ func TestClassifySample(t *testing.T) {
 		attn[it.Key] = it.Attention
 	}
 	want := map[string]prKind{
-		"klarkxy/margo#414":     kindRunning,
-		"fei-craft/ds-bot#4616": kindFailed,
-		"klarkxy/dorothy#7":     kindDraft,
-		"fei-craft/ds-bot#2644": kindCI,
-		"klarkxy/doro#12":       kindDone,
-		"klarkxy/novel-net#8":   kindSkipped,
-		"fei-craft/ds-bot#3377": kindQueued,
+		"example/core#414":  kindRunning,
+		"acme/web-app#4616": kindFailed,
+		"example/chat#7":    kindDraft,
+		"acme/web-app#2644": kindCI,
+		"example/cli#12":    kindDone,
+		"example/archive#8": kindSkipped,
+		"acme/web-app#3377": kindQueued,
 	}
 	for k, w := range want {
 		if got[k] != w {
 			t.Errorf("%s: kind %v, want %v", k, got[k], w)
 		}
 	}
-	if attn["fei-craft/ds-bot#4616"] != attnFailed || attn["klarkxy/dorothy#7"] != attnDraft || attn["klarkxy/doro#12"] != attnNone {
+	if attn["acme/web-app#4616"] != attnFailed || attn["example/chat#7"] != attnDraft || attn["example/cli#12"] != attnNone {
 		t.Errorf("attention = %v", attn)
 	}
 }
@@ -177,7 +177,7 @@ func TestShots(t *testing.T) {
 			a.page = string(p)
 			a.OpenURL = func(string) error { return nil }
 			if p == PagePRs {
-				a.prs.selected = "fei-craft/ds-bot#4616"
+				a.prs.selected = "acme/web-app#4616"
 			}
 			if hook := shotHooks[p]; hook != nil {
 				hook(a)

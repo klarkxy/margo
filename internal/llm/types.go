@@ -247,7 +247,7 @@ func isQuotaExhaustedBody(body string) bool {
 			}
 		}
 	}
-	if allowanceSummary(trimmed) && !shortUsageRate.MatchString(trimmed) {
+	if isUsageLimitSummary(trimmed) && !shortUsageRate.MatchString(trimmed) {
 		return true
 	}
 	lower := strings.ToLower(trimmed)
@@ -365,12 +365,11 @@ func (e *StreamIdleError) Error() string {
 }
 
 type StreamError struct {
-	Prefix        string
-	Type          string
-	Code          string
-	Summary       string
-	status        *HTTPError
-	answerStarted bool // Includes buffered Chat tool deltas not yet safe to emit.
+	Prefix  string
+	Type    string
+	Code    string
+	Summary string
+	status  *HTTPError
 }
 
 // Preserve the original stream diagnostic while letting the existing retry,
@@ -391,19 +390,6 @@ func (e *StreamError) Error() string {
 		return prefix
 	}
 	return prefix + ": " + e.Summary
-}
-
-// ReasoningOnlyTruncation recognizes gateways that send a typed stream
-// error instead of a completion when reasoning consumed the entire output.
-// Keep ordinary length finishes, validation errors and endpoint limits on
-// their existing paths. Only the sanitized provider summary is needed.
-func (e *StreamError) ReasoningOnlyTruncation() bool {
-	if e == nil || e.answerStarted || e.status != nil || !strings.EqualFold(e.Type, "api_error") ||
-		(e.Code != "" && !strings.EqualFold(e.Code, "api_error")) {
-		return false
-	}
-	s := strings.ToLower(e.Summary)
-	return strings.Contains(s, "an empty reply") && strings.Contains(s, "the whole output spent on reasoning")
 }
 
 func (e *StreamError) Retryable() bool {
@@ -433,7 +419,6 @@ func (e *StreamError) Retryable() bool {
 		"overloaded_error",
 		"rate_limit",
 		"service_unavailable",
-		"the reply ended before it was complete",
 		"temporarily unavailable",
 	} {
 		if strings.Contains(lower, marker) {

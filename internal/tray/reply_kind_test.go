@@ -63,7 +63,7 @@ func TestShotsReplyNamedReview(t *testing.T) {
 	for _, dark := range []bool{false, true} {
 		f := sampleClient()
 		key := state.NewPRKey("o", "reply-service", 7)
-		review := f.full["draft-dorothy-7"]
+		review := f.full["draft-chat-7"]
 		review.ID, review.Owner, review.Repo, review.HeadSHA = "reply-service-7-aaa111-1", key.Owner, key.Repo, "aaa111"
 		review.CreatedAt = time.Now()
 		reply := store.Draft{ID: state.ReplyID(91, 105), Owner: key.Owner, Repo: key.Repo, Number: key.Number, HeadSHA: review.HeadSHA, Status: store.DraftOpen, Reply: &store.ReplyDraft{RootID: 91, RequestID: 105}, PublishIntent: &store.PublishIntent{ID: "check-reply"}}

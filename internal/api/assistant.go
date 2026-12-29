@@ -75,7 +75,6 @@ func (b *apiAssistantBackend) SaveConfig(ctx context.Context, next store.Config,
 	if err != nil {
 		return store.Config{}, "", err
 	}
-	llm.ResetMagpieCache()
 	b.h.tryApplyConfiguredGitHub(ctx, next.GitHub)
 	if b.h.engine != nil {
 		b.h.engine.ConfigChanged()
@@ -155,7 +154,7 @@ func (b *apiAssistantBackend) ListProviders(ctx context.Context) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return providerStatuses(ctx, cfg), nil
+	return providerStatuses(cfg), nil
 }
 
 func (b *apiAssistantBackend) ListRepos(_ context.Context, filter, query string) (any, error) {

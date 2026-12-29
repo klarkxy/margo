@@ -35,20 +35,20 @@ func TestLateRetryCannotReplaceNewNavigation(t *testing.T) {
 	a := newTestApp(f.fakeClient)
 	a.drain()
 	a.client = f
-	a.openPR("fei-craft/ds-bot", 4616)
+	a.openPR("acme/web-app", 4616)
 	it, _ := a.selectedPR()
 	a.reviewAgain(it)
 	a.prs.manual.open = false
 	a.submitReview(a.prs.manual, it.Repo, it.Number)
 	select {
 	case got := <-f.started:
-		if got.AttemptID != "att-fail" || got.Head != "aaa111" || got.Account != "margorita" {
+		if got.AttemptID != "att-fail" || got.Head != "aaa111" || got.Account != "reviewer" {
 			t.Fatal(got)
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("missing retry")
 	}
-	a.openPR("klarkxy/margo", 414)
+	a.openPR("example/core", 414)
 	next, _ := a.selectedPR()
 	a.askReview(next, "stop")
 	close(f.release)
@@ -62,7 +62,7 @@ func TestRetryRequiresCurrentFailureAndNewService(t *testing.T) {
 	f := sampleClient()
 	a := newTestApp(f)
 	a.drain()
-	a.openPR("fei-craft/ds-bot", 4616)
+	a.openPR("acme/web-app", 4616)
 	it, _ := a.selectedPR()
 	a.reviewAgain(it)
 	form := a.prs.manual
@@ -95,7 +95,7 @@ func TestTargetAndBatchResetOnSameLoginCredentialSwitch(t *testing.T) {
 			f := sampleClient()
 			a := newTestApp(f)
 			a.drain()
-			a.openPR("fei-craft/ds-bot", 4616)
+			a.openPR("acme/web-app", 4616)
 			it, _ := a.selectedPR()
 			a.reviewAgain(it)
 			if !a.prs.manual.open || a.prs.manual.retryID == "" {
@@ -135,7 +135,7 @@ func TestRetryUsesBothFailureAndLastAttempt(t *testing.T) {
 	v.Current.RetryEligible = &eligible
 	a := newTestApp(f)
 	a.drain()
-	a.openPR("fei-craft/ds-bot", 4616)
+	a.openPR("acme/web-app", 4616)
 	it, _ := a.selectedPR()
 	a.reviewAgain(it)
 	m := a.prs.manual
@@ -175,13 +175,13 @@ func TestTargetConflictStaysOnSelectedPR(t *testing.T) {
 			a.drain()
 			a.client = conflictActions{f}
 			if action == "retry" {
-				a.openPR("fei-craft/ds-bot", 4616)
+				a.openPR("acme/web-app", 4616)
 				it, _ := a.selectedPR()
 				a.reviewAgain(it)
 				a.prs.manual.open = false
 				a.submitReview(a.prs.manual, it.Repo, it.Number)
 			} else {
-				a.openPR("klarkxy/margo", 414)
+				a.openPR("example/core", 414)
 				it, _ := a.selectedPR()
 				a.askReview(it, "stop")
 				a.executeReview(a.prs.dialog)
@@ -191,7 +191,7 @@ func TestTargetConflictStaysOnSelectedPR(t *testing.T) {
 			}
 			// A row click changes selection without navigation or a new epoch.
 			if changed {
-				a.prs.selected = prKey("klarkxy/dorothy", 7)
+				a.prs.selected = prKey("example/chat", 7)
 			}
 			settle(t, a, func() bool { return !a.isBusy("pr.action") })
 			if slices.Contains(a.toasts, a.T("pr.changed")) == changed {
@@ -206,7 +206,7 @@ func TestStopBindsBothIDsAndKeepsDraftSelection(t *testing.T) {
 	f.prs[0].Request = &state.Request{ID: "queued"}
 	a := newTestApp(f)
 	a.drain()
-	a.openPR("klarkxy/margo", 414)
+	a.openPR("example/core", 414)
 	it, _ := a.selectedPR()
 	a.askReview(it, "stop")
 	q := a.prs.dialog
@@ -226,7 +226,7 @@ func TestStopBindsBothIDsAndKeepsDraftSelection(t *testing.T) {
 	a.prs.exclusions = map[string]map[string]bool{"draft": {"one": true}}
 	a.executeReview(q)
 	settle(t, a, func() bool { return !a.isBusy("pr.action") })
-	if !f.called("cancel klarkxy/margo#414 queued att-run aaa111") || !a.prs.exclusions["draft"]["one"] {
+	if !f.called("cancel example/core#414 queued att-run aaa111") || !a.prs.exclusions["draft"]["one"] {
 		t.Fatalf("calls %v", f.calls)
 	}
 }
@@ -244,7 +244,7 @@ func TestInvitationDialogBindsInventoryAccount(t *testing.T) {
 	a.repos.selected = strings.ToLower(f.inventory.Repos[0].Name)
 	syncFrame(a, tt)
 	click(t, tt, a.T("repo.accept"))
-	if !a.repos.invite || !strings.Contains(strings.Join(tt.Texts(), " "), "@margorita") {
+	if !a.repos.invite || !strings.Contains(strings.Join(tt.Texts(), " "), "@reviewer") {
 		t.Fatal(tt.Texts())
 	}
 	a.snap.Auth.VerifiedLogin = "other"
@@ -252,7 +252,7 @@ func TestInvitationDialogBindsInventoryAccount(t *testing.T) {
 	if a.repos.invite || a.invitationLogin() != "" {
 		t.Fatal("changed identity kept invitation")
 	}
-	a.snap.Auth.VerifiedLogin = "margorita"
+	a.snap.Auth.VerifiedLogin = "reviewer"
 	a.snap.InventoryErr = errors.New("stale")
 	if a.invitationLogin() != "" {
 		t.Fatal("stale inventory allowed acceptance")
@@ -265,7 +265,7 @@ func TestInvitationDialogBindsInventoryAccount(t *testing.T) {
 	f.mu.Lock()
 	calls := slices.Clone(f.calls)
 	f.mu.Unlock()
-	if !slices.Equal(calls, []string{"accept Fei-Craft/DS-Bot margorita"}) {
+	if !slices.Equal(calls, []string{"accept Acme/Web-App reviewer"}) {
 		t.Fatalf("wrong invitation calls: %v", calls)
 	}
 }

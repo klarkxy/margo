@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"iter"
 	"reflect"
 	"strings"
 	"testing"
@@ -13,8 +12,6 @@ import (
 
 	"github.com/klarkxy/margo/internal/llm"
 )
-
-const reasoningCut = "an empty reply - cut at its length, the whole output spent on reasoning"
 
 type scriptedFlash struct{ *scriptedDropStreamer }
 
@@ -25,27 +22,21 @@ func (scriptedFlash) NeedsBoundedOutput(model string) bool {
 func TestFlashRecoveryRequiresExplicitExhaustion(t *testing.T) {
 	for _, tc := range []struct {
 		name, model, effort, stop string
-		streamErr                 error
 		want                      bool
 	}{
-		{"low final length", flashModel, "low", "length", nil, true},
-		{"low final max tokens", flashModel, "low", "max_tokens", nil, true},
-		{"ordinary empty", flashModel, "low", "stop", nil, false},
-		{"incomplete", flashModel, "low", "incomplete", nil, false},
-		{"medium", flashModel, "medium", "length", nil, true},
-		{"high", flashModel, "high", "length", nil, true},
-		{"unset", flashModel, "", "length", nil, true},
-		{"explicit none", flashModel, "none", "length", nil, false},
-		{"other model", "other", "low", "length", nil, false},
-		{"unrelated API error", flashModel, "low", "", &llm.StreamError{Type: "api_error", Summary: "an empty reply"}, false},
-		{"timeout", flashModel, "low", "", &llm.StreamError{Type: "timeout", Summary: reasoningCut}, false},
-		{"bare stream drop", flashModel, "low", "", &llm.StreamClosedError{Truncated: true}, false},
-		{"unspecified effort", flashModel, "", "", &llm.StreamError{Type: "api_error", Summary: reasoningCut}, true},
-		{"different route", "other", "low", "", &llm.StreamError{Type: "api_error", Summary: reasoningCut}, false},
+		{"low final length", flashModel, "low", "length", true},
+		{"low final max tokens", flashModel, "low", "max_tokens", true},
+		{"ordinary empty", flashModel, "low", "stop", false},
+		{"incomplete", flashModel, "low", "incomplete", false},
+		{"medium", flashModel, "medium", "length", true},
+		{"high", flashModel, "high", "length", true},
+		{"unset", flashModel, "", "length", true},
+		{"explicit none", flashModel, "none", "length", false},
+		{"other model", "other", "low", "length", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				s := flashStreamer{&fakeStreamer{responses: [][]llm.Event{textEvents("", tc.stop), textEvents("ok", "stop")}, errs: []error{tc.streamErr}}}
+				s := flashStreamer{&fakeStreamer{responses: [][]llm.Event{textEvents("", tc.stop), textEvents("ok", "stop")}}}
 				cfg := RunConfig{Model: tc.model, Effort: tc.effort, MaxTurns: 3, ToolChoice: llm.ToolChoiceNone}
 				res, err := Run(t.Context(), s, cfg, []llm.Part{{Text: "review"}})
 				if err != nil || res.Text != "ok" || len(s.requests) != 2 || s.requests[0].Effort != tc.effort || s.requests[1].ToolChoice != llm.ToolChoiceNone {
@@ -65,7 +56,7 @@ func TestFlashRecoveryAfterStepDownPreservesToolHistoryAndReceipt(t *testing.T) 
 		st.handlers = []func(int, llm.Request, func(llm.Event, error) bool){
 			func(n int, req llm.Request, yield func(llm.Event, error) bool) {
 				switch n {
-				case 0, 3:
+				case 0:
 					for _, ev := range toolEvents("noop", "{}") {
 						if !yield(ev, nil) {
 							return
@@ -73,10 +64,10 @@ func TestFlashRecoveryAfterStepDownPreservesToolHistoryAndReceipt(t *testing.T) 
 					}
 				case 1:
 					yield(llm.Event{}, &llm.StreamClosedError{Truncated: true})
-				case 2, 4:
+				case 2:
 					yield(llm.Event{Kind: llm.EventUsage, Usage: &llm.Usage{Output: 7, Reasoning: 7}}, nil)
-					yield(llm.Event{}, &llm.StreamError{Type: "api_error", Summary: reasoningCut})
-				case 5:
+					yield(llm.Event{Kind: llm.EventDone, StopReason: "length"}, nil)
+				case 3:
 					for _, ev := range textEvents(`{"ok":true}`, "stop") {
 						if !yield(ev, nil) {
 							return
@@ -96,14 +87,13 @@ func TestFlashRecoveryAfterStepDownPreservesToolHistoryAndReceipt(t *testing.T) 
 			}}
 		initial := []llm.Part{{Text: "repo", Cache: true}, {Text: "change", Cache: true}, {Text: "task"}}
 		res, err := Run(t.Context(), st, cfg, initial)
-		if err != nil || len(st.calls) != 6 || res.Stats.ToolCalls["noop"] != 2 || res.Stats.Turns != 3 || res.Stats.FormatRetries != 0 || res.Usage.Output != 20 || !saved.FlashRecoveryUsed || saved.PriorBudgetOutput() != 11 {
+		if err != nil || len(st.calls) != 4 || res.Stats.ToolCalls["noop"] != 1 || res.Stats.Turns != 3 || res.Stats.FormatRetries != 1 || res.Usage.Output != 11 || !saved.FlashRecoveryUsed || saved.PriorBudgetOutput() != 9 {
 			t.Fatalf("calls=%d stats=%+v usage=%+v checkpoint=%+v err=%v", len(st.calls), res.Stats, res.Usage, saved.PriorUsage, err)
 		}
 		first, low, replay := st.calls[1].req, st.calls[2].req, st.calls[3].req
-		if first.Effort != "medium" || low.Effort != "low" || !reflect.DeepEqual(first.Messages, low.Messages) ||
-			!reflect.DeepEqual(first.Messages[:2], replay.Messages[:2]) || len(first.Messages[2].Parts) != 1 || len(replay.Messages[2].Parts) != 2 ||
-			!reflect.DeepEqual(first.Messages[2].Parts[0], replay.Messages[2].Parts[0]) || !reflect.DeepEqual(replay.Tools, first.Tools) ||
-			replay.SessionID != first.SessionID || replay.ToolChoice != first.ToolChoice || replay.MaxTokens != first.MaxTokens || replay.System != first.System {
+		if first.Effort != "medium" || low.Effort != "low" || replay.Effort != "low" || !reflect.DeepEqual(first.Messages, low.Messages) ||
+			!reflect.DeepEqual(first.Messages, replay.Messages[:3]) || !reflect.DeepEqual(replay.Tools, first.Tools) ||
+			replay.SessionID != first.SessionID || replay.MaxTokens != first.MaxTokens || replay.System != first.System {
 			t.Fatal("changed cached context, tool pairing or budget")
 		}
 		for i, c := range st.calls {
@@ -111,131 +101,28 @@ func TestFlashRecoveryAfterStepDownPreservesToolHistoryAndReceipt(t *testing.T) 
 				t.Fatalf("wrong recovery attempt %d", i)
 			}
 		}
-		if !strings.Contains(lastUserText(t, replay), "complete JSON") || len(saved.Messages) != 5 || !reflect.DeepEqual(saved.CacheMarks, [][2]int{{0, 0}, {0, 1}}) {
+		if !strings.Contains(lastUserText(t, replay), "complete JSON") || len(saved.Messages) != 3 || !reflect.DeepEqual(saved.CacheMarks, [][2]int{{0, 0}, {0, 1}}) {
 			t.Fatal("invalid recovery or checkpoint")
 		}
 		cfg.Resume = &saved
-		next := flashStreamer{&fakeStreamer{responses: [][]llm.Event{nil, textEvents(`{"ok":true}`, "stop")}, errs: []error{&llm.StreamError{Type: "api_error", Summary: reasoningCut}}}}
+		next := flashStreamer{&fakeStreamer{responses: [][]llm.Event{textEvents("", "length"), textEvents(`{"ok":true}`, "stop")}}}
 		got, err := Run(t.Context(), next, cfg, initial)
-		if err != nil || got.Usage.Output != 2 || len(next.requests) != 2 || !reflect.DeepEqual(next.requests[0].Messages, next.requests[1].Messages) {
+		if err != nil || got.Usage.Output != 4 || len(next.requests) != 2 || strings.Contains(lastUserText(t, next.requests[1]), "Output limit reached") {
 			t.Fatal("resume granted another recovery or recharged prior usage")
 		}
 	})
 }
 
-func TestFlashRecoveryHonorsBreakerAndCancellation(t *testing.T) {
-	for _, limit := range []int{1, 2, 3} {
-		synctest.Test(t, func(t *testing.T) {
-			cause := &llm.StreamError{Type: "api_error", Summary: reasoningCut}
-			st := scriptedFlash{&scriptedDropStreamer{handlers: []func(int, llm.Request, func(llm.Event, error) bool){
-				func(_ int, _ llm.Request, yield func(llm.Event, error) bool) {
-					yield(llm.Event{Kind: llm.EventUsage, Usage: &llm.Usage{Output: 25600, Reasoning: 25600}}, nil)
-					yield(llm.Event{}, cause)
-				},
-			}}}
-			var failed llm.Usage
-			cfg := RunConfig{Model: flashModel, Effort: "low", MaxConsecutiveStreamDrops: limit, OnLiveEvent: func(ev LiveEvent) {
-				if ev.Kind == LiveEventFailedUsage {
-					failed.Add(*ev.Usage)
-				}
-			}}
-			res, err := Run(t.Context(), st, cfg, []llm.Part{{Text: "task"}})
-			var breaker *llm.StreamBreakerError
-			if !errors.As(err, &breaker) || !errors.Is(err, cause) || breaker.Drops != limit || llm.IsTransientError(err) ||
-				len(st.calls) != limit || res.Stats.StreamDrops != limit || res.Usage != failed || failed.Output != limit*25600 || len(res.Messages) != 1 || res.Text != "" {
-				t.Fatalf("calls=%d failed=%+v stats=%+v err=%v", len(st.calls), failed, res.Stats, err)
-			}
-			for i, c := range st.calls {
-				if strings.Contains(lastUserText(t, c.req), "Output limit reached") != (i == 1) {
-					t.Fatalf("unexpected recovery on attempt %d", i)
-				}
-			}
-		})
-	}
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	s := flashStreamer{&fakeStreamer{responses: [][]llm.Event{nil, textEvents("late", "stop")}, errs: []error{&llm.StreamError{Type: "api_error", Summary: reasoningCut}}}}
-	res, err := Run(ctx, s, RunConfig{Model: flashModel, Effort: "low", OnLiveEvent: func(ev LiveEvent) {
-		if ev.Kind == LiveEventTurnRetry {
-			cancel()
-		}
-	}}, []llm.Part{{Text: "task"}})
-	if !errors.Is(err, context.Canceled) || len(s.requests) != 1 || res.Text != "" {
-		t.Fatalf("replayed after cancellation: %v", err)
-	}
-}
-
-func TestFlashIgnoresContradictoryEmptyReply(t *testing.T) {
-	for _, ev := range []llm.Event{
-		{Kind: llm.EventTextDelta, Text: "visible answer"},
-		{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{ID: "id", Name: "noop"}},
-	} {
-		synctest.Test(t, func(t *testing.T) {
-			st := scriptedFlash{&scriptedDropStreamer{handlers: []func(int, llm.Request, func(llm.Event, error) bool){
-				func(_ int, _ llm.Request, yield func(llm.Event, error) bool) {
-					yield(ev, nil)
-					yield(llm.Event{}, &llm.StreamError{Type: "api_error", Summary: reasoningCut})
-				},
-				func(_ int, _ llm.Request, yield func(llm.Event, error) bool) {
-					for _, part := range textEvents("ok", "stop") {
-						if !yield(part, nil) {
-							return
-						}
-					}
-				},
-			}}}
-			res, err := Run(t.Context(), st, RunConfig{Model: flashModel, Effort: "low", Tools: []Tool{dummyTool{}}}, []llm.Part{{Text: "task"}})
-			if err != nil || len(st.calls) != 2 || res.Text != "ok" || len(res.Stats.ToolCalls) != 0 ||
-				!reflect.DeepEqual(st.calls[0].req.Messages, st.calls[1].req.Messages) {
-				t.Fatalf("misclassified partial response: kind=%d err=%v", ev.Kind, err)
-			}
-		})
-	}
-}
-
-type deadlineFlash struct {
-	flashStreamer
-	deadlines []time.Time
-}
-
-func (s *deadlineFlash) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
-	d, _ := ctx.Deadline()
-	s.deadlines = append(s.deadlines, d)
-	return s.flashStreamer.Stream(ctx, req)
-}
-
-func TestFlashRecoverySharesParentDeadline(t *testing.T) {
+func TestFlashCheckpointRemembersLengthRecovery(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		start := time.Now()
-		parent, cancel := context.WithTimeout(t.Context(), 12*time.Minute)
-		defer cancel()
-		s := &deadlineFlash{flashStreamer: flashStreamer{&fakeStreamer{
-			responses: [][]llm.Event{nil, textEvents("too late", "stop")},
-			errs:      []error{&llm.StreamError{Type: "api_error", Summary: reasoningCut}},
-			delays:    []time.Duration{time.Minute, 15 * time.Minute},
-		}}}
-		res, err := Run(parent, s, RunConfig{Model: flashModel, Effort: "low"}, []llm.Part{{Text: "task"}})
-		if err == nil || res.Text != "" || len(s.deadlines) != 2 || !s.deadlines[0].Equal(s.deadlines[1]) ||
-			!time.Now().Equal(s.deadlines[0]) || !strings.Contains(lastUserText(t, s.requests[1]), "Output limit reached") {
-			t.Fatalf("recovery changed deadline: deadlines=%v elapsed=%v err=%v", s.deadlines, time.Since(start), err)
-		}
-		if !errors.Is(err, context.DeadlineExceeded) || llm.IsFailoverEligibleError(err) || parent.Err() == nil {
-			t.Fatalf("lost parent deadline: %v", err)
-		}
-	})
-}
-
-func TestFlashCheckpointRemembersUnbilledRecovery(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		cut := &llm.StreamError{Type: "api_error", Summary: reasoningCut}
 		stop := &llm.HTTPError{StatusCode: 503, RetryAfter: time.Hour}
-		first := flashStreamer{&fakeStreamer{responses: [][]llm.Event{nil, nil}, errs: []error{cut, stop}}}
+		first := flashStreamer{&fakeStreamer{responses: [][]llm.Event{textEvents("", "length"), nil}, errs: []error{nil, stop}}}
 		var cp TurnCheckpoint
 		cfg := RunConfig{Model: flashModel, Effort: "low", MaxTurns: 8, OnCheckpoint: func(next TurnCheckpoint) { cp = next }}
 		initial := []llm.Part{{Kind: llm.PartText, Text: "review", Cache: true}}
 		res, err := Run(t.Context(), first, cfg, initial)
 		if !errors.Is(err, stop) || len(first.requests) != 2 || !strings.Contains(lastUserText(t, first.requests[1]), "Output limit reached") ||
-			res.Usage != (llm.Usage{}) || cp.CompletedTurns != 0 || !cp.FlashRecoveryUsed || !cp.ValidFor(flashModel, 0) || !reflect.DeepEqual(cp.Messages, first.requests[0].Messages) {
+			res.Usage.Total() != 12 || cp.CompletedTurns != 0 || !cp.FlashRecoveryUsed || !cp.ValidFor(flashModel, 0) || !reflect.DeepEqual(cp.Messages, first.requests[0].Messages) {
 			t.Fatalf("interrupted recovery: calls=%d cp=%+v err=%v", len(first.requests), cp, err)
 		}
 		data, err := json.Marshal(cp)
@@ -245,15 +132,13 @@ func TestFlashCheckpointRemembersUnbilledRecovery(t *testing.T) {
 		if err := json.Unmarshal(data, &cfg.Resume); err != nil {
 			t.Fatal(err)
 		}
-		next := flashStreamer{&fakeStreamer{responses: [][]llm.Event{nil, textEvents("ok", "stop")}, errs: []error{cut}}}
+		next := flashStreamer{&fakeStreamer{responses: [][]llm.Event{textEvents("", "length"), textEvents("ok", "stop")}}}
 		res, err = Run(t.Context(), next, cfg, initial)
-		if err != nil || res.Text != "ok" || len(next.requests) != 2 || res.Stats.Turns != 1 || res.Usage.Total() != 12 {
+		if err != nil || res.Text != "ok" || len(next.requests) != 2 || res.Stats.Turns != 2 || res.Usage.Total() != 24 {
 			t.Fatalf("resume: calls=%d stats=%+v err=%v", len(next.requests), res.Stats, err)
 		}
-		for _, req := range next.requests {
-			if !reflect.DeepEqual(req.Messages, first.requests[0].Messages) {
-				t.Fatal("spent recovery prompt was replayed or granted again")
-			}
+		if !reflect.DeepEqual(next.requests[0].Messages, first.requests[0].Messages) || strings.Contains(lastUserText(t, next.requests[1]), "Output limit reached") {
+			t.Fatal("spent recovery prompt was replayed or granted again")
 		}
 	})
 }
@@ -297,51 +182,6 @@ func (stableFlashStreamer) NeedsBoundedOutput(model string) bool {
 
 func (stableFlashStreamer) ToolChoiceNoneBreaksCache(model string) bool {
 	return (&llm.Client{}).ToolChoiceNoneBreaksCache(model)
-}
-
-type effortAndBoundedStreamer struct{ *fakeStreamer }
-
-func (effortAndBoundedStreamer) NeedsBoundedOutput(model string) bool {
-	return (&llm.Client{}).NeedsBoundedOutput(model)
-}
-
-func (effortAndBoundedStreamer) EffortScopedCache(model string) bool {
-	return model == flashModel
-}
-
-func TestFlashSlowReasoningTruncGetsCompactHintBeforeBreaker(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		cut := &llm.StreamError{Type: "api_error", Summary: reasoningCut}
-		st := scriptedFlash{&scriptedDropStreamer{handlers: []func(int, llm.Request, func(llm.Event, error) bool){
-			// Attempt 0 (high, 90s): transient idle drop.
-			func(_ int, _ llm.Request, yield func(llm.Event, error) bool) {
-				time.Sleep(90 * time.Second)
-				yield(llm.Event{}, &llm.StreamIdleError{Idle: time.Minute})
-			},
-			// Attempt 1 (low, 90s -> failedTime=3m >= idle=2m): ReasoningOnlyTruncation arms flashRecovery.
-			func(_ int, _ llm.Request, yield func(llm.Event, error) bool) {
-				time.Sleep(90 * time.Second)
-				yield(llm.Event{Kind: llm.EventUsage, Usage: &llm.Usage{Output: 25600, Reasoning: 25600}}, nil)
-				yield(llm.Event{}, cut)
-			},
-			// Attempt 2: slow && drops>=2 MUST NOT abort before flashRecovery's 1 compact-hint replay.
-			func(_ int, _ llm.Request, yield func(llm.Event, error) bool) {
-				for _, ev := range textEvents("recovered", "stop") {
-					if !yield(ev, nil) {
-						return
-					}
-				}
-			},
-		}}}
-		cfg := RunConfig{Model: flashModel, Effort: "high", IdleTimeout: 2 * time.Minute, MaxTurns: 4}
-		res, err := Run(t.Context(), st, cfg, []llm.Part{{Text: "review"}})
-		if err != nil || res.Text != "recovered" || len(st.calls) != 3 {
-			t.Fatalf("calls=%d text=%q err=%v", len(st.calls), res.Text, err)
-		}
-		if !strings.Contains(lastUserText(t, st.calls[2].req), "Output limit reached") {
-			t.Fatalf("expected compact recovery hint on attempt 3, got %q", lastUserText(t, st.calls[2].req))
-		}
-	})
 }
 
 func TestFlashWrapUpAndFormatRetryKeepWireToolChoiceAndRefuseTools(t *testing.T) {
@@ -506,22 +346,6 @@ func TestOnFirstResponseNotReleasedOnStreamRetry(t *testing.T) {
 			t.Fatalf("fired=%d firedBeforeSecond=%v err=%v", fired, firedBeforeSecond, err)
 		}
 	})
-}
-
-func TestEffortScopedContextFusePreservesEffortWithBoundedOutput(t *testing.T) {
-	turn := toolEvents("noop", `{}`)
-	turn[len(turn)-2].Usage = &llm.Usage{UncachedInput: 30000, Output: 2}
-	s := effortAndBoundedStreamer{&fakeStreamer{responses: [][]llm.Event{turn, textEvents("done", "stop")}}}
-	cfg := RunConfig{
-		Model: flashModel, Effort: "high", Tools: []Tool{dummyTool{}}, MaxTurns: 8, ContextWindow: 32000,
-	}
-	res, err := Run(t.Context(), s, cfg, []llm.Part{{Text: "task"}})
-	if err != nil || res.Stats.StopReason != StopReasonContextWindow || len(s.requests) != 2 {
-		t.Fatalf("stats=%+v reqs=%d err=%v", res.Stats, len(s.requests), err)
-	}
-	if s.requests[1].Effort != "high" {
-		t.Fatalf("effort-scoped bounded route mutated effort to %q on context fuse", s.requests[1].Effort)
-	}
 }
 
 func TestTurnOutputCapRestoresIntraTurnReceiptsAndEnforcesCap(t *testing.T) {

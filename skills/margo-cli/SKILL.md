@@ -50,7 +50,6 @@ Built-in `--preset` values (exhaustive in `cmd/margo/providers_command.go`):
 - `openai` -> `openai-responses`, `https://api.openai.com/v1`, env `OPENAI_API_KEY`
 - `anthropic` -> `anthropic`, `https://api.anthropic.com`, env `ANTHROPIC_API_KEY`
 - `gemini` -> `openai-chat`, `https://generativelanguage.googleapis.com/v1beta/openai`, env `GEMINI_API_KEY`
-- `magpie` -> auto protocol, `http://127.0.0.1:3425/v1`
 
 Any other provider (OpenRouter, xAI, custom OpenAI/Anthropic-compatible gateway) MUST pass `--url`:
 

@@ -29,13 +29,6 @@ type Streamer interface {
 	Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error]
 }
 
-// EffortScopedCache reports whether this provider partitions cache entries
-// by reasoning effort. Other streamers keep the ordinary stage policy.
-func EffortScopedCache(client Streamer, model string) bool {
-	c, ok := client.(interface{ EffortScopedCache(string) bool })
-	return ok && c.EffortScopedCache(model)
-}
-
 // StableToolChoiceCache reports whether switching tool_choice to "none"
 // invalidates the provider's prompt cache. When true, the agent enforces
 // disabled tools client-side while keeping wire tool_choice stable.
@@ -361,14 +354,12 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		}
 		turnMaxTokens := outputLimit
 		if contextFuseActive {
-			// Preserve effort on effort-scoped caches; otherwise reduce it
-			// while keeping bounded output limits.
-			if !EffortScopedCache(client, cfg.Model) {
-				if outputLimit > 0 {
-					turnEffort = capEffortToLow(turnEffort)
-				} else {
-					turnEffort = ""
-				}
+			// Reduce effort during context-limit wrap-up while keeping bounded
+			// output limits.
+			if outputLimit > 0 {
+				turnEffort = capEffortToLow(turnEffort)
+			} else {
+				turnEffort = ""
 			}
 		}
 		if contextFuseActive || completingText {
@@ -463,7 +454,6 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			canFailover: cfg.CanFailover, first: fireFirstResp, event: onStreamEvent, retry: onStreamRetry,
 			failedUsage: onFailedUsage, logger: cfg.Logger, totalDrops: &stats.StreamDrops,
 			maxConsecutiveDrops: cfg.MaxConsecutiveStreamDrops, degradedEffortCap: &degradedEffortCap,
-			keepEffort: completingText && EffortScopedCache(client, req.Model),
 		})
 		deltaUsage.Add(retryUsage)
 

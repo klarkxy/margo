@@ -268,9 +268,6 @@ func (opts Options) effectiveScaleBudget() reviewScaleBudget {
 }
 
 func (opts Options) stageEffort(explicit string, stage reviewStage) string {
-	if (stage == stageSurvey || stage == stagePlanner) && agent.EffortScopedCache(opts.Client, opts.Model) {
-		stage = stageReviewer
-	}
 	return resolveStageEffort(explicit, stage, opts.Intensity)
 }
 
@@ -724,13 +721,10 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 					cp.recordDirectionsDone(directions, plannerAssessment, plannerReport, cache, verbatim)
 				}
 				// A successful, single-turn Planner just warmed this exact prefix.
-				// Keep the barrier for new prefixes, spillover, effort-partitioned
-				// mismatches, low reuse, and unknown usage.
-				plannerEffort := opts.stageEffort(opts.Effort, stagePlanner)
-				reviewerEffort := opts.stageEffort(opts.Effort, stageReviewer)
-				effortAligned := plannerEffort == reviewerEffort || !agent.EffortScopedCache(opts.Client, opts.Model)
+				// Keep the barrier for new prefixes, spillover, low reuse, and
+				// unknown usage.
 				if verbatim && cache.warm && plannerUsage.CacheRead > 0 && plannerUsage.CacheHitRate() >= handoffWarmPlannerHitRate &&
-					plannerReport.Stats.Turns == 1 && len(opts.Overflow) == 0 && effortAligned {
+					plannerReport.Stats.Turns == 1 && len(opts.Overflow) == 0 {
 					gate = nil
 				}
 				for i, direction := range directions {
@@ -1877,7 +1871,7 @@ func runDirectionReviewersWithCheckpoint(
 				}
 				gateLease.release()
 				wrapUp.pauseForRetry(liveIdx)
-				if shouldStepDownWorkerRetryEffort(slot.Client, slot.Model, attemptErr) {
+				if shouldStepDownWorkerRetryEffort(attemptErr) {
 					forceLowEffort = true
 				}
 				if logger != nil {

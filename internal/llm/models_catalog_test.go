@@ -165,13 +165,13 @@ func TestSnapshotSameNamedModelAcrossProvidersAndHostResolution(t *testing.T) {
 		t.Fatalf("empty BaseURL gemini alias lookup = (%+v, %v)", partialByName, ok)
 	}
 
-	// Spoofed host, custom gateway (even if named "openai"/"gemini"), and Magpie never match snapshot entries.
+	// Spoofed host, custom gateway (even if named "openai"/"gemini"), and local gateways never match snapshot entries.
 	for _, p := range []Provider{
 		{Name: "gateway", BaseURL: "https://gateway.example.com/v1"},
 		{Name: "openai", BaseURL: "https://gateway.example.com/v1"},
 		{Name: "gemini", BaseURL: "http://127.0.0.1:9999/v1"},
 		{Name: "custom", BaseURL: "https://api.openai.com.evil.example/v1"},
-		{Name: store.LocalMagpieProviderName, BaseURL: "http://127.0.0.1:3425/v1"},
+		{Name: "local-gateway", BaseURL: "http://127.0.0.1:9998/v1"},
 		{Name: "", BaseURL: "https://relay.example.com/v1"},
 	} {
 		if got, found := LookupModelSnapshot(p, "shared-model"); found || got.ContextWindow != 0 {
@@ -441,39 +441,39 @@ func TestLookupRemoteContextWindowSnapshotFallbackPreservesCacheAndCancel(t *tes
 	}
 }
 
-func TestMagpieExplicitConfigOverrideWinsWithoutSnapshotCrossTalk(t *testing.T) {
-	ResetMagpieCache()
-	t.Cleanup(ResetMagpieCache)
+func TestCustomGatewayExplicitConfigOverrideWinsWithoutSnapshotCrossTalk(t *testing.T) {
+	ResetRemoteModelsCacheForTest()
+	t.Cleanup(ResetRemoteModelsCacheForTest)
 	store.IsolateUserDirsForTest(t)
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"data":[{"id":"gpt-4.1","tool_call":true,"context_window":0,"native_endpoints":["/v1/responses"]},{"id":"codex/gpt-6.3-astra","tool_call":true,"context_window":272000,"native_endpoints":["/v1/responses"]}]}`))
+		_, _ = w.Write([]byte(`{"data":[{"id":"gpt-4.1","tool_call":true,"context_window":0},{"id":"vendor/gpt-6.3-astra","tool_call":true,"context_window":272000}]}`))
 	}))
 	defer server.Close()
 
-	// Magpie is not an official models.dev provider, so gpt-4.1 with 0 window stays unknown (0).
+	// Custom gateway is not an official models.dev provider, so gpt-4.1 with 0 window stays unknown (0).
 	cfg := store.Config{
-		Providers: []store.ProviderConfig{{Name: "magpie", Protocol: ProtocolOpenAIResponses, BaseURL: server.URL}},
+		Providers: []store.ProviderConfig{{Name: "gateway", Protocol: ProtocolOpenAIResponses, BaseURL: server.URL}},
 	}
-	res, err := ClientForModel(context.Background(), cfg, "magpie/gpt-4.1")
+	res, err := ClientForModel(context.Background(), cfg, "gateway/gpt-4.1")
 	if err != nil {
-		t.Fatalf("ClientForModel magpie/gpt-4.1: %v", err)
+		t.Fatalf("ClientForModel gateway/gpt-4.1: %v", err)
 	}
 	if res.ContextWindow != 0 {
-		t.Fatalf("magpie should not cross-match openai snapshot, got context=%d", res.ContextWindow)
+		t.Fatalf("custom gateway should not cross-match openai snapshot, got context=%d", res.ContextWindow)
 	}
 
-	// Explicit user config overrides Magpie's reported context window.
+	// Explicit user config overrides the custom gateway's reported context window.
 	cfg.Models = map[string]store.ModelSettings{
-		"magpie/codex/gpt-6.3-astra": {ContextWindow: 500000, MaxOutput: 16384},
+		"gateway/vendor/gpt-6.3-astra": {ContextWindow: 500000, MaxOutput: 16384},
 	}
-	resOverride, err := ClientForModel(context.Background(), cfg, "magpie/codex/gpt-6.3-astra")
+	resOverride, err := ClientForModel(context.Background(), cfg, "gateway/vendor/gpt-6.3-astra")
 	if err != nil {
-		t.Fatalf("ClientForModel magpie override: %v", err)
+		t.Fatalf("ClientForModel gateway override: %v", err)
 	}
 	if resOverride.ContextWindow != 500000 || resOverride.MaxOutput != 16384 || resOverride.ContextWindowSource != MetadataSourceConfig {
-		t.Fatalf("explicit config did not override Magpie: %+v", resOverride)
+		t.Fatalf("explicit config did not override gateway: %+v", resOverride)
 	}
 	if strings.Contains(strings.Join(resOverride.Warnings, ";"), "unknown") {
 		t.Fatalf("unexpected warnings: %v", resOverride.Warnings)

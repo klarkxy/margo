@@ -280,9 +280,9 @@ func TestOpenAIResponsesReasoningRoundTripEncoding(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		c := &Client{Provider: Provider{Name: "magpie", Protocol: ProtocolOpenAIResponses, BaseURL: srv.URL, APIKey: "k"}, HTTPClient: srv.Client()}
+		c := &Client{Provider: Provider{Name: "gateway", Protocol: ProtocolOpenAIResponses, BaseURL: srv.URL, APIKey: "k"}, HTTPClient: srv.Client()}
 		baseReq := Request{
-			Model:    "codex/gpt-6.3-astra",
+			Model:    "vendor/gpt-6.3-astra",
 			System:   "sys",
 			Effort:   "high",
 			Messages: []Message{TextMessage("user", "inspect")},
@@ -1366,7 +1366,7 @@ func TestOpenAIResponsesStreamErrorTypedRetryability(t *testing.T) {
 	}{
 		{
 			name:      "response failed server_error",
-			payload:   `{"type":"response.failed","response":{"error":{"type":"server_error","code":"server_error","message":"the reply ended before it was complete"}}}`,
+			payload:   `{"type":"response.failed","response":{"error":{"type":"server_error","code":"server_error","message":"upstream server error"}}}`,
 			retryable: true,
 			wantCode:  "server_error",
 		},

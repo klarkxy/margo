@@ -22,9 +22,8 @@
 | `anthropic` | `https://api.anthropic.com` | `anthropic` |
 | `deepseek` | `https://api.deepseek.com/v1` | `openai-chat` |
 | `gemini` | `https://generativelanguage.googleapis.com/v1beta/openai` | `openai-chat` |
-| `magpie` | `http://127.0.0.1:3425/v1` | 自动 |
 
-OpenRouter 等其他供应商或网关可通过自定义基础 URL 和协议接入。远程端点必须使用 HTTPS；回环地址可以使用 HTTP。Magpie 预设指向本地网关；若未配置显式密钥或密钥环境变量，连接操作会授权 Margo 使用检测到的本地实例。请同时确认网关会把请求转发到哪里。
+OpenRouter 等其他供应商或网关可通过自定义基础 URL 和协议接入。远程端点必须使用 HTTPS；回环地址可以使用 HTTP。接入自定义网关时，请同时确认网关会把请求转发到哪里。
 
 **数据发往哪里：**托盘通过本地 API 与服务通信。Margo 在本机读取 Git 数据；审查 PR 时还会以当前 GitHub 账号向 GitHub 读取数据，该账号须有权访问仓库。Margo 会向选中的模型端点发送审查提示词与推理所需的上下文，可能包括 diff、只读工具取得的源码片段、仓库说明、PR 或关联 Issue 的讨论。模型池与网关路由可能将上下文发往多个端点，请核对所有可能的接收方。草稿、运行记录和审查产物保存在本地。关闭自动发布只管控向 GitHub 写入，不影响模型请求。
 

@@ -76,11 +76,11 @@ func (f *fakeClient) DraftReview(ctx context.Context, id string, drop []string) 
 	return api.DraftReview{Owner: d.Owner, Repo: d.Repo, Number: d.Number, HeadSHA: d.HeadSHA, Body: body}, err
 }
 func (f *fakeClient) BatchRetryProgress(_ context.Context, id string) (engine.BatchProgress, error) {
-	return engine.BatchProgress{BatchID: id, Account: "margorita", Done: true}, nil
+	return engine.BatchProgress{BatchID: id, Account: "reviewer", Done: true}, nil
 }
 func (f *fakeClient) StopBatchRetry(_ context.Context, id string) (engine.BatchProgress, error) {
 	f.record("stop " + id)
-	return engine.BatchProgress{BatchID: id, Account: "margorita", Stopped: true}, nil
+	return engine.BatchProgress{BatchID: id, Account: "reviewer", Stopped: true}, nil
 }
 
 func (f *fakeClient) record(call string) {
@@ -159,7 +159,7 @@ func (f *fakeClient) CancelReviewTarget(_ context.Context, pr string, target eng
 
 func (f *fakeClient) PreviewBatchRetry(context.Context, engine.BatchFilter) (engine.BatchPreview, error) {
 	f.record("batch preview")
-	return engine.BatchPreview{ID: "batch-preview", Retryable: 1, Account: "margorita", Items: []engine.BatchItem{{AttemptID: "att-fail", Status: "ready", Key: mustKey("fei-craft/ds-bot#4616")}}}, nil
+	return engine.BatchPreview{ID: "batch-preview", Retryable: 1, Account: "reviewer", Items: []engine.BatchItem{{AttemptID: "att-fail", Status: "ready", Key: mustKey("acme/web-app#4616")}}}, nil
 }
 
 func (f *fakeClient) CommitBatchRetry(_ context.Context, commit engine.BatchCommit) (engine.BatchProgress, error) {
@@ -492,7 +492,7 @@ func sampleClient() *fakeClient {
 	f.status.Watch.Hour, f.status.Watch.HourLimit = 13, 1000
 	f.status.Watch.Day, f.status.Watch.DayLimit = 468, 10000
 	f.status.Watch.DayTokens = 5_359_670_000
-	f.status.Watch.RepoDayTokens = map[string]int64{"fei-craft/ds-bot": 4_157_730_000, "klarkxy/doro": 413_120_000}
+	f.status.Watch.RepoDayTokens = map[string]int64{"acme/web-app": 4_157_730_000, "example/cli": 413_120_000}
 
 	attempt := func(id, pr, outcome string, start time.Duration, dur time.Duration) engine.AttemptView {
 		a := engine.AttemptView{ID: id, PR: pr, Head: "aaa111", Trigger: policy.TriggerWatch, Model: "@daily",
@@ -502,32 +502,32 @@ func sampleClient() *fakeClient {
 		}
 		return a
 	}
-	running := attempt("att-run", "klarkxy/margo#414", "", 4*time.Minute, 0)
+	running := attempt("att-run", "example/core#414", "", 4*time.Minute, 0)
 	running.Stage = "reviewing"
-	failed := attempt("att-fail", "fei-craft/ds-bot#4616", state.OutcomeFailed, 30*time.Minute, 11*time.Minute)
+	failed := attempt("att-fail", "acme/web-app#4616", state.OutcomeFailed, 30*time.Minute, 11*time.Minute)
 	failed.ErrorClass, failed.Error = policy.ErrClassTimeout, "review direction 3/5 timed out after 20m"
-	done := attempt("att-done", "klarkxy/doro#12", state.OutcomeSucceeded, 3*time.Hour, 9*time.Minute)
-	done.DraftID = "draft-doro-12"
-	ready := attempt("att-ready", "klarkxy/dorothy#7", state.OutcomeSucceeded, 50*time.Minute, 12*time.Minute)
-	ready.DraftID = "draft-dorothy-7"
+	done := attempt("att-done", "example/cli#12", state.OutcomeSucceeded, 3*time.Hour, 9*time.Minute)
+	done.DraftID = "draft-cli-12"
+	ready := attempt("att-ready", "example/chat#7", state.OutcomeSucceeded, 50*time.Minute, 12*time.Minute)
+	ready.DraftID = "draft-chat-7"
 
 	pr := func(key, title, author, st string, reason policy.Reason) engine.PRView {
 		return engine.PRView{Key: mustKey(key), Title: title, Author: author, Head: "aaa111", State: "open",
 			Tracked: true, Eligible: true, Reason: reason, Current: &engine.RunStatus{State: st, Reason: string(reason)}}
 	}
-	p1 := pr("klarkxy/margo#414", "docs: reposition README around CLI core", "klarkxy", "running", "")
+	p1 := pr("example/core#414", "docs: reposition README around CLI core", "example", "running", "")
 	p1.Running, p1.Current.Latest = &running, &running
-	p2 := pr("fei-craft/ds-bot#4616", "fix(code-mode): harden IPC slot restoration", "alice", "failed", policy.ReasonFailed)
+	p2 := pr("acme/web-app#4616", "fix(code-mode): harden IPC slot restoration", "alice", "failed", policy.ReasonFailed)
 	p2.Last, p2.Current.Latest, p2.Current.LastFailure, p2.Current.Attempts = &failed, &failed, &failed, 3
-	p3 := pr("klarkxy/dorothy#7", "feat: add streaming replies", "bob", "done", policy.ReasonAlreadyReviewed)
+	p3 := pr("example/chat#7", "feat: add streaming replies", "bob", "done", policy.ReasonAlreadyReviewed)
 	p3.Last, p3.Current.Latest = &ready, &ready
-	p4 := pr("fei-craft/ds-bot#2644", "fix(app): show a notice for long-running MCP tool calls", "carol", "ci", policy.ReasonChecksPending)
+	p4 := pr("acme/web-app#2644", "fix(app): show a notice for long-running MCP tool calls", "carol", "ci", policy.ReasonChecksPending)
 	p4.Action, p4.At = policy.ActionWait, now.Add(25*time.Minute)
-	p5 := pr("klarkxy/doro#12", "refactor: split code mode runtime", "klarkxy", "done", policy.ReasonAlreadyReviewed)
+	p5 := pr("example/cli#12", "refactor: split code mode runtime", "example", "done", policy.ReasonAlreadyReviewed)
 	p5.Last, p5.Current.Latest = &done, &done
-	p6 := pr("klarkxy/novel-net#8", "chore: bump deps", "dependabot", "filtered", policy.ReasonRuleSkip)
+	p6 := pr("example/archive#8", "chore: bump deps", "dependabot", "filtered", policy.ReasonRuleSkip)
 	p6.Action = policy.ActionIdle
-	p7 := pr("fei-craft/ds-bot#3377", "feat(sidebar): show CLI Bot identity and role tags", "dave", "candidate", policy.ReasonDebounce)
+	p7 := pr("acme/web-app#3377", "feat(sidebar): show CLI Bot identity and role tags", "dave", "candidate", policy.ReasonDebounce)
 	p7.Action, p7.At = policy.ActionWait, now.Add(3*time.Minute)
 	f.prs = []engine.PRView{p1, p2, p3, p4, p5, p6, p7}
 
@@ -536,45 +536,45 @@ func sampleClient() *fakeClient {
 	f.attempts[p5.Key.String()] = []engine.AttemptView{done}
 
 	f.drafts = []store.DraftSummary{
-		{ID: "draft-dorothy-7", Owner: "klarkxy", Repo: "dorothy", Number: 7, Title: p3.Title, HeadSHA: "aaa111",
+		{ID: "draft-chat-7", Owner: "example", Repo: "chat", Number: 7, Title: p3.Title, HeadSHA: "aaa111",
 			Status: store.DraftOpen, CreatedAt: ready.FinishedAt, PostableCount: 3,
 			FindingCounts: map[string]int{"critical": 1, "error": 1, "warning": 1}},
-		{ID: "draft-doro-12", Owner: "klarkxy", Repo: "doro", Number: 12, Title: p5.Title, HeadSHA: "aaa111",
+		{ID: "draft-cli-12", Owner: "example", Repo: "cli", Number: 12, Title: p5.Title, HeadSHA: "aaa111",
 			Status: store.DraftPosted, CreatedAt: done.FinishedAt, PostedAt: done.FinishedAt.Add(time.Minute),
-			PostedHTMLURL: "https://github.com/klarkxy/doro/pull/12#pullrequestreview-1", FindingCounts: map[string]int{"warning": 2}},
+			PostedHTMLURL: "https://github.com/example/cli/pull/12#pullrequestreview-1", FindingCounts: map[string]int{"warning": 2}},
 	}
 
-	f.config = api.ConfigSnapshot{Revision: "rev-1", Path: `C:\Users\me\.margo\config.json`, ActiveGitHubUser: "margorita",
+	f.config = api.ConfigSnapshot{Revision: "rev-1", Path: `C:\Users\me\.margo\config.json`, ActiveGitHubUser: "reviewer",
 		Config: store.Config{
 			Model: "@daily", Effort: "", Language: "zh", Concurrency: 10, Plan: "",
 			Watch: store.WatchConfig{Interval: "2m", Debounce: "5m", MaxJobs: 10, JobTimeout: "90m", AutoPost: true,
-				Owners: []string{"klarkxy", "Fei-Craft"}, Limits: store.WatchLimitsConfig{PerHour: 1000, PerDay: 10000}},
+				Owners: []string{"example", "Acme"}, Limits: store.WatchLimitsConfig{PerHour: 1000, PerDay: 10000}},
 			Providers: []store.ProviderConfig{{Name: "deepseek", Protocol: "openai-chat", BaseURL: "https://api.deepseek.com"}},
 			Pools:     map[string]store.PoolConfig{"daily": {Models: []string{"deepseek/deepseek-chat"}}},
 			Repos: []store.RepoConfig{
-				{Name: "Fei-Craft/DS-Bot", Model: "@daily", MaxLines: 5000},
-				{Name: "klarkxy/novel-net", WatchMode: store.RepoWatchExclude},
+				{Name: "Acme/Web-App", Model: "@daily", MaxLines: 5000},
+				{Name: "example/archive", WatchMode: store.RepoWatchExclude},
 			},
 			Routes: []store.RouteConfig{{Name: "skip bots", Authors: []string{"dependabot[bot]"}, Action: store.RouteActionSkip}},
-			GitHub: store.GitHubConfig{User: "margorita", Accounts: []string{"margorita"}},
+			GitHub: store.GitHubConfig{User: "reviewer", Accounts: []string{"reviewer"}},
 		}}
 
 	open := func(n int) *int { return &n }
-	f.inventory = api.WatchInventory{InventoryVersion: "inv-1", Login: "margorita", State: "ready",
+	f.inventory = api.WatchInventory{InventoryVersion: "inv-1", Login: "reviewer", State: "ready",
 		LastFullCoverageAt: &poll,
 		Summary:            engine.WatchSummary{Discovered: 6, InScope: 5, Success: 5},
-		Owners:             []engine.WatchOwner{{Name: "klarkxy", State: "ok"}, {Name: "Fei-Craft", State: "ok"}},
+		Owners:             []engine.WatchOwner{{Name: "example", State: "ok"}, {Name: "Acme", State: "ok"}},
 		Repos: []engine.WatchRepo{
-			{Name: "Fei-Craft/DS-Bot", Sources: []string{"owner"}, InScope: true, ReadPulls: "ok", WriteReview: "ok", Scan: "ok", OpenCount: open(377)},
-			{Name: "Fei-Craft/ds-bot-plugins", Sources: []string{"owner"}, InScope: true, ReadPulls: "ok", WriteReview: "ok", Scan: "ok", OpenCount: open(12)},
-			{Name: "klarkxy/doro", Sources: []string{"owner"}, InScope: true, ReadPulls: "ok", WriteReview: "ok", Scan: "ok", OpenCount: open(4)},
-			{Name: "klarkxy/dorothy", Sources: []string{"owner"}, InScope: true, ReadPulls: "ok", WriteReview: "ok", Scan: "ok", OpenCount: open(11)},
-			{Name: "klarkxy/margo", Sources: []string{"owner"}, InScope: true, ReadPulls: "ok", WriteReview: "ok", Scan: "ok", OpenCount: open(3)},
-			{Name: "klarkxy/novel-net", Sources: []string{"owner"}, WatchMode: store.RepoWatchExclude, ScopeReason: "excluded", OpenCount: open(1)},
+			{Name: "Acme/Web-App", Sources: []string{"owner"}, InScope: true, ReadPulls: "ok", WriteReview: "ok", Scan: "ok", OpenCount: open(377)},
+			{Name: "Acme/web-plugins", Sources: []string{"owner"}, InScope: true, ReadPulls: "ok", WriteReview: "ok", Scan: "ok", OpenCount: open(12)},
+			{Name: "example/cli", Sources: []string{"owner"}, InScope: true, ReadPulls: "ok", WriteReview: "ok", Scan: "ok", OpenCount: open(4)},
+			{Name: "example/chat", Sources: []string{"owner"}, InScope: true, ReadPulls: "ok", WriteReview: "ok", Scan: "ok", OpenCount: open(11)},
+			{Name: "example/core", Sources: []string{"owner"}, InScope: true, ReadPulls: "ok", WriteReview: "ok", Scan: "ok", OpenCount: open(3)},
+			{Name: "example/archive", Sources: []string{"owner"}, WatchMode: store.RepoWatchExclude, ScopeReason: "excluded", OpenCount: open(1)},
 		}}
 
-	f.auth = api.GitHubAuthStatus{Mode: "managed", ConfiguredUser: "margorita", ActiveUser: "margorita", VerifiedLogin: "margorita",
-		Source: "keyring", Accounts: []api.GitHubManagedAccount{{Login: "margorita", Source: "keyring", Active: true}}}
+	f.auth = api.GitHubAuthStatus{Mode: "managed", ConfiguredUser: "reviewer", ActiveUser: "reviewer", VerifiedLogin: "reviewer",
+		Source: "keyring", Accounts: []api.GitHubManagedAccount{{Login: "reviewer", Source: "keyring", Active: true}}}
 	f.providers = []api.ProviderStatus{{Name: "deepseek", Protocol: "openai-chat", BaseURL: "https://api.deepseek.com", KeySource: "keyring"}}
 	f.models["deepseek"] = []llm.ProviderModel{{ID: "deepseek-chat", ContextWindow: 128000}, {ID: "deepseek-reasoner", ContextWindow: 128000}}
 
@@ -582,16 +582,16 @@ func sampleClient() *fakeClient {
 		SuccessRate: 0.958, UsageJobs: 351, FinishedUsageJobs: 351, MissingUsageJobs: 124, AvgDurationSec: 650,
 		Usage: llm.Usage{CacheRead: 4_766_337_000, UncachedInput: 529_593_000, Output: 63_740_000},
 		ByRepo: []api.RepoMetrics{
-			{Repo: "fei-craft/ds-bot", Runs: 402, UsageRuns: 301, Errors: 19, Usage: llm.Usage{UncachedInput: 4_100_000_000, Output: 57_730_000}, AvgDuration: 637},
-			{Repo: "klarkxy/bunny-acp-conductor", Runs: 44, UsageRuns: 30, Errors: 1, Usage: llm.Usage{UncachedInput: 510_000_000, Output: 4_180_000}, AvgDuration: 718},
-			{Repo: "klarkxy/doro", Runs: 27, UsageRuns: 20, Usage: llm.Usage{UncachedInput: 410_000_000, Output: 3_120_000}, AvgDuration: 822},
+			{Repo: "acme/web-app", Runs: 402, UsageRuns: 301, Errors: 19, Usage: llm.Usage{UncachedInput: 4_100_000_000, Output: 57_730_000}, AvgDuration: 637},
+			{Repo: "example/runner", Runs: 44, UsageRuns: 30, Errors: 1, Usage: llm.Usage{UncachedInput: 510_000_000, Output: 4_180_000}, AvgDuration: 718},
+			{Repo: "example/cli", Runs: 27, UsageRuns: 20, Usage: llm.Usage{UncachedInput: 410_000_000, Output: 3_120_000}, AvgDuration: 822},
 		},
 		ByModel: []api.ModelMetrics{
-			{Model: "magpie/remote-magpie/group/deepseek-v4.1-flash", Runs: 366, UsageRuns: 260, Errors: 14, Usage: llm.Usage{CacheRead: 3_854_337_000, UncachedInput: 441_593_000, Output: 50_000_000}},
-			{Model: "magpie/codex/gpt-6.3-astra", Runs: 109, UsageRuns: 91, Errors: 6, Usage: llm.Usage{CacheRead: 912_000_000, UncachedInput: 88_000_000, Output: 13_740_000}},
+			{Model: "deepseek/deepseek-v4.1-flash", Runs: 366, UsageRuns: 260, Errors: 14, Usage: llm.Usage{CacheRead: 3_854_337_000, UncachedInput: 441_593_000, Output: 50_000_000}},
+			{Model: "openai/gpt-6.3-astra", Runs: 109, UsageRuns: 91, Errors: 6, Usage: llm.Usage{CacheRead: 912_000_000, UncachedInput: 88_000_000, Output: 13_740_000}},
 		},
 	}
-	f.full["draft-dorothy-7"] = store.Draft{ID: "draft-dorothy-7", Owner: "klarkxy", Repo: "dorothy", Number: 7, HeadSHA: p3.Head, Title: p3.Title, Status: store.DraftOpen, Assessment: &finding.Assessment{Verdict: "changes_requested", Summary: "流式回复的重试路径需要处理连接中断。"}, Findings: []finding.Finding{
+	f.full["draft-chat-7"] = store.Draft{ID: "draft-chat-7", Owner: "example", Repo: "chat", Number: 7, HeadSHA: p3.Head, Title: p3.Title, Status: store.DraftOpen, Assessment: &finding.Assessment{Verdict: "changes_requested", Summary: "流式回复的重试路径需要处理连接中断。"}, Findings: []finding.Finding{
 		{ID: "c1", Kind: finding.KindBug, Path: "internal/stream/flush.go", StartLine: 120, Severity: finding.SeverityCritical, Title: "连接关闭后仍然写入响应", Scenario: "连接中断时，写入循环没有退出。", Fix: "监听请求上下文的取消事件。"},
 		{ID: "e1", Kind: finding.KindBug, Path: "internal/stream/session.go", StartLine: 54, Severity: finding.SeverityError, Title: "重试后消息重复发送"},
 		{ID: "w1", Kind: finding.KindBug, Path: "cmd/server/main.go", StartLine: 22, Severity: finding.SeverityWarning, Title: "响应超时未配置"},

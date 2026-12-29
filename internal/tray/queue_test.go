@@ -76,9 +76,9 @@ func TestScopesNarrowTheChosenView(t *testing.T) {
 		t.Fatal("choosing the active scope again did not clear it")
 	}
 	showScope(a, queueFailed)
-	a.openPR("klarkxy/dorothy", 7)
+	a.openPR("example/chat", 7)
 	tt.Frame()
-	if a.prs.scope != "" || a.prs.selected != "klarkxy/dorothy#7" {
+	if a.prs.scope != "" || a.prs.selected != "example/chat#7" {
 		t.Fatalf("notification stuck under queue scope: %s", a.prs.selected)
 	}
 	showScope(a, queueWaiting)
@@ -105,7 +105,7 @@ func TestEmptiedScopeCanBeCleared(t *testing.T) {
 func TestScopeCountsMatchActiveQuery(t *testing.T) {
 	a, tt := newWindow(t, sampleClient())
 	click(t, tt, a.T("pr.all"))
-	a.prs.query = "fei-craft/ds-bot"
+	a.prs.query = "acme/web-app"
 	syncFrame(a, tt)
 	want := []scopeCount{{queueWaiting, 2}, {queueFailed, 1}}
 	got := a.scopeCounts()
@@ -117,12 +117,12 @@ func TestScopeCountsMatchActiveQuery(t *testing.T) {
 		t.Fatalf("waiting scope under query: scope=%q rows=%d", a.prs.scope, len(rows))
 	}
 	click(t, tt, scopeButton(a, queueFailed))
-	if rows := a.visiblePRs(); a.prs.scope != queueFailed || len(rows) != 1 || rows[0].Key != "fei-craft/ds-bot#4616" {
+	if rows := a.visiblePRs(); a.prs.scope != queueFailed || len(rows) != 1 || rows[0].Key != "acme/web-app#4616" {
 		t.Fatalf("failed scope under query: scope=%q rows=%v", a.prs.scope, rows)
 	}
 	// When the query excludes every item in the active scope, the chip stays
 	// visible at count 0 so the user can clear it.
-	a.prs.query = "klarkxy/margo"
+	a.prs.query = "example/core"
 	syncFrame(a, tt)
 	if rows := a.visiblePRs(); len(rows) != 0 {
 		t.Fatalf("expected 0 visible rows under mismatched query+scope, got %d", len(rows))
@@ -131,7 +131,7 @@ func TestScopeCountsMatchActiveQuery(t *testing.T) {
 	if a.prs.scope != "" {
 		t.Fatalf("active scope did not clear at count 0: %q", a.prs.scope)
 	}
-	if rows := a.visiblePRs(); len(rows) != 1 || rows[0].Key != "klarkxy/margo#414" {
+	if rows := a.visiblePRs(); len(rows) != 1 || rows[0].Key != "example/core#414" {
 		t.Fatalf("clearing scope under query showed unexpected rows: %v", rows)
 	}
 	if scopes := a.scopeCounts(); len(scopes) != 0 {
@@ -179,7 +179,6 @@ func TestReviewFailureDiagnosticsForOldServiceRecords(t *testing.T) {
 		want  string
 	}{
 		{policy.ErrClassProviderTransient, "model API returned HTTP 429: usage_limit_reached", "provider_quota"},
-		{policy.ErrClassProviderTransient, "stream error: the whole output spent on reasoning", "reasoning_limit"},
 		{policy.ErrClassInternal, "final reply unusable after 2 retries: final reply was cut off at the output length limit", "output_limit"},
 		{policy.ErrClassInternal, "agent reached turn limit without a final reply", "turn_limit"},
 		{policy.ErrClassProviderTransient, "model API returned HTTP 429: too many requests", "provider_transient"},

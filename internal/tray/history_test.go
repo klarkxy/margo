@@ -20,10 +20,10 @@ func sampleAttempts() []engine.AttemptView {
 		return engine.AttemptView{ID: id, PR: pr, Head: "4ee799d5f395e6", Outcome: outcome, StartedAt: now.Add(-age), FinishedAt: now.Add(-age + time.Minute), Trigger: policy.TriggerWatch, Model: model, Stage: "save", Usage: &state.Usage{UncachedInput: 30000, CacheRead: 270000, Output: 3500}}
 	}
 	runs := []engine.AttemptView{
-		makeRun("run-42", "klarkxy/margo#414", state.OutcomeFailed, "magpie/codex/gpt-6.3-astra", 6*time.Minute),
-		makeRun("run-41", "klarkxy/dorothy#7", state.OutcomeSucceeded, "magpie/remote-magpie/group/deepseek-v4.1-flash", 14*time.Minute),
-		makeRun("run-40", "klarkxy/margo#414", state.OutcomeTimedOut, "magpie/codex/gpt-6.3-astra", 25*time.Minute),
-		makeRun("run-39", "klarkxy/doro#12", state.OutcomeSuperseded, "magpie/codex/gpt-6.3-astra", time.Hour),
+		makeRun("run-42", "example/core#414", state.OutcomeFailed, "openai/gpt-6.3-astra", 6*time.Minute),
+		makeRun("run-41", "example/chat#7", state.OutcomeSucceeded, "deepseek/deepseek-v4.1-flash", 14*time.Minute),
+		makeRun("run-40", "example/core#414", state.OutcomeTimedOut, "openai/gpt-6.3-astra", 25*time.Minute),
+		makeRun("run-39", "example/cli#12", state.OutcomeSuperseded, "openai/gpt-6.3-astra", time.Hour),
 	}
 	runs[0].Stage, runs[0].ErrorClass, runs[0].Error = "survey", policy.ErrClassProviderQuota, "HTTP 429: usage_limit_reached"
 	runs[2].Stage, runs[2].ErrorClass, runs[2].Error = "recheck", policy.ErrClassTimeout, "context deadline exceeded"
@@ -227,7 +227,7 @@ func TestHistoryPreservesEveryAttemptAndRefreshesClosedPRs(t *testing.T) {
 func TestHistoryFiltersBothViewsAcrossIncrementalAndFullRefresh(t *testing.T) {
 	entries := sampleAttempts()
 	entries[0].ReviewLogin, entries[3].ReviewLogin = "previous", "previous"
-	entries[2].ReviewLogin = "MARGORITA"
+	entries[2].ReviewLogin = "REVIEWER"
 	a, f := newBrowser(t, entries)
 	p := &a.prs.history
 	check := func(want ...string) {
@@ -314,7 +314,7 @@ func TestRunBrowserNavigationAndSearch(t *testing.T) {
 		t.Fatal("search selected wrong attempt")
 	}
 	click(t, tt, a.T("history.openPR"))
-	if a.page != string(PagePRs) || a.prs.selected != "klarkxy/margo#414" {
+	if a.page != string(PagePRs) || a.prs.selected != "example/core#414" {
 		t.Fatal("navigation lost PR")
 	}
 }

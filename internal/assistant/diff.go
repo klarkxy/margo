@@ -107,7 +107,6 @@ func diffConfigs(a, b store.Config) []FieldChange {
 	if !slices.Equal(a.GeneratedGlobs, b.GeneratedGlobs) {
 		add("generated_globs", fmtSlice(a.GeneratedGlobs), fmtSlice(b.GeneratedGlobs))
 	}
-	add("allow_local_magpie", fmtBool(a.AllowLocalMagpie), fmtBool(b.AllowLocalMagpie))
 
 	// Watch
 	add("watch.interval", fmtStr(a.Watch.Interval, "2m"), fmtStr(b.Watch.Interval, "2m"))

@@ -9,15 +9,15 @@ import (
 
 func TestDraftOpensWithFindingsVisible(t *testing.T) {
 	f := sampleClient()
-	draft := f.full["draft-dorothy-7"]
+	draft := f.full["draft-chat-7"]
 	draft.Findings = append(draft.Findings,
 		finding.Finding{ID: "i1", Kind: finding.KindBug, Path: "internal/stream/note.go", StartLine: 10, Severity: finding.SeverityInfo, Title: "info note stays folded"},
 		finding.Finding{ID: "o1", Kind: finding.KindBug, Path: "internal/stream/other.go", StartLine: 15, Severity: finding.Severity("custom"), Title: "other note stays folded"},
 	)
-	f.full["draft-dorothy-7"] = draft
+	f.full["draft-chat-7"] = draft
 
 	a, tt := newWindow(t, f)
-	a.OpenNotification(EventDraftReady{Repo: "klarkxy/dorothy", Number: 7})
+	a.OpenNotification(EventDraftReady{Repo: "example/chat", Number: 7})
 	group := a.T("severity.critical") + "   1"
 	framesUntil(t, tt, func() bool { return tt.HasText(group) })
 	settleFrames(tt)
@@ -58,13 +58,13 @@ func TestDraftOpensWithFindingsVisible(t *testing.T) {
 func TestModelFailurePutsRetryBeforeModels(t *testing.T) {
 	f := sampleClient()
 	for i := range f.prs {
-		if f.prs[i].Key.String() == "fei-craft/ds-bot#4616" && f.prs[i].Last != nil {
+		if f.prs[i].Key.String() == "acme/web-app#4616" && f.prs[i].Last != nil {
 			f.prs[i].Last.ErrorClass = policy.ErrClassProviderTransient
 			f.prs[i].Last.Error = "model API returned HTTP 429: rate_limited"
 		}
 	}
 	a, tt := newWindow(t, f)
-	a.openPR("fei-craft/ds-bot", 4616)
+	a.openPR("acme/web-app", 4616)
 	framesUntil(t, tt, func() bool { return tt.HasText(a.T("failure.models")) })
 	settleFrames(tt)
 	retry, okRetry := tt.Find(a.T("common.retry"))

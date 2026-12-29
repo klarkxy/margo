@@ -20,9 +20,8 @@ In **Settings → Models**, add and save a provider. Set its API key or key envi
 | `anthropic` | `https://api.anthropic.com` | `anthropic` |
 | `deepseek` | `https://api.deepseek.com/v1` | `openai-chat` |
 | `gemini` | `https://generativelanguage.googleapis.com/v1beta/openai` | `openai-chat` |
-| `magpie` | `http://127.0.0.1:3425/v1` | Auto |
 
-For another provider or gateway, such as OpenRouter, use a custom base URL and select its protocol. Remote endpoints require HTTPS; HTTP is allowed for loopback. The Magpie preset points to a local gateway; connecting it authorizes Margo to use the detected local instance when no explicit key or key environment variable is configured. Check where that gateway forwards requests.
+For another provider or gateway, such as OpenRouter, use a custom base URL and select its protocol. Remote endpoints require HTTPS; HTTP is allowed for loopback. Check where any custom gateway forwards requests.
 
 **Where your data goes:** The tray talks to the service over a local API. Margo reads Git data locally; for PRs it also reads from GitHub using the active GitHub account, which needs access to the repository. Margo sends review prompts and the context needed for inference to the selected model endpoint. That can include diff content, source excerpts from read-only tool calls, repository instructions, and PR or linked-issue discussion. Model pools and gateway routing may send context to more than one endpoint; approve every destination that could receive it. Drafts, run history and review artifacts are stored locally. Turning off auto-post controls GitHub writes, not model requests.
 

@@ -290,7 +290,7 @@ func (a *App) sections() []settingsSection {
 	return []settingsSection{
 		{id: "models", fields: []settingsField{
 			{"set.defaultModel", func() { a.modelField("settings.model", a.T("set.defaultModel"), &cfg.Model, "") }},
-			{"model.providers model.key model.url model.protocol model.test model.magpie", func() { a.providersView() }},
+			{"model.providers model.key model.url model.protocol model.test", func() { a.providersView() }},
 			{"model.pools model.strategy model.overflow", func() { a.poolsView() }},
 			{"model.individual model.concurrency", func() { a.individualView() }},
 		}},
