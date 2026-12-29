@@ -40,6 +40,8 @@ type Client struct {
 	UserAgent   string
 	IdleTimeout time.Duration
 
+	outputModel    string
+	maxOutput      int
 	rejectedFields sync.Map
 }
 
@@ -504,10 +506,54 @@ func parseRetryAfter(header http.Header, now time.Time) time.Duration {
 	return 0
 }
 
+// lowerOutputLimit tightens a positive ceiling. Zero means no known bound.
+func lowerOutputLimit(ceiling int, bounds ...int) int {
+	for _, bound := range bounds {
+		if bound > 0 {
+			ceiling = min(ceiling, bound)
+		}
+	}
+	return ceiling
+}
+
+func (c *Client) outputLimit(model string) int {
+	if c.maxOutput <= 0 || model != c.outputModel {
+		return 0
+	}
+	// The runner may have populated the catalog after ClientForModel
+	// while looking up the context window. Never fetch it for this cap.
+	if m, ok := cachedRemoteProviderModel(c.Provider, model); ok {
+		return lowerOutputLimit(c.maxOutput, m.ContextWindow, m.MaxOutput)
+	}
+	return c.maxOutput
+}
+
+// EffectiveMaxTokens reports the output reservation the protocol will send,
+// including thinking and any explicit per-model ceiling.
+func (c *Client) EffectiveMaxTokens(model, effort string, limit int) int {
+	ceiling := c.outputLimit(model)
+	if c.Provider.Protocol == ProtocolAnthropic {
+		if c.isFieldRejected(ProtocolAnthropic, "thinking", model) {
+			effort = ""
+		}
+		tokens, _ := anthropicOutputTokens(limit, effortBudget(effort), ceiling)
+		return tokens
+	}
+	if ceiling > 0 {
+		return lowerOutputLimit(ceiling, limit)
+	}
+	return limit
+}
+
 func (c *Client) Stream(ctx context.Context, req Request) iter.Seq2[Event, error] {
 	protocol := c.Provider.Protocol
 	if protocol == "" {
 		protocol = ProtocolOpenAIChat
+	}
+	// Anthropic computes the limit together with its thinking budget on
+	// each attempt, including a retry without thinking.
+	if protocol != ProtocolAnthropic {
+		req.MaxTokens = c.EffectiveMaxTokens(req.Model, req.Effort, req.MaxTokens)
 	}
 	switch protocol {
 	case ProtocolOpenAIChat:
