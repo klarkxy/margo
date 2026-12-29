@@ -213,6 +213,8 @@ func (a *App) resetAccountUI(login string) {
 	p.rule.result, p.rule.resultConfig, p.rule.errorText = nil, nil, ""
 	a.cfg.confirm = nil
 	a.cfg.typing, a.cfg.queued = nil, nil
+	a.cfg.rollback = nil
+	a.cfg.reconfirm = a.cfg.dirty()
 	a.settings.github = accountForm{}
 }
 

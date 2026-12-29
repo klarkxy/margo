@@ -4,6 +4,7 @@ import (
 	"reflect"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -29,6 +30,11 @@ func (a *App) changeSetting(change func()) {
 	before := a.currentEdit()
 	change()
 	if !a.matchesEdit(before) {
+		// Remember only the edit that introduced a possible expansion.
+		// Canceling it must not discard unrelated earlier changes.
+		if affectsScope(before.work, a.cfg.work) && a.cfg.work.AnyAutoPostEnabled() {
+			a.cfg.rollback = before
+		}
 		a.applyConfigEdits()
 	} else {
 		a.bump()
@@ -52,8 +58,15 @@ func (a *App) settingInput(input *ui.TextInputElement, change func()) {
 		a.cfg.typing = nil
 		if before.epoch == a.snap.accountEpoch && !a.matchesEdit(before) {
 			a.applyConfigEdits()
+		} else if !a.isBusy("config.save") && !a.isBusy("config.preview") {
+			a.flushConfigEdits()
 		}
 	}
+	ui.OnCleanup(func() {
+		if edit != nil && a.cfg.typing == edit {
+			a.post(finish)
+		}
+	})
 	input.OnSubmit(finish).OnFocusLeave(finish).OnChange(func() {
 		if edit == nil || a.cfg.typing != edit {
 			edit = a.currentEdit()
@@ -71,12 +84,19 @@ func (a *App) applyConfigEdits() {
 	if !d.loaded || a.exiting {
 		return
 	}
+	if d.reconfirm {
+		if d.dirty() {
+			return
+		}
+		d.reconfirm = false
+	}
 	if a.isBusy("config.save") || a.isBusy("config.preview") {
 		d.queued = a.currentEdit()
 		return
 	}
 	d.queued = nil
 	if !d.dirty() {
+		d.rollback = nil
 		d.saveErr = ""
 		return
 	}
@@ -90,8 +110,37 @@ func (a *App) applyConfigEdits() {
 func (a *App) flushConfigEdits() {
 	d := &a.cfg
 	edit := d.queued
+	if edit == nil || d.pendingSave != nil {
+		return
+	}
+	if edit.epoch == a.snap.accountEpoch && d.typing != nil && !a.matchesEdit(edit) {
+		// The next field is still being typed. Committing it supersedes
+		// this snapshot. Undoing that input must still apply this one.
+		return
+	}
 	d.queued = nil
-	if edit != nil && d.confirm == nil && d.pendingSave == nil && a.matchesEdit(edit) && a.currentAccount(edit.epoch) {
+	if d.confirm == nil && a.matchesEdit(edit) && a.currentAccount(edit.epoch) {
 		a.applyConfigEdits()
+	}
+}
+
+// Advance only an editor opened during our own successful write. Leave
+// credential operations, previews and unrelated service revisions pinned.
+func (a *App) advanceEditors(p saveProposal, saved api.ConfigSnapshot) {
+	if !reflect.DeepEqual(p.config, cloneConfig(saved.Config)) {
+		return
+	}
+	m, r := &a.models, &a.repos
+	if (m.poolOpen || m.individualOpen) && m.rev == p.revision {
+		m.rev = saved.Revision
+	}
+	if m.provider.edit && m.provider.rev == p.revision {
+		m.provider.rev = saved.Revision
+	}
+	if (r.rule.edit || r.rule.person) && r.rule.rev == p.revision {
+		r.rule.rev = saved.Revision
+	}
+	if (r.discovery || r.adding) && r.editorRev == p.revision {
+		r.editorRev = saved.Revision
 	}
 }

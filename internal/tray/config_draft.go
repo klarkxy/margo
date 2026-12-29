@@ -19,6 +19,9 @@ import (
 // configDraft keeps in-progress input separate from the last accepted state.
 type configDraft struct {
 	typing, queued *configEdit
+	rollback       *configEdit
+	reconfirm      bool
+	retainUndo     bool
 	writing        bool
 	loaded         bool
 	base           store.Config // as last read or saved
@@ -63,12 +66,14 @@ func (d *configDraft) sync(s *Snapshot) {
 		}
 		d.pendingSave = nil
 	}
-	if !d.loaded || (!d.writing && !d.dirty() && rev != d.revision) {
+	if !d.loaded || (!d.writing && d.queued == nil && !d.dirty() && rev != d.revision) {
 		d.base = cloneConfig(s.Config.Config)
 		d.work = cloneConfig(s.Config.Config)
 		d.revision = rev
 		d.remoteRev = ""
 		d.saveErr = ""
+		d.reconfirm = false
+		d.rollback = nil
 		d.loaded = true
 		return
 	}
@@ -80,11 +85,12 @@ func (d *configDraft) sync(s *Snapshot) {
 }
 
 func (d *configDraft) dirty() bool {
-	return d.loaded && !reflect.DeepEqual(d.base, d.work)
+	return d.loaded && (d.retainUndo || !reflect.DeepEqual(d.base, d.work))
 }
 
 func (d *configDraft) discard() {
 	d.typing, d.queued = nil, nil
+	d.rollback, d.reconfirm, d.retainUndo = nil, false, false
 	d.pendingSave = nil
 	d.work = cloneConfig(d.base)
 	d.confirm = nil
@@ -114,13 +120,16 @@ func (a *App) saveBar() {
 	ui.Show(func() bool {
 		a.watch()
 		d := &a.cfg
-		return d.dirty() && (d.saveErr != "" || d.remoteRev != "") && !a.isBusy("config.save") && !a.isBusy("config.preview")
+		return d.dirty() && (d.reconfirm || d.saveErr != "" || d.remoteRev != "") && !a.isBusy("config.save") && !a.isBusy("config.preview")
 	}, func() {
 		d := &a.cfg
 		reason := func() string {
 			a.watch()
 			if d.remoteRev != "" {
 				return a.T("cfg.remoteChanged")
+			}
+			if d.reconfirm {
+				return a.T("cfg.reviewConnection")
 			}
 			return d.saveErr
 		}
@@ -139,9 +148,20 @@ func (a *App) saveBar() {
 				return a.isBusy("config.save")
 			})
 			ui.Show(func() bool { a.watch(); return d.remoteRev == "" }, func() {
-				actionButton(a.T("common.retry"), a.applyConfigEdits).Disabled(func() bool {
+				actionButton(func() string {
 					a.watch()
-					return !a.configReady()
+					if d.reconfirm {
+						return a.T("cfg.applyPending")
+					}
+					return a.T("common.retry")
+				}, func() {
+					if a.configReady() && !a.snap.accountPending {
+						d.reconfirm = false
+						a.applyConfigEdits()
+					}
+				}).Disabled(func() bool {
+					a.watch()
+					return !a.configReady() || a.snap.accountPending
 				})
 			})
 		})
@@ -296,9 +316,10 @@ func optBool(a *App, label, help string, value **bool, inherited bool) {
 
 func init() {
 	register(map[string]msg{
-		"cfg.unsaved":       {"有未保存的更改", "You have unsaved changes", "未保存の変更があります"},
-		"cfg.remoteChanged": {"设置已在别处更改。保留了本地输入，放弃后可载入最新设置。", "Settings changed elsewhere. Discard local edits to load the latest settings.", "別の場所で設定が変更されました。手元の編集を破棄すると最新の設定を読み込みます。"},
-		"cfg.conflict":      {"设置版本有变化，未覆盖其他更改。请重新载入。", "Settings changed elsewhere. Reload to see the latest version.", "設定が変更されたため上書きしていません。再読み込みしてください。"},
-		"cfg.notApplied":    {"设置暂未生效。已保留输入，可在服务就绪后重试。", "Settings have not been applied. Retry when the service is ready.", "入力を保持しています。サービスの準備が整ったら再試行してください。"},
+		"cfg.reviewConnection": {"连接或账号已变化。请核对之前未生效的设置。", "The connection or account changed. Review your pending settings.", "接続またはアカウントが変わりました。未適用の設定を確認してください。"},
+		"cfg.applyPending":     {"应用待处理更改", "Apply pending edits", "保留中の変更を適用"},
+		"cfg.remoteChanged":    {"设置已在别处更改。保留了本地输入，放弃后可载入最新设置。", "Settings changed elsewhere. Discard local edits to load the latest settings.", "別の場所で設定が変更されました。手元の編集を破棄すると最新の設定を読み込みます。"},
+		"cfg.conflict":         {"设置版本有变化，未覆盖其他更改。请重新载入。", "Settings changed elsewhere. Reload to see the latest version.", "設定が変更されたため上書きしていません。再読み込みしてください。"},
+		"cfg.notApplied":       {"设置暂未生效。已保留输入，可在服务就绪后重试。", "Settings have not been applied. Retry when the service is ready.", "入力を保持しています。サービスの準備が整ったら再試行してください。"},
 	})
 }

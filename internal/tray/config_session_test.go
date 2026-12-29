@@ -1,0 +1,168 @@
+package tray
+
+import (
+	"testing"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+func TestCancelPostingPreservesUnrelatedInput(t *testing.T) {
+	f := sampleClient()
+	f.config.Config.Watch.AutoPost = false
+	f.preview = api.WatchPreview{Login: "reviewer", RequiresConfirmation: true, InventoryVersion: "inv-1", UnknownCountsKnown: true}
+	a, tt := newWindow(t, f)
+	a.cfg.work.Timeout = "17m"
+	a.changeSetting(func() { a.cfg.work.Watch.AutoPost = true })
+	framesUntil(t, tt, func() bool { return a.cfg.confirm != nil })
+	settleFrames(tt)
+	click(t, tt, a.T("common.cancel"))
+	if a.cfg.work.Timeout != "17m" || !a.cfg.dirty() || a.cfg.work.Watch.AutoPost || f.called("save config") {
+		t.Fatal("cancel lost unrelated edits or enabled automatic posting")
+	}
+}
+
+func TestSwitchHoldsUnappliedEdits(t *testing.T) {
+	a, f := identityFixture(t)
+	a.cfg.work.Timeout = "30m"
+	f.useAccount("second")
+	refreshIdentity(t, a)
+	refreshIdentity(t, a)
+	if !a.cfg.reconfirm || !a.cfg.dirty() {
+		t.Fatal("old edits were not isolated")
+	}
+	a.changeSetting(func() { a.cfg.work.Logs.Debug = true })
+	settle(t, a, func() bool { return !a.isBusy("config.save") })
+	if f.called("save config") || a.cfg.work.Timeout != "30m" || !a.cfg.work.Logs.Debug {
+		t.Fatal("submitted old settings for a new account")
+	}
+	a.cfg.discard()
+	if a.cfg.reconfirm || a.cfg.dirty() {
+		t.Fatal("discard did not release old settings")
+	}
+}
+
+func TestPendingWriteFinishesDuringNextEdit(t *testing.T) {
+	for _, tc := range []string{"revert input", "emergency stop", "conflict", "editor"} {
+		t.Run(tc, func(t *testing.T) {
+			f := sampleClient()
+			a := newTestApp(f)
+			a.drain()
+			c := &orderedConfigClient{fakeClient: f, start: make(chan store.Config, 3), release: make(chan struct{})}
+			a.client = c
+			if tc == "emergency stop" {
+				a.disablePosting()
+			} else {
+				a.changeSetting(func() { a.cfg.work.Timeout = "12m" })
+			}
+			select {
+			case <-c.start:
+			case <-time.After(3 * time.Second):
+				t.Fatal("no initial write")
+			}
+			if tc == "editor" {
+				a.openPool("daily")
+				a.models.member = "new member"
+			} else {
+				a.changeSetting(func() {
+					if tc == "conflict" {
+						a.cfg.work.Timeout = ""
+					} else {
+						a.cfg.work.Timeout = "16m"
+					}
+				})
+			}
+			var tt *ui.Tester
+			if tc == "revert input" {
+				a.navigate(PageSettings)
+				a.settings.search = a.T("field.timeout")
+				tt = openTester(t, a.View, 1180, 760, ui.TesterOptions{})
+				focusSetting(t, tt, a.T("field.timeout"))
+				tt.Key(ui.Cmd, ui.KeyA)
+				tt.Type("18")
+				tt.Frame()
+				if a.cfg.work.Timeout != "18" || a.cfg.typing == nil {
+					t.Fatal("no partial input")
+				}
+			}
+			if tc == "conflict" {
+				a.cfg.remoteRev = "external"
+			}
+			close(c.release)
+			settle(t, a, func() bool { return !a.isBusy("config.save") })
+			switch tc {
+			case "editor":
+				if a.models.rev != a.cfg.revision || !a.models.poolOpen || a.models.member != "new member" {
+					t.Fatal("own write invalidated a newer dialog")
+				}
+			case "conflict":
+				next := *a.snap
+				next.FetchedAt = time.Now().Add(time.Second)
+				next.Config.Revision = "external"
+				next.Config.Config.Timeout = "12m"
+				a.cfg.sync(&next)
+				if !a.cfg.dirty() || a.cfg.remoteRev != "external" || a.cfg.work.Timeout != "" || len(c.start) > 0 {
+					t.Fatal("external snapshot replaced a pending undo")
+				}
+			case "emergency stop":
+				if a.cfg.dirty() || a.cfg.base.AnyAutoPostEnabled() || a.cfg.base.Timeout != "16m" || len(c.start) != 1 {
+					t.Fatal("stop swallowed an unrelated committed edit")
+				}
+			case "revert input":
+				if len(c.start) != 0 || a.cfg.work.Timeout != "18" {
+					t.Fatal("partial input leaked into a write")
+				}
+				tt.Key(ui.Cmd, ui.KeyA)
+				tt.Type("16m")
+				tt.Frame()
+				tt.Key(0, ui.KeyTab)
+				tt.Frame()
+				waitForApplied(t, a, tt)
+				if a.cfg.dirty() || a.cfg.base.Timeout != "16m" || len(c.start) != 1 {
+					t.Fatal("prior committed value was stranded")
+				}
+			}
+		})
+	}
+}
+
+func TestNewEditWhileObsoletePreviewDrains(t *testing.T) {
+	a, f := identityFixture(t)
+	c := &delayedConfigPreview{identityClient: f, started: make(chan struct{}), release: make(chan struct{})}
+	a.client = c
+	a.cfg.base.Watch.AutoPost = false
+	a.cfg.work.Watch.AutoPost = true
+	a.applyConfigEdits()
+	select {
+	case <-c.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("preview not started")
+	}
+	reconnectIdentity(t, a, f)
+	a.cfg.discard()
+	a.changeSetting(func() { a.cfg.work.Timeout = "20m" })
+	close(c.release)
+	settle(t, a, func() bool { return !a.isBusy("config.save") && !a.isBusy("config.preview") })
+	if a.cfg.confirm != nil || a.cfg.base.Timeout != "20m" || a.cfg.dirty() {
+		t.Fatalf("old preview blocked new edit: %v %s", a.cfg.confirm, a.cfg.saveErr)
+	}
+}
+
+func TestLayoutDisposalCommitsOnlyTypedValue(t *testing.T) {
+	f := sampleClient()
+	a, tt := newWindow(t, f)
+	a.navigate(PageSettings)
+	a.settings.search = a.T("field.timeout")
+	syncFrame(a, tt)
+	focusSetting(t, tt, a.T("field.timeout"))
+	tt.Type("14m")
+	tt.Frame()
+	a.settings.search = "field.idle"
+	syncFrame(a, tt)
+	framesUntil(t, tt, func() bool { return a.cfg.typing == nil && !a.isBusy("config.save") })
+	if a.cfg.base.Timeout != "14m" || a.cfg.dirty() {
+		t.Fatal("unmounted field lost its edit")
+	}
+}

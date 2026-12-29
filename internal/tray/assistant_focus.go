@@ -347,12 +347,10 @@ func (a *App) resolveAssistant(id string, accept bool) {
 			as.streamErr = a.T("guide.changed")
 			return
 		}
-		a.cfg.work = cloneConfig(*out.Config)
-		a.cfg.saveErr = ""
 		a.repos.rule.result = nil
 		a.repos.rule.showPreview = false
 		as.drawer = false
-		a.applyConfigEdits()
+		a.changeSetting(func() { a.cfg.work = cloneConfig(*out.Config) })
 	})
 }
 

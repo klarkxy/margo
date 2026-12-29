@@ -162,7 +162,7 @@ func (a *App) canSendAssistant() bool {
 
 func (a *App) assistantReady() bool {
 	return a.snap.Online && a.snap.Status.Assistant && a.snap.Status.AssistantDrafts && a.schemaCompatible() && !a.snap.Status.Draining() && !a.assistant.snap.Running &&
-		!a.isBusy("assistant.proposal") && a.assistant.snap.Proposal == nil && !a.isBusy("config.save") && a.cfg.remoteRev == "" &&
+		!a.isBusy("assistant.proposal") && a.assistant.snap.Proposal == nil && !a.isBusy("config.save") && a.cfg.remoteRev == "" && !a.cfg.reconfirm &&
 		!a.isBusy("assistant.send") && !a.isBusy("assistant.confirm") && !a.isBusy("assistant.clear") && !a.assistantHasPendingConfirm()
 }
 

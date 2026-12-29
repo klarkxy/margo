@@ -425,6 +425,9 @@ func (a *App) publish(s *Snapshot) []Event {
 		} else if previous.generation == 0 {
 			a.prs.history.account = next.login()
 		}
+		if a.cfg.queued != nil && !a.isBusy("config.save") && !a.isBusy("config.preview") && a.cfg.pendingSave == nil {
+			a.flushConfigEdits()
+		}
 		a.syncBatch()
 	}
 	// A hidden window may not draw a frame for days. Keep the most recent
