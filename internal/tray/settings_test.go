@@ -63,3 +63,75 @@ func TestSettingsSearchReachesAdvancedFields(t *testing.T) {
 		t.Fatalf("search missed a folded field: %q", tt.Texts())
 	}
 }
+
+func TestSettingsSearchReachesAdvancedLabel(t *testing.T) {
+	a := newTestApp(sampleClient())
+	a.drain()
+	a.navigate(PageSettings)
+	a.settings.search = a.T("set.advanced")
+	tt := openTester(t, a.View, 1180, 1600, ui.TesterOptions{})
+	settleFrames(tt)
+	for _, want := range []string{"set.review", "set.surveyMax", "set.schedule", "set.jobTimeout", "set.general", "set.keep"} {
+		if !tt.HasText(a.T(want)) {
+			t.Fatalf("searching %q missed %s: %q", a.T("set.advanced"), want, tt.Texts())
+		}
+	}
+	for _, unwanted := range []string{"field.intensity", "set.concurrent", "set.uiLang", "set.notify", "set.defaultModel"} {
+		if tt.HasText(a.T(unwanted)) {
+			t.Fatalf("searching %q unexpectedly included basic field %s", a.T("set.advanced"), unwanted)
+		}
+	}
+}
+
+func TestAdvancedSettingsReopenWhenCustomizedAfterFolded(t *testing.T) {
+	a := newTestApp(sampleClient())
+	a.drain()
+	a.cfg.work.SurveyTurns, a.cfg.work.ReviewerTurns = store.TurnLimits{}, store.ReviewerTurns{}
+	a.cfg.work.IdleTimeout, a.cfg.work.GeneratedGlobs, a.cfg.work.ConservativeFilter = "", nil, nil
+	a.cfg.work.WorkerConcurrency, a.cfg.work.ProcessPriority = 0, ""
+	a.cfg.work.Watch.MaxRetries, a.cfg.work.Watch.JobTimeout = nil, ""
+	a.cfg.work.Logs, a.cfg.work.FS.Backend = store.LogsConfig{}, ""
+	a.jumpSettings("schedule")
+
+	tt := openTester(t, a.View, 1180, 1400, ui.TesterOptions{})
+	settleFrames(tt)
+	if tt.HasText(a.T("set.jobTimeout")) {
+		t.Fatal("schedule advanced section should start folded")
+	}
+
+	// Edit an advanced field via search, then clear search to return to the tab.
+	a.settings.search = a.T("set.jobTimeout")
+	syncFrame(a, tt)
+	if !tt.HasText(a.T("set.jobTimeout")) {
+		t.Fatal("search did not surface set.jobTimeout")
+	}
+	a.cfg.work.Watch.JobTimeout = "1h"
+	a.settings.search = ""
+	syncFrame(a, tt)
+	if !tt.HasText(a.T("set.jobTimeout")) {
+		t.Fatalf("advanced section stayed folded after customization via search: %q", tt.Texts())
+	}
+
+	// An explicit fold by the user is respected while customized remains true.
+	click(t, tt, a.T("set.advanced"))
+	settleFrames(tt)
+	if tt.HasText(a.T("set.jobTimeout")) {
+		t.Fatal("explicit fold did not collapse advanced section")
+	}
+	syncFrame(a, tt)
+	if tt.HasText(a.T("set.jobTimeout")) {
+		t.Fatal("refresh reopened an explicitly folded advanced section")
+	}
+
+	// Live config customization while staying on a folded tab also opens it.
+	a.jumpSettings("general")
+	syncFrame(a, tt)
+	if tt.HasText(a.T("set.keep")) {
+		t.Fatal("general advanced section should start folded")
+	}
+	a.cfg.work.Logs.KeepDays = 3
+	syncFrame(a, tt)
+	if !tt.HasText(a.T("set.keep")) {
+		t.Fatalf("general advanced section did not reopen on live customization: %q", tt.Texts())
+	}
+}

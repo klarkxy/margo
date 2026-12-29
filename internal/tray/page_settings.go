@@ -17,12 +17,17 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
+type advancedState struct {
+	open       bool
+	customized bool
+}
+
 type settingsPage struct {
 	section                            int
 	jump, search                       string
 	statusOpen, alertsExpanded, labels bool
 	// advanced holds the disclosure state of each section once it was shown.
-	advanced map[string]*bool
+	advanced map[string]*advancedState
 	github   accountForm
 }
 
@@ -33,7 +38,7 @@ type settingsSection struct {
 	id         string
 	fields     []settingsField
 	advanced   []settingsField
-	customized bool
+	customized func() bool
 }
 type settingsField struct {
 	keys string
@@ -170,19 +175,41 @@ func (a *App) settingsLoadedView() {
 					}
 					if query == "" {
 						found = true
-						a.settingsBody(group.id, "", func() {
-							show(group.fields)
-							if len(group.advanced) > 0 {
-								a.collapsible("advanced-"+group.id, a.T("set.advanced"), a.advancedOpen(group), func() {
-									show(group.advanced)
+						g := group
+						a.settingsBody(g.id, "", func() {
+							show(g.fields)
+							if len(g.advanced) > 0 {
+								adv := a.advancedState(g)
+								if g.customized != nil {
+									ui.Watch(func() bool {
+										a.watch()
+										return g.customized()
+									}, func(customized, _ bool) {
+										if customized && !adv.customized && !adv.open {
+											adv.open = true
+											adv.customized = true
+											a.bump()
+											return
+										}
+										adv.customized = customized
+									})
+								}
+								a.collapsible("advanced-"+g.id, a.T("set.advanced"), &adv.open, func() {
+									show(g.advanced)
 								}).Style(s.Margin(sp2, 0, 0, 0))
 							}
 						})
 						continue
 					}
 					var fields []settingsField
-					for _, field := range slices.Concat(group.fields, group.advanced) {
+					for _, field := range group.fields {
 						if all || matches(field.keys) {
+							fields = append(fields, field)
+						}
+					}
+					advancedAll := all || matches("set.advanced")
+					for _, field := range group.advanced {
+						if advancedAll || matches(field.keys) {
 							fields = append(fields, field)
 						}
 					}
@@ -203,17 +230,25 @@ func (a *App) settingsLoadedView() {
 	a.modelDialogs()
 }
 
-// advancedOpen returns the disclosure state of a section's advanced fields.
-func (a *App) advancedOpen(group settingsSection) *bool {
+// advancedState returns the disclosure state of a section's advanced fields,
+// reopening it when a previously uncustomized section gains a customized field.
+func (a *App) advancedState(group settingsSection) *advancedState {
 	st := &a.settings
 	if st.advanced == nil {
-		st.advanced = map[string]*bool{}
+		st.advanced = map[string]*advancedState{}
 	}
-	if st.advanced[group.id] == nil {
-		open := group.customized
-		st.advanced[group.id] = &open
+	customized := group.customized != nil && group.customized()
+	cur := st.advanced[group.id]
+	if cur == nil {
+		cur = &advancedState{open: customized, customized: customized}
+		st.advanced[group.id] = cur
+		return cur
 	}
-	return st.advanced[group.id]
+	if customized && !cur.customized {
+		cur.open = true
+	}
+	cur.customized = customized
+	return cur
 }
 
 // settingsBody lays out one section. The selected tab already names it, so a
@@ -276,8 +311,10 @@ func (a *App) sections() []settingsSection {
 			duration("field.idle", &cfg.IdleTimeout, "2m"),
 			{"field.globs", func() { a.tokensField("field.globs", &cfg.GeneratedGlobs, nil) }},
 			{"set.filter", func() { optBool(a, a.T("set.filter"), "", &cfg.ConservativeFilter, true) }},
-		}, customized: cfg.SurveyTurns != (store.TurnLimits{}) || cfg.ReviewerTurns != (store.ReviewerTurns{}) ||
-			cfg.IdleTimeout != "" || len(cfg.GeneratedGlobs) > 0 || cfg.ConservativeFilter != nil},
+		}, customized: func() bool {
+			return cfg.SurveyTurns != (store.TurnLimits{}) || cfg.ReviewerTurns != (store.ReviewerTurns{}) ||
+				cfg.IdleTimeout != "" || len(cfg.GeneratedGlobs) > 0 || cfg.ConservativeFilter != nil
+		}},
 		{id: "schedule", fields: []settingsField{
 			duration("set.interval", &w.Interval, "2m"),
 			duration("set.debounce", &w.Debounce, "5m"),
@@ -293,7 +330,9 @@ func (a *App) sections() []settingsSection {
 			{"set.retries", func() { a.retryField() }},
 			duration("set.jobTimeout", &w.JobTimeout, "45m"),
 			{"set.priority", func() { optChoice(a, a.T("set.priority"), "", &cfg.ProcessPriority, a.choices("low", "normal"), "") }},
-		}, customized: cfg.WorkerConcurrency != 0 || w.MaxRetries != nil || w.JobTimeout != "" || cfg.ProcessPriority != ""},
+		}, customized: func() bool {
+			return cfg.WorkerConcurrency != 0 || w.MaxRetries != nil || w.JobTimeout != "" || cfg.ProcessPriority != ""
+		}},
 		{id: "limits", fields: []settingsField{
 			{"service.hourStarts", func() {
 				number("service.hourStarts", &w.Limits.PerHour, "3").view()
@@ -394,7 +433,9 @@ func (a *App) sections() []settingsSection {
 			{"set.backend", func() {
 				optChoice(a, a.T("set.backend"), "", &cfg.FS.Backend, a.choices("local", "git-tree", "layerfs"), "")
 			}},
-		}, customized: cfg.Logs.KeepDays != 0 || cfg.Logs.Debug || cfg.Logs.MaxDebugRuns != 0 || cfg.FS.Backend != ""},
+		}, customized: func() bool {
+			return cfg.Logs.KeepDays != 0 || cfg.Logs.Debug || cfg.Logs.MaxDebugRuns != 0 || cfg.FS.Backend != ""
+		}},
 		{id: "about", fields: []settingsField{
 			{"service.version set.configPath set.logs set.copy set.setup", func() { a.about() }},
 		}},
@@ -531,10 +572,10 @@ func init() {
 		"set.reviewerInterval": {"方向审查提醒间隔（轮）", "Reviewer interval (turns)", "方向別の通知間隔（ターン）"},
 		"set.reviewerInvalid":  {"首次提醒轮次和提醒间隔不能为负数。", "The first turn and interval must be nonnegative.", "初回通知と間隔には0以上の値を指定してください。"},
 		"set.reviewDesc":       {"设置审查的深度、强度、输出语言和时限。留空使用默认值。", "Set review depth, intensity, language and time limit. Leave fields blank for defaults.", "レビューの深さ、強度、言語、制限時間を設定します。空欄では既定値を使います。"},
-		"set.turnsHint":        {"各审查方向独立计数，提醒后仍可使用工具，轮数不限。留空使用默认值。", "Each reviewer gets recurring reminders with no turn limit. Leave fields blank for defaults.", "方向別レビューでは定期的に通知し、ターン数を制限しません。空欄では既定値を使います。"},
+		"set.turnsHint":        {"调查受轮数上限约束；各审查方向独立计数，提醒后仍可使用工具且轮数不限。留空使用默认值。", "Survey stops at its turn limit; each reviewer gets recurring reminders with no turn limit. Leave fields blank for defaults.", "調査は最大ターン数で終了します。方向別レビューは定期的に通知し、ターン数を制限しません。空欄では既定値を使います。"},
 		"set.scheduleDesc":     {"控制何时开始审查、同时运行多少任务，以及失败后如何重试。", "Choose when reviews start, how many run at once and when to retry.", "レビューの開始条件、同時実行数、再試行を設定します。"},
 		"set.limitsDesc":       {"进度条显示服务当前用量。修改上限后，保存才会生效。", "Bars show current usage against saved limits. Save to apply new limits.", "バーには保存済み上限に対する使用量を表示します。新しい上限は保存後に反映されます。"},
-		"set.generalDesc":      {"语言、主题和通知只影响本机，修改后立即生效。", "Language, theme and notifications apply immediately on this device.", "言語、テーマ、通知はこの端末にすぐ反映されます。"},
+		"set.generalDesc":      {"语言、主题和通知只影响本机，修改后立即生效；高级中的日志与文件系统设置保存后生效。", "Language, theme and notifications apply immediately on this device. Advanced log and file system settings apply after saving.", "言語、テーマ、通知はこの端末にすぐ反映されます。詳細設定のログとファイルシステムは保存後に反映されます。"},
 		"set.aboutDesc":        {"检查服务版本、查看日志或重新打开初始设置。", "Check the service version, open logs or run setup again.", "サービスのバージョン確認、ログの表示、初期設定の再開ができます。"},
 		"set.search":           {"搜索设置", "Search settings", "設定を検索"},
 		"set.noResults":        {"没有匹配的设置", "No matching settings", "該当する設定なし"},
