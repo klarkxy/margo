@@ -296,6 +296,7 @@ func runFantasyStream(ctx context.Context, stream fantasy.StreamResponse, idle t
 		defer timer.Stop()
 
 		snapshots := make(map[int]reasoningSnapshot)
+		afterOutput := false
 		terminated := false
 		emit := func(ev Event, err error) bool {
 			if err != nil {
@@ -304,12 +305,12 @@ func runFantasyStream(ctx context.Context, stream fantasy.StreamResponse, idle t
 				yield(Event{}, err)
 				return false
 			}
-			if ev.Kind == eventBufferedOutput {
+			if ev.Kind == eventBufferedOutput || streamProgress(ev, snapshots) {
+				afterOutput = true
 				timer.Reset(idle)
-				return true
 			}
-			if streamProgress(ev, snapshots) {
-				timer.Reset(idle)
+			if ev.Kind == eventBufferedOutput {
+				return true
 			}
 			if ev.Kind == eventReasoningSummaryDelta {
 				ev.Kind = EventReasoningDelta
@@ -349,7 +350,7 @@ func runFantasyStream(ctx context.Context, stream fantasy.StreamResponse, idle t
 					yield(Event{}, err)
 					return
 				}
-				yield(Event{}, &StreamIdleError{Idle: idle})
+				yield(Event{}, &StreamIdleError{Idle: idle, AfterOutput: afterOutput})
 				return
 			case part, ok := <-parts:
 				if err := ctx.Err(); err != nil {

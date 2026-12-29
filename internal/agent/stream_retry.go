@@ -110,17 +110,15 @@ type streamOptions struct {
 }
 
 // Never turn a wait that would exhaust the parent or active budget into
-// another potentially billable request. Keep failover timing unchanged.
-func (opts streamOptions) canSpreadRetry(ctx context.Context, delay time.Duration) bool {
-	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= delay {
-		return false
-	}
+// another potentially billable request.
+func (opts streamOptions) retryFitsBudget(ctx context.Context, delay time.Duration) bool {
 	if opts.remainingTime != nil {
 		if remaining, _, ok := opts.remainingTime(); ok && remaining <= delay {
 			return false
 		}
 	}
-	return opts.canFailover == nil || !opts.canFailover()
+	deadline, ok := ctx.Deadline()
+	return !ok || time.Until(deadline) > delay
 }
 
 // The stream reader enforces output inactivity. Active streams and replays
@@ -178,11 +176,13 @@ func callWithRetries(ctx context.Context, client Streamer, req llm.Request, opts
 		last = err
 		var idleErr *llm.StreamIdleError
 		var phase *StreamIdleMetrics
+		afterOutput := !info.firstOutput.IsZero()
 		if errors.As(err, &idleErr) {
+			afterOutput = afterOutput || idleErr.AfterOutput
 			switch {
 			case idleErr.BeforeHeaders:
 				phase = &metrics.IdleBeforeHeaders
-			case info.firstOutput.IsZero():
+			case !afterOutput:
 				phase = &metrics.IdleBeforeOutput
 			default:
 				phase = &metrics.IdleAfterOutput
@@ -205,7 +205,7 @@ func callWithRetries(ctx context.Context, client Streamer, req llm.Request, opts
 		// Silence alone says nothing about reasoning effort. Preserve the
 		// request and its cache prefix, without granting another attempt.
 		// A wrapped rejection or a truncated stream keeps its own retry policy.
-		silent := idleErr != nil && info.firstOutput.IsZero() && reply.usage == (llm.Usage{}) &&
+		silent := idleErr != nil && !afterOutput && reply.usage == (llm.Usage{}) &&
 			!errors.As(err, new(*llm.HTTPError)) && !errors.As(err, new(*llm.StreamClosedError))
 		if isEmptyOrTruncatedStreamDrop(ctx, err, reply.usage) {
 			drops++
@@ -245,7 +245,9 @@ func callWithRetries(ctx context.Context, client Streamer, req llm.Request, opts
 		if !ok {
 			return streamReply{}, failedUsage, err
 		}
-		if attempt == 0 && silent && info.elapsed >= idle && opts.canSpreadRetry(ctx, delay) {
+		originalDelay := delay
+		if attempt == 0 && silent && info.elapsed >= idle &&
+			(opts.canFailover == nil || !opts.canFailover()) && opts.retryFitsBudget(ctx, originalDelay) {
 			// Spread simultaneous timeouts over the latter half of the
 			// already sampled delay, without extending the retry window.
 			delay = delay/2 + retryJitter(delay/2)
@@ -260,6 +262,15 @@ func callWithRetries(ctx context.Context, client Streamer, req llm.Request, opts
 			info.delay = delay
 			opts.retry(last, info)
 		}
+		// Synchronous retry notifications can consume the margin that made
+		// a shorter backoff safe. Keep the original sample, including jitter.
+		if delay < originalDelay && !opts.retryFitsBudget(ctx, originalDelay) {
+			log(opts.logger, "stream_retry_rescheduled", map[string]any{
+				"attempt": info.attempt, "previous_delay_ms": delay.Milliseconds(),
+				"delay_ms": originalDelay.Milliseconds(),
+			})
+			delay = originalDelay
+		}
 		start := time.Now()
 		timer := time.NewTimer(delay)
 		select {
@@ -271,6 +282,11 @@ func callWithRetries(ctx context.Context, client Streamer, req llm.Request, opts
 		metrics.RetryWaitMs += wait
 		if phase != nil {
 			phase.RetryWaitMs += wait
+		}
+		// The budget timer may be due while its cancellation callback is
+		// still pending. Do not issue a replay in that gap.
+		if silent && ctx.Err() == nil && !opts.retryFitsBudget(ctx, 0) {
+			return streamReply{}, failedUsage, context.DeadlineExceeded
 		}
 	}
 	return streamReply{}, failedUsage, last

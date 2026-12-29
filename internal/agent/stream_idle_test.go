@@ -3,6 +3,8 @@ package agent
 import (
 	"context"
 	"errors"
+	"io"
+	"net/http"
 	"reflect"
 	"testing"
 	"testing/synctest"
@@ -123,6 +125,132 @@ func TestSilentIdleRetryRespectsOriginalWaitAndBudgets(t *testing.T) {
 					}
 				} else if s.calls != 2 || err != nil || res.Text != "done" || tc.billed && res.Usage.UncachedInput != 7 {
 					t.Fatalf("recovery: calls=%d usage=%+v err=%v", s.calls, res.Usage, err)
+				}
+			})
+		})
+	}
+}
+
+type idleMetrics struct{ StreamMetrics }
+
+func (m *idleMetrics) OnStreamMetrics(s StreamMetrics) { m.Add(s) }
+
+func TestSilentIdleRetryRechecksBudgetAfterCallbacks(t *testing.T) {
+	for _, callback := range []string{"failover", "retry", "active budget", "late cancellation"} {
+		t.Run(callback, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const idle = time.Minute
+				const budget = idle + 2050*time.Millisecond
+				original := retryJitter
+				defer func() { retryJitter = original }()
+				retryJitter = func(time.Duration) time.Duration { return 0 }
+				start := time.Now()
+				ctx := t.Context()
+				var cancel context.CancelFunc
+				var metrics idleMetrics
+				opts := streamOptions{observer: &metrics}
+				if callback == "active budget" || callback == "late cancellation" {
+					ctx, cancel = context.WithCancel(ctx)
+					if callback == "active budget" {
+						time.AfterFunc(budget, cancel)
+					}
+					opts.remainingTime = func() (time.Duration, time.Duration, bool) {
+						return budget - time.Since(start), budget, true
+					}
+				} else {
+					ctx, cancel = context.WithTimeout(ctx, budget)
+				}
+				defer cancel()
+				if callback == "failover" {
+					opts.canFailover = func() bool {
+						time.Sleep(100 * time.Millisecond)
+						return false
+					}
+				} else {
+					opts.retry = func(error, retryInfo) { time.Sleep(100 * time.Millisecond) }
+				}
+				s := &fakeStreamer{
+					delays:    []time.Duration{idle},
+					errs:      []error{&llm.StreamIdleError{Idle: idle}},
+					responses: [][]llm.Event{nil, textEvents("unexpected", "stop")},
+				}
+				_, usage, err := callWithRetries(ctx, s, llm.Request{IdleTimeout: idle}, opts)
+				wantErr, wait := ctx.Err(), int64(1950)
+				if callback == "late cancellation" {
+					// The active budget has expired but its cancel function has not run.
+					wantErr, wait = context.DeadlineExceeded, 2000
+				}
+				want := StreamMetrics{IdleBeforeOutput: StreamIdleMetrics{Count: 1, RetryWaitMs: wait}, RetryWaitMs: wait}
+				if len(s.requests) != 1 || wantErr == nil || !errors.Is(err, wantErr) ||
+					time.Since(start) != idle+100*time.Millisecond+time.Duration(wait)*time.Millisecond ||
+					metrics.StreamMetrics != want || usage != (llm.Usage{}) {
+					t.Fatalf("calls=%d elapsed=%s metrics=%+v usage=%+v err=%v", len(s.requests), time.Since(start), metrics, usage, err)
+				}
+			})
+		})
+	}
+}
+
+type idleTransport func(*http.Request) (*http.Response, error)
+
+func (f idleTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestIdleRetryUsesTransportProgress(t *testing.T) {
+	for _, tc := range []struct {
+		name, protocol, frame string
+		progress              bool
+	}{
+		{"chat arguments", llm.ProtocolOpenAIChat, `{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{}"}}]}}]}`, true},
+		{"responses arguments", llm.ProtocolOpenAIResponses, `{"type":"response.function_call_arguments.delta","item_id":"a","delta":"{}"}`, true},
+		{"summary", llm.ProtocolOpenAIResponses, `{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","summary":[{"type":"summary_text","text":"first"}]}}`, true},
+		{"reasoning", llm.ProtocolOpenAIResponses, `{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","content":[{"type":"reasoning_text","text":"detail"}]}}`, true},
+		{"redacted", llm.ProtocolAnthropic, `{"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":"opaque"}}`, true},
+		{"metadata", llm.ProtocolOpenAIResponses, `{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"a","status":"completed"}}`, false},
+		{"blank", llm.ProtocolOpenAIResponses, `{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","summary":[{"type":"summary_text","text":" "}]}}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const idle = time.Minute
+				original := retryJitter
+				defer func() { retryJitter = original }()
+				retryJitter = func(time.Duration) time.Duration { return 0 }
+				r, w := io.Pipe()
+				defer w.Close()
+				go func() {
+					time.Sleep(10 * time.Second)
+					_, _ = io.WriteString(w, "data: "+tc.frame+"\n\n")
+				}()
+				client := &llm.Client{
+					Provider: llm.Provider{Protocol: tc.protocol, BaseURL: "https://provider.invalid", APIKey: "test-key"},
+					HTTPClient: &http.Client{Transport: idleTransport(func(*http.Request) (*http.Response, error) {
+						return &http.Response{StatusCode: http.StatusOK, Body: r}, nil
+					})},
+				}
+				s := &scriptedDropStreamer{handlers: []func(int, llm.Request, func(llm.Event, error) bool){
+					func(_ int, req llm.Request, yield func(llm.Event, error) bool) {
+						client.Stream(t.Context(), req)(yield)
+					},
+					func(_ int, _ llm.Request, yield func(llm.Event, error) bool) {
+						for _, ev := range textEvents("ok", "stop") {
+							if !yield(ev, nil) {
+								return
+							}
+						}
+					},
+				}}
+				var metrics idleMetrics
+				start := time.Now()
+				req := llm.Request{Model: "m", Effort: "high", IdleTimeout: idle}
+				reply, failed, err := callWithRetries(t.Context(), s, req, streamOptions{observer: &metrics})
+				effort, elapsed := "high", idle+time.Second
+				want := StreamMetrics{IdleBeforeOutput: StreamIdleMetrics{Count: 1, RetryWaitMs: 1000}, Retries: 1, RetryWaitMs: 1000}
+				if tc.progress {
+					effort, elapsed = "low", idle+12*time.Second
+					want = StreamMetrics{IdleAfterOutput: StreamIdleMetrics{Count: 1, RetryWaitMs: 2000}, Retries: 1, RetryWaitMs: 2000}
+				}
+				if err != nil || len(s.calls) != 2 || s.calls[1].req.Effort != effort || metrics.StreamMetrics != want ||
+					time.Since(start) != elapsed || failed != (llm.Usage{}) || reply.usage != (llm.Usage{UncachedInput: 10, Output: 2}) {
+					t.Fatalf("calls=%+v metrics=%+v elapsed=%s failed=%+v usage=%+v err=%v", s.calls, metrics, time.Since(start), failed, reply.usage, err)
 				}
 			})
 		})
