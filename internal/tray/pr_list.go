@@ -294,7 +294,8 @@ func (a *App) prList() {
 						})
 					})
 				}).RowHeight(82).Select(selSig).RowLabel(func(it PRItem) string {
-					return it.Key + " " + it.Title + " " + a.T(kindKey(it.Kind))
+					status, _ := a.itemStatusChip(it)
+					return it.Key + " " + it.Title + " " + status
 				}).Style(fillW, growV)
 			})
 		})
@@ -347,6 +348,9 @@ func (a *App) prReason(it PRItem, includeTime bool) string {
 	}
 	if it.Attention == attnDraft {
 		return ""
+	}
+	if it.Attention == attnPublishErr {
+		return a.T("delivery.postFailed")
 	}
 	if k := attnKey(it.Attention); k != "" {
 		return a.T(k)
