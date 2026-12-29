@@ -564,18 +564,18 @@ func (s *toolSession) toolManageModels(ctx context.Context, msgID, toolID string
 		UpsertPool *struct {
 			Name        string   `json:"name"`
 			Models      []string `json:"models"`
-			Strategy    string   `json:"strategy"`
-			Overflow    bool     `json:"overflow"`
-			Effort      string   `json:"effort"`
-			IdleTimeout string   `json:"idle_timeout"`
+			Strategy    *string  `json:"strategy"`
+			Overflow    *bool    `json:"overflow"`
+			Effort      *string  `json:"effort"`
+			IdleTimeout *string  `json:"idle_timeout"`
 		} `json:"upsert_pool"`
 		DeletePool          string `json:"delete_pool"`
 		UpsertModelSettings *struct {
-			Model          string `json:"model"`
-			MaxConcurrency int    `json:"max_concurrency"`
-			Effort         string `json:"effort"`
-			IdleTimeout    string `json:"idle_timeout"`
-			Protocol       string `json:"protocol"`
+			Model          string  `json:"model"`
+			MaxConcurrency *int    `json:"max_concurrency"`
+			Effort         *string `json:"effort"`
+			IdleTimeout    *string `json:"idle_timeout"`
+			Protocol       *string `json:"protocol"`
 		} `json:"upsert_model_settings"`
 		RemoveModelSettings string `json:"remove_model_settings"`
 	}
@@ -588,29 +588,34 @@ func (s *toolSession) toolManageModels(ctx context.Context, msgID, toolID string
 	}
 	next := cloneConfig(prev)
 	deletePool := ""
+	setString := func(dst *string, value *string) {
+		if value != nil {
+			*dst = strings.TrimSpace(*value)
+		}
+	}
 
-	if in.UpsertPool != nil {
-		name := strings.TrimPrefix(strings.TrimSpace(in.UpsertPool.Name), "@")
+	if p := in.UpsertPool; p != nil {
+		name := strings.TrimPrefix(strings.TrimSpace(p.Name), "@")
 		if !store.ValidPoolName(name) {
-			return errOutcome(fmt.Errorf("invalid pool name %q", in.UpsertPool.Name))
+			return errOutcome(fmt.Errorf("invalid pool name %q", p.Name))
 		}
 		if next.Pools == nil {
 			next.Pools = map[string]store.PoolConfig{}
 		}
-		// Match existing pool key case-insensitively to avoid duplicate pools.
-		for existing := range maps.Keys(next.Pools) {
-			if strings.EqualFold(existing, name) {
-				name = existing
-				break
-			}
+		pool, key, found := store.LookupPool(next.Pools, name)
+		if found {
+			name = key
 		}
-		next.Pools[name] = store.PoolConfig{
-			Models:      slices.Clone(in.UpsertPool.Models),
-			Strategy:    strings.TrimSpace(in.UpsertPool.Strategy),
-			Overflow:    in.UpsertPool.Overflow,
-			Effort:      strings.TrimSpace(in.UpsertPool.Effort),
-			IdleTimeout: strings.TrimSpace(in.UpsertPool.IdleTimeout),
+		if p.Models != nil {
+			pool.Models = slices.Clone(p.Models)
 		}
+		if p.Overflow != nil {
+			pool.Overflow = *p.Overflow
+		}
+		setString(&pool.Strategy, p.Strategy)
+		setString(&pool.Effort, p.Effort)
+		setString(&pool.IdleTimeout, p.IdleTimeout)
+		next.Pools[name] = pool
 	}
 	if p := strings.TrimPrefix(strings.TrimSpace(in.DeletePool), "@"); p != "" {
 		foundKey := ""
@@ -629,23 +634,22 @@ func (s *toolSession) toolManageModels(ctx context.Context, msgID, toolID string
 		delete(next.Pools, foundKey)
 		deletePool = foundKey
 	}
-	if in.UpsertModelSettings != nil {
-		m := strings.TrimSpace(in.UpsertModelSettings.Model)
+	if p := in.UpsertModelSettings; p != nil {
+		m := strings.TrimSpace(p.Model)
 		if m == "" || store.IsPoolSyntax(m) {
-			return errOutcome(fmt.Errorf("invalid model reference %q", in.UpsertModelSettings.Model))
+			return errOutcome(fmt.Errorf("invalid model reference %q", p.Model))
 		}
 		if next.Models == nil {
 			next.Models = map[string]store.ModelSettings{}
 		}
-		existing := next.Models[m]
-		next.Models[m] = store.ModelSettings{
-			MaxConcurrency: in.UpsertModelSettings.MaxConcurrency,
-			Effort:         strings.TrimSpace(in.UpsertModelSettings.Effort),
-			IdleTimeout:    strings.TrimSpace(in.UpsertModelSettings.IdleTimeout),
-			Protocol:       strings.TrimSpace(in.UpsertModelSettings.Protocol),
-			ContextWindow:  existing.ContextWindow,
-			MaxOutput:      existing.MaxOutput,
+		settings := next.Models[m]
+		if p.MaxConcurrency != nil {
+			settings.MaxConcurrency = *p.MaxConcurrency
 		}
+		setString(&settings.Effort, p.Effort)
+		setString(&settings.IdleTimeout, p.IdleTimeout)
+		setString(&settings.Protocol, p.Protocol)
+		next.Models[m] = settings
 	}
 	if m := strings.TrimSpace(in.RemoveModelSettings); m != "" {
 		delete(next.Models, m)

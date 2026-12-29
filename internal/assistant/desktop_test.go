@@ -176,3 +176,75 @@ func TestDesktopAllSettingsStayProvisional(t *testing.T) {
 		})
 	}
 }
+
+func TestDesktopPartialModelEdits(t *testing.T) {
+	b := newFakeBackend()
+	draft := cloneConfig(b.cfg)
+	draft.Providers[0].Name = "gateway"
+	draft.Model = "gateway/model"
+	model := store.ModelSettings{Effort: "low", IdleTimeout: "5m", Protocol: "openai-chat", MaxConcurrency: 2, ContextWindow: 64000, MaxOutput: 4096}
+	pool := store.PoolConfig{Models: []string{draft.Model}, Strategy: "round_robin", Overflow: true, Effort: "low", IdleTimeout: "2m"}
+	draft.Models = map[string]store.ModelSettings{"gateway/model": model}
+	draft.Pools["fast"] = pool
+	s := toolSession{backend: b, plan: &draftPlan{input: draft, work: cloneConfig(draft)}}
+	edit := func(args string) toolOutcome {
+		t.Helper()
+		out := s.toolManageModels(t.Context(), "m", "t", json.RawMessage(args))
+		if out.IsError || b.savedCount != 0 {
+			t.Fatalf("unexpected edit result: %s, saves %d", out.Output, b.savedCount)
+		}
+		return out
+	}
+	check := func() {
+		t.Helper()
+		if got := s.plan.work.Models["gateway/model"]; got != model {
+			t.Fatalf("model = %+v, want %+v", got, model)
+		}
+		if got := s.plan.work.Pools; len(got) != 1 || !reflect.DeepEqual(got["fast"], pool) {
+			t.Fatalf("pools = %+v, want fast = %+v", got, pool)
+		}
+	}
+	edit(`{"upsert_model_settings":{"model":"gateway/model","effort":" high "},"upsert_pool":{"name":"@FAST","models":["gateway/model"],"effort":"high"}}`)
+	model.Effort, pool.Effort = "high", "high"
+	check()
+	edit(`{"upsert_model_settings":{"model":"gateway/model","max_concurrency":0,"protocol":""},"upsert_pool":{"name":"fast","overflow":false,"idle_timeout":""}}`)
+	model.MaxConcurrency, model.Protocol = 0, ""
+	pool.Overflow, pool.IdleTimeout = false, ""
+	check()
+	out := edit(`{"upsert_model_settings":{"model":"gateway/model","context_window":1,"max_output":1},"upsert_pool":{"name":"fast","unknown":true}}`)
+	if len(out.Changes) != 0 || !s.plan.changed() || len(s.plan.changes) != 6 {
+		t.Fatalf("unexpected changes: %+v, proposal %+v", out.Changes, s.plan.changes)
+	}
+	for _, args := range []string{`{"upsert_pool":{"name":"new"}}`, `{"upsert_pool":{"name":"fast","models":[]}}`} {
+		if out := s.toolManageModels(t.Context(), "m", "t", json.RawMessage(args)); !out.IsError {
+			t.Fatalf("accepted %s", args)
+		}
+	}
+	check()
+}
+
+func TestDesktopEmptyModelOverride(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Models = map[string]store.ModelSettings{"model": {Effort: "high"}, "gateway/model": {}}
+	s := toolSession{plan: &draftPlan{input: cfg, work: cloneConfig(cfg)}}
+	out := s.toolManageModels(t.Context(), "m", "t", json.RawMessage(`{"remove_model_settings":"gateway/model"}`))
+	want := FieldChange{Field: "models.gateway/model", Before: "{}", After: "—"}
+	if !s.plan.changed() || !slices.Equal(s.plan.changes, []FieldChange{want}) {
+		t.Fatalf("missing removal: %s", out.Output)
+	}
+	out = s.toolManageModels(t.Context(), "m", "t", json.RawMessage(`{"upsert_model_settings":{"model":"gateway/model"}}`))
+	want.Before, want.After = want.After, want.Before
+	if !slices.Equal(out.Changes, []FieldChange{want}) || s.plan.changed() {
+		t.Fatalf("missing restoration: %s", out.Output)
+	}
+}
+
+func TestDesktopDuplicateRepoRemoval(t *testing.T) {
+	cfg := store.Config{Repos: []store.RepoConfig{{Name: "acme/app", Timeout: "10m"}, {Name: "acme/app", Timeout: "30m"}}}
+	next := cfg
+	next.Repos = cfg.Repos[1:]
+	got := ConfigChanges(cfg, next)
+	if len(got) != 1 || !strings.Contains(got[0].Before, "10m") || got[0].After != "—" {
+		t.Fatalf("missing removed duplicate: %+v", got)
+	}
+}

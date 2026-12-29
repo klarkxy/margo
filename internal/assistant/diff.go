@@ -45,9 +45,10 @@ func diffConfigs(a, b store.Config) []FieldChange {
 		if reflect.DeepEqual(before, after) {
 			return
 		}
-		l, lObj := before.(map[string]any)
-		r, rObj := after.(map[string]any)
-		if lObj || rObj {
+		l, _ := before.(map[string]any)
+		r, _ := after.(map[string]any)
+		// An empty model override still shadows a bare model ID.
+		if len(l) > 0 || len(r) > 0 {
 			keys := slices.AppendSeq(slices.Collect(maps.Keys(l)), maps.Keys(r))
 			slices.Sort(keys)
 			for _, k := range slices.Compact(keys) {
@@ -88,11 +89,14 @@ func configFields(cfg store.Config) map[string]any {
 	dec.UseNumber()
 	var fields map[string]any
 	_ = dec.Decode(&fields)
-	for _, repo := range repos {
-		// One row per repository rather than a cascade of array index
-		// changes on insertion. Include every override, including globs.
+	for i, repo := range slices.Backward(repos) {
+		// Keep the last row keyed by name. Retain earlier duplicates by index.
+		key := "repo:" + repo.Name
+		if _, exists := fields[key]; exists {
+			key = fmt.Sprintf("repos[%d]", i+1)
+		}
 		row, _ := json.Marshal(repo)
-		fields["repo:"+repo.Name] = json.RawMessage(row)
+		fields[key] = json.RawMessage(row)
 	}
 	return fields
 }
