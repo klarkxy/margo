@@ -9,7 +9,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	pathpkg "path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -37,46 +36,6 @@ func dependencyGlob(glob string) bool {
 		}
 	}
 	return false
-}
-
-func matchGlobSegments(pattern, name string) bool {
-	rawPP := strings.Split(strings.ReplaceAll(pattern, "\\", "/"), "/")
-	pp := make([]string, 0, len(rawPP))
-	for _, seg := range rawPP {
-		if seg == "**" && len(pp) > 0 && pp[len(pp)-1] == "**" {
-			continue
-		}
-		pp = append(pp, seg)
-	}
-	np := strings.Split(strings.ReplaceAll(name, "\\", "/"), "/")
-	cols := len(np) + 1
-	visited := make([]bool, (len(pp)+1)*cols)
-	var match func(pi, ni int) bool
-	match = func(pi, ni int) bool {
-		if pi == len(pp) {
-			return ni == len(np)
-		}
-		idx := pi*cols + ni
-		if visited[idx] {
-			return false
-		}
-		visited[idx] = true
-		if pp[pi] == "**" {
-			if match(pi+1, ni) {
-				return true
-			}
-			if ni < len(np) && match(pi, ni+1) {
-				return true
-			}
-			return false
-		}
-		if ni == len(np) {
-			return false
-		}
-		ok, err := pathpkg.Match(pp[pi], np[ni])
-		return err == nil && ok && match(pi+1, ni+1)
-	}
-	return match(0, 0)
 }
 
 type depWalkResult struct {
@@ -218,7 +177,7 @@ func (env Env) dependencyFiles(ctx context.Context, glob string) (depWalkResult,
 				out.hit = true
 				return out, nil
 			}
-			if matchGlobSegments(glob, file.path) {
+			if codefs.MatchGlobSegments(glob, file.path) {
 				pinned[file.path] = true
 				out.files = append(out.files, file)
 			}
@@ -258,7 +217,7 @@ func (env Env) dependencyFiles(ctx context.Context, glob string) (depWalkResult,
 							out.hit = true
 							break
 						}
-						if matchGlobSegments(glob, file.path) {
+						if codefs.MatchGlobSegments(glob, file.path) {
 							out.files = append(out.files, file)
 						}
 					}
@@ -345,7 +304,7 @@ func (env Env) dependencyFiles(ctx context.Context, glob string) (depWalkResult,
 			if !info.Mode().IsRegular() {
 				continue
 			}
-			if !pinned[rel] && matchGlobSegments(glob, rel) {
+			if !pinned[rel] && codefs.MatchGlobSegments(glob, rel) {
 				out.files = append(out.files, dependencyFile{path: rel})
 			}
 		}
