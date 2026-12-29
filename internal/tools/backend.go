@@ -1,35 +1,24 @@
 package tools
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 	"unicode/utf8"
 
 	"github.com/klarkxy/margo/internal/codefs"
-	"github.com/klarkxy/margo/internal/gitx"
-	"github.com/klarkxy/margo/internal/pathx"
+	"github.com/klarkxy/margo/internal/filepeek"
 )
 
 type FileBlob = codefs.FileBlob
 type GrepRequest = codefs.GrepRequest
 type GrepMatch = codefs.GrepMatch
-
-const (
-	sniffReadLimit = 64 * 1024
-	sniffTimeout   = 5 * time.Second
-	emptyTreeSHA   = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
-)
 
 type sensitiveRebinder interface {
 	withSensitive(paths []string) codefs.Backend
@@ -327,9 +316,9 @@ func (b *localBackend) PeekFirstNonBlankLine(ctx context.Context, rel string, ba
 		if gitDir == "" {
 			gitDir = b.env.RepoDir
 		}
-		return peekFromGit(ctx, gitDir, b.env.Base, clean)
+		return filepeek.FromGit(ctx, gitDir, b.env.Base, clean)
 	}
-	return peekFromRoot(b.env, b.env.RepoDir, clean)
+	return filepeek.FromRoot(b.env.RepoDir, clean, b.env.deniedPath)
 }
 
 // gitTreeBackend reads committed head and base trees directly from Git object
@@ -522,7 +511,7 @@ func (b *gitTreeBackend) PeekFirstNonBlankLine(ctx context.Context, rel string, 
 	if base {
 		rev = b.env.Base
 	}
-	return peekFromGit(ctx, b.env.RepoDir, rev, clean)
+	return filepeek.FromGit(ctx, b.env.RepoDir, rev, clean)
 }
 
 func gitHistory(ctx context.Context, env Env, rev, rel string, args ...string) (string, error) {
@@ -531,131 +520,4 @@ func gitHistory(ctx context.Context, env Env, rev, rel string, args ...string) (
 	}
 	args = append([]string{"--literal-pathspecs"}, args...)
 	return env.git(ctx, env.RepoDir, append(args, "--", rel)...)
-}
-
-func firstNonBlankLine(content string) string {
-	content = strings.TrimPrefix(content, "\ufeff")
-	for _, line := range strings.Split(content, "\n") {
-		if trimmed := strings.TrimSpace(line); trimmed != "" {
-			return trimmed
-		}
-	}
-	return ""
-}
-
-func firstNonBlankLineFromReader(r io.Reader) string {
-	br := bufio.NewReader(io.LimitReader(r, sniffReadLimit))
-	first := true
-	for {
-		line, err := br.ReadString('\n')
-		if first {
-			line = strings.TrimPrefix(line, "\ufeff")
-			first = false
-		}
-		if trimmed := strings.TrimSpace(line); trimmed != "" {
-			return trimmed
-		}
-		if err != nil {
-			return ""
-		}
-	}
-}
-
-func peekFromRoot(env Env, rootDir, cleanRel string) (string, bool) {
-	if rootDir == "" {
-		return "", false
-	}
-	f, err := os.OpenInRoot(rootDir, filepath.FromSlash(cleanRel))
-	if err != nil {
-		return "", false
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() {
-		return "", false
-	}
-	absRoot, err := filepath.Abs(rootDir)
-	if err != nil {
-		return "", false
-	}
-	canonRoot, err := pathx.EvalLinks(absRoot)
-	if err != nil {
-		return "", false
-	}
-	canonTarget, err := pathx.EvalLinks(filepath.Join(absRoot, filepath.FromSlash(cleanRel)))
-	if err != nil {
-		return "", false
-	}
-	rel, err := filepath.Rel(canonRoot, canonTarget)
-	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		return "", false
-	}
-	slashed := filepath.ToSlash(rel)
-	if env.deniedPath(slashed) {
-		return "", false
-	}
-	targetInfo, err := os.Stat(canonTarget)
-	if err != nil || !os.SameFile(info, targetInfo) {
-		return "", false
-	}
-	return firstNonBlankLineFromReader(f), true
-}
-
-func peekFromGit(ctx context.Context, dir, ref, cleanRel string) (string, bool) {
-	if dir == "" || ref == "" || ref == emptyTreeSHA || strings.HasPrefix(ref, "-") || strings.ContainsAny(ref, "\r\n\x00") || strings.ContainsAny(cleanRel, "\r\n\x00") {
-		return "", false
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	callCtx, cancel := context.WithTimeout(ctx, sniffTimeout)
-	defer cancel()
-
-	cmd, err := gitx.Command(callCtx, dir, "cat-file", "--batch")
-	if err != nil {
-		return "", false
-	}
-	cmd.Stdin = bytes.NewBufferString(ref + ":" + cleanRel + "\n")
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return "", false
-	}
-	if err := cmd.Start(); err != nil {
-		return "", false
-	}
-	br := bufio.NewReader(stdout)
-	header, err := br.ReadString('\n')
-	if err != nil {
-		_ = stdout.Close()
-		cancel()
-		_ = cmd.Wait()
-		return "", false
-	}
-	header = strings.TrimRight(header, "\r\n")
-	fields := strings.Fields(header)
-	if len(fields) != 3 || fields[1] != "blob" {
-		_ = stdout.Close()
-		cancel()
-		_ = cmd.Wait()
-		return "", false
-	}
-	size, err := strconv.ParseInt(fields[2], 10, 64)
-	if err != nil || size < 0 {
-		_ = stdout.Close()
-		cancel()
-		_ = cmd.Wait()
-		return "", false
-	}
-	readCap := min(size, int64(sniffReadLimit))
-	line := firstNonBlankLineFromReader(io.LimitReader(br, readCap))
-	_ = stdout.Close()
-	if line != "" || size > int64(sniffReadLimit) {
-		cancel()
-		_ = cmd.Wait()
-		return line, true
-	}
-	if err := cmd.Wait(); err != nil {
-		return "", false
-	}
-	return line, true
 }
