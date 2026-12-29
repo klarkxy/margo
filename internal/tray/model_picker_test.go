@@ -276,3 +276,104 @@ func TestModelPoolRejectsAliasesAndInvalidMembers(t *testing.T) {
 		t.Fatal("canonical duplicate overwrote an existing model")
 	}
 }
+
+func TestModelProviderSelectionAndProbe(t *testing.T) {
+	f := modelTestClient()
+	a, tt := modelWindow(t, f)
+	click(t, tt, a.T("common.more"))
+	click(t, tt, a.T("model.test"))
+	focusModelInput(t, a, tt)
+	tt.Type("org/untagged")
+	tt.Frame()
+	click(t, tt, a.T("model.run"))
+	framesUntil(t, tt, func() bool { return !a.isBusy("provider.probe") })
+	if !f.called("probe gateway org/untagged") || !tt.HasText(a.T("model.testPassed")) {
+		t.Fatalf("manual probe did not succeed: %q", tt.Texts())
+	}
+	click(t, tt, a.T("common.close"))
+	if !slices.Contains(a.modelOptions(true), "gateway/org/untagged") || a.cfg.dirty() || f.called("save config") {
+		t.Fatal("probe must only add a suggestion")
+	}
+	click(t, tt, a.T("field.model"))
+	click(t, tt, "gateway/org/untagged")
+	waitForApplied(t, a, tt)
+	if a.cfg.base.Model != "gateway/org/untagged" {
+		t.Fatal("probed model could not be selected")
+	}
+}
+
+func TestModelProviderOrder(t *testing.T) {
+	f := modelTestClient()
+	next := store.ProviderConfig{Name: "second", BaseURL: "https://second.example.org"}
+	f.config.Config.Providers = append(f.config.Config.Providers, next)
+	f.config.Config.Model = "alpha"
+	f.config.Config.Repos[0].Model = "//vendor/id"
+	a, tt := modelWindow(t, f)
+	before := cloneConfig(a.cfg.work)
+	for _, confirm := range []bool{false, true} {
+		name, ok := tt.Find(next.Name)
+		if !ok {
+			t.Fatal("second provider not shown")
+		}
+		menu, ok := tt.Find(a.T("common.more"))
+		if !ok {
+			t.Fatal("missing provider actions")
+		}
+		p := menu.Center()
+		p.Y = name.Center().Y
+		tt.ClickAt(p)
+		settleFrames(tt)
+		click(t, tt, a.T("model.prefer"))
+		if !tt.HasText(a.Tf("model.preferImpact", next.Name)) || f.called("save config") {
+			t.Fatal("provider change did not explain the new destination")
+		}
+		if !confirm {
+			click(t, tt, a.T("common.cancel"))
+			if !reflect.DeepEqual(a.cfg.work, before) {
+				t.Fatal("cancel changed routing")
+			}
+			continue
+		}
+		click(t, tt, a.T("common.confirm"))
+		waitForApplied(t, a, tt)
+		moveItem(before.Providers, 1, 0)
+		if !reflect.DeepEqual(a.cfg.base, before) || a.cfg.dirty() {
+			t.Fatal("provider order failed or model references changed")
+		}
+	}
+}
+
+func TestModelProviderOrderGuards(t *testing.T) {
+	f := modelTestClient()
+	a := newTestApp(f)
+	a.drain()
+	first := a.cfg.work.Providers[0]
+	second := store.ProviderConfig{Name: "second", BaseURL: "https://second.example.org"}
+	a.cfg.work.Providers = []store.ProviderConfig{first, second}
+	if a.providerChangeIssue([]store.ProviderConfig{second}) == "" {
+		t.Fatal("removed provider still used in a pool")
+	}
+	a.cfg.work.Pools["daily"] = store.PoolConfig{Models: []string{"alpha", "second/alpha"}}
+	if a.providerChangeIssue([]store.ProviderConfig{second, first}) != "model.providerConflict" {
+		t.Fatal("changing provider would duplicate a pool member")
+	}
+	a.cfg.work.Pools["daily"] = store.PoolConfig{Models: []string{"alpha"}}
+	a.cfg.work.Models = map[string]store.ModelSettings{"alpha": {}, "second/alpha": {}}
+	if a.providerChangeIssue([]store.ProviderConfig{second, first}) != "model.providerConflict" {
+		t.Fatal("changing provider would duplicate per-model settings")
+	}
+	a.cfg.work.Models = nil
+	first.Name = ""
+	a.cfg.work.Providers = []store.ProviderConfig{first}
+	a.cfg.work.Model = "second/upstream"
+	if a.providerChangeIssue([]store.ProviderConfig{first, second}) == "" {
+		t.Fatal("adding a provider captured an existing upstream ID")
+	}
+	a.cfg.work.Model = "//second/upstream"
+	if issue := a.providerChangeIssue([]store.ProviderConfig{first, second}); issue != "" {
+		t.Fatalf("escaped upstream ID prevented provider addition: %s", issue)
+	}
+	if a.providerChangeIssue([]store.ProviderConfig{second, first}) == "" {
+		t.Fatal("unnamed provider could move away from position zero")
+	}
+}

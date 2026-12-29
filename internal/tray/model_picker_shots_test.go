@@ -55,6 +55,16 @@ func TestWorkbenchShotsModelPicker(t *testing.T) {
 					shot("picker")
 					tt.Key(0, ui.KeyEscape)
 					tt.Frame()
+					a.models.provider = providerForm{prefer: true, name: "second", index: 1, rev: a.cfg.revision}
+					shot("prefer")
+					click(t, tt, a.T("common.cancel"))
+					a.models.provider = providerForm{
+						test: true, name: "gateway", rev: a.cfg.revision, model: "org/beta", testedModel: "org/beta",
+						selected: store.ProtocolOpenAIChat,
+						results:  []store.DoctorResult{{Protocol: store.ProtocolOpenAIChat, SystemOK: true, ToolsOK: true, CacheOK: true}},
+					}
+					shot("probe")
+					click(t, tt, a.T("common.close"))
 				}
 				a.openSingle("gateway/alpha")
 				shot("limits")
