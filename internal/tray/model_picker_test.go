@@ -25,12 +25,26 @@ func modelWindow(t *testing.T, f *fakeClient) (*App, *ui.Tester) {
 	return a, tt
 }
 
+func focusModelInput(t *testing.T, a *App, tt *ui.Tester) {
+	t.Helper()
+	settleFrames(tt)
+	input, ok := tt.AccessByRole(ui.RoleComboBox, a.T("pr.model"))
+	if !ok || input.Offscreen || input.Disabled {
+		t.Fatalf("missing usable model input in %q", tt.Texts())
+	}
+	tt.ClickAt(input.Bounds.Center())
+	tt.Frame()
+	if !tt.Focused(a.T("pr.model")) || !tt.TextInputState().Active {
+		t.Fatalf("model input did not take focus at %+v", input.Bounds)
+	}
+}
+
 func TestModelSettingsLimits(t *testing.T) {
 	f := modelTestClient()
 	a, tt := modelWindow(t, f)
 	a.openSingle("")
 	syncFrame(a, tt)
-	focusSetting(t, tt, a.T("pr.model"))
+	focusModelInput(t, a, tt)
 	tt.Type("gateway/custom")
 	tt.Frame()
 	edit := func(key, value string) {
@@ -101,7 +115,7 @@ func TestModelPoolRejectsAliasesAndInvalidMembers(t *testing.T) {
 	click(t, tt, a.T("common.cancel"))
 	a.openSingle("")
 	syncFrame(a, tt)
-	focusSetting(t, tt, a.T("pr.model"))
+	focusModelInput(t, a, tt)
 	tt.Type("gateway/alpha")
 	tt.Frame()
 	click(t, tt, a.T("common.done"))
