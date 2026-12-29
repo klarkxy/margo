@@ -14,6 +14,13 @@ var errDuplicateConfigKey = errors.New("duplicate config key")
 
 // unmarshalConfigJSON checks keys before decoding can merge or replace them.
 func unmarshalConfigJSON(data []byte, dst any) error {
+	if err := validateConfigKeys(data); err != nil {
+		return err
+	}
+	return json.Unmarshal(data, dst)
+}
+
+func validateConfigKeys(data []byte) error {
 	// Leave syntax errors to Unmarshal and enforce its nesting limit before
 	// recursively walking tokens.
 	if json.Valid(data) {
@@ -23,7 +30,7 @@ func unmarshalConfigJSON(data []byte, dst any) error {
 			return err
 		}
 	}
-	return json.Unmarshal(data, dst)
+	return nil
 }
 
 func checkConfigKeys(dec *json.Decoder, t reflect.Type, path []string) error {

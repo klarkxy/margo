@@ -1,6 +1,7 @@
 package store
 
 import (
+	"encoding/json"
 	"fmt"
 	"reflect"
 	"slices"
@@ -493,8 +494,11 @@ const (
 )
 
 func LegacyConfigNotices(data []byte) ([]ConfigNotice, error) {
+	if err := validateConfigKeys(data); err != nil {
+		return nil, err
+	}
 	var raw map[string]any
-	if err := unmarshalConfigJSON(data, &raw); err != nil {
+	if err := json.Unmarshal(data, &raw); err != nil {
 		return nil, err
 	}
 	out := []ConfigNotice{}
