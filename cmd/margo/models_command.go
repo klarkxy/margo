@@ -263,19 +263,14 @@ func reportInheritedConcurrency(cfg store.Config, model string, requested *int) 
 	if requested == nil || *requested != 0 {
 		return
 	}
-	// The worker pool applies limits to the canonical endpoint.
-	endpoint := store.CanonicalModelEndpoint(cfg, model)
-	if limit := store.ModelConcurrency(cfg, endpoint); limit > 0 {
-		key := endpoint
-		if cfg.Models[key].MaxConcurrency == 0 {
-			key = concreteModelBareKey(cfg, model, endpoint)
-		}
+	ms := store.ResolveModelSettings(cfg, model)
+	if ms.MaxConcurrency > 0 {
 		msg := helpText{
 			"warning: %q still has an inherited concurrency limit of %d from models[%q].\n",
 			"警告：%q 仍受继承的并发上限 %d 约束，来源为 models[%q]。\n",
 			"警告: %q には同時実行数の上限 %d が models[%q] から引き続き継承されます。\n",
 		}
-		fmt.Fprintf(os.Stderr, msg[cliHelpLanguage()], model, limit, key)
+		fmt.Fprintf(os.Stderr, msg[cliHelpLanguage()], model, ms.MaxConcurrency, ms.ConcurrencyKey)
 	}
 }
 

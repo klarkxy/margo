@@ -343,7 +343,6 @@ func TestModelsClearConcurrencyKeepsSharedLimit(t *testing.T) {
 		override            int
 	}{
 		{"--model", "first/m", "m", 2},
-		{"--set", "second/m", "m", 2},
 		{"--set", "first/m", "m", 0},
 		{"--model", "m", "first/m", 2},
 		{"--model", "//vendor/m", "vendor/m", 2},
@@ -379,6 +378,24 @@ func TestModelsClearConcurrencyKeepsSharedLimit(t *testing.T) {
 				t.Errorf("clearing %q changed shared settings: %+v", tc.model, got.Models)
 			}
 		})
+	}
+}
+
+func TestClearConcurrencyDoesNotClaimAnotherProvidersLimit(t *testing.T) {
+	isolateModelsTest(t)
+	cfg, err := store.LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Models = map[string]store.ModelSettings{"m": {MaxConcurrency: 5}, "second/m": {MaxConcurrency: 2}}
+	if err := store.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	var code int
+	_, stderr := captureOutput(t, func() { code = runModels([]string{"--set", "second/m", "--max-concurrency", "0"}) })
+	got, err := store.LoadConfig()
+	if err != nil || code != 0 || stderr != "" || store.ModelConcurrency(got, "second/m") != 0 || store.ModelConcurrency(got, "first/m") != 5 {
+		t.Fatalf("cross-provider limit on clear: exit=%d err=%v message=%q", code, err, stderr)
 	}
 }
 
