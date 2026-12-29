@@ -10,12 +10,13 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   check:
     name: Go checks
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
         with:
@@ -33,7 +34,7 @@ jobs:
             exit 1
           fi
       - name: Vet Go packages
-        run: go vet ./internal/... ./cmd/margo/...
+        run: go vet ./internal/... ./cmd/margo/... ./cmd/margo-eval/...
       - name: Run race tests with coverage
         run: go test -race -count=1 -covermode=atomic -coverprofile=coverage.out ./...
       - name: Upload coverage profile
@@ -52,6 +53,7 @@ jobs:
   windows:
     name: Go tests (Windows)
     runs-on: windows-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
         with:
