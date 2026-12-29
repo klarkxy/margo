@@ -318,7 +318,7 @@ func (e *Engine) refreshPending(ctx context.Context, pr *prState, ra *runningAtt
 
 // Evidence arriving after the model's final input belongs to the next target.
 // A draft based on an older snapshot must not close that thread.
-func (e *Engine) protectUnread(pr *prState, a Attempt, d *store.Draft, rejected map[state.RecheckKey]bool) []state.RecheckKey {
+func (e *Engine) protectUnread(pr *prState, a Attempt, d *store.Draft, rejected map[state.RecheckKey]bool) ([]state.RecheckKey, map[string]bool) {
 	var unread []state.RecheckKey
 	// Filter exact inputs before choosing a handoff: an older group can arrive last.
 	pending := slices.DeleteFunc(e.pendingRechecks(pr.key), func(q followup.Recheck) bool {
@@ -355,13 +355,32 @@ func (e *Engine) protectUnread(pr *prState, a Attempt, d *store.Draft, rejected 
 	}
 	// Strip findings that already have a discovered /margo recheck command
 	// awaiting authorization in the inbox so a whole-PR draft cannot close
-	// the thread before CanRecheck completes.
+	// the thread before CanRecheck completes. Report findings stripped solely
+	// due to pending authorization so callers do not consume already-authorized
+	// inputs that were not applied.
+	var pendingAuthStripped map[string]bool
 	if pendingAuth := e.pendingAuthRecheckFindings(pr.key); len(pendingAuth) > 0 {
 		d.Rechecks = slices.DeleteFunc(d.Rechecks, func(r finding.Recheck) bool {
-			return !r.ExecutionFailed && pendingAuth[r.ID]
+			if r.ExecutionFailed || !pendingAuth[r.ID] {
+				return false
+			}
+			if pendingAuthStripped == nil {
+				pendingAuthStripped = make(map[string]bool)
+			}
+			pendingAuthStripped[r.ID] = true
+			return true
 		})
+		for _, q := range latestTargets(a.Pending) {
+			if !pendingAuthStripped[q.FindingID] || strings.EqualFold(q.Head, d.HeadSHA) {
+				continue
+			}
+			key := q.Key()
+			if row, ok := e.book.RecheckTarget(pr.key, key); ok && row.ClosedByRecheck() {
+				unread = append(unread, key)
+			}
+		}
 	}
-	return unread
+	return unread, pendingAuthStripped
 }
 
 func consumedRechecks(a Attempt, draft store.Draft) []state.RecheckKey {

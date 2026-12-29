@@ -109,6 +109,9 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 		return false
 	}
 	if target == nil && head != "" {
+		if pr.obs != nil {
+			e.replies.recordObservedHead(pr.key, pr.obs.State, pr.obs.HeadSHA)
+		}
 		e.replies.recordReviewHead(pr.key, head)
 	}
 	if target == nil && pr.recovery != nil {
@@ -368,7 +371,12 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 			checked.Pending = result.RecheckInput
 		}
 		consumed := consumedRechecks(checked, draft)
-		unread := e.protectUnread(pr, checked, &draft, result.rejected)
+		unread, pendingAuthStripped := e.protectUnread(pr, checked, &draft, result.rejected)
+		if len(pendingAuthStripped) > 0 {
+			consumed = slices.DeleteFunc(consumed, func(k state.RecheckKey) bool {
+				return pendingAuthStripped[k.FindingID]
+			})
+		}
 		var rejected []state.RecheckKey
 		for k := range result.rejected {
 			rejected = append(rejected, k)

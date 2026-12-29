@@ -16,9 +16,14 @@ import (
 
 const replyInterval = 5 * time.Minute
 
-type reviewHeadRecord struct {
-	head string
-	seq  uint64
+const maxTrackedHeads = 32
+
+type prHeadTrack struct {
+	closed      bool
+	currentHead string
+	history     []string // chronological observed open head transitions
+	reviewHead  string
+	reviewSeq   uint64
 }
 
 type replySchedule struct {
@@ -30,7 +35,7 @@ type replySchedule struct {
 	actorBusy     map[string]int
 	afterWrite    map[string][]func()
 	reviewHeadSeq uint64
-	reviewHeads   map[state.PRKey]reviewHeadRecord
+	prHeads       map[state.PRKey]*prHeadTrack
 	onPassDone    []func()
 	onCommit      func(repo string) // test hook invoked inside per-repo local commit
 	timer         func() bool
@@ -64,17 +69,55 @@ func (r *replySchedule) currentEpoch() uint64 {
 	return r.epoch
 }
 
+func (r *replySchedule) ensureHeadTrack(k state.PRKey) *prHeadTrack {
+	if r.prHeads == nil {
+		r.prHeads = make(map[state.PRKey]*prHeadTrack)
+	}
+	tr := r.prHeads[k]
+	if tr == nil {
+		tr = &prHeadTrack{}
+		r.prHeads[k] = tr
+	}
+	return tr
+}
+
+func (r *replySchedule) recordObservedHead(k state.PRKey, prState, head string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if prState == "closed" {
+		tr := r.ensureHeadTrack(k)
+		tr.closed = true
+		return
+	}
+	if prState != "open" || head == "" {
+		return
+	}
+	tr := r.ensureHeadTrack(k)
+	tr.closed = false
+	if strings.EqualFold(tr.currentHead, head) {
+		return
+	}
+	tr.currentHead = head
+	tr.history = append(tr.history, head)
+	if len(tr.history) > maxTrackedHeads {
+		tr.history = tr.history[len(tr.history)-maxTrackedHeads:]
+	}
+}
+
 func (r *replySchedule) recordReviewHead(k state.PRKey, head string) {
 	if head == "" {
 		return
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.reviewHeads == nil {
-		r.reviewHeads = make(map[state.PRKey]reviewHeadRecord)
-	}
+	tr := r.ensureHeadTrack(k)
 	r.reviewHeadSeq++
-	r.reviewHeads[k] = reviewHeadRecord{head: head, seq: r.reviewHeadSeq}
+	tr.reviewHead = head
+	tr.reviewSeq = r.reviewHeadSeq
+	if tr.currentHead == "" && !tr.closed {
+		tr.currentHead = head
+		tr.history = append(tr.history, head)
+	}
 }
 
 func (r *replySchedule) currentReviewHeadSeq() uint64 {
@@ -83,13 +126,38 @@ func (r *replySchedule) currentReviewHeadSeq() uint64 {
 	return r.reviewHeadSeq
 }
 
+// resolveReviewHead advances a stale fetchedHead to a newer open head only
+// when the PR is still open, a whole-PR review started or discovered that
+// current head after beforeSeq, and the engine's chronological observed head
+// history proves fetchedHead was superseded by that later head. An unseen or
+// fresher fetchedHead from GitHub is never downgraded.
 func (r *replySchedule) resolveReviewHead(k state.PRKey, fetchedHead string, beforeSeq uint64) string {
+	if fetchedHead == "" {
+		return fetchedHead
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if rec, ok := r.reviewHeads[k]; ok && rec.seq > beforeSeq && rec.head != "" && !strings.EqualFold(rec.head, fetchedHead) {
-		return rec.head
+	tr := r.prHeads[k]
+	if tr == nil || tr.closed {
+		return fetchedHead
 	}
-	return fetchedHead
+	if tr.reviewHead == "" || tr.reviewSeq <= beforeSeq || strings.EqualFold(tr.reviewHead, fetchedHead) {
+		return fetchedHead
+	}
+	if !strings.EqualFold(tr.currentHead, tr.reviewHead) {
+		return fetchedHead
+	}
+	lastFetched := -1
+	for i := len(tr.history) - 1; i >= 0; i-- {
+		if strings.EqualFold(tr.history[i], fetchedHead) {
+			lastFetched = i
+			break
+		}
+	}
+	if lastFetched < 0 || lastFetched >= len(tr.history)-1 {
+		return fetchedHead
+	}
+	return tr.reviewHead
 }
 
 func (e *Engine) tryEnterActorRepo(repo string) bool {
@@ -394,8 +462,11 @@ func (e *Engine) startReplies() {
 	// awaiting verification. Only a known closure excludes a PR from discovery.
 	closed := map[state.PRKey]bool{}
 	for key, pr := range e.prs {
-		if pr.obs != nil && pr.obs.State == "closed" {
-			closed[key] = true
+		if pr.obs != nil {
+			r.recordObservedHead(key, pr.obs.State, pr.obs.HeadSHA)
+			if pr.obs.State == "closed" {
+				closed[key] = true
+			}
 		}
 	}
 	if len(monitored) == 0 {
@@ -475,10 +546,10 @@ func (e *Engine) startReplies() {
 			err := followup.PollWithCommit(ctx, e.store, c, login, repo, idx, enabled, func() followup.Index { return freshRepoIndex(repo) }, commitPoll)
 			if err == nil {
 				idx = freshRepoIndex(repo)
-				beforeSeq := e.replies.currentReviewHeadSeq()
 				err = followup.QueueRechecksWithOptions(ctx, e.store, e.book, c, login, repo, idx, e.clock.Now(), followup.QueueOptions{
-					Commit: commitRepo,
-					ResolveHead: func(k state.PRKey, fetchedHead string) string {
+					Commit:  commitRepo,
+					HeadSeq: e.replies.currentReviewHeadSeq,
+					ResolveHead: func(k state.PRKey, fetchedHead string, beforeSeq uint64) string {
 						return e.replies.resolveReviewHead(k, fetchedHead, beforeSeq)
 					},
 				})

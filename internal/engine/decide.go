@@ -254,6 +254,9 @@ func (e *Engine) decideAndDispatch(keys []state.PRKey) {
 }
 
 func (e *Engine) applyDecision(pr *prState, d policy.Decision, now time.Time) {
+	if pr.obs != nil {
+		e.replies.recordObservedHead(pr.key, pr.obs.State, pr.obs.HeadSHA)
+	}
 	if d.Trigger == policy.TriggerBatchRetry && d.RequestID != "" && e.batchCleanup[pr.key] == d.RequestID {
 		d = policy.Decision{Action: policy.ActionWait, Reason: policy.ReasonPersistenceFailed, MatchedRuleIndex: -1}
 	}

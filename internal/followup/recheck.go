@@ -177,7 +177,8 @@ func findRetryTarget(b *Inbox, book *state.Book, k state.PRKey, thread Thread, t
 // QueueOptions configures local commit hooks for QueueRechecksWithOptions.
 type QueueOptions struct {
 	Commit      func(func() error) error
-	ResolveHead func(k state.PRKey, fetchedHead string) string
+	HeadSeq     func() uint64
+	ResolveHead func(k state.PRKey, fetchedHead string, beforeSeq uint64) string
 }
 
 // PendingCommandFindings returns finding IDs on k that already have a
@@ -292,6 +293,7 @@ func QueueRechecksWithOptions(ctx context.Context, st *state.Store, book *state.
 	}
 	type fetchedPR struct {
 		key              state.PRKey
+		beforeSeq        uint64
 		clearFailure     bool
 		failure          *PRFailure
 		pr               gh.PR
@@ -312,6 +314,10 @@ func QueueRechecksWithOptions(ctx context.Context, st *state.Store, book *state.
 		}
 		if fail, ok := b.PRFailures[k.Number]; ok && now.Before(fail.NextTryAt) {
 			continue
+		}
+		var beforeSeq uint64
+		if opts.HeadSeq != nil {
+			beforeSeq = opts.HeadSeq()
 		}
 		pr, err := c.GetPR(ctx, k.Owner, k.Repo, k.Number)
 		if err != nil {
@@ -351,6 +357,7 @@ func QueueRechecksWithOptions(ctx context.Context, st *state.Store, book *state.
 		})
 		f := fetchedPR{
 			key:              k,
+			beforeSeq:        beforeSeq,
 			clearFailure:     true,
 			pr:               pr,
 			comments:         comments,
@@ -462,10 +469,11 @@ func QueueRechecksWithOptions(ctx context.Context, st *state.Store, book *state.
 			live := Build(book.PublishedPR(f.key), Snapshot{PR: f.pr, Monitored: true, ViewerID: viewer, Comments: f.comments})
 			head := f.pr.HeadSHA
 			if opts.ResolveHead != nil {
-				if resolved := opts.ResolveHead(f.key, head); resolved != "" {
+				if resolved := opts.ResolveHead(f.key, head, f.beforeSeq); resolved != "" {
 					head = resolved
 				}
 			}
+			var rejectedFindings map[string]bool
 			for _, row := range f.rows {
 				if f.incomplete[row.ID] {
 					if f.deleteIncomplete[row.ID] {
@@ -479,10 +487,22 @@ func QueueRechecksWithOptions(ctx context.Context, st *state.Store, book *state.
 				delete(b.Pending, row.ID)
 				dirty = true
 				if !ok || r.InReplyToID != row.InReplyToID || r.Body != row.Body || r.AuthorID != row.AuthorID || row.CreatedAt.Before(b.Enabled) {
+					if ok && !thread.retryOnly() {
+						if rejectedFindings == nil {
+							rejectedFindings = make(map[string]bool)
+						}
+						rejectedFindings[thread.Finding.ID] = true
+					}
 					continue
 				}
 				reason, command := ParseRecheck(r.Body)
 				if !command {
+					if !thread.retryOnly() {
+						if rejectedFindings == nil {
+							rejectedFindings = make(map[string]bool)
+						}
+						rejectedFindings[thread.Finding.ID] = true
+					}
 					continue
 				}
 				t := Trigger{CommentID: r.ID, AuthorID: r.AuthorID, UpdatedAt: row.UpdatedAt, Body: r.Body, Reason: reason}
@@ -507,6 +527,34 @@ func QueueRechecksWithOptions(ctx context.Context, st *state.Store, book *state.
 						group.Triggers = append(group.Triggers, t)
 					} else {
 						b.enqueue(thread, head, t)
+					}
+				} else if !thread.retryOnly() {
+					if rejectedFindings == nil {
+						rejectedFindings = make(map[string]bool)
+					}
+					rejectedFindings[thread.Finding.ID] = true
+				}
+			}
+			// If an unverified command was rejected after a push review already
+			// ran on head without consuming an earlier authorized open-finding
+			// request (held because of that pending command), advance the
+			// unconsumed request to head so it is not orphaned on the old head.
+			if len(rejectedFindings) > 0 && head != "" {
+				_, _, reviewedHeads := book.Facts(f.key)
+				coveredHeads := book.CoveredHeads(f.key)
+				lowerHead := strings.ToLower(head)
+				if reviewedHeads[lowerHead] || coveredHeads[lowerHead] {
+					for i := range b.Rechecks {
+						q := &b.Rechecks[i]
+						if q.PR != f.key || !rejectedFindings[q.FindingID] || strings.EqualFold(q.Head, head) {
+							continue
+						}
+						row, ok := book.RecheckTarget(f.key, q.Key())
+						if !ok || row.ClosedByRecheck() || row.HasRecheckHandoff() {
+							continue
+						}
+						q.Head = head
+						dirty = true
 					}
 				}
 			}
