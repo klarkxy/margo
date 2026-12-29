@@ -1,9 +1,12 @@
 package tray
 
 import (
+	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -36,6 +39,59 @@ func focusModelInput(t *testing.T, a *App, tt *ui.Tester) {
 	tt.Frame()
 	if !tt.Focused(a.T("pr.model")) || !tt.TextInputState().Active {
 		t.Fatalf("model input did not take focus at %+v", input.Bounds)
+	}
+}
+
+func TestModelPickerDirectInput(t *testing.T) {
+	for _, tc := range []struct {
+		input, want string
+		enter       bool
+	}{
+		{"gateway/org/beta", "gateway/org/beta", false},
+		{"alpha", "gateway/alpha", true},
+		{"custom-id", "custom-id", false},
+		{"//vendor/name", "//vendor/name", true},
+		{"missing/alpha", "@daily", false},
+		{"gateway/", "@daily", false},
+		{"unknown/", "@daily", true},
+		{"@missing", "@daily", true},
+		{"@broken", "@daily", false},
+		{"gateway/unsupported", "@daily", true},
+		{"", "", false},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			f := modelTestClient()
+			f.config.Config.Pools["broken"] = store.PoolConfig{Models: []string{"unknown/id"}}
+			a, tt := modelWindow(t, f)
+			no := false
+			a.models.catalog = map[string][]llm.ProviderModel{"gateway": {{ID: "unsupported", ToolCall: &no}}}
+			click(t, tt, a.T("field.model"))
+			if tc.input == "" {
+				tt.Key(ui.Ctrl, ui.KeyA)
+				tt.Key(0, ui.KeyBackspace)
+			} else {
+				tt.Type(tc.input)
+			}
+			tt.Frame()
+			if f.called("save config") || a.cfg.work.Model != "@daily" {
+				t.Fatal("typing a partial model wrote the draft")
+			}
+			for _, control := range tt.AccessAll() {
+				if control.Name == a.T("field.model") && control.Value != tc.input {
+					t.Errorf("input = %q, want %q", control.Value, tc.input)
+				}
+			}
+			if tc.enter {
+				tt.Key(0, ui.KeyEnter)
+			} else {
+				tt.Key(0, ui.KeyTab)
+			}
+			tt.Frame()
+			waitForApplied(t, a, tt)
+			if a.cfg.base.Model != tc.want || a.cfg.dirty() || f.called("save config") != (tc.want != "@daily") {
+				t.Fatalf("base=%q draft=%q save=%t err=%q toasts=%q", a.cfg.base.Model, a.cfg.work.Model, f.called("save config"), a.cfg.saveErr, a.toasts)
+			}
+		})
 	}
 }
 
@@ -86,6 +142,103 @@ func TestModelSettingsLimits(t *testing.T) {
 	waitForApplied(t, a, tt)
 	if got := a.cfg.base.Models["gateway/custom"]; got != (store.ModelSettings{MaxConcurrency: 3}) {
 		t.Fatalf("clear changed other settings or retained a limit: %+v", got)
+	}
+}
+
+func TestModelOptionsAndAliases(t *testing.T) {
+	f := modelTestClient()
+	cfg := &f.config.Config
+	cfg.Models = map[string]store.ModelSettings{"alpha": {ContextWindow: 50000}, "gateway/alpha": {MaxOutput: 8000}}
+	cfg.Pools["legacy"] = store.PoolConfig{Models: []string{"missing/id", "beta"}}
+	cfg.Pools["incompatible"] = store.PoolConfig{Models: []string{"no-tools"}}
+	cfg.Pools["duplicate"] = store.PoolConfig{Models: []string{"alpha", "gateway/alpha"}}
+	a := newTestApp(f)
+	a.drain()
+	no := false
+	a.models.catalog = map[string][]llm.ProviderModel{"gateway": {{ID: "alpha"}, {ID: "no-tools", ToolCall: &no}}}
+	before := cloneConfig(a.cfg.work)
+	if got := a.modelOptions(true); !slices.Equal(got, []string{"@daily", "gateway/alpha", "gateway/beta"}) {
+		t.Fatalf("options = %v", got)
+	}
+	if !modelAliasExists(*cfg, "//alpha", "") || !modelAliasExists(*cfg, "alpha", "alpha") {
+		t.Fatal("alias not detected")
+	}
+	if !reflect.DeepEqual(a.cfg.work, before) || f.called("save config") {
+		t.Fatal("listing options rewrote legacy entries")
+	}
+}
+
+func TestModelPickerInterruptions(t *testing.T) {
+	for _, mode := range []string{"escape", "hidden", "tray", "reload", "external", "conflict", "reconnect", "account"} {
+		t.Run(mode, func(t *testing.T) {
+			f := modelTestClient()
+			a, tt := modelWindow(t, f)
+			click(t, tt, a.T("field.model"))
+			tt.Type("partial")
+			tt.Frame()
+			switch mode {
+			case "escape":
+				tt.Key(0, ui.KeyEscape)
+			case "hidden":
+				tt.SetWindowHidden(true)
+				tt.Frame()
+				tt.SetWindowHidden(false)
+			case "tray":
+				a.SetWindowVisible(false)
+				tt.SetFocused(false)
+				a.SetWindowVisible(true)
+				tt.SetFocused(true)
+			case "reload":
+				a.jumpSettings("overview")
+				syncFrame(a, tt)
+				a.jumpSettings("models")
+			case "external":
+				f.config.Revision = "external"
+				if _, err := a.Refresh(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				a.drain()
+			case "conflict":
+				a.cfg.remoteRev = "external"
+			case "reconnect":
+				a.snap.generation++
+			case "account":
+				a.snap.accountEpoch++
+			}
+			syncFrame(a, tt)
+			tt.Key(0, ui.KeyTab)
+			tt.Frame()
+			waitForApplied(t, a, tt)
+			if a.cfg.dirty() || a.cfg.work.Model != "@daily" || f.called("save config") {
+				t.Fatalf("interruption committed a partial name: %q, %q", a.cfg.work.Model, a.cfg.saveErr)
+			}
+		})
+	}
+}
+
+func TestModelPickerManualAndDialogDrafts(t *testing.T) {
+	f := modelTestClient()
+	a, tt := newWindow(t, f)
+	click(t, tt, a.T("pr.manual"))
+	settleFrames(tt)
+	click(t, tt, a.T("field.model"))
+	tt.Type("gateway/one-off")
+	tt.Key(0, ui.KeyTab)
+	tt.Frame()
+	if a.prs.manual.params.Model != "gateway/one-off" || a.cfg.dirty() || f.called("save config") {
+		t.Fatalf("manual override=%q, default=%q", a.prs.manual.params.Model, a.cfg.work.Model)
+	}
+	click(t, tt, a.T("common.cancel"))
+	a.jumpSettings("models")
+	syncFrame(a, tt)
+	a.openSingle("")
+	syncFrame(a, tt)
+	focusModelInput(t, a, tt)
+	tt.Type("unknown/one-off")
+	tt.Frame()
+	click(t, tt, a.T("common.done"))
+	if !a.models.individualOpen || !tt.HasText(a.T("model.badName")) || a.cfg.dirty() || f.called("save config") {
+		t.Fatal("unknown provider accepted")
 	}
 }
 

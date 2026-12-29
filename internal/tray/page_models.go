@@ -37,57 +37,6 @@ func moveItem[T any](rows []T, from, to int) {
 	rows[to] = item
 }
 
-func (a *App) modelOptions(pools bool) []string {
-	cfg := a.cfg.work
-	var opts []string
-	for name, list := range a.models.catalog {
-		if !a.providerMatches(name) {
-			continue
-		}
-		for _, m := range list {
-			if m.ProviderRejectsTools() {
-				continue
-			}
-			opts = append(opts, modelRef(name, m.ID))
-		}
-	}
-	for name, p := range cfg.Pools {
-		if pools {
-			opts = append(opts, "@"+name)
-		}
-		opts = append(opts, p.Models...)
-	}
-	if cfg.Model != "" && (pools || !store.IsPoolSyntax(cfg.Model)) {
-		opts = append(opts, cfg.Model)
-	}
-	for key := range cfg.Models {
-		if !store.IsPoolSyntax(key) {
-			opts = append(opts, key)
-		}
-	}
-	for _, r := range cfg.Repos {
-		if r.Model != "" && !store.IsPoolSyntax(r.Model) {
-			opts = append(opts, r.Model)
-		}
-	}
-	slices.Sort(opts)
-	return slices.Compact(opts)
-}
-
-func (a *App) modelPicker(key string, value *string, inherited string) {
-	hint := a.T("model.choosePlaceholder")
-	if inherited != "" {
-		hint = a.Tf("common.inherit", inherited)
-	}
-	valSig := bindSignal(a, value)
-	ui.Combobox(valSig, func() []string {
-		a.watch()
-		return a.modelOptions(true)
-	}).Placeholder(hint).Key(key).Label(a.T("field.model")).Style(grow1, s.MaxWidth(380)).OnChange(func() {
-		a.changeSetting(func() { *value = valSig.Peek() })
-	})
-}
-
 func (a *App) protocolField(p *string) {
 	optChoice(a, a.T("model.protocol"), "", p, a.choices(store.ProtocolOpenAIChat, store.ProtocolOpenAIResponses, store.ProtocolAnthropic), a.T("set.automatic"))
 }
@@ -441,11 +390,13 @@ func (a *App) modelDialogs() {
 
 func init() {
 	register(map[string]msg{
-		"model.choosePlaceholder": {"选择或输入 provider/model 或 @模型池", "Choose provider/model or @pool", "provider/model または @プールを選択"},
+		"model.choosePlaceholder": {"选择或输入模型名或 @模型池", "Choose or enter a model or @pool", "モデル名または @プールを選択・入力"},
 		"model.idHint":            {"模型名或 provider/model", "Model ID or provider/model", "モデル名または provider/model"},
+		"model.syntax":            {"首选供应商可直接填模型名，名称含 / 时在前面加 //。也可填 provider/model 或 @模型池。", "For the preferred provider, enter a model ID. Prefix IDs containing / with //. You can also use provider/model or @pool.", "優先プロバイダーではモデル名を入力します。/ を含む名前は先頭に // を付けます。provider/model または @プールも使えます。"},
 		"model.needProvider":      {"请先添加供应商", "Add a provider first", "先にプロバイダーを追加してください"},
 		"model.badName":           {"请检查模型名和供应商名称", "Check the model ID and provider name", "モデル名とプロバイダー名を確認してください"},
 		"model.noTools":           {"该模型不支持工具调用", "This model does not support tool calls", "このモデルはツール呼び出しに対応していません"},
+		"model.badPool":           {"模型池不存在或成员不可用", "This pool is missing or has unavailable members", "プールが存在しないか、利用できないモデルが含まれています"},
 		"model.duplicateMember":   {"模型池已包含此模型", "This model is already in the pool", "このモデルは既にプールに含まれています"},
 		"model.duplicateSetting":  {"该模型已有设置，请编辑已有条目", "Settings already exist for this model. Edit the existing entry.", "このモデルには設定があります。既存の項目を編集してください。"},
 		"model.alias":             {"另有设置指向同一模型", "Another entry targets this model", "同じモデルを指す設定が他にもあります"},
