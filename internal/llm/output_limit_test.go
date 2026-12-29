@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -140,6 +141,58 @@ func TestExplicitMaxOutputAnthropicRetry(t *testing.T) {
 	if got := calls.Load(); got != 3 {
 		t.Fatalf("got %d requests, want first attempt, fallback and cached follow-up", got)
 	}
+}
+
+func TestExplicitMaxOutputTracksCatalogChanges(t *testing.T) {
+	ResetRemoteModelsCacheForTest()
+	t.Cleanup(ResetRemoteModelsCacheForTest)
+	t.Cleanup(setModelsSnapshotForTest(&ModelsSnapshot{Providers: map[string]map[string]ModelMetadata{
+		"test": {"model": {ContextWindow: 6144, MaxOutput: 2048}},
+	}}))
+	const base = "https://output.invalid"
+	SetOfficialProviderHostForTest(t, base, "test")
+	cfg := store.Config{
+		Providers: []store.ProviderConfig{{Name: "test", Protocol: ProtocolOpenAIChat, BaseURL: base}},
+		Models:    map[string]store.ModelSettings{"test/model": {MaxOutput: 8192}},
+	}
+	resolve := func() *Client {
+		t.Helper()
+		r, err := ClientForModel(t.Context(), cfg, "test/model")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r.Client
+	}
+	cold := resolve()
+	key := remoteModelsCacheKey(cold.Provider)
+	cache := func(window, output int, age time.Duration) {
+		remoteModelsCacheMu.Lock()
+		defer remoteModelsCacheMu.Unlock()
+		remoteModelsCache[key] = remoteModelsCacheEntry{
+			models:    []ProviderModel{{ID: "model", ContextWindow: window, MaxOutput: output}},
+			fetchedAt: time.Now().Add(-age),
+		}
+	}
+	cache(32000, 4096, 0)
+	warm := resolve()
+	check := func(want int) {
+		t.Helper()
+		for i, c := range []*Client{cold, warm, resolve()} {
+			sent := captureClientWireRequest(t, c, Request{Model: "model"})["max_completion_tokens"]
+			if got := c.EffectiveMaxTokens("model", "", 0); got != want || sent != float64(want) {
+				t.Errorf("client %d reserved %d, sent %v, want %d", i, got, sent, want)
+			}
+		}
+	}
+	check(4096)
+	cache(32000, 10000, 0)
+	check(8192)
+	cache(0, 8000, 0)
+	check(6144)
+	cache(32000, 0, 0)
+	check(2048)
+	cache(32000, 4096, 2*remoteModelsCacheTTL)
+	check(2048)
 }
 
 func TestExplicitMaxOutputProviderLimits(t *testing.T) {

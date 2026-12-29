@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/secret"
+	"github.com/klarkxy/margo/internal/store"
 )
 
 type anthropicRetryStream struct{ *fakeStreamer }
@@ -15,6 +17,36 @@ type anthropicRetryStream struct{ *fakeStreamer }
 func (anthropicRetryStream) EffectiveMaxTokens(model, effort string, limit int) int {
 	client := llm.Client{Provider: llm.Provider{Protocol: llm.ProtocolAnthropic}}
 	return client.EffectiveMaxTokens(model, effort, limit)
+}
+
+func TestTextCompletionReservesExplicitOutputLimit(t *testing.T) {
+	secret.UseMemoryForTest(t)
+	cfg := RunConfig{Model: "fake", MaxTurns: 2, ContextWindow: 32000, Effort: "high"}
+	req := llm.Request{Model: cfg.Model, Effort: cfg.Effort}
+	next := []llm.Message{llm.TextMessage("assistant", "cut"), llm.TextMessage("user", "Finish.")}
+	const room = 512
+	input := cfg.ContextWindow - retryWindowMargin - EstimateMessagesTokens(next) - room
+	check := func(client Streamer, want StopReason) {
+		t.Helper()
+		if got := prepareTextCompletion(client, &cfg, 1, 0, input, req, next); got != want || cfg.Effort != req.Effort {
+			t.Errorf("stop reason %q, effort %q, want %q and %q", got, cfg.Effort, want, req.Effort)
+		}
+	}
+	check(&fakeStreamer{}, StopReasonContextWindow)
+	for _, limit := range []int{0, room + 1, room} {
+		resolved, err := llm.ClientForModel(t.Context(), store.Config{
+			Providers: []store.ProviderConfig{{Name: "test", Protocol: llm.ProtocolOpenAIChat, BaseURL: "https://output.invalid"}},
+			Models:    map[string]store.ModelSettings{"test/fake": {MaxOutput: limit}},
+		}, "test/fake")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if limit == room {
+			check(resolved.Client, StopReasonNone)
+		} else {
+			check(resolved.Client, StopReasonContextWindow)
+		}
+	}
 }
 
 func TestTextCompletionRetryFitsWireLimit(t *testing.T) {

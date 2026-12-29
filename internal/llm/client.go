@@ -520,12 +520,14 @@ func (c *Client) outputLimit(model string) int {
 	if c.maxOutput <= 0 || model != c.outputModel {
 		return 0
 	}
-	// The runner may have populated the catalog after ClientForModel
-	// while looking up the context window. Never fetch it for this cap.
-	if m, ok := cachedRemoteProviderModel(c.Provider, model); ok {
-		return lowerOutputLimit(c.maxOutput, m.ContextWindow, m.MaxOutput)
+	// The catalog can warm, refresh or expire after ClientForModel. Use
+	// the snapshot only for missing fields, without fetching the catalog.
+	m, ok := cachedRemoteProviderModel(c.Provider, model)
+	if !ok {
+		m = ProviderModel{ID: model}
 	}
-	return c.maxOutput
+	m = enrichProviderModelWithSnapshot(c.Provider, m)
+	return lowerOutputLimit(c.maxOutput, m.ContextWindow, m.MaxOutput)
 }
 
 // EffectiveMaxTokens reports the output reservation the protocol will send,

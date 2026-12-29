@@ -593,10 +593,10 @@ func ClientForModel(ctx context.Context, cfg store.Config, model string) (*Resol
 		meta = mergeModelMetadata(meta, snap)
 	}
 	client := &Client{Provider: provider, UserAgent: "Margo/" + Version, IdleTimeout: 120 * time.Second}
-	// Keep smaller known limits before applying the metadata overrides.
+	// Only configured limits are fixed for the lifetime of the client.
 	if explicitMaxOutput > 0 {
 		client.outputModel = modelID
-		client.maxOutput = lowerOutputLimit(explicitMaxOutput, explicitContextWindow, meta.ContextWindow, meta.MaxOutput)
+		client.maxOutput = lowerOutputLimit(explicitMaxOutput, explicitContextWindow)
 	}
 	var explicitContext bool
 	meta, explicitContext = applyExplicitModelLimits(meta, explicitContextWindow, explicitMaxOutput)

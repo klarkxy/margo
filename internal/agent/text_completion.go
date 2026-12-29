@@ -41,10 +41,10 @@ func prepareTextCompletion(client Streamer, cfg *RunConfig, turn, tokens, report
 			limit = min(limit, cfg.MaxTokens-tokens)
 		}
 	}
-	if limit <= 0 || limit > room {
+	if limit <= 0 || room <= 0 {
 		return StopReasonContextWindow
 	}
-	// Some protocols raise the requested output limit to fit thinking.
+	// The model cap can lower the reservation, and thinking can raise it.
 	// Use the effective effort, including any earlier stream downgrade.
 	if wire, ok := client.(interface {
 		EffectiveMaxTokens(model, effort string, limit int) int
@@ -62,6 +62,8 @@ func prepareTextCompletion(client Streamer, cfg *RunConfig, turn, tokens, report
 			return StopReasonContextWindow
 		}
 		cfg.Effort = ""
+	} else if limit > room {
+		return StopReasonContextWindow
 	}
 	return StopReasonNone
 }
