@@ -13,18 +13,18 @@ func TestPoolsAndRoutesValidationAndMatching(t *testing.T) {
 	cfg.Model = "@daily"
 	cfg.Providers = []ProviderConfig{
 		{Name: "upstream", BaseURL: "https://upstream.example/v1"},
-		{Name: "a6api", BaseURL: "https://a6api.example/v1"},
+		{Name: "backup", BaseURL: "https://backup.example/v1"},
 	}
 	cfg.Pools = map[string]PoolConfig{
 		"daily": {
 			Strategy:    PoolStrategyFailover,
-			Models:      []string{"upstream/deepseek-v4.1-flash", "a6api/glm-5.3-flash"},
+			Models:      []string{"upstream/deepseek-v4.1-flash", "backup/glm-5.3-flash"},
 			Effort:      "medium",
 			IdleTimeout: "90s",
 		},
 		"heavy": {
 			Strategy: PoolStrategyRoundRobin,
-			Models:   []string{"upstream/claude-opus-5.5", "a6api/claude-opus-5.5"},
+			Models:   []string{"upstream/claude-opus-5.5", "backup/claude-opus-5.5"},
 			Effort:   "high",
 		},
 	}
@@ -44,14 +44,14 @@ func TestPoolsAndRoutesValidationAndMatching(t *testing.T) {
 			Timeout:   "25m",
 		},
 		{
-			Name:  "feicraft-org",
-			Repos: []string{"Fei-Craft/*", "!Fei-Craft/legacy-*"},
+			Name:  "partner-org",
+			Repos: []string{"partner/*", "!partner/legacy-*"},
 			Model: "@heavy",
 			Plan:  "survey",
 		},
 		{
-			Name:  "dsh-repos",
-			Repos: []string{"klarkxy/dsh-*"},
+			Name:  "tools-repos",
+			Repos: []string{"acme/tools-*"},
 			Model: "@daily",
 		},
 	}
@@ -68,18 +68,18 @@ func TestPoolsAndRoutesValidationAndMatching(t *testing.T) {
 		t.Fatalf("UnknownConfigKeys = %#v, err = %v", unknown, err)
 	}
 
-	// Composable route layering: external CONTRIBUTOR on Fei-Craft/DS-Bot gets
+	// Composable route layering: external CONTRIBUTOR on partner/service gets
 	// intensity/effort/timeout from route[1] and model=@heavy + plan=survey from route[2]!
 	resolved, err := ResolveRunFor(cfg, RunScope{
-		RepoName:          "Fei-Craft/DS-Bot",
+		RepoName:          "partner/service",
 		Author:            "ext-dev",
 		AuthorAssociation: "CONTRIBUTOR",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if resolved.Model != "@heavy" || resolved.ModelSource != "route feicraft-org" {
-		t.Fatalf("model = %q (%s), want @heavy (route feicraft-org)", resolved.Model, resolved.ModelSource)
+	if resolved.Model != "@heavy" || resolved.ModelSource != "route partner-org" {
+		t.Fatalf("model = %q (%s), want @heavy (route partner-org)", resolved.Model, resolved.ModelSource)
 	}
 	if resolved.Intensity != IntensityHeavy || resolved.IntensitySource != "routes[1] (external-contributor)" {
 		t.Fatalf("intensity = %q (%s)", resolved.Intensity, resolved.IntensitySource)
@@ -91,10 +91,10 @@ func TestPoolsAndRoutesValidationAndMatching(t *testing.T) {
 		t.Fatalf("timeout = %v, want 25m", resolved.Timeout)
 	}
 
-	// Negated repo exclusion: Fei-Craft/legacy-app skips feicraft-org route and falls back to global @daily + pool effort/idle_timeout
+	// Negated repo exclusion: partner/legacy-app skips partner-org route and falls back to global @daily + pool effort/idle_timeout
 	legacyRun, err := ResolveRunFor(cfg, RunScope{
-		RepoName:          "Fei-Craft/legacy-app",
-		Author:            "klarkxy",
+		RepoName:          "partner/legacy-app",
+		Author:            "alice",
 		AuthorAssociation: "OWNER",
 	})
 	if err != nil {
@@ -106,7 +106,7 @@ func TestPoolsAndRoutesValidationAndMatching(t *testing.T) {
 
 	// Bot login wildcard matches route[0]
 	botRun, err := ResolveRunFor(cfg, RunScope{
-		RepoName: "Fei-Craft/DS-Bot",
+		RepoName: "partner/service",
 		Author:   "dependabot[bot]",
 	})
 	if err != nil {
@@ -118,7 +118,7 @@ func TestPoolsAndRoutesValidationAndMatching(t *testing.T) {
 
 	// ExplainConfig includes pool note and route source
 	explained, err := ExplainConfig(cfg, ExplainScope{
-		RepoName:          "Fei-Craft/DS-Bot",
+		RepoName:          "partner/service",
 		Author:            "ext-dev",
 		AuthorAssociation: "CONTRIBUTOR",
 	})
@@ -131,7 +131,7 @@ func TestPoolsAndRoutesValidationAndMatching(t *testing.T) {
 			modelSetting = s
 		}
 	}
-	if modelSetting.Value != "@heavy" || modelSetting.Source != "routes[2] (feicraft-org)" || !strings.Contains(modelSetting.Note, "strategy=round_robin") {
+	if modelSetting.Value != "@heavy" || modelSetting.Source != "routes[2] (partner-org)" || !strings.Contains(modelSetting.Note, "strategy=round_robin") {
 		t.Fatalf("explained model = %#v", modelSetting)
 	}
 

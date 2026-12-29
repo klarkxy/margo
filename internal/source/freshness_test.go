@@ -241,7 +241,7 @@ func TestGeneratedAndMinifiedBundleDetection(t *testing.T) {
 	writeFile(t, dir, "pkg/relay.ts", "/* @generated */\nexport const x = 1;\n")
 	// 6. Minified single-line JS without .min.js suffix.
 	writeFile(t, dir, "web/compiled.js", "(()=>{var a=1;"+strings.Repeat("a+=1;", 900)+"return a;})();\n")
-	// 7. Large unminified esbuild bundle (> 3000 lines, like ds-bot/client.js) -> MUST be generated, NOT size limit!
+	// 7. Large unminified esbuild bundle (> 3000 lines, like web/client.js) -> MUST be generated, NOT size limit!
 	var bundle strings.Builder
 	bundle.WriteString("var __commonJS = (cb, mod) => () => (mod || cb((mod = { exports: {} }).exports, mod), mod.exports);\n")
 	bundle.WriteString("var __toESM = (mod) => mod;\n")
@@ -249,7 +249,7 @@ func TestGeneratedAndMinifiedBundleDetection(t *testing.T) {
 		bundle.WriteString("function f() { return 1; }\n")
 	}
 	bundle.WriteString("//# sourceMappingURL=client.js.map\n")
-	writeFile(t, dir, "ds-bot/client.js", bundle.String())
+	writeFile(t, dir, "web/client.js", bundle.String())
 	// 8. Custom glob-matched file.
 	writeFile(t, dir, "custom/output.dat", "generated payload\n")
 	// 9. Explicit linguist-generated=false overrides filename heuristic.
@@ -287,7 +287,7 @@ func TestGeneratedAndMinifiedBundleDetection(t *testing.T) {
 		"api/v1/zz_generated.deepcopy.go",
 		"pkg/relay.ts",
 		"web/compiled.js",
-		"ds-bot/client.js",
+		"web/client.js",
 		"custom/output.dat",
 		"vendor/lib.js",
 	}

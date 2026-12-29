@@ -40,7 +40,7 @@ func TestF58DiscoveryAndEmptyVariant(t *testing.T) {
 			now := time.Unix(1733000000, 0)
 			var primary, affiliated []map[string]any
 			add := func(name string, fork, archived, private bool) {
-				r := map[string]any{"full_name": "klarkxy/" + name, "fork": fork, "archived": archived, "private": private}
+				r := map[string]any{"full_name": "reviewer/" + name, "fork": fork, "archived": archived, "private": private}
 				if private {
 					affiliated = append(affiliated, r)
 				} else {
@@ -50,22 +50,22 @@ func TestF58DiscoveryAndEmptyVariant(t *testing.T) {
 			for i := 1; i <= 20; i++ {
 				add(fmt.Sprintf("archive-%02d", i), i == 1, true, false)
 			}
-			add("DeepSeek-Bot", true, false, false)
+			add("forked-app", true, false, false)
 			for i := 1; i <= 15; i++ {
 				add(fmt.Sprintf("fork-%02d", i), true, false, false)
 			}
-			for _, name := range []string{"dsh-spaces", "ds-dot", "dsh-plugins", "margo"} {
+			for _, name := range []string{"spaces", "dot", "plugins", "app"} {
 				add(name, false, false, false)
 			}
 			for i := 1; i <= 18; i++ {
 				add(fmt.Sprintf("empty-%02d", i), false, false, i > 14)
 			}
-			affiliated = append(affiliated, map[string]any{"full_name": "KLARKXY/MARGO"}, map[string]any{"full_name": "someone/extra"})
+			affiliated = append(affiliated, map[string]any{"full_name": "REVIEWER/APP"}, map[string]any{"full_name": "someone/extra"})
 			var calls atomic.Int32
 			w := roundWatcher(t, Options{Now: func() time.Time { return now }}, func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/user":
-					fmt.Fprint(w, `{"login":"klarkxy"}`)
+					fmt.Fprint(w, `{"login":"reviewer"}`)
 				case "/user/repos":
 					if r.URL.Query().Has("affiliation") {
 						_ = json.NewEncoder(w).Encode(affiliated)
@@ -77,7 +77,7 @@ func TestF58DiscoveryAndEmptyVariant(t *testing.T) {
 				case "/graphql":
 					var req struct{ Variables map[string]string }
 					_ = json.NewDecoder(r.Body).Decode(&req)
-					fmt.Fprintf(w, `{"data":{"viewer":{"login":"klarkxy"},"repository":{"nameWithOwner":"klarkxy/%s","isPrivate":false,"viewerPermission":"WRITE","pullRequests":{"totalCount":0}}}}`, req.Variables["name"])
+					fmt.Fprintf(w, `{"data":{"viewer":{"login":"reviewer"},"repository":{"nameWithOwner":"reviewer/%s","isPrivate":false,"viewerPermission":"WRITE","pullRequests":{"totalCount":0}}}}`, req.Variables["name"])
 				default:
 					if !strings.HasSuffix(r.URL.Path, "/pulls") {
 						t.Errorf("unexpected %s", r.URL)
@@ -88,11 +88,11 @@ func TestF58DiscoveryAndEmptyVariant(t *testing.T) {
 						return
 					}
 					switch r.URL.Path {
-					case "/repos/klarkxy/dsh-spaces/pulls":
-						fmt.Fprint(w, `[{"number":61,"user":{"login":"klarkxy"},"author_association":"OWNER","head":{"sha":"h"},"state":"open","requested_reviewers":[]}]`)
-					case "/repos/klarkxy/ds-dot/pulls":
-						fmt.Fprint(w, `[{"number":232,"user":{"login":"guest-a"},"author_association":"CONTRIBUTOR","head":{"sha":"h"},"state":"open","requested_reviewers":[{"login":"klarkxy"}]}]`)
-					case "/repos/klarkxy/dsh-plugins/pulls":
+					case "/repos/reviewer/spaces/pulls":
+						fmt.Fprint(w, `[{"number":61,"user":{"login":"reviewer"},"author_association":"OWNER","head":{"sha":"h"},"state":"open","requested_reviewers":[]}]`)
+					case "/repos/reviewer/dot/pulls":
+						fmt.Fprint(w, `[{"number":232,"user":{"login":"guest-a"},"author_association":"CONTRIBUTOR","head":{"sha":"h"},"state":"open","requested_reviewers":[{"login":"reviewer"}]}]`)
+					case "/repos/reviewer/plugins/pulls":
 						fmt.Fprint(w, `[{"number":110,"user":{"login":"guest-b"},"author_association":"CONTRIBUTOR","head":{"sha":"h"},"state":"open","requested_reviewers":[]}]`)
 					default:
 						fmt.Fprint(w, "[]")
@@ -100,7 +100,7 @@ func TestF58DiscoveryAndEmptyVariant(t *testing.T) {
 				}
 			})
 			cfg := store.DefaultConfig()
-			cfg.Watch.Owners = []string{"klarkxy"}
+			cfg.Watch.Owners = []string{"reviewer"}
 			res := roundPoll(t, w, cfg)
 			snap := w.DiscoverySnapshot()
 			archived, forks, zero, open := 0, 0, 0, 0

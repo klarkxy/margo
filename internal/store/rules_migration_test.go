@@ -12,16 +12,16 @@ func boolPtr(v bool) *bool { return &v }
 
 func TestEvaluateReviewRulesPrecedenceAndNegation(t *testing.T) {
 	routes := []RouteConfig{
-		{Name: "model-only", Repos: []string{"Fei-Craft/*"}, Model: "@cheap"},
+		{Name: "model-only", Repos: []string{"partner/*"}, Model: "@cheap"},
 		{Name: "skip-bots", Authors: []string{"@*bot*"}, Action: RouteActionSkip},
 		{Name: "requested", Who: []string{RouteWhoRequested}, Action: RouteActionReview},
-		{Name: "ds-bot-ext", Repos: []string{"Fei-Craft/DS-Bot", "!Fei-Craft/DS-Bot-archive"}, Authors: []string{"CONTRIBUTOR", "NONE"}, Action: RouteActionReview, AutoPost: boolPtr(false), Model: "@cheap"},
-		{Name: "my-repos", Repos: []string{"klarkxy/*", "!klarkxy/scratch"}, Authors: []string{"OWNER", "MEMBER", "COLLABORATOR"}, Action: RouteActionReview},
+		{Name: "service-ext", Repos: []string{"partner/service", "!partner/service-archive"}, Authors: []string{"CONTRIBUTOR", "NONE"}, Action: RouteActionReview, AutoPost: boolPtr(false), Model: "@cheap"},
+		{Name: "my-repos", Repos: []string{"acme/*", "!acme/scratch"}, Authors: []string{"OWNER", "MEMBER", "COLLABORATOR"}, Action: RouteActionReview},
 	}
 
 	// Model-only rule does not decide action; bot hits skip-bots (#1).
 	d := EvaluateReviewRules(routes, RouteContext{
-		RepoName: "Fei-Craft/DS-Bot", Author: "dependabot[bot]", AuthorAssociation: "NONE", Me: "klarkxy", ReviewersKnown: true,
+		RepoName: "partner/service", Author: "dependabot[bot]", AuthorAssociation: "NONE", Me: "reviewer", ReviewersKnown: true,
 	})
 	if d.State != RuleEvalMatched || d.Index != 1 || d.Action != RouteActionSkip || d.Route.Name != "skip-bots" {
 		t.Fatalf("bot decision = %+v, want #1 skip-bots skip", d)
@@ -29,7 +29,7 @@ func TestEvaluateReviewRulesPrecedenceAndNegation(t *testing.T) {
 
 	// who: requested matches CONTRIBUTOR without being blocked by role.
 	d = EvaluateReviewRules(routes, RouteContext{
-		RepoName: "other/repo", Author: "stranger", AuthorAssociation: "CONTRIBUTOR", Me: "klarkxy", ReviewersKnown: true, RequestedReviewers: []string{"klarkxy"},
+		RepoName: "other/repo", Author: "stranger", AuthorAssociation: "CONTRIBUTOR", Me: "reviewer", ReviewersKnown: true, RequestedReviewers: []string{"reviewer"},
 	})
 	if d.State != RuleEvalMatched || d.Index != 2 || d.Action != RouteActionReview || d.Route.Name != "requested" {
 		t.Fatalf("requested contributor = %+v, want #2 requested review", d)
@@ -37,7 +37,7 @@ func TestEvaluateReviewRulesPrecedenceAndNegation(t *testing.T) {
 
 	// who: requested preserves match when HasPostedDraft is true even if reviewers unknown/empty.
 	d = EvaluateReviewRules(routes, RouteContext{
-		RepoName: "other/repo", Author: "stranger", AuthorAssociation: "NONE", Me: "klarkxy", ReviewersKnown: false, HasPostedDraft: true,
+		RepoName: "other/repo", Author: "stranger", AuthorAssociation: "NONE", Me: "reviewer", ReviewersKnown: false, HasPostedDraft: true,
 	})
 	if d.State != RuleEvalMatched || d.Index != 2 || d.Action != RouteActionReview {
 		t.Fatalf("requested published draft = %+v, want #2 review", d)
@@ -45,18 +45,18 @@ func TestEvaluateReviewRulesPrecedenceAndNegation(t *testing.T) {
 
 	// Negated repo exclusion works.
 	d = EvaluateReviewRules(routes, RouteContext{
-		RepoName: "klarkxy/scratch", Author: "klarkxy", AuthorAssociation: "OWNER", Me: "klarkxy", ReviewersKnown: true,
+		RepoName: "acme/scratch", Author: "reviewer", AuthorAssociation: "OWNER", Me: "reviewer", ReviewersKnown: true,
 	})
 	if d.State != RuleEvalNoMatch {
 		t.Fatalf("excluded repo = %+v, want no_match", d)
 	}
 
-	// DS-Bot external contributor hits rule #3 and inherits model-only #0 / rule #3.
+	// Partner service external contributor hits rule #3 and inherits model-only #0 / rule #3.
 	d = EvaluateReviewRules(routes, RouteContext{
-		RepoName: "Fei-Craft/DS-Bot", Author: "alice", AuthorAssociation: "CONTRIBUTOR", Me: "klarkxy", ReviewersKnown: true,
+		RepoName: "partner/service", Author: "alice", AuthorAssociation: "CONTRIBUTOR", Me: "reviewer", ReviewersKnown: true,
 	})
 	if d.State != RuleEvalMatched || d.Index != 3 || d.Action != RouteActionReview {
-		t.Fatalf("ds-bot contributor = %+v, want #3 review", d)
+		t.Fatalf("partner service contributor = %+v, want #3 review", d)
 	}
 
 	// who: requested with explicit authors restriction DOES restrict by role.
@@ -64,7 +64,7 @@ func TestEvaluateReviewRulesPrecedenceAndNegation(t *testing.T) {
 		{Name: "req-team", Who: []string{RouteWhoRequested}, Authors: []string{"OWNER", "MEMBER"}, Action: RouteActionReview},
 	}
 	d = EvaluateReviewRules(restricted, RouteContext{
-		RepoName: "o/r", Author: "alice", AuthorAssociation: "CONTRIBUTOR", Me: "klarkxy", ReviewersKnown: true, RequestedReviewers: []string{"klarkxy"},
+		RepoName: "o/r", Author: "alice", AuthorAssociation: "CONTRIBUTOR", Me: "reviewer", ReviewersKnown: true, RequestedReviewers: []string{"reviewer"},
 	})
 	if d.State != RuleEvalNoMatch {
 		t.Fatalf("restricted requested = %+v, want no_match", d)
@@ -507,11 +507,11 @@ func TestLegacyInheritMigrationOnInvalidRepoNameRemainsLoadable(t *testing.T) {
 
 func TestExplainConfigUnknownWhenAuthorOrRoleOmitted(t *testing.T) {
 	cfg := DefaultConfig()
-	cfg.GitHub.User = "klarkxy"
+	cfg.GitHub.User = "reviewer"
 	cfg.Routes = []RouteConfig{
 		{Name: "mine", Who: []string{RouteWhoMe}, Action: RouteActionReview, AutoPost: boolPtr(true)},
 	}
-	rows, err := ExplainConfig(cfg, ExplainScope{RepoName: "klarkxy/margo", Me: "klarkxy", ReviewersKnown: true})
+	rows, err := ExplainConfig(cfg, ExplainScope{RepoName: "acme/app", Me: "reviewer", ReviewersKnown: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -530,7 +530,7 @@ func TestExplainConfigUnknownWhenAuthorOrRoleOmitted(t *testing.T) {
 	cfgRole.Routes = []RouteConfig{
 		{Name: "contrib", Authors: []string{"CONTRIBUTOR"}, Action: RouteActionReview},
 	}
-	rows, err = ExplainConfig(cfgRole, ExplainScope{RepoName: "klarkxy/margo", Author: "alice"})
+	rows, err = ExplainConfig(cfgRole, ExplainScope{RepoName: "acme/app", Author: "alice"})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -33,8 +33,8 @@ func TestGitHubReviewRendersAssessmentAndIncrementalSinceAcrossLanguages(t *test
 	for _, tc := range tests {
 		t.Run(tc.lang, func(t *testing.T) {
 			d := store.Draft{
-				Owner:    "klarkxy",
-				Repo:     "margo",
+				Owner:    "acme",
+				Repo:     "app",
 				Number:   206,
 				HeadSHA:  "abcdef1234567890",
 				Since:    "1234567890abcdef",

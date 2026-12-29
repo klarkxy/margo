@@ -672,7 +672,7 @@ func TestWriteIdentityGuard(t *testing.T) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/user":
 			userCalls.Add(1)
-			fmt.Fprint(w, `{"login":"margorita114514"}`)
+			fmt.Fprint(w, `{"login":"review-bot"}`)
 		case r.Method == http.MethodPost && r.URL.Path == "/repos/o/r/pulls/7/reviews":
 			writeCalls.Add(1)
 			fmt.Fprint(w, `{"id":1,"html_url":"u"}`)
@@ -684,7 +684,7 @@ func TestWriteIdentityGuard(t *testing.T) {
 	}))
 	defer server.Close()
 	client := testClient(server)
-	client.User = "MARGORITA114514"
+	client.User = "REVIEW-BOT"
 	if err := client.do(context.Background(), http.MethodGet, "/x", nil, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -706,7 +706,7 @@ func TestWriteIdentityGuardMismatchRefusesWrite(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/user" {
 			userCalls.Add(1)
-			fmt.Fprint(w, `{"login":"klarkxy"}`)
+			fmt.Fprint(w, `{"login":"alice"}`)
 			return
 		}
 		if r.URL.Path == "/graphql" {
@@ -719,7 +719,7 @@ func TestWriteIdentityGuardMismatchRefusesWrite(t *testing.T) {
 	}))
 	defer server.Close()
 	client := testClient(server)
-	client.User = "margorita114514"
+	client.User = "review-bot"
 	if err := client.do(context.Background(), http.MethodPost, "/graphql", map[string]string{"query": "query { viewer { login } }"}, nil); err != nil {
 		t.Fatal(err)
 	}

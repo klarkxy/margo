@@ -14,24 +14,24 @@ import (
 func TestPreviewWatchRuleHitsAndRepoHits(t *testing.T) {
 	cfg := store.DefaultConfig()
 	cfg.Repos = []store.RepoConfig{
-		{Name: "Fei-Craft/DS-Bot", WatchMode: store.RepoWatchInclude},
-		{Name: "klarkxy/margo", WatchMode: store.RepoWatchInclude},
+		{Name: "acme/bot", WatchMode: store.RepoWatchInclude},
+		{Name: "reviewer/app", WatchMode: store.RepoWatchInclude},
 	}
 	cfg.Routes = []store.RouteConfig{
-		{Name: "cheap-model", Repos: []string{"Fei-Craft/*"}, Model: "@cheap"},
+		{Name: "cheap-model", Repos: []string{"acme/*"}, Model: "@cheap"},
 		{Name: "skip-bots", Authors: []string{"@*bot*"}, Action: store.RouteActionSkip},
 		{Name: "requested", Who: []string{store.RouteWhoRequested}, Action: store.RouteActionReview},
-		{Name: "ds-bot-ext", Repos: []string{"Fei-Craft/DS-Bot"}, Authors: []string{"CONTRIBUTOR", "NONE"}, Action: store.RouteActionReview},
+		{Name: "bot-ext", Repos: []string{"acme/bot"}, Authors: []string{"CONTRIBUTOR", "NONE"}, Action: store.RouteActionReview},
 	}
 	snap := Snapshot{
 		config: cfg,
-		Me:     "klarkxy",
-		Watch:  WatchInventory{ConfigRevision: "rev1", Login: "klarkxy"},
+		Me:     "reviewer",
+		Watch:  WatchInventory{ConfigRevision: "rev1", Login: "reviewer"},
 		openPRs: []previewPR{
-			{Repo: "Fei-Craft/DS-Bot", Author: "dependabot[bot]", AuthorAssociation: "NONE", ReviewersKnown: true},
-			{Repo: "Fei-Craft/DS-Bot", Author: "alice", AuthorAssociation: "CONTRIBUTOR", ReviewersKnown: true},
-			{Repo: "Fei-Craft/DS-Bot", Author: "bob", AuthorAssociation: "NONE", ReviewersKnown: true, RequestedReviewers: []string{"klarkxy"}},
-			{Repo: "klarkxy/margo", Author: "stranger", AuthorAssociation: "NONE", ReviewersKnown: true},
+			{Repo: "acme/bot", Author: "dependabot[bot]", AuthorAssociation: "NONE", ReviewersKnown: true},
+			{Repo: "acme/bot", Author: "alice", AuthorAssociation: "CONTRIBUTOR", ReviewersKnown: true},
+			{Repo: "acme/bot", Author: "bob", AuthorAssociation: "NONE", ReviewersKnown: true, RequestedReviewers: []string{"reviewer"}},
+			{Repo: "reviewer/app", Author: "stranger", AuthorAssociation: "NONE", ReviewersKnown: true},
 		},
 	}
 
@@ -60,10 +60,10 @@ func TestPreviewWatchRuleHitsAndRepoHits(t *testing.T) {
 	if len(p.RepoHits) != 2 {
 		t.Fatalf("RepoHits = %+v, want 2 repos", p.RepoHits)
 	}
-	if p.RepoHits[0].Name != "Fei-Craft/DS-Bot" || p.RepoHits[0].OpenPRs != 3 || p.RepoHits[0].ReviewPRs != 2 || p.RepoHits[0].SkipPRs != 1 {
+	if p.RepoHits[0].Name != "acme/bot" || p.RepoHits[0].OpenPRs != 3 || p.RepoHits[0].ReviewPRs != 2 || p.RepoHits[0].SkipPRs != 1 {
 		t.Fatalf("RepoHits[0] = %+v", p.RepoHits[0])
 	}
-	if p.RepoHits[1].Name != "klarkxy/margo" || p.RepoHits[1].OpenPRs != 1 || p.RepoHits[1].UnmatchedPRs != 1 {
+	if p.RepoHits[1].Name != "reviewer/app" || p.RepoHits[1].OpenPRs != 1 || p.RepoHits[1].UnmatchedPRs != 1 {
 		t.Fatalf("RepoHits[1] = %+v", p.RepoHits[1])
 	}
 }
@@ -108,18 +108,18 @@ func TestPreviewWatchCountsUnknownReviewersSeparately(t *testing.T) {
 	}
 	open2 := 2
 	snap := Snapshot{
-		Me:     "klarkxy",
+		Me:     "reviewer",
 		config: cfg,
 		Watch: WatchInventory{
 			InventoryVersion: "inv.1",
 			ConfigRevision:   "rev.1",
-			Login:            "klarkxy",
+			Login:            "reviewer",
 			State:            "complete",
 			Repos:            []WatchRepo{{Name: "o/r", InScope: true, WatchMode: store.RepoWatchInclude, Scan: "success", OpenCount: &open2}},
 		},
 		openPRs: []previewPR{
 			{Repo: "o/r", Author: "alice", AuthorAssociation: "CONTRIBUTOR", ReviewersKnown: false},
-			{Repo: "o/r", Author: "bob", AuthorAssociation: "CONTRIBUTOR", ReviewersKnown: true, RequestedReviewers: []string{"klarkxy"}},
+			{Repo: "o/r", Author: "bob", AuthorAssociation: "CONTRIBUTOR", ReviewersKnown: true, RequestedReviewers: []string{"reviewer"}},
 		},
 	}
 	p, err := snap.PreviewWatch(cfg, "rev.1")
@@ -151,12 +151,12 @@ func TestPreviewWatchPerRuleUnknownIsolationAndModelOnlyUnknown(t *testing.T) {
 	open1, open3 := 1, 3
 	snap := Snapshot{
 		Version: 42,
-		Me:      "klarkxy",
+		Me:      "reviewer",
 		config:  cfg,
 		Watch: WatchInventory{
 			ConfigRevision:   "rev.1",
 			InventoryVersion: "inv.1",
-			Login:            "klarkxy",
+			Login:            "reviewer",
 			Repos: []WatchRepo{
 				{Name: "orgA/a", InScope: true, WatchMode: store.RepoWatchInclude, Scan: "success", OpenCount: &open1},
 				{Name: "orgB/b", InScope: true, WatchMode: store.RepoWatchInclude, Scan: "success", OpenCount: &open3},
@@ -207,12 +207,12 @@ func TestPreviewWatchUnknownCountsFalseWhenUnscannedAndZeroValueDecisionHidesRul
 	cfg.Routes = []store.RouteConfig{{Name: "all", Action: store.RouteActionReview}}
 	zero := 0
 	snap := Snapshot{
-		Me:     "klarkxy",
+		Me:     "reviewer",
 		config: cfg,
 		Watch: WatchInventory{
 			ConfigRevision:   "rev.1",
 			InventoryVersion: "inv.1",
-			Login:            "klarkxy",
+			Login:            "reviewer",
 			Repos: []WatchRepo{
 				{Name: "orgA/scanned-empty", InScope: true, WatchMode: store.RepoWatchInclude, Scan: "success", OpenCount: &zero},
 				{Name: "orgA/pending", InScope: true, WatchMode: store.RepoWatchInclude, Scan: "pending"},

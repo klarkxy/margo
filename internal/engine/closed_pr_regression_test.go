@@ -264,7 +264,7 @@ func TestPollProbesUnwatchedFailedPRAndClosesOrUpdatesHead(t *testing.T) {
 // F58 inventory after owner-source deduplication. This test covers PR
 // reconciliation, not source pagination or assignment eligibility.
 func forkInventory() []gh.Repo {
-	repos := []gh.Repo{{Name: "DeepSeek-Bot", Fork: true}, {Name: "margo"}, {Name: "dsh-spaces"}, {Name: "ds-dot"}, {Name: "dsh-plugins"}}
+	repos := []gh.Repo{{Name: "forked-app", Fork: true}, {Name: "service"}, {Name: "spaces"}, {Name: "dot"}, {Name: "plugins"}}
 	for i := 1; i <= 20; i++ {
 		repos = append(repos, gh.Repo{Name: fmt.Sprintf("archive-%02d", i), Archived: true, Fork: i == 1})
 	}
@@ -277,9 +277,9 @@ func forkInventory() []gh.Repo {
 	return repos
 }
 
-// T01: synthetic DeepSeek-Bot #13. All execution and publication are fake.
+// T01: synthetic forked-app #13. All execution and publication are fake.
 func TestForkRemovedKeepsManualReview(t *testing.T) {
-	key := state.NewPRKey("klarkxy", "DeepSeek-Bot", 13)
+	key := state.NewPRKey("acme", "forked-app", 13)
 	for _, scenario := range []string{"new_fork", "include_removed", "excluded"} {
 		t.Run(scenario, func(t *testing.T) {
 			h := newHarness(t)
@@ -314,7 +314,7 @@ func TestForkRemovedKeepsManualReview(t *testing.T) {
 			}
 			pull := openPull(13, key.Owner, "e38fde92")
 			pull.AuthorAssociation = "OWNER"
-			pull.HTMLURL = "https://github.com/klarkxy/DeepSeek-Bot/pull/13"
+			pull.HTMLURL = "https://github.com/acme/forked-app/pull/13"
 			pw := &probingFakeWatcher{fakeWatcher: h.watcher, probed: map[state.PRKey]watch.ProbedPR{key: {State: watch.ProbeOpen, Pull: pull}}}
 			h.engine.watcher = pw
 			first := pullResult(key.FullName(), key.Owner, key.Repo, pull)

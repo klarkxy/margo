@@ -82,15 +82,15 @@ func TestPoolsCLIRoutesExplainAndDoctorPoolProbe(t *testing.T) {
 	if code := runModels([]string{"--set", "@daily", "--max-concurrency", "3"}); code != 2 {
 		t.Fatalf("models --set @daily --max-concurrency exit %d, want 2", code)
 	}
-	if code := runModels([]string{"--set", "p2/glm-5.3-flash", "--repo", "klarkxy/margo", "--max-concurrency", "3"}); code != 0 {
+	if code := runModels([]string{"--set", "p2/glm-5.3-flash", "--repo", "acme/app", "--max-concurrency", "3"}); code != 0 {
 		t.Fatalf("models --max-concurrency exit %d", code)
 	}
 	if cfg, err := store.LoadConfig(); err != nil || cfg.Models["p2/glm-5.3-flash"].MaxConcurrency != 3 {
 		t.Fatalf("max_concurrency not saved: %+v %v", cfg.Models, err)
 	}
 
-	// 3. Assign @daily to a repo via margo models --set @daily --repo klarkxy/margo
-	if code := runModels([]string{"--set", "@daily", "--repo", "klarkxy/margo"}); code != 0 {
+	// 3. Assign @daily to a repo via margo models --set @daily --repo acme/app
+	if code := runModels([]string{"--set", "@daily", "--repo", "acme/app"}); code != 0 {
 		t.Fatalf("models --set @daily exit %d", code)
 	}
 
@@ -104,8 +104,8 @@ func TestPoolsCLIRoutesExplainAndDoctorPoolProbe(t *testing.T) {
 	}
 	cfg.Routes = []store.RouteConfig{
 		{
-			Name:      "feicraft-ext",
-			Repos:     []string{"Fei-Craft/*"},
+			Name:      "partner-ext",
+			Repos:     []string{"partner/*"},
 			Authors:   []string{"CONTRIBUTOR"},
 			Model:     "@daily",
 			Intensity: "heavy",
@@ -116,11 +116,11 @@ func TestPoolsCLIRoutesExplainAndDoctorPoolProbe(t *testing.T) {
 		t.Fatal(err)
 	}
 	explainJSON := captureStdout(t, func() {
-		if code := runConfig([]string{"explain", "--repo", "Fei-Craft/DS-Bot", "--author", "guest", "--role", "CONTRIBUTOR", "--json"}); code != 0 {
+		if code := runConfig([]string{"explain", "--repo", "partner/service", "--author", "guest", "--role", "CONTRIBUTOR", "--json"}); code != 0 {
 			t.Fatalf("config explain exit %d", code)
 		}
 	})
-	if !strings.Contains(explainJSON, `"routes[0] (feicraft-ext)"`) || !strings.Contains(explainJSON, `"heavy"`) {
+	if !strings.Contains(explainJSON, `"routes[0] (partner-ext)"`) || !strings.Contains(explainJSON, `"heavy"`) {
 		t.Fatalf("explain json did not trace route: %s", explainJSON)
 	}
 

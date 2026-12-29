@@ -71,7 +71,7 @@ func TestIncrementalReviewPreservesBlockingAnchorExclusionsAndAllowsGenerated(t 
 
 	// 1. Built bundle classified as ExclusionGenerated + lockfile in Anchor does NOT block approval.
 	generatedAnchor := &diff.Set{Files: []*diff.File{
-		{Path: "ds-bot/client.js", Generated: true, ExcludedReason: diff.ExclusionGenerated},
+		{Path: "bundle/client.js", Generated: true, ExcludedReason: diff.ExclusionGenerated},
 		{Path: "package-lock.json", ExcludedReason: "lockfile"},
 		{Path: "app.go", Status: diff.StatusModified},
 	}}
@@ -94,7 +94,7 @@ func TestIncrementalReviewPreservesBlockingAnchorExclusionsAndAllowsGenerated(t 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(result.Excluded) != 2 || result.Excluded[0].Path != "ds-bot/client.js" || result.Excluded[0].Reason != diff.ExclusionGenerated {
+	if len(result.Excluded) != 2 || result.Excluded[0].Path != "bundle/client.js" || result.Excluded[0].Reason != diff.ExclusionGenerated {
 		t.Fatalf("result.Excluded = %+v, want generated bundle + lockfile", result.Excluded)
 	}
 	draft := store.Draft{HeadSHA: "head"}

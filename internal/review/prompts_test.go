@@ -273,16 +273,16 @@ func TestPullRequestAppearsInL2AndPrefixesRemainIdentical(t *testing.T) {
 }
 
 func TestPullRequestIdentityVariants(t *testing.T) {
-	full := renderPullRequest(&source.PRRef{Owner: "klarkxy", Repo: "margo", Number: 42, Title: "t", Author: "a"})
-	if !strings.Contains(full, "PR #42 (klarkxy/margo)\nTitle: t") {
+	full := renderPullRequest(&source.PRRef{Owner: "acme", Repo: "app", Number: 42, Title: "t", Author: "a"})
+	if !strings.Contains(full, "PR #42 (acme/app)\nTitle: t") {
 		t.Fatalf("missing full PR identity: %q", full)
 	}
 	numOnly := renderPullRequest(&source.PRRef{Number: 42, Title: "t", Author: "a"})
 	if !strings.Contains(numOnly, "PR #42\nTitle: t") {
 		t.Fatalf("missing number-only PR identity: %q", numOnly)
 	}
-	repoOnly := renderPullRequest(&source.PRRef{Owner: "klarkxy", Repo: "margo", Title: "t", Author: "a"})
-	if !strings.Contains(repoOnly, "Repository: klarkxy/margo\nTitle: t") {
+	repoOnly := renderPullRequest(&source.PRRef{Owner: "acme", Repo: "app", Title: "t", Author: "a"})
+	if !strings.Contains(repoOnly, "Repository: acme/app\nTitle: t") {
 		t.Fatalf("missing repo-only identity: %q", repoOnly)
 	}
 }

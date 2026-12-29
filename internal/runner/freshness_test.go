@@ -242,13 +242,13 @@ func TestPreparePRReviewPassesBaseRefAndGeneratedGlobsAndDetectsConflict(t *test
 	// Add a custom bundle file on the PR head so GeneratedGlobs plumbing is exercised end-to-end.
 	runRunnerGit(t, local, "fetch", remote, "refs/heads/main", "refs/pull/7/head")
 	runRunnerGit(t, local, "checkout", "-B", "pr-head", head)
-	if err := os.MkdirAll(filepath.Join(local, "ds-bot"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(local, "web"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(local, "ds-bot", "client.js"), []byte("console.log('bundle');\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(local, "web", "client.js"), []byte("console.log('bundle');\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	runRunnerGit(t, local, "add", "ds-bot/client.js")
+	runRunnerGit(t, local, "add", "web/client.js")
 	runRunnerGit(t, local, "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-m", "add bundle")
 	head = runRunnerGit(t, local, "rev-parse", "HEAD")
 	runRunnerGit(t, local, "push", remote, head+":refs/pull/7/head")
@@ -288,7 +288,7 @@ func TestPreparePRReviewPassesBaseRefAndGeneratedGlobsAndDetectsConflict(t *test
 		Config: store.Config{
 			Model:    "fake",
 			Language: "en",
-			Repos:    []store.RepoConfig{{Name: "o/r", GeneratedGlobs: []string{"ds-bot/client.js"}}},
+			Repos:    []store.RepoConfig{{Name: "o/r", GeneratedGlobs: []string{"web/client.js"}}},
 		},
 		Ledger: openBookLedger(t),
 		GitHub: &gh.Client{BaseURL: server.URL, HTTP: server.Client()},
@@ -308,12 +308,12 @@ func TestPreparePRReviewPassesBaseRefAndGeneratedGlobsAndDetectsConflict(t *test
 	}
 	foundGenerated := false
 	for _, f := range gotInput.Diff.Excluded() {
-		if f.Path == "ds-bot/client.js" && f.ExcludedReason == diff.ExclusionGenerated {
+		if f.Path == "web/client.js" && f.ExcludedReason == diff.ExclusionGenerated {
 			foundGenerated = true
 		}
 	}
 	if !foundGenerated {
-		t.Fatalf("expected ds-bot/client.js excluded via GeneratedGlobs, got %+v", gotInput.Diff.Excluded())
+		t.Fatalf("expected web/client.js excluded via GeneratedGlobs, got %+v", gotInput.Diff.Excluded())
 	}
 	if got := sink.Verdict(res.Draft, nil); got != sink.VerdictNeedsDecision {
 		t.Fatalf("sink.Verdict = %q, want %q", got, sink.VerdictNeedsDecision)
