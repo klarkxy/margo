@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -15,21 +16,28 @@ import (
 
 const replyInterval = 5 * time.Minute
 
+type reviewHeadRecord struct {
+	head string
+	seq  uint64
+}
+
 type replySchedule struct {
-	mu         sync.Mutex
-	cond       *sync.Cond
-	writing    map[string]bool
-	writeSeq   map[string]uint64
-	writeDone  map[string]uint64
-	actorBusy  map[string]int
-	afterWrite map[string][]func()
-	onPassDone []func()
-	onCommit   func(repo string) // test hook invoked inside per-repo local commit
-	timer      func() bool
-	cancel     context.CancelFunc
-	epoch      uint64
-	viewer     int64
-	enabled    time.Time
+	mu            sync.Mutex
+	cond          *sync.Cond
+	writing       map[string]bool
+	writeSeq      map[string]uint64
+	writeDone     map[string]uint64
+	actorBusy     map[string]int
+	afterWrite    map[string][]func()
+	reviewHeadSeq uint64
+	reviewHeads   map[state.PRKey]reviewHeadRecord
+	onPassDone    []func()
+	onCommit      func(repo string) // test hook invoked inside per-repo local commit
+	timer         func() bool
+	cancel        context.CancelFunc
+	epoch         uint64
+	viewer        int64
+	enabled       time.Time
 }
 
 type quarantinedLog struct {
@@ -54,6 +62,34 @@ func (r *replySchedule) currentEpoch() uint64 {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.epoch
+}
+
+func (r *replySchedule) recordReviewHead(k state.PRKey, head string) {
+	if head == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.reviewHeads == nil {
+		r.reviewHeads = make(map[state.PRKey]reviewHeadRecord)
+	}
+	r.reviewHeadSeq++
+	r.reviewHeads[k] = reviewHeadRecord{head: head, seq: r.reviewHeadSeq}
+}
+
+func (r *replySchedule) currentReviewHeadSeq() uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.reviewHeadSeq
+}
+
+func (r *replySchedule) resolveReviewHead(k state.PRKey, fetchedHead string, beforeSeq uint64) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if rec, ok := r.reviewHeads[k]; ok && rec.seq > beforeSeq && rec.head != "" && !strings.EqualFold(rec.head, fetchedHead) {
+		return rec.head
+	}
+	return fetchedHead
 }
 
 func (e *Engine) tryEnterActorRepo(repo string) bool {
@@ -196,6 +232,38 @@ func (r *replySchedule) clearCompletedWrites() {
 	}
 }
 
+func (e *Engine) finishPollWrite(repo string, seq uint64) {
+	r := &e.replies
+	r.mu.Lock()
+	if r.writeSeq[repo] == seq {
+		if r.writeDone == nil {
+			r.writeDone = make(map[string]uint64)
+		}
+		r.writeDone[repo] = seq
+	}
+	r.mu.Unlock()
+	work := func() {
+		flush, _ := e.clearReplyWrite(repo, seq)
+		for _, finish := range flush {
+			finish()
+		}
+		now := e.clock.Now()
+		e.dispatch(now)
+		e.retryDeferredPublications(now)
+		e.publishSnapshot("")
+	}
+	select {
+	case e.events <- work:
+		select {
+		case <-e.loopDone:
+			e.clearReplyWrite(repo, seq)
+		default:
+		}
+	case <-e.loopDone:
+		e.clearReplyWrite(repo, seq)
+	}
+}
+
 func (e *Engine) finishReplyWrite(repo string, seq, epoch uint64, c *gh.Client, login string, viewer int64, queued map[state.PRKey][]followup.Recheck, quarantined []quarantinedLog) {
 	r := &e.replies
 	r.mu.Lock()
@@ -222,8 +290,11 @@ func (e *Engine) finishReplyWrite(repo string, seq, epoch uint64, c *gh.Client, 
 		for _, finish := range flush {
 			finish()
 		}
-		// Resume due full reviews first, including those whose poll produced no commands.
-		e.dispatch(e.clock.Now())
+		// Resume due full reviews and targeted rechecks first, including those
+		// whose poll produced no commands, then retry deferred publications.
+		now := e.clock.Now()
+		e.dispatch(now)
+		e.retryDeferredPublications(now)
 		e.publishSnapshot("")
 	}
 	select {
@@ -252,7 +323,9 @@ func (e *Engine) deliverReplyInbox(epoch uint64, c *gh.Client, login string, vie
 				}
 			}
 		}
-		e.dispatch(e.clock.Now())
+		now := e.clock.Now()
+		e.dispatch(now)
+		e.retryDeferredPublications(now)
 		e.publishSnapshot("")
 	})
 }
@@ -335,10 +408,24 @@ func (e *Engine) startReplies() {
 		defer e.bgWG.Done()
 		defer cancel()
 		repos := followup.Registered(e.book, viewer, func(k state.PRKey) bool { return monitored[k.FullName()] && !closed[k] })
+		repoNames := make([]string, 0, len(repos))
+		for repo := range repos {
+			repoNames = append(repoNames, repo)
+		}
+		slices.Sort(repoNames)
+		freshRepoIndex := func(target string) followup.Index {
+			return followup.Registered(e.book, viewer, func(k state.PRKey) bool {
+				return k.FullName() == target && monitored[target] && !closed[k]
+			})[target]
+		}
 		failures := make(map[string]string)
-		for repo, idx := range repos {
+		for _, repo := range repoNames {
 			if ctx.Err() != nil || c.ViewerID(login) != viewer {
 				break
+			}
+			idx := freshRepoIndex(repo)
+			if !idx.HasRoots() {
+				continue
 			}
 			var repoQueued map[state.PRKey][]followup.Recheck
 			var repoQuarantined []quarantinedLog
@@ -361,6 +448,14 @@ func (e *Engine) startReplies() {
 					}
 				}
 			}
+			commitPoll := func(write func() error) error {
+				seq, ok := e.beginReplyWrite(ctx, epoch, repo)
+				if !ok {
+					return context.Canceled
+				}
+				defer e.finishPollWrite(repo, seq)
+				return write()
+			}
 			committed := false
 			commitRepo := func(write func() error) error {
 				seq, ok := e.beginReplyWrite(ctx, epoch, repo)
@@ -377,9 +472,16 @@ func (e *Engine) startReplies() {
 				}
 				return write()
 			}
-			err := followup.Poll(ctx, e.store, c, login, repo, idx, enabled)
+			err := followup.PollWithCommit(ctx, e.store, c, login, repo, idx, enabled, func() followup.Index { return freshRepoIndex(repo) }, commitPoll)
 			if err == nil {
-				err = followup.QueueRechecksAtWithCommit(ctx, e.store, e.book, c, login, repo, idx, e.clock.Now(), commitRepo)
+				idx = freshRepoIndex(repo)
+				beforeSeq := e.replies.currentReviewHeadSeq()
+				err = followup.QueueRechecksWithOptions(ctx, e.store, e.book, c, login, repo, idx, e.clock.Now(), followup.QueueOptions{
+					Commit: commitRepo,
+					ResolveHead: func(k state.PRKey, fetchedHead string) string {
+						return e.replies.resolveReviewHead(k, fetchedHead, beforeSeq)
+					},
+				})
 			}
 			if !committed {
 				loadRepoInbox()
@@ -408,7 +510,9 @@ func (e *Engine) startReplies() {
 			for _, fn := range passDone {
 				fn()
 			}
-			e.dispatch(e.clock.Now())
+			now := e.clock.Now()
+			e.dispatch(now)
+			e.retryDeferredPublications(now)
 			e.publishSnapshot("")
 			if r.timer == nil && !e.discovery.awaitingCoverage {
 				e.startReplies()

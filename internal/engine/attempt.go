@@ -108,6 +108,9 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 		e.logf("start attempt %s: %v", attempt.ID, err)
 		return false
 	}
+	if target == nil && head != "" {
+		e.replies.recordReviewHead(pr.key, head)
+	}
 	if target == nil && pr.recovery != nil {
 		if pr.isRecoveredAttempt(d) {
 			*pr.recovery.next = now.Add(time.Second)
@@ -189,6 +192,7 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 				}
 				if p.Head != "" && current.running.attempt.Head == "" {
 					current.running.attempt.Head = p.Head
+					e.replies.recordReviewHead(pr.key, p.Head)
 					if v, ok := e.attempts[attempt.ID]; ok {
 						v.Head = p.Head
 					}
@@ -428,6 +432,10 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 			e.logf("acknowledge finish %s: %v", id, err)
 		}
 	}
+	if ra.target == nil && outcome == state.OutcomeSucceeded && head != "" && !stale &&
+		!strings.EqualFold(ra.attempt.Head, head) && (pr.obs == nil || strings.EqualFold(pr.obs.HeadSHA, head)) {
+		e.replies.recordReviewHead(key, head)
+	}
 	if leaveRepo != nil {
 		leaveRepo()
 	}
@@ -620,6 +628,8 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 			// A review that only finishes during graceful shutdown is queued
 			// for the next start, which confirms the scope before publishing.
 			e.deferAutoPost(pr, id, draftID, head, delivery, ReasonShutdown)
+		case e.hasPendingAuthRechecks(key):
+			e.deferAutoPost(pr, id, draftID, head, delivery, ReasonRecheckPending)
 		default:
 			account := ""
 			if ra.attempt.Trigger == policy.TriggerManual {

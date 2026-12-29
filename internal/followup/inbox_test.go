@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/sink"
 	"github.com/klarkxy/margo/internal/state"
@@ -451,5 +452,153 @@ func TestReplyBoundedCatchup(t *testing.T) {
 		if round >= 2 && len(b.Pending[5001]) != 1 || round == 3 && len(b.Pending[5002]) != 0 || round >= 4 && len(b.Pending[5002]) != 1 {
 			t.Fatal("missing or duplicate reply", b.Pending)
 		}
+	}
+}
+
+func TestPollWithCommitRejectsPostClosureRepliesWhilePreservingPreClosurePending(t *testing.T) {
+	ctx := t.Context()
+	start := time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC)
+	at1 := start.Add(time.Minute)
+	at2 := start.Add(2 * time.Minute)
+	at3 := start.Add(3 * time.Minute)
+
+	doc, _ := fixture()
+	doc.Drafts[0].HeadSHA = "h1"
+	doc.Findings[0].LastCheckedHead = "h1"
+	k := doc.Key
+
+	db, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SavePR(doc); err != nil {
+		t.Fatal(err)
+	}
+	book, err := state.OpenBook(db, func() time.Time { return at3 })
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var stage atomic.Int32
+	var closeOnPoll atomic.Bool
+	var permFail atomic.Bool
+	var closeErr atomic.Bool
+	var inCommit atomic.Bool
+	var networkDuringCommit atomic.Bool
+
+	c := replyClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if inCommit.Load() {
+			networkDuringCommit.Store(true)
+			t.Errorf("GitHub request %s ran while commit lock was held", r.URL.Path)
+		}
+		st := stage.Load()
+		w.Header().Set("Date", at3.Add(time.Minute).Format(http.TimeFormat))
+		reply1 := fmt.Sprintf(`{"id":101,"in_reply_to_id":11,"pull_request_review_id":22,"user":{"id":42,"login":"alice","type":"User"},"body":"/margo recheck\nfirst","created_at":%q,"updated_at":%q,"pull_request_url":"http://%s/repos/o/r/pulls/7"}`, at1.Format(time.RFC3339), at1.Format(time.RFC3339), r.Host)
+		reply2 := fmt.Sprintf(`{"id":102,"in_reply_to_id":11,"pull_request_review_id":22,"user":{"id":43,"login":"bob","type":"User"},"body":"/margo recheck\npre-closure","created_at":%q,"updated_at":%q,"pull_request_url":"http://%s/repos/o/r/pulls/7"}`, at2.Format(time.RFC3339), at2.Format(time.RFC3339), r.Host)
+		reply3 := fmt.Sprintf(`{"id":103,"in_reply_to_id":11,"pull_request_review_id":22,"user":{"id":42,"login":"alice","type":"User"},"body":"/margo recheck\npost-closure","created_at":%q,"updated_at":%q,"pull_request_url":"http://%s/repos/o/r/pulls/7"}`, at3.Format(time.RFC3339), at3.Format(time.RFC3339), r.Host)
+		switch r.URL.Path {
+		case "/repos/o/r/pulls/comments":
+			if st == 0 {
+				fmt.Fprintf(w, "[%s,%s]", reply1, reply2)
+				return
+			}
+			if closeOnPoll.Swap(false) {
+				b, loadErr := LoadInbox(db, "http://"+r.Host, 9, "o/r")
+				if loadErr != nil {
+					closeErr.Store(true)
+					t.Errorf("load inbox: %v", loadErr)
+				} else if q, ok := b.Request(101); !ok {
+					closeErr.Store(true)
+					t.Errorf("missing request 101")
+				} else if before, ok := book.RecheckTarget(k, q.Key()); !ok {
+					closeErr.Store(true)
+					t.Errorf("missing target 101")
+				} else if applied, applyErr := book.ApplyRecheck(k, q.Key(), before, finding.Recheck{ID: "f1", Status: finding.RecheckRebutted, Note: "closed"}, state.AttemptEvent{
+					Ev: state.EvFinished, ID: "a1", PR: k.String(), Head: "h1", At: at2, Outcome: state.OutcomeSucceeded,
+				}); applyErr != nil || !applied {
+					closeErr.Store(true)
+					t.Errorf("ApplyRecheck: applied=%v err=%v", applied, applyErr)
+				}
+			}
+			fmt.Fprintf(w, "[%s,%s,%s]", reply1, reply2, reply3)
+		case "/repos/o/r/pulls/7":
+			fmt.Fprint(w, `{"number":7,"state":"open","user":{"id":42,"login":"alice"},"base":{"repo":{"full_name":"o/r"}},"head":{"sha":"h1"}}`)
+		case "/repos/o/r/pulls/7/comments":
+			if st == 0 {
+				fmt.Fprintf(w, `[{"id":11,"pull_request_review_id":22,"user":{"id":9}},%s,%s]`, reply1, reply2)
+			} else {
+				fmt.Fprintf(w, `[{"id":11,"pull_request_review_id":22,"user":{"id":9}},%s,%s,%s]`, reply1, reply2, reply3)
+			}
+		case "/repos/o/r/collaborators/bob/permission":
+			if permFail.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				fmt.Fprint(w, `{}`)
+				return
+			}
+			fmt.Fprint(w, `{"role_name":"maintain","user":{"id":43,"login":"bob"}}`)
+		default:
+			t.Errorf("unexpected %s", r.URL)
+			w.WriteHeader(404)
+		}
+	})
+
+	fresh := func() Index {
+		return Registered(book, 9, func(state.PRKey) bool { return true })["o/r"]
+	}
+	commit := func(write func() error) error {
+		inCommit.Store(true)
+		defer inCommit.Store(false)
+		return write()
+	}
+
+	// Stage 0: discover pre-closure comments 101 and 102; 101 queues, 102 stays in Pending due to 503.
+	permFail.Store(true)
+	if err := PollWithCommit(ctx, db, c, "me", "o/r", fresh(), start, fresh, commit); err != nil {
+		t.Fatal(err)
+	}
+	if err := QueueRechecksAtWithCommit(ctx, db, book, c, "me", "o/r", fresh(), at2, commit); err == nil {
+		t.Fatal("expected transient error for comment 102")
+	}
+	b, err := LoadInbox(db, c.BaseURL, 9, "o/r")
+	if err != nil || len(b.Pending[102]) != 1 {
+		t.Fatalf("expected 102 in Pending: %+v %v", b.Pending, err)
+	}
+
+	// Stage 1: f1 closes during Poll's HTTP call, and post-closure comment 103 arrives on the same page.
+	// PollWithCommit must reject 103 using fresh() under commit while keeping pre-closure 102 in Pending.
+	stage.Store(1)
+	permFail.Store(false)
+	closeOnPoll.Store(true)
+	staleOpenIdx := fresh()
+	if err := PollWithCommit(ctx, db, c, "me", "o/r", staleOpenIdx, start, fresh, commit); err != nil {
+		t.Fatal(err)
+	}
+	if closeErr.Load() || networkDuringCommit.Load() {
+		t.Fatalf("closeErr=%v networkDuringCommit=%v", closeErr.Load(), networkDuringCommit.Load())
+	}
+	b, err = LoadInbox(db, c.BaseURL, 9, "o/r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b.Pending[103]) != 0 {
+		t.Fatalf("post-closure comment 103 persisted into Pending: %+v", b.Pending[103])
+	}
+	if len(b.Pending[102]) != 1 {
+		t.Fatalf("pre-closure comment 102 lost from Pending: %+v", b.Pending)
+	}
+
+	// QueueRechecks accepts pre-closure 102 via retry path, while 103 is never queued.
+	if err := QueueRechecksAtWithCommit(ctx, db, book, c, "me", "o/r", fresh(), at3, commit); err != nil {
+		t.Fatal(err)
+	}
+	b, err = LoadInbox(db, c.BaseURL, 9, "o/r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if q, ok := b.Request(102); !ok || q.ID != 101 || len(q.Triggers) != 2 {
+		t.Fatalf("pre-closure comment 102 not merged into closed group 101: ok=%v q=%+v", ok, q)
+	}
+	if _, ok := b.Request(103); ok {
+		t.Fatalf("post-closure comment 103 was queued: %+v", b.Rechecks)
 	}
 }

@@ -174,10 +174,71 @@ func findRetryTarget(b *Inbox, book *state.Book, k state.PRKey, thread Thread, t
 	return group, candidate, true
 }
 
+// QueueOptions configures local commit hooks for QueueRechecksWithOptions.
+type QueueOptions struct {
+	Commit      func(func() error) error
+	ResolveHead func(k state.PRKey, fetchedHead string) string
+}
+
+// PendingCommandFindings returns finding IDs on k that already have a
+// discovered /margo recheck command in the durable inbox awaiting
+// authorization (not yet moved into b.Rechecks). Quarantined PRs are ignored.
+func PendingCommandFindings(st *state.Store, book *state.Book, host string, viewer int64, k state.PRKey) map[string]bool {
+	if st == nil || book == nil || viewer <= 0 {
+		return nil
+	}
+	repo := k.FullName()
+	b, err := LoadInbox(st, host, viewer, repo)
+	if err != nil || len(b.Pending) == 0 {
+		return nil
+	}
+	if fail, ok := b.PRFailures[k.Number]; ok && fail.Quarantined() {
+		return nil
+	}
+	idx := Registered(book, viewer, func(pk state.PRKey) bool { return pk == k })[repo]
+	if len(idx.roots) == 0 {
+		return nil
+	}
+	var out map[string]bool
+	for id, versions := range b.Pending {
+		if len(versions) == 0 {
+			continue
+		}
+		r := versions[len(versions)-1]
+		if r.ID != id || r.Number != k.Number || r.CreatedAt.Before(b.Enabled) {
+			continue
+		}
+		if _, seen := b.Request(id); seen {
+			continue
+		}
+		thread, ok := idx.lookupPending(r.PullComment)
+		if !ok || thread.PublisherID != viewer || thread.PR != k {
+			continue
+		}
+		if _, cmd := ParseRecheck(r.Body); !cmd {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]bool)
+		}
+		out[thread.Finding.ID] = true
+	}
+	return out
+}
+
 // QueueRechecksAtWithCommit runs all GitHub network reads outside commit, then
 // executes local book reconciliation and atomic inbox persistence inside commit.
 // When commit is nil, the local commit runs directly.
 func QueueRechecksAtWithCommit(ctx context.Context, st *state.Store, book *state.Book, c *gh.Client, login, repo string, idx Index, now time.Time, commit func(func() error) error) error {
+	return QueueRechecksWithOptions(ctx, st, book, c, login, repo, idx, now, QueueOptions{Commit: commit})
+}
+
+// QueueRechecksWithOptions runs all GitHub network reads outside opts.Commit,
+// then executes local book reconciliation and atomic inbox persistence inside
+// opts.Commit. When opts.ResolveHead is non-nil, it can advance a stale fetched
+// PR head to a newer head whose whole-PR review started or completed during
+// network authorization.
+func QueueRechecksWithOptions(ctx context.Context, st *state.Store, book *state.Book, c *gh.Client, login, repo string, idx Index, now time.Time, opts QueueOptions) error {
 	viewer := c.ViewerID(login)
 	if viewer <= 0 {
 		return context.Canceled
@@ -399,6 +460,12 @@ func QueueRechecksAtWithCommit(ctx context.Context, st *state.Store, book *state
 			}
 			// Re-evaluate against fresh local book state inside the commit phase.
 			live := Build(book.PublishedPR(f.key), Snapshot{PR: f.pr, Monitored: true, ViewerID: viewer, Comments: f.comments})
+			head := f.pr.HeadSHA
+			if opts.ResolveHead != nil {
+				if resolved := opts.ResolveHead(f.key, head); resolved != "" {
+					head = resolved
+				}
+			}
 			for _, row := range f.rows {
 				if f.incomplete[row.ID] {
 					if f.deleteIncomplete[row.ID] {
@@ -439,7 +506,7 @@ func QueueRechecksAtWithCommit(ctx context.Context, st *state.Store, book *state
 					} else if group != nil {
 						group.Triggers = append(group.Triggers, t)
 					} else {
-						b.enqueue(thread, f.pr.HeadSHA, t)
+						b.enqueue(thread, head, t)
 					}
 				}
 			}
@@ -457,8 +524,8 @@ func QueueRechecksAtWithCommit(ctx context.Context, st *state.Store, book *state
 		return st.WriteFileAtomic(inboxName(c.BaseURL, viewer, repo), data)
 	}
 	var commitErr error
-	if commit != nil {
-		commitErr = commit(apply)
+	if opts.Commit != nil {
+		commitErr = opts.Commit(apply)
 	} else {
 		commitErr = apply()
 	}

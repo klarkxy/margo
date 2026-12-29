@@ -78,6 +78,25 @@ func (e *Engine) pendingRechecks(k state.PRKey) []followup.Recheck {
 	return out
 }
 
+func (e *Engine) pendingAuthRecheckFindings(k state.PRKey) map[string]bool {
+	if !e.followupEnabled() {
+		return nil
+	}
+	c := e.readClient()
+	if c == nil {
+		return nil
+	}
+	viewer := c.ViewerID(e.me)
+	if viewer <= 0 {
+		return nil
+	}
+	return followup.PendingCommandFindings(e.store, e.book, c.BaseURL, viewer, k)
+}
+
+func (e *Engine) hasPendingAuthRechecks(k state.PRKey) bool {
+	return e.monitorsReplies(k.FullName()) && len(e.pendingAuthRecheckFindings(k)) > 0
+}
+
 // A newer reply on another head must not mask a draft handoff on this one.
 // Filter only the scheduling snapshot. Push reviews still need the full inbox.
 func (e *Engine) targetsOnHead(pr *prState, requests []followup.Recheck) []followup.Recheck {
@@ -333,6 +352,14 @@ func (e *Engine) protectUnread(pr *prState, a Attempt, d *store.Draft, rejected 
 				break
 			}
 		}
+	}
+	// Strip findings that already have a discovered /margo recheck command
+	// awaiting authorization in the inbox so a whole-PR draft cannot close
+	// the thread before CanRecheck completes.
+	if pendingAuth := e.pendingAuthRecheckFindings(pr.key); len(pendingAuth) > 0 {
+		d.Rechecks = slices.DeleteFunc(d.Rechecks, func(r finding.Recheck) bool {
+			return !r.ExecutionFailed && pendingAuth[r.ID]
+		})
 	}
 	return unread
 }
