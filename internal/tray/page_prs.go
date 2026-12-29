@@ -33,6 +33,8 @@ type prsPage struct {
 }
 
 type prDetails struct {
+	cache prCacheState
+
 	key, head, draftID, account, signature string
 	revision                               uint64
 	timeline                               api.Timeline
