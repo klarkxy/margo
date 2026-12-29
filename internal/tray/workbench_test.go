@@ -331,7 +331,7 @@ func TestGroupedSettingsAndLocalTheme(t *testing.T) {
 	a, tt := newWindow(t, f)
 	defer a.stopAssistantStream()
 	click(t, tt, a.T("nav.settings"))
-	if !tt.HasText(a.T("set.models")) || !tt.HasText(a.T("set.github")) || !tt.HasText(a.T("set.search")) {
+	if !tt.HasText(a.T("overview.model")) || !tt.HasText(a.T("overview.post")) || !tt.HasText(a.T("set.search")) {
 		t.Fatalf("settings missing core sections: %q", tt.Texts())
 	}
 	if tt.HasText(a.T("field.plan")) || tt.HasText(a.T("field.timeout")) || tt.HasText(a.T("field.globs")) {
