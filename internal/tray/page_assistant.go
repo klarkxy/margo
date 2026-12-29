@@ -671,7 +671,6 @@ func init() {
 		"asst.placeholder":    {"给 Margo 助手发消息…", "Message Margo Assistant…", "Margo アシスタントにメッセージ…"},
 		"asst.hint":           {"Enter 发送 · Shift+Enter 换行", "Enter to send · Shift+Enter for newline", "Enter で送信 · Shift+Enter で改行"},
 		"asst.send":           {"发送", "Send", "送信"},
-		"asst.unsaved":        {"助手使用已保存的配置。请先保存或放弃本地修改，以免发生冲突。", "The assistant uses saved settings. Save or discard your local edits to avoid conflicts.", "アシスタントは保存済みの設定を使用します。競合を避けるには変更を保存または破棄してください。"},
 		"asst.replaceAsk":     {"用这段文字替换当前输入？", "Replace your current message?", "入力中の内容を置き換えますか？"},
 		"asst.replace":        {"替换输入", "Replace text", "置き換え"},
 		"asst.resolveFirst":   {"请先确认或取消上方的操作，再发送新消息。", "Confirm or cancel the pending action before sending a new message.", "新しいメッセージを送る前に上の操作を承認またはキャンセルしてください。"},

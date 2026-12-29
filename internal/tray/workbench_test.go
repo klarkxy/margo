@@ -283,6 +283,7 @@ func TestRepositorySummaryAndAssistantHandoff(t *testing.T) {
 
 func TestRepositoryAndRuleInteraction(t *testing.T) {
 	client := sampleClient()
+	client.config.Config.Watch.AutoPost = false
 	app, tester := newWindow(t, client)
 	showScope(app, queueRunning)
 	syncFrame(app, tester)
@@ -301,12 +302,9 @@ func TestRepositoryAndRuleInteraction(t *testing.T) {
 	app.repos.rule.draft.Name = "review changes"
 	syncFrame(app, tester)
 	click(t, tester, app.T("common.done"))
-	if len(app.cfg.work.Routes) != 2 || !app.cfg.dirty() {
-		t.Fatal("rule not in draft")
-	}
-	click(t, tester, app.T("common.discard"))
-	if app.cfg.dirty() || len(app.cfg.work.Routes) != 1 || client.called("save config") {
-		t.Fatal("discard lost the original configuration or saved without confirmation")
+	waitForApplied(t, app, tester)
+	if app.cfg.dirty() || len(app.cfg.base.Routes) != 2 || !client.called("save config") {
+		t.Fatal("confirmed rule did not apply")
 	}
 }
 
@@ -389,8 +387,12 @@ func TestReviewerIntervalRejectsInvalidText(t *testing.T) {
 	if a.cfg.work.ReviewerTurns.Interval != 7 {
 		t.Fatalf("valid edit failed: %q", tt.TextInputState().Text)
 	}
-	a.saveConfig()
-	settle(t, a, func() bool { return !a.isBusy("config.save") })
+	if f.called("save config") {
+		t.Fatal("saved an unfinished interval")
+	}
+	tt.Key(0, ui.KeyTab)
+	tt.Frame()
+	waitForApplied(t, a, tt)
 	if a.cfg.base.ReviewerTurns.Interval != 7 || !f.called("save config") {
 		t.Fatal("interval not saved")
 	}

@@ -100,8 +100,9 @@ func TestGuidedDesktopRoundTrip(t *testing.T) {
 	}
 	click(t, tt, a.T("guide.take"))
 	framesUntil(t, tt, func() bool { return !a.isBusy("assistant.proposal") })
-	if a.cfg.work.Language != "ja" || a.cfg.work.Concurrency != 3 || a.cfg.work.Timeout != "25m" || writes.Load() != 0 || a.assistant.drawer {
-		t.Fatalf("proposal not staged: %s %d %s %q", a.cfg.work.Language, a.cfg.work.Concurrency, a.cfg.work.Timeout, a.assistant.streamErr)
+	waitForApplied(t, a, tt)
+	if a.cfg.base.Language != "ja" || a.cfg.base.Concurrency != 3 || a.cfg.base.Timeout != "25m" || writes.Load() != 1 || a.assistant.drawer {
+		t.Fatalf("proposal not applied: %s %d %s %q", a.cfg.work.Language, a.cfg.work.Concurrency, a.cfg.work.Timeout, a.cfg.saveErr)
 	}
 	a.settings.example = "acme/web-app#4616"
 	syncFrame(a, tt)
@@ -115,14 +116,16 @@ func TestGuidedDesktopRoundTrip(t *testing.T) {
 	if a.trial != nil && a.trial.open {
 		t.Fatal("trial did not close")
 	}
-	a.jumpSettings("schedule")
+	a.settings.search = a.T("set.concurrent")
 	syncFrame(a, tt)
-	a.cfg.work.Concurrency = 4
-	syncFrame(a, tt)
-	click(t, tt, a.T("common.save"))
-	framesUntil(t, tt, func() bool { return !a.isBusy("config.save") && !a.isBusy("config.preview") })
+	focusSetting(t, tt, a.T("set.concurrent"))
+	tt.Key(ui.Ctrl, ui.KeyA)
+	tt.Type("4")
+	tt.Key(0, ui.KeyTab)
+	tt.Frame()
+	waitForApplied(t, a, tt)
 	saved, _, _ := load()
-	if saved.Language != "ja" || saved.Concurrency != 4 || saved.Timeout != "25m" || writes.Load() != 1 || a.cfg.dirty() {
+	if saved.Language != "ja" || saved.Concurrency != 4 || saved.Timeout != "25m" || writes.Load() != 2 || a.cfg.dirty() {
 		t.Fatalf("wrong write: %s %d %s count %d error %s", saved.Language, saved.Concurrency, saved.Timeout, writes.Load(), a.cfg.saveErr)
 	}
 }

@@ -10,7 +10,6 @@ import (
 	"time"
 
 	cuiChoice "github.com/ELY-Open-Source/CrychicUI/choice"
-	"github.com/ELY-Open-Source/CrychicUI/kit"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
@@ -109,38 +108,24 @@ func (a *App) configErrorText(err error) string {
 	return firstLine(errText(err))
 }
 
-// Leave explicit draft controls available for proposals and multi-field forms.
+// Ordinary edits apply on commit. Only failures need persistent controls.
 func (a *App) saveBar() {
 	a.keyCleanupBar()
 	ui.Show(func() bool {
 		a.watch()
-		return a.cfg.dirty() && a.cfg.typing == nil && !a.cfg.writing && !a.isBusy("config.preview") && a.cfg.confirm == nil
+		d := &a.cfg
+		return d.dirty() && (d.saveErr != "" || d.remoteRev != "") && !a.isBusy("config.save") && !a.isBusy("config.preview")
 	}, func() {
 		d := &a.cfg
-		bar := ui.Row().Style(fillW, s.Gap(sp2), s.Padding(sp2, sp5), s.Align(s.Center),
-			s.Background(s.Palette.Surface), s.BorderWidth(1, 0, 0, 0), s.BorderColor(s.Palette.Border))
-		kit.Arrive(bar, kit.From{Y: 16, Fade: 1}, 0).Children(func() {
-			ui.Text(func() string {
-				a.watch()
-				switch {
-				case d.saveErr != "":
-					return d.saveErr
-				case d.remoteRev != "":
-					return a.T("cfg.remoteChanged")
-				default:
-					return a.Tf("cfg.changes", d.changes())
-				}
-			}).Style(s.FontSize(fsBody), grow1, s.MaxLines(2), s.TextColor(func() s.Color {
-				a.watch()
-				switch {
-				case d.saveErr != "":
-					return colDangerInk
-				case d.remoteRev != "":
-					return s.Palette.Warning
-				default:
-					return s.Palette.Text
-				}
-			}))
+		reason := func() string {
+			a.watch()
+			if d.remoteRev != "" {
+				return a.T("cfg.remoteChanged")
+			}
+			return d.saveErr
+		}
+		ui.Row().Style(fillW, s.Gap(sp2), s.Padding(sp2, sp5), s.Align(s.Center)).Children(func() {
+			ui.Text(reason).Tooltip(reason).Style(s.FontSize(fsBody), grow1, s.MaxLines(2), s.TextColor(colDangerInk)).Selectable()
 			ui.Show(func() bool { a.watch(); return a.snap.Status.RulePreviews }, func() {
 				ghostButton(a.T("trial.bar"), a.inspectDraft).Disabled(func() bool { a.watch(); return !a.configReady() })
 			})
@@ -153,17 +138,11 @@ func (a *App) saveBar() {
 				a.watch()
 				return a.isBusy("config.save")
 			})
-			primaryButton(func() string {
-				a.watch()
-				if d.saveErr != "" {
-					return a.T("common.retry")
-				}
-				return a.T("common.save")
-			}, func() {
-				a.saveConfig()
-			}).Disabled(func() bool {
-				a.watch()
-				return !a.configReady() || a.isBusy("config.preview")
+			ui.Show(func() bool { a.watch(); return d.remoteRev == "" }, func() {
+				actionButton(a.T("common.retry"), a.applyConfigEdits).Disabled(func() bool {
+					a.watch()
+					return !a.configReady()
+				})
 			})
 		})
 	})

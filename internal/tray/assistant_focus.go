@@ -352,7 +352,7 @@ func (a *App) resolveAssistant(id string, accept bool) {
 		a.repos.rule.result = nil
 		a.repos.rule.showPreview = false
 		as.drawer = false
-		a.toast(a.T("guide.added"))
+		a.applyConfigEdits()
 	})
 }
 

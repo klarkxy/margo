@@ -93,8 +93,7 @@ func (a *App) modelPicker(key string, value *string, inherited string) {
 		a.watch()
 		return a.modelOptions(true)
 	}).Placeholder(hint).Key(key).Label(a.T("field.model")).Style(grow1, s.MaxWidth(380)).OnChange(func() {
-		*value = valSig.Peek()
-		a.bump()
+		a.changeSetting(func() { *value = valSig.Peek() })
 	})
 }
 
@@ -148,7 +147,7 @@ func (a *App) poolsView() {
 					inUse := poolReferenced(*cfg, poolName)
 					rm := dangerButton(a.T("common.remove"), func() {
 						delete(cfg.Pools, poolName)
-						a.bump()
+						a.applyConfigEdits()
 					}).Disabled(inUse)
 					if inUse {
 						rm.Tooltip(a.T("model.inUse"))
@@ -307,7 +306,7 @@ func (a *App) individualView() {
 					})
 					dangerButton(a.T("common.remove"), func() {
 						delete(cfg.Models, modelName)
-						a.bump()
+						a.applyConfigEdits()
 					})
 				})
 			}
