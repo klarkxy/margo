@@ -345,6 +345,13 @@ func (a *App) testProvider() {
 			return
 		}
 		if g.name == name && g.test && rev == a.cfg.revision && generation == a.snap.generation && a.snap.Online && a.providerMatches(name) {
+			// The service still recommends a protocol when every check
+			// fails. Match the CLI's separate system and tool requirements.
+			if !slices.ContainsFunc(results, func(r store.DoctorResult) bool {
+				return r.Protocol == selected && r.SystemOK && r.ToolsOK
+			}) {
+				selected = ""
+			}
 			g.results, g.selected, g.testedModel = results, selected, model
 			// A successful probe makes a manually entered ID available in
 			// the normal picker. It never changes the configured selection.

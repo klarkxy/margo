@@ -1,6 +1,7 @@
 package tray
 
 import (
+	"context"
 	"reflect"
 	"slices"
 	"testing"
@@ -274,6 +275,34 @@ func TestModelPoolRejectsAliasesAndInvalidMembers(t *testing.T) {
 	click(t, tt, a.T("common.done"))
 	if !a.models.individualOpen || !tt.HasText(a.T("model.duplicateSetting")) || a.cfg.dirty() || f.called("save config") {
 		t.Fatal("canonical duplicate overwrote an existing model")
+	}
+}
+
+type unsuccessfulProbe struct{ *fakeClient }
+
+func (f unsuccessfulProbe) ProbeProvider(_ context.Context, name, model string) ([]store.DoctorResult, string, error) {
+	return []store.DoctorResult{
+		{Provider: name, Model: model, Protocol: store.ProtocolOpenAIChat, Error: "unavailable"},
+		{Provider: name, Model: model, Protocol: store.ProtocolAnthropic, SystemOK: true, CacheOK: true},
+	}, store.ProtocolOpenAIChat, nil
+}
+
+func TestModelProbeDoesNotPromoteFallbackProtocol(t *testing.T) {
+	f := modelTestClient()
+	a, tt := modelWindow(t, f)
+	a.client = unsuccessfulProbe{f}
+	click(t, tt, a.T("common.more"))
+	click(t, tt, a.T("model.test"))
+	focusModelInput(t, a, tt)
+	tt.Type("org/offline")
+	tt.Frame()
+	click(t, tt, a.T("model.run"))
+	framesUntil(t, tt, func() bool { return !a.isBusy("provider.probe") })
+	if !tt.HasText(a.T("model.testFailed")) || tt.HasText(a.T("model.testPassed")) || !tt.HasText("unavailable") {
+		t.Fatalf("failed probe displayed as usable: %q", tt.Texts())
+	}
+	if slices.Contains(a.modelOptions(true), "gateway/org/offline") || a.cfg.dirty() || f.called("save config") {
+		t.Fatal("failed probe promoted or selected the model")
 	}
 }
 
