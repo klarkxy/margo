@@ -643,10 +643,11 @@ func (s *toolSession) toolManageModels(ctx context.Context, msgID, toolID string
 		hasEdits := p.MaxConcurrency != nil || p.Effort != nil || p.IdleTimeout != nil || p.Protocol != nil
 		bare := modelSettingsFallback(next, m)
 		base, exists := next.Models[m]
-		// A bare ID can be shared across providers. A key that is itself
-		// provider-qualified (e.g. vendor/x in gateway/vendor/x) is not shared.
-		if !exists && hasEdits && bare != "" && modelSettingsFallback(next, bare) == "" {
-			// Exact keys shadow these fields together. Numeric limits fall back independently.
+		// A bare key resolving to the first provider cannot be copied
+		// into a different endpoint, even if the upstream ID is identical.
+		canon := store.CanonicalModelEndpoint(next, m)
+		collision := bare != "" && store.ValidateModelSelection(next, bare) == nil && store.CanonicalModelEndpoint(next, bare) != canon
+		if !exists && hasEdits && bare != "" && !collision && modelSettingsFallback(next, bare) == "" {
 			inherited := next.Models[bare]
 			base.Protocol, base.Effort, base.IdleTimeout = inherited.Protocol, inherited.Effort, inherited.IdleTimeout
 		}
@@ -667,7 +668,10 @@ func (s *toolSession) toolManageModels(ctx context.Context, msgID, toolID string
 		if p.MaxConcurrency != nil && *p.MaxConcurrency == 0 && bare != "" {
 			// ModelConcurrency skips zero and checks the canonical key before
 			// the bare ID. Never clear another key on the caller's behalf.
-			for _, key := range []string{store.CanonicalModelEndpoint(next, m), bare} {
+			for _, key := range []string{canon, bare} {
+				if key == bare && collision {
+					continue
+				}
 				if limit := next.Models[key].MaxConcurrency; key != remove && limit > 0 {
 					return errOutcome(fmt.Errorf("cannot clear max_concurrency for %q: models[%q] would still limit it to %d; changing that key may affect other models", m, key, limit))
 				}

@@ -305,11 +305,10 @@ func TestDesktopModelOverrideScope(t *testing.T) {
 	if out.IsError || s.plan.work.Models["gateway/model"] != want || s.plan.work.Models["model"] != bare || store.ModelConcurrency(s.plan.work, "gateway/model") != 2 {
 		t.Fatalf("explicit effort reset: %s, models %+v", out.Output, s.plan.work.Models)
 	}
-	// A plain model ID is shared, even when the selected provider is not first.
+	// A plain model ID belongs to the first provider.
 	out = edit(`{"upsert_model_settings":{"model":"vendor/model","max_concurrency":4}}`)
-	got, _ := store.LookupModelSettings(s.plan.work.Models, "vendor/model", "model")
-	if out.IsError || got.Protocol != bare.Protocol || got.Effort != bare.Effort || got.IdleTimeout != bare.IdleTimeout || s.plan.work.Models["model"] != bare {
-		t.Fatalf("lost shared defaults: %s, models %+v", out.Output, s.plan.work.Models)
+	if out.IsError || s.plan.work.Models["vendor/model"] != (store.ModelSettings{MaxConcurrency: 4}) || s.plan.work.Models["model"] != bare {
+		t.Fatalf("copied another provider's settings: %s, models %+v", out.Output, s.plan.work.Models)
 	}
 	out = edit(`{"upsert_model_settings":{"model":"gateway/vendor/x","max_concurrency":3}}`)
 	if out.IsError || s.plan.work.Models["vendor/x"] != bare || s.plan.work.Models["gateway/vendor/x"] != (store.ModelSettings{MaxConcurrency: 3}) {
