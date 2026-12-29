@@ -57,6 +57,166 @@ func TestSettingsIndependentDisclosures(t *testing.T) {
 	}
 }
 
+func TestSettingsKeyboardAndDeepLinks(t *testing.T) {
+	f := sampleClient()
+	a := newTestApp(f)
+	a.drain()
+	a.jumpSettings("models")
+	tt := openTester(t, a.View, 800, 560, ui.TesterOptions{})
+	settleFrames(tt)
+	if !tt.HasText(a.T("model.new")) || settingsDisclosure(t, tt, a.T("overview.model")).Offscreen {
+		t.Fatal("initial model link did not reveal the editor")
+	}
+	if err := tt.Focus(a.T("overview.model")); err != nil {
+		t.Fatal(err)
+	}
+	tt.Key(0, ui.KeyDown)
+	tt.Frame()
+	if !tt.Focused(a.T("overview.review")) {
+		t.Fatal("Down did not reach next disclosure")
+	}
+	tt.Key(0, ui.KeySpace)
+	tt.Frame()
+	if !settingsDisclosure(t, tt, a.T("overview.review")).Expanded || !settingsDisclosure(t, tt, a.T("overview.model")).Expanded {
+		t.Fatal("Space did not open an independent disclosure")
+	}
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	if settingsDisclosure(t, tt, a.T("overview.review")).Expanded {
+		t.Fatal("Enter did not close disclosure")
+	}
+	tt.Key(0, ui.KeyEnd)
+	tt.Frame()
+	if !tt.Focused(a.T("set.about")) || settingsDisclosure(t, tt, a.T("set.about")).Offscreen {
+		t.Fatal("End did not reveal About")
+	}
+	tt.Key(0, ui.KeyHome)
+	tt.Frame()
+	if !tt.Focused(a.T("overview.model")) {
+		t.Fatal("Home did not reach the first setting")
+	}
+	for _, tc := range []struct{ id, title, field string }{
+		{"review", "overview.review", "field.intensity"},
+		{"schedule", "overview.when", "set.debounce"}, {"post", "overview.post", "field.auto"},
+		{"limits", "overview.limits", "service.hourStarts"}, {"github", "set.github", "gh.verify"},
+		{"general", "set.general", "set.uiLang"}, {"advanced", "set.advanced", "set.surveyFirst"},
+		{"about", "set.about", "set.configPath"},
+		{"limits", "overview.limits", "service.hourStarts"},
+	} {
+		a.jumpSettings(tc.id)
+		syncFrame(a, tt)
+		settleFrames(tt)
+		row := settingsDisclosure(t, tt, a.T(tc.title))
+		if !row.Expanded || row.Offscreen || !tt.HasExactText(a.T(tc.field)) || a.currentFocus().Section != tc.id {
+			t.Fatalf("link %s missed its editor, focus=%+v row=%+v", tc.id, a.currentFocus(), row)
+		}
+	}
+	a.jumpSettings("overview")
+	syncFrame(a, tt)
+	settleFrames(tt)
+	if node, ok := tt.AccessNamed(a.T("overview.ask")); !ok || node.Offscreen || a.currentFocus().Section != "overview" {
+		t.Fatalf("setup link did not reveal the assistant: %+v", node)
+	}
+	if f.called("save config") {
+		t.Fatal("jump changed configuration")
+	}
+}
+
+func TestSettingsSearchReachesAdvancedFields(t *testing.T) {
+	a, tt := newWindow(t, sampleClient())
+	a.jumpSettings("schedule")
+	syncFrame(a, tt)
+	click(t, tt, a.T("set.search"))
+	tt.Type(a.T("set.jobTimeout"))
+	settleFrames(tt)
+	if !settingsDisclosure(t, tt, a.T("set.advanced")).Expanded || !tt.HasExactText(a.T("set.schedule")) || tt.HasExactText(a.T("set.concurrent")) {
+		t.Fatalf("search missed a folded field: %q", tt.Texts())
+	}
+	focusSetting(t, tt, a.T("set.jobTimeout"))
+	tt.Key(ui.Ctrl, ui.KeyA)
+	tt.Type("1h")
+	if a.cfg.work.Watch.JobTimeout != "1h" || !tt.Focused(a.T("set.jobTimeout")) {
+		t.Fatal("search used a detached draft")
+	}
+	click(t, tt, a.T("set.search"))
+	waitForApplied(t, a, tt)
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if a.settings.search != "" || !tt.HasExactText(a.T("set.concurrent")) || !tt.HasExactText(a.T("set.jobTimeout")) || a.cfg.base.Watch.JobTimeout != "1h" {
+		t.Fatalf("clearing search lost the original or edited section: %q", tt.Texts())
+	}
+	if err := tt.Focus(a.T("set.advanced")); err != nil {
+		t.Fatal(err)
+	}
+	tt.Key(0, ui.KeyEnter)
+	syncFrame(a, tt)
+	if tt.HasExactText(a.T("set.jobTimeout")) {
+		t.Fatal("a refresh reopened a manually closed section")
+	}
+}
+
+func TestSettingsSearchReachesAdvancedLabel(t *testing.T) {
+	a := newTestApp(sampleClient())
+	a.drain()
+	a.navigate(PageSettings)
+	a.settings.search = a.T("set.advanced")
+	tt := openTester(t, a.View, 1180, 1600, ui.TesterOptions{})
+	settleFrames(tt)
+	for _, want := range []string{"set.review", "set.surveyMax", "set.schedule", "set.jobTimeout", "set.general", "set.keep"} {
+		if !tt.HasExactText(a.T(want)) {
+			t.Fatalf("search missed %s: %q", want, tt.Texts())
+		}
+	}
+	for _, unwanted := range []string{"field.intensity", "set.concurrent", "set.uiLang", "set.notify", "set.defaultModel"} {
+		if tt.HasExactText(a.T(unwanted)) {
+			t.Fatalf("advanced search included %s", unwanted)
+		}
+	}
+}
+
+func TestSettingsSearchPathsAndUniqueEditors(t *testing.T) {
+	a, tt := newWindow(t, sampleClient())
+	a.navigate(PageSettings)
+	for _, tc := range []struct{ query, title, field string }{
+		{"context_window", "overview.model", "model.individual"},
+		{"max_output", "overview.model", "model.individual"},
+		{"watch.limits.per_day", "overview.limits", "service.dayStarts"},
+		{"watch.max_retries", "set.advanced", "set.retries"},
+		{a.T("set.labels"), "overview.post", "set.reviewer"},
+		{a.T("set.defaultModel"), "overview.model", "model.providers"},
+	} {
+		a.settings.search = tc.query
+		syncFrame(a, tt)
+		settleFrames(tt)
+		if !settingsDisclosure(t, tt, a.T(tc.title)).Expanded || !tt.HasExactText(a.T(tc.field)) {
+			t.Fatalf("search %q missed %s: %q", tc.query, tc.field, tt.Texts())
+		}
+	}
+	a.settings.search = "no-such-option"
+	syncFrame(a, tt)
+	if !tt.HasExactText(a.T("set.noResults")) {
+		t.Fatal("missing no-results state")
+	}
+	a.jumpSettings("models")
+	syncFrame(a, tt)
+	for _, id := range []string{"review", "post", "advanced"} {
+		a.jumpSettings(id)
+		syncFrame(a, tt)
+	}
+	if a.settings.search != "" {
+		t.Fatal("jump did not clear search")
+	}
+	var modelCount int
+	for _, node := range tt.AccessAll() {
+		if node.Role == ui.RoleComboBox && node.Name == a.T("field.model") {
+			modelCount++
+		}
+	}
+	if modelCount != 1 {
+		t.Fatalf("default model has %d editors", modelCount)
+	}
+}
+
 func TestSettingsSummaryUsesEngineDefaults(t *testing.T) {
 	a := newTestApp(sampleClient())
 	a.drain()
