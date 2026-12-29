@@ -26,6 +26,7 @@ func (a *App) prActions(it PRItem, d *prDetails) {
 		return !a.canAct() || a.isBusy("pr.action") || a.isBusy("pr.preview")
 	}
 	ui.Row().Style(fillW, s.Wrap(true), s.Gap(sp2), s.Align(s.Center)).Children(func() {
+		showDiscard := false
 		switch {
 		case it.Attention == attnReconcile:
 			primaryButton(a.T("pr.reconcile"), func() {
@@ -43,6 +44,7 @@ func (a *App) prActions(it PRItem, d *prDetails) {
 			}).Disabled(func() bool {
 				return disabled() || !a.snap.Status.Workbench || !d.readyToPost(it)
 			})
+			showDiscard = true
 		case it.Kind == kindFailed && it.Attention == attnFailed:
 			a.targetButtonDyn(primaryButton(a.T("common.retry"), func() {
 				a.reviewAgain(it)
@@ -68,8 +70,7 @@ func (a *App) prActions(it PRItem, d *prDetails) {
 			return a.OpenURL == nil
 		})
 		// Keep the one action that loses work last, away from Publish.
-		if it.Attention != attnReconcile && it.Kind != kindRunning && it.View.Request == nil && it.Kind != kindClosed &&
-			it.Draft != nil && it.Draft.Status == store.DraftOpen {
+		if showDiscard {
 			dangerButton(a.T("pr.discard"), func() {
 				a.askReview(it, "discard")
 			}).Disabled(disabled)
