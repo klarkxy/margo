@@ -177,7 +177,7 @@ func TestValidGitHubNameRejectsTraversal(t *testing.T) {
 			t.Errorf("%q should be rejected", bad)
 		}
 	}
-	for _, good := range []string{"margo", "klarkxy", "a.b-c_d"} {
+	for _, good := range []string{"margo", "acme", "a.b-c_d"} {
 		if !validGitHubName(good) {
 			t.Errorf("%q should be accepted", good)
 		}

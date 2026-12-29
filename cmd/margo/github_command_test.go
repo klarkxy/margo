@@ -34,7 +34,7 @@ func TestGitHubCommandLoginImportUseAndLogout(t *testing.T) {
 		case "Bearer gho_cli_web":
 			fmt.Fprint(w, `{"login":"cli-web"}`)
 		case "Bearer gho_default_acc":
-			fmt.Fprint(w, `{"login":"klarkxy"}`)
+			fmt.Fprint(w, `{"login":"reviewer"}`)
 		default:
 			w.WriteHeader(http.StatusUnauthorized)
 			fmt.Fprint(w, `{"message":"Bad credentials"}`)
@@ -62,7 +62,7 @@ func TestGitHubCommandLoginImportUseAndLogout(t *testing.T) {
 set -eu
 case "$1 $2" in
   "auth status")
-    echo '{"hosts":{"github.com":[{"state":"success","active":true,"host":"github.com","login":"klarkxy"}]}}'
+    echo '{"hosts":{"github.com":[{"state":"success","active":true,"host":"github.com","login":"reviewer"}]}}'
     exit 0
     ;;
   "auth token")
@@ -115,7 +115,7 @@ exit 1
 		if code != 0 {
 			t.Fatalf("github import code=%d stderr=%s", code, errBuf.String())
 		}
-		if err := json.Unmarshal(out.Bytes(), &st); err != nil || st.ConfiguredUser != "klarkxy" || st.Source != "keyring" {
+		if err := json.Unmarshal(out.Bytes(), &st); err != nil || st.ConfiguredUser != "reviewer" || st.Source != "keyring" {
 			t.Fatalf("post-import status = %+v, err=%v", st, err)
 		}
 	}
@@ -261,7 +261,7 @@ func TestGitHubAcceptOffline(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/user/repository_invitations":
-			fmt.Fprint(w, `[{"id":77,"repository":{"full_name":"klarkxy/novel-net","private":true},"html_url":"https://github.com/klarkxy/novel-net/invitations"}]`)
+			fmt.Fprint(w, `[{"id":77,"repository":{"full_name":"acme/private-app","private":true},"html_url":"https://github.com/acme/private-app/invitations"}]`)
 		case r.Method == http.MethodPatch && r.URL.Path == "/user/repository_invitations/77":
 			patched++
 			w.WriteHeader(http.StatusNoContent)
@@ -286,15 +286,15 @@ func TestGitHubAcceptOffline(t *testing.T) {
 	}
 	out.Reset()
 	errBuf.Reset()
-	if code := runGitHubIO([]string{"accept", "klarkxy/novel-net", "--json"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+	if code := runGitHubIO([]string{"accept", "acme/private-app", "--json"}, strings.NewReader(""), &out, &errBuf); code != 0 {
 		t.Fatalf("accept code=%d stderr=%s", code, errBuf.String())
 	}
-	if patched != 1 || !strings.Contains(out.String(), `"repo": "klarkxy/novel-net"`) {
+	if patched != 1 || !strings.Contains(out.String(), `"repo": "acme/private-app"`) {
 		t.Fatalf("unexpected accept output: patched=%d out=%s", patched, out.String())
 	}
 	out.Reset()
 	errBuf.Reset()
-	if code := runGitHubIO([]string{"accept", "klarkxy/missing"}, strings.NewReader(""), &out, &errBuf); code != 1 {
+	if code := runGitHubIO([]string{"accept", "acme/missing"}, strings.NewReader(""), &out, &errBuf); code != 1 {
 		t.Fatalf("missing invite code=%d stderr=%s", code, errBuf.String())
 	}
 }

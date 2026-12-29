@@ -16,17 +16,17 @@ import (
 )
 
 func TestPRKeyParseFormatLowercase(t *testing.T) {
-	key := NewPRKey("Klarkxy", "Klarkxy.GitHub.io", 3)
-	if key.Owner != "klarkxy" || key.Repo != "klarkxy.github.io" || key.Number != 3 {
+	key := NewPRKey("Acme", "Acme.GitHub.io", 3)
+	if key.Owner != "acme" || key.Repo != "acme.github.io" || key.Number != 3 {
 		t.Errorf("NewPRKey did not lowercase: %#v", key)
 	}
-	if key.String() != "klarkxy/klarkxy.github.io#3" {
+	if key.String() != "acme/acme.github.io#3" {
 		t.Errorf("String() = %q", key.String())
 	}
-	if key.FullName() != "klarkxy/klarkxy.github.io" {
+	if key.FullName() != "acme/acme.github.io" {
 		t.Errorf("FullName() = %q", key.FullName())
 	}
-	parsed, err := ParsePRKey("Klarkxy/Klarkxy.github.io#3")
+	parsed, err := ParsePRKey("Acme/Acme.github.io#3")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,8 +99,8 @@ func TestPRKeyJSONTextForm(t *testing.T) {
 }
 
 func TestPRFileName(t *testing.T) {
-	key := NewPRKey("Klarkxy", "klarkxy.github.io", 3)
-	if got := key.fileName(); got != "klarkxy~klarkxy.github.io~3.json" {
+	key := NewPRKey("Acme", "acme.github.io", 3)
+	if got := key.fileName(); got != "acme~acme.github.io~3.json" {
 		t.Errorf("fileName = %q", got)
 	}
 }
@@ -178,8 +178,8 @@ func TestOpenUnknownLayout(t *testing.T) {
 func testDraft(id string, createdAt time.Time) store.Draft {
 	return store.Draft{
 		ID:         id,
-		Owner:      "Klarkxy",
-		Repo:       "klarkxy.github.io",
+		Owner:      "Acme",
+		Repo:       "acme.github.io",
 		Number:     3,
 		Title:      "title",
 		Status:     store.DraftPosted,
@@ -188,7 +188,7 @@ func testDraft(id string, createdAt time.Time) store.Draft {
 		RetryDrops: []string{},
 		Posted: &store.PostRecord{
 			ReviewID: 42,
-			HTMLURL:  "https://github.test/klarkxy/klarkxy.github.io/pull/3#review-42",
+			HTMLURL:  "https://github.test/acme/acme.github.io/pull/3#review-42",
 			PostedAt: createdAt.Add(time.Hour),
 		},
 		PublishIntent: &store.PublishIntent{ID: "pub-1", Rechecks: []finding.Recheck{}},
@@ -196,7 +196,7 @@ func testDraft(id string, createdAt time.Time) store.Draft {
 }
 
 func testDoc() PRDoc {
-	key := NewPRKey("Klarkxy", "klarkxy.github.io", 3)
+	key := NewPRKey("Acme", "acme.github.io", 3)
 	createdAt := time.Date(2024, 1, 15, 10, 0, 0, 0, time.UTC)
 	return PRDoc{
 		Key:    key,
@@ -207,15 +207,15 @@ func testDoc() PRDoc {
 			RequestedAt: createdAt,
 			Via:         "legacy",
 		},
-		Drafts: []store.Draft{testDraft("klarkxy.github.io-3-aaaaaaa-1", createdAt)},
+		Drafts: []store.Draft{testDraft("acme.github.io-3-aaaaaaa-1", createdAt)},
 		Findings: []FindingEntry{{
 			PRFinding: store.PRFinding{
-				Repo:            "klarkxy/klarkxy.github.io",
+				Repo:            "acme/acme.github.io",
 				Number:          3,
 				Finding:         finding.Finding{ID: "f-1", Kind: finding.KindBug, Severity: finding.SeverityWarning, Path: "x.go", Title: "t", Scenario: "s", Status: "open"},
 				Status:          store.PRFindingOpen,
 				CommentID:       100,
-				PostedDraftID:   "klarkxy.github.io-3-aaaaaaa-1",
+				PostedDraftID:   "acme.github.io-3-aaaaaaa-1",
 				LastCheckedHead: "aaaaaaa",
 			},
 			UpdatedAt:    createdAt,
@@ -230,7 +230,7 @@ func TestSaveLoadPRRoundtrip(t *testing.T) {
 	if err := s.SavePR(doc); err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(s.Dir(), "prs", "klarkxy~klarkxy.github.io~3.json")
+	path := filepath.Join(s.Dir(), "prs", "acme~acme.github.io~3.json")
 	if _, err := os.Stat(path); err != nil {
 		t.Fatalf("PR file missing: %v", err)
 	}
@@ -245,10 +245,10 @@ func TestSaveLoadPRRoundtrip(t *testing.T) {
 		t.Fatalf("drafts = %d", len(loaded.Drafts))
 	}
 	draft := loaded.Drafts[0]
-	if draft.ID != "klarkxy.github.io-3-aaaaaaa-1" || draft.Status != store.DraftPosted {
+	if draft.ID != "acme.github.io-3-aaaaaaa-1" || draft.Status != store.DraftPosted {
 		t.Errorf("draft = %#v", draft)
 	}
-	if draft.Owner != "Klarkxy" || draft.Repo != "klarkxy.github.io" {
+	if draft.Owner != "Acme" || draft.Repo != "acme.github.io" {
 		t.Errorf("draft owner/repo casing lost: %q %q", draft.Owner, draft.Repo)
 	}
 	if draft.PublishIntent == nil || draft.PublishIntent.ID != "pub-1" {

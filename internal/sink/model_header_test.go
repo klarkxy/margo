@@ -9,11 +9,11 @@ import (
 
 func TestGitHubReviewCompactAttribution(t *testing.T) {
 	for _, tc := range []struct{ model, effort, want string }{
-		{"remote-magpie/group/deepseek-v4.1-flash", "medium", "deepseek-v4.1-flash medium"},
-		{"magpie/klarkxy/deepseek-v4.1-flash", "", "deepseek-v4.1-flash"},
+		{"gateway/group/deepseek-v4.1-flash", "medium", "deepseek-v4.1-flash medium"},
+		{"relay/vendor/deepseek-v4.1-flash", "", "deepseek-v4.1-flash"},
 		{"//vendor/model", "  ", "model"},
 		{"model", "high", "model high"},
-		{" remote-magpie/deepseek-v4.1-flash///  ", " medium ", "deepseek-v4.1-flash medium"},
+		{" gateway/deepseek-v4.1-flash///  ", " medium ", "deepseek-v4.1-flash medium"},
 		{"provider/ ", "", "provider"},
 		{"  ", "high", "effort high"},
 	} {

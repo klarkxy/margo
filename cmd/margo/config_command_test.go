@@ -130,18 +130,18 @@ func TestConfigExplainOrderedRules(t *testing.T) {
 	writeTestConfig(t, `{
   "rules_migrated": true,
   "model": "gpt-5",
-  "github": { "user": "klarkxy" },
+  "github": { "user": "reviewer" },
   "routes": [
     { "name": "skip-bots", "authors": ["@*bot*"], "action": "skip" },
     { "name": "requested", "who": ["requested"], "action": "review" },
-    { "name": "ds-bot-ext", "repos": ["Fei-Craft/DS-Bot"], "authors": ["CONTRIBUTOR", "NONE"], "action": "review", "auto_post": false, "model": "cheap" }
+    { "name": "bot-ext", "repos": ["acme/bot"], "authors": ["CONTRIBUTOR", "NONE"], "action": "review", "auto_post": false, "model": "cheap" }
   ]
 }`)
 
 	// Bot matches #1 skip-bots.
 	var code int
 	out := captureStdout(t, func() {
-		code = runConfig([]string{"explain", "--repo", "Fei-Craft/DS-Bot", "--author", "dependabot[bot]", "--role", "NONE", "--json"})
+		code = runConfig([]string{"explain", "--repo", "acme/bot", "--author", "dependabot[bot]", "--role", "NONE", "--json"})
 	})
 	if code != 0 {
 		t.Fatalf("exit %d: %s", code, out)
@@ -163,7 +163,7 @@ func TestConfigExplainOrderedRules(t *testing.T) {
 
 	// Omitting --requested with an earlier who:requested rule reports unknown (reviewers_unknown).
 	out = captureStdout(t, func() {
-		code = runConfig([]string{"explain", "--repo", "Fei-Craft/DS-Bot", "--author", "alice", "--role", "CONTRIBUTOR", "--json"})
+		code = runConfig([]string{"explain", "--repo", "acme/bot", "--author", "alice", "--role", "CONTRIBUTOR", "--json"})
 	})
 	if code != 0 {
 		t.Fatalf("exit %d: %s", code, out)
@@ -180,9 +180,9 @@ func TestConfigExplainOrderedRules(t *testing.T) {
 		t.Fatalf("omitted --requested = decision=%+v, want unknown/reviewers_unknown", byKey["review.decision"])
 	}
 
-	// Passing --requested=false lets contributor on Fei-Craft/DS-Bot match #3 ds-bot-ext with model=cheap and auto_post=false.
+	// Passing --requested=false lets contributor on acme/bot match #3 bot-ext with model=cheap and auto_post=false.
 	out = captureStdout(t, func() {
-		code = runConfig([]string{"explain", "--repo", "Fei-Craft/DS-Bot", "--author", "alice", "--role", "CONTRIBUTOR", "--requested=false", "--json"})
+		code = runConfig([]string{"explain", "--repo", "acme/bot", "--author", "alice", "--role", "CONTRIBUTOR", "--requested=false", "--json"})
 	})
 	if code != 0 {
 		t.Fatalf("exit %d: %s", code, out)
@@ -195,8 +195,8 @@ func TestConfigExplainOrderedRules(t *testing.T) {
 	for _, s := range got.Settings {
 		byKey[s.Key] = s
 	}
-	if byKey["review.decision"].Value != "review" || byKey["review.decision"].Note != "rule_review" || byKey["review.rule"].Value != "#3 ds-bot-ext" {
-		t.Fatalf("ds-bot contributor = decision=%+v rule=%+v", byKey["review.decision"], byKey["review.rule"])
+	if byKey["review.decision"].Value != "review" || byKey["review.decision"].Note != "rule_review" || byKey["review.rule"].Value != "#3 bot-ext" {
+		t.Fatalf("bot contributor = decision=%+v rule=%+v", byKey["review.decision"], byKey["review.rule"])
 	}
 	if byKey["model"].Value != "cheap" || byKey["review.auto_post"].Value != "false" {
 		t.Fatalf("model=%+v auto_post=%+v", byKey["model"], byKey["review.auto_post"])

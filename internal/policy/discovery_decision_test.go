@@ -29,18 +29,18 @@ func TestDiscovery_T26ChecksFailureDeadline(t *testing.T) {
 // F58's open pulls; the remaining repositories contribute no eligible keys.
 // This tests initial filtering, not worker quotas, debounce or completed heads.
 func TestDiscovery_T28EligibilityMatrix(t *testing.T) {
-	const spaces, dot, plugins = "klarkxy/dsh-spaces#61", "klarkxy/ds-dot#232", "klarkxy/dsh-plugins#110"
-	const bot = "klarkxy/deepseek-bot#13"
+	const spaces, dot, plugins = "reviewer/spaces#61", "reviewer/dot#232", "reviewer/plugins#110"
+	const bot = "reviewer/forked-app#13"
 	fixtures := []struct {
 		key, author, role string
 		draft, fork       bool
 		reviewers         []string
 	}{
-		{spaces, "klarkxy", "OWNER", false, false, []string{}},
-		{dot, "guest-a", "CONTRIBUTOR", false, false, []string{"KLARKXY"}},
+		{spaces, "reviewer", "OWNER", false, false, []string{}},
+		{dot, "guest-a", "CONTRIBUTOR", false, false, []string{"REVIEWER"}},
 		{plugins, "guest-b", "CONTRIBUTOR", false, false, []string{}},
-		{bot, "klarkxy", "OWNER", false, true, []string{}},
-		{"klarkxy/deepseek-bot#12", "klarkxy", "OWNER", true, true, []string{}},
+		{bot, "reviewer", "OWNER", false, true, []string{}},
+		{"reviewer/forked-app#12", "reviewer", "OWNER", true, true, []string{}},
 	}
 	contributors := []string{"OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"}
 	for i, tc := range []struct {
@@ -68,7 +68,7 @@ func TestDiscovery_T28EligibilityMatrix(t *testing.T) {
 				continue
 			}
 			in := baseInput()
-			in.Settings, in.Me = settings, "klarkxy"
+			in.Settings, in.Me = settings, "reviewer"
 			in.Pull.Author, in.Pull.AuthorAssociation, in.Pull.Draft = f.author, f.role, f.draft
 			in.Pull.ReviewersKnown, in.Pull.RequestedReviewers = true, f.reviewers
 			if Decide(in).Eligible {

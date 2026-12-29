@@ -33,21 +33,21 @@ const inventoryFixture = `{
     "rate_limited": 0, "failed": 0, "not_attempted": 0, "pending_probes": 0
   },
   "owners": [{
-    "name": "klarkxy", "state": "complete", "persistence": "ok",
+    "name": "reviewer", "state": "complete", "persistence": "ok",
     "last_attempt_at": "2026-12-13T11:59:57Z",
     "last_complete_at": "2026-12-13T11:59:58Z",
     "next_discovery_at": "2026-12-13T12:59:58Z", "errors": []
   }],
   "repos": [
     {
-      "name": "klarkxy/DeepSeek-Bot", "sources": ["owner"], "flags": ["fork"],
+      "name": "reviewer/forked-app", "sources": ["owner"], "flags": ["fork"],
       "watch_mode": "inherit", "in_scope": false, "scope_reason": "fork",
       "read_pulls": "undetermined", "write_review": "undetermined",
       "scan": "not_applicable", "open_count": null, "last_success_at": null,
       "stale": false, "error_code": null
     },
     {
-      "name": "klarkxy/margo", "sources": ["owner"], "flags": [],
+      "name": "reviewer/service", "sources": ["owner"], "flags": [],
       "watch_mode": "inherit", "in_scope": true, "scope_reason": "owner",
       "read_pulls": "available", "write_review": "available",
       "scan": "success", "open_count": 0, "last_success_at": "2026-12-13T12:00:00Z",
@@ -82,26 +82,26 @@ func TestWatchServiceReadPreviewAndRefresh(t *testing.T) {
 		calls.Add(1)
 		switch r.URL.Path {
 		case "/user":
-			fmt.Fprint(w, `{"login":"klarkxy"}`)
+			fmt.Fprint(w, `{"login":"reviewer"}`)
 		case "/user/repos":
 			if r.URL.Query().Has("affiliation") {
 				affiliations.Add(1)
 				if added.Load() {
-					fmt.Fprint(w, `[{"full_name":"klarkxy/new"}]`)
+					fmt.Fprint(w, `[{"full_name":"reviewer/new"}]`)
 				} else {
 					fmt.Fprint(w, "[]")
 				}
 			} else {
 				listings.Add(1)
-				fmt.Fprint(w, `[{"full_name":"klarkxy/margo"},{"full_name":"klarkxy/DeepSeek-Bot","fork":true}]`)
+				fmt.Fprint(w, `[{"full_name":"reviewer/service"},{"full_name":"reviewer/forked-app","fork":true}]`)
 			}
 		case "/user/repository_invitations":
 			fmt.Fprint(w, "[]")
 		case "/graphql":
 			var q struct{ Variables map[string]string }
 			_ = json.NewDecoder(r.Body).Decode(&q)
-			fmt.Fprintf(w, `{"data":{"viewer":{"login":"klarkxy"},"repository":{"nameWithOwner":"klarkxy/%s","isPrivate":false,"viewerPermission":"WRITE","pullRequests":{"totalCount":0}}}}`, q.Variables["name"])
-		case "/repos/klarkxy/margo/pulls", "/repos/klarkxy/new/pulls":
+			fmt.Fprintf(w, `{"data":{"viewer":{"login":"reviewer"},"repository":{"nameWithOwner":"reviewer/%s","isPrivate":false,"viewerPermission":"WRITE","pullRequests":{"totalCount":0}}}}`, q.Variables["name"])
+		case "/repos/reviewer/service/pulls", "/repos/reviewer/new/pulls":
 			scans.Add(1)
 			fmt.Fprint(w, "[]")
 		default:
@@ -112,7 +112,7 @@ func TestWatchServiceReadPreviewAndRefresh(t *testing.T) {
 	t.Cleanup(server.Close)
 	ghClient := &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
 	cfg := store.DefaultConfig()
-	cfg.Watch.Owners = []string{"klarkxy"}
+	cfg.Watch.Owners = []string{"reviewer"}
 	cfg.Watch.Interval = "2m"
 	wt := watch.New(watch.Options{GitHub: ghClient, Pulls: watch.NewMemoryPullsCache(), Now: harness.Clock.Now})
 	eng, err := engine.New(engine.Options{Store: harness.Store, Book: harness.Book, Watcher: wt, Clock: harness.Clock, LoadActive: func() (store.Config, string, error) { return cfg, "rev-7", nil }})
@@ -179,7 +179,7 @@ func TestWatchServiceReadPreviewAndRefresh(t *testing.T) {
 	live.Watch.Limits.PerHour, live.Watch.Limits.PerDay = 9, 42
 	live.Watch.Owners = []string{"external"}
 	var status Status
-	if json.Unmarshal(req("GET", "/api/status", "", "").Body.Bytes(), &status) != nil || status.InventoryVersion != inv.InventoryVersion || !reflect.DeepEqual(status.WatchedRepos, []string{"klarkxy/margo"}) || status.Health.LastFullCoverageAt == nil {
+	if json.Unmarshal(req("GET", "/api/status", "", "").Body.Bytes(), &status) != nil || status.InventoryVersion != inv.InventoryVersion || !reflect.DeepEqual(status.WatchedRepos, []string{"reviewer/service"}) || status.Health.LastFullCoverageAt == nil {
 		t.Fatalf("status %+v", status)
 	}
 	if status.Language != "en" || status.Watch.HourLimit != 9 || status.Watch.DayLimit != 42 {
@@ -197,8 +197,8 @@ func TestWatchServiceReadPreviewAndRefresh(t *testing.T) {
 	}
 	next := cfg
 	next.Watch.AutoPost = true
-	next.Watch.Owners = []string{"klarkxy", "another"}
-	next.Repos = []store.RepoConfig{{Name: "klarkxy/DeepSeek-Bot", Watch: true}}
+	next.Watch.Owners = []string{"reviewer", "another"}
+	next.Repos = []store.RepoConfig{{Name: "reviewer/forked-app", Watch: true}}
 	preview := func(rev string) *httptest.ResponseRecorder {
 		b, _ := json.Marshal(configUpdate{Config: &next, Revision: rev})
 		return req("POST", "/api/watch/preview", string(b), "")
@@ -208,7 +208,7 @@ func TestWatchServiceReadPreviewAndRefresh(t *testing.T) {
 	}
 	w = preview("rev-7")
 	var p WatchPreview
-	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &p) != nil || !p.RequiresConfirmation || len(p.Added) != 1 || len(p.UnknownOwners) != 1 || p.Login != "klarkxy" {
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &p) != nil || !p.RequiresConfirmation || len(p.Added) != 1 || len(p.UnknownOwners) != 1 || p.Login != "reviewer" {
 		t.Fatalf("preview: %d %s", w.Code, w.Body)
 	}
 	next.Watch.Owners = []string{"bad/name"}
@@ -308,7 +308,7 @@ func TestAcceptRepoInvitationEndpoint(t *testing.T) {
 	ghServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/user/repository_invitations":
-			fmt.Fprint(w, `[{"id":99,"repository":{"full_name":"klarkxy/novel-net","private":true},"html_url":"https://github.com/klarkxy/novel-net/invitations"}]`)
+			fmt.Fprint(w, `[{"id":99,"repository":{"full_name":"acme/private-app","private":true},"html_url":"https://github.com/acme/private-app/invitations"}]`)
 		case r.Method == http.MethodPatch && r.URL.Path == "/user/repository_invitations/99":
 			patched.Add(1)
 			w.WriteHeader(http.StatusNoContent)
@@ -324,12 +324,12 @@ func TestAcceptRepoInvitationEndpoint(t *testing.T) {
 	if r := f.request(t, "POST", "/api/watch/invitations/accept", "Bearer "+f.token, f.addr, `{"repo":"bad"}`); r.Code != 400 {
 		t.Fatalf("bad repo: %d %s", r.Code, r.Body)
 	}
-	if r := f.request(t, "POST", "/api/watch/invitations/accept", "Bearer "+f.token, f.addr, `{"repo":"klarkxy/missing"}`); r.Code != 404 || !strings.Contains(r.Body.String(), `"code":"invitation_not_found"`) {
+	if r := f.request(t, "POST", "/api/watch/invitations/accept", "Bearer "+f.token, f.addr, `{"repo":"acme/missing"}`); r.Code != 404 || !strings.Contains(r.Body.String(), `"code":"invitation_not_found"`) {
 		t.Fatalf("missing invite: %d %s", r.Code, r.Body)
 	}
-	r := f.request(t, "POST", "/api/watch/invitations/accept", "Bearer "+f.token, f.addr, `{"repo":"klarkxy/novel-net"}`)
+	r := f.request(t, "POST", "/api/watch/invitations/accept", "Bearer "+f.token, f.addr, `{"repo":"acme/private-app"}`)
 	var out AcceptInvitationResult
-	if r.Code != 200 || json.Unmarshal(r.Body.Bytes(), &out) != nil || out.Repo != "klarkxy/novel-net" || patched.Load() != 1 {
+	if r.Code != 200 || json.Unmarshal(r.Body.Bytes(), &out) != nil || out.Repo != "acme/private-app" || patched.Load() != 1 {
 		t.Fatalf("accept: %d %s (patched=%d)", r.Code, r.Body, patched.Load())
 	}
 
@@ -340,12 +340,12 @@ func TestAcceptRepoInvitationEndpoint(t *testing.T) {
 	}))
 	defer rateSrv.Close()
 	f.backend.GitHub = &gh.Client{BaseURL: rateSrv.URL, HTTP: rateSrv.Client()}
-	if r := f.request(t, "POST", "/api/watch/invitations/accept", "Bearer "+f.token, f.addr, `{"repo":"klarkxy/novel-net"}`); r.Code != 429 || !strings.Contains(r.Body.String(), `"retry_after":45`) {
+	if r := f.request(t, "POST", "/api/watch/invitations/accept", "Bearer "+f.token, f.addr, `{"repo":"acme/private-app"}`); r.Code != 429 || !strings.Contains(r.Body.String(), `"retry_after":45`) {
 		t.Fatalf("rate limit: %d %s", r.Code, r.Body)
 	}
 
 	f.backend.GitHub = nil
-	if r := f.request(t, "POST", "/api/watch/invitations/accept", "Bearer "+f.token, f.addr, `{"repo":"klarkxy/novel-net"}`); r.Code != 503 {
+	if r := f.request(t, "POST", "/api/watch/invitations/accept", "Bearer "+f.token, f.addr, `{"repo":"acme/private-app"}`); r.Code != 503 {
 		t.Fatalf("no github client: %d %s", r.Code, r.Body)
 	}
 }

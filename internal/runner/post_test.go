@@ -1188,7 +1188,7 @@ func TestPostOnlyShortensPublicModelAttribution(t *testing.T) {
 			d := store.Draft{
 				Owner: "o", Repo: "r", Number: 7, Language: "en",
 				HeadSHA: "6fc2327" + strings.Repeat("a", 33), BaseSHA: strings.Repeat("c", 40),
-				Model: "remote-magpie/group/deepseek-v4.1-flash", Effort: "medium",
+				Model: "gateway/group/deepseek-v4.1-flash", Effort: "medium",
 			}
 			db := lf.open(t)
 			if err := db.SaveDraft(&d); err != nil {
@@ -1203,7 +1203,7 @@ func TestPostOnlyShortensPublicModelAttribution(t *testing.T) {
 				t.Fatal(err)
 			}
 			want := "Reviewer: [Margo](https://github.com/klarkxy/margo) (deepseek-v4.1-flash medium) @ `6fc2327`"
-			if !strings.Contains(payload.Body, want) || strings.Contains(payload.Body, "remote-magpie") {
+			if !strings.Contains(payload.Body, want) || strings.Contains(payload.Body, "gateway") {
 				t.Fatalf("unexpected public review:\n%s", payload.Body)
 			}
 			saved, err := db.LoadDraft(d.ID)

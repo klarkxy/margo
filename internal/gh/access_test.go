@@ -231,7 +231,7 @@ func TestAcceptRepositoryInvitation(t *testing.T) {
 			fmt.Fprint(w, `[{"id":11,"repository":{"full_name":"other/repo","private":true},"html_url":"https://github.com/other/repo/invitations"}]`)
 		case r.Method == http.MethodGet && r.URL.Path == "/user/repository_invitations" && r.URL.Query().Get("page") == "2":
 			listCalls.Add(1)
-			fmt.Fprint(w, `[{"id":42,"repository":{"full_name":"Klarkxy/Novel-Net","private":true},"html_url":"https://github.com/Klarkxy/Novel-Net/invitations"}]`)
+			fmt.Fprint(w, `[{"id":42,"repository":{"full_name":"Acme/Private-App","private":true},"html_url":"https://github.com/Acme/Private-App/invitations"}]`)
 		case r.Method == http.MethodPatch && r.URL.Path == "/user/repository_invitations/42":
 			patched.Add(1)
 			w.WriteHeader(http.StatusNoContent)
@@ -242,15 +242,15 @@ func TestAcceptRepositoryInvitation(t *testing.T) {
 	defer server.Close()
 
 	client := &Client{BaseURL: server.URL, HTTP: server.Client()}
-	accepted, err := client.AcceptRepositoryInvitation(t.Context(), "klarkxy/novel-net")
+	accepted, err := client.AcceptRepositoryInvitation(t.Context(), "acme/private-app")
 	if err != nil {
 		t.Fatalf("AcceptRepositoryInvitation: %v", err)
 	}
-	if accepted != "Klarkxy/Novel-Net" || patched.Load() != 1 || listCalls.Load() != 2 {
+	if accepted != "Acme/Private-App" || patched.Load() != 1 || listCalls.Load() != 2 {
 		t.Fatalf("got accepted=%q patched=%d listCalls=%d", accepted, patched.Load(), listCalls.Load())
 	}
 
-	if _, err := client.AcceptRepositoryInvitation(t.Context(), "klarkxy/missing"); !errors.Is(err, ErrInvitationNotFound) {
+	if _, err := client.AcceptRepositoryInvitation(t.Context(), "acme/missing"); !errors.Is(err, ErrInvitationNotFound) {
 		t.Fatalf("missing repo err = %v, want ErrInvitationNotFound", err)
 	}
 	if _, err := client.AcceptRepositoryInvitation(t.Context(), "not-a-repo"); err == nil {
@@ -262,7 +262,7 @@ func TestAcceptRepositoryInvitation(t *testing.T) {
 	}))
 	defer nullSrv.Close()
 	nullClient := &Client{BaseURL: nullSrv.URL, HTTP: nullSrv.Client()}
-	if _, err := nullClient.AcceptRepositoryInvitation(t.Context(), "klarkxy/novel-net"); err == nil || errors.Is(err, ErrInvitationNotFound) {
+	if _, err := nullClient.AcceptRepositoryInvitation(t.Context(), "acme/private-app"); err == nil || errors.Is(err, ErrInvitationNotFound) {
 		t.Fatalf("null payload err = %v, want decode error (not ErrInvitationNotFound)", err)
 	}
 }

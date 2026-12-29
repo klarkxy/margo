@@ -7,7 +7,7 @@ import (
 )
 
 func TestIsTransientOutput(t *testing.T) {
-	realWorld := "Cloning into 'C:\\cache\\repos\\klarkxy\\ds-dot'...\nerror: RPC failed; curl 56 OpenSSL SSL_read: SSL_ERROR_SYSCALL, errno 0\nerror: 45101 bytes of body are still expected\nfetch-pack: unexpected disconnect while reading sideband packet"
+	realWorld := "Cloning into 'C:\\cache\\repos\\acme\\app'...\nerror: RPC failed; curl 56 OpenSSL SSL_read: SSL_ERROR_SYSCALL, errno 0\nerror: 45101 bytes of body are still expected\nfetch-pack: unexpected disconnect while reading sideband packet"
 	cases := []struct {
 		name   string
 		output string
@@ -21,7 +21,7 @@ func TestIsTransientOutput(t *testing.T) {
 		{"connection reset", "fatal: unable to access: Connection reset by peer", true},
 		{"connection timed out", "fatal: unable to access: Connection timed out", true},
 		{"operation timed out", "fatal: unable to access: Operation timed out after 30000 milliseconds", true},
-		{"ssl connection timeout", "fatal: unable to access 'https://github.com/liguobao/ds-harness-remote.git/': SSL connection timeout", true},
+		{"ssl connection timeout", "fatal: unable to access 'https://github.com/acme/remote-app.git/': SSL connection timeout", true},
 		{"connection timeout", "fatal: unable to access 'https://github.com/o/r.git/': Connection timeout", true},
 		{"resolving timed out", "fatal: unable to access 'https://github.com/o/r.git/': Resolving timed out after 10000 milliseconds", true},
 		{"connection time-out", "fatal: unable to access 'https://github.com/o/r.git/': Connection time-out", true},

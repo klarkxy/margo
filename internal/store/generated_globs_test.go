@@ -7,7 +7,7 @@ import (
 )
 
 func TestRepoConfigGeneratedGlobs(t *testing.T) {
-	a := RepoConfig{Name: "o/r", GeneratedGlobs: []string{"ds-bot/client.js", "dist/**"}}
+	a := RepoConfig{Name: "o/r", GeneratedGlobs: []string{"web/client.js", "dist/**"}}
 	if !a.HasReviewOverrides() {
 		t.Fatal("HasReviewOverrides should be true when GeneratedGlobs is set")
 	}
@@ -21,14 +21,14 @@ func TestRepoConfigGeneratedGlobs(t *testing.T) {
 	}
 	cfg := Config{GeneratedGlobs: []string{" *.min.js ", ""}}
 	got := GeneratedGlobsFor(cfg, &a)
-	want := []string{"*.min.js", "ds-bot/client.js", "dist/**"}
+	want := []string{"*.min.js", "web/client.js", "dist/**"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("GeneratedGlobsFor = %v, want %v", got, want)
 	}
 
 	valid := DefaultConfig()
 	valid.GeneratedGlobs = []string{"**/*.min.js"}
-	valid.Repos = []RepoConfig{{Name: "o/r", GeneratedGlobs: []string{"ds-bot/client.js"}}}
+	valid.Repos = []RepoConfig{{Name: "o/r", GeneratedGlobs: []string{"web/client.js"}}}
 	if err := validateConfig(valid); err != nil {
 		t.Fatalf("valid generated_globs rejected: %v", err)
 	}
@@ -41,7 +41,7 @@ func TestRepoConfigGeneratedGlobs(t *testing.T) {
 	for _, s := range explained {
 		if s.Key == "generated_globs" {
 			foundExplain = true
-			if s.Source != "config+repo" || s.Value != "**/*.min.js, ds-bot/client.js" {
+			if s.Source != "config+repo" || s.Value != "**/*.min.js, web/client.js" {
 				t.Fatalf("ExplainConfig generated_globs = %+v", s)
 			}
 		}

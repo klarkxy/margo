@@ -117,7 +117,7 @@ func TestDefaultGHAccountsJSONAndLegacyFallback(t *testing.T) {
 				"hosts": {
 					"github.com": [
 						{"state": "success", "active": false, "host": "github.com", "login": "margo-bot"},
-						{"state": "success", "active": true, "host": "github.com", "login": "klarkxy"}
+						{"state": "success", "active": true, "host": "github.com", "login": "reviewer"}
 					]
 				}
 			}`), nil
@@ -129,7 +129,7 @@ func TestDefaultGHAccountsJSONAndLegacyFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(accounts) != 2 || accounts[0].Login != "klarkxy" || !accounts[0].Active || accounts[1].Login != "margo-bot" || accounts[1].Active {
+	if len(accounts) != 2 || accounts[0].Login != "reviewer" || !accounts[0].Active || accounts[1].Login != "margo-bot" || accounts[1].Active {
 		t.Fatalf("DefaultGHAccounts ordering = %+v", accounts)
 	}
 

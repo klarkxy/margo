@@ -41,7 +41,7 @@ func TestGitHubAuthEndToEndTokenImportWebSwitchAndLogout(t *testing.T) {
 		}
 		switch r.Header.Get("Authorization") {
 		case "Bearer tok-default-same":
-			fmt.Fprint(w, `{"login":"klarkxy"}`)
+			fmt.Fprint(w, `{"login":"reviewer"}`)
 		case "Bearer tok-bot-pat":
 			fmt.Fprint(w, `{"login":"margo-bot"}`)
 		case "Bearer tok-web-reviewer":
@@ -61,7 +61,7 @@ func TestGitHubAuthEndToEndTokenImportWebSwitchAndLogout(t *testing.T) {
 set -eu
 case "$1 $2" in
   "auth status")
-    echo '{"hosts":{"github.com":[{"state":"success","active":true,"host":"github.com","login":"klarkxy"}]}}'
+    echo '{"hosts":{"github.com":[{"state":"success","active":true,"host":"github.com","login":"reviewer"}]}}'
     exit 0
     ;;
   "auth token")
@@ -148,17 +148,17 @@ exit 1
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(disc.DefaultGH) != 1 || disc.DefaultGH[0].Login != "klarkxy" || !disc.DefaultGH[0].Active {
+		if len(disc.DefaultGH) != 1 || disc.DefaultGH[0].Login != "reviewer" || !disc.DefaultGH[0].Active {
 			t.Fatalf("DefaultGH discovery = %+v (err=%q)", disc.DefaultGH, disc.DefaultGHError)
 		}
-		imported, err := client.ImportDefaultGitHub(ctx, "klarkxy")
+		imported, err := client.ImportDefaultGitHub(ctx, "reviewer")
 		if err != nil {
 			t.Fatalf("ImportDefaultGitHub: %v", err)
 		}
-		if imported.ActiveUser != "klarkxy" || imported.VerifiedLogin != "klarkxy" || imported.Source != "keyring" {
+		if imported.ActiveUser != "reviewer" || imported.VerifiedLogin != "reviewer" || imported.Source != "keyring" {
 			t.Fatalf("imported status = %+v", imported)
 		}
-		if stored, kerr := secret.GetGitHub("klarkxy"); kerr != nil || stored != "tok-default-same" {
+		if stored, kerr := secret.GetGitHub("reviewer"); kerr != nil || stored != "tok-default-same" {
 			t.Fatalf("imported keyring token = %q, %v", stored, kerr)
 		}
 	}
@@ -200,7 +200,7 @@ exit 1
 		t.Fatalf("SelectGitHubAccount(margo-bot) = %+v, %v", switched, err)
 	}
 	defMode, err := client.SelectGitHubAccount(ctx, "")
-	if err != nil || defMode.Mode != "default" || defMode.ActiveUser != "" || defMode.VerifiedLogin != "klarkxy" {
+	if err != nil || defMode.Mode != "default" || defMode.ActiveUser != "" || defMode.VerifiedLogin != "reviewer" {
 		t.Fatalf("SelectGitHubAccount(default) = %+v, %v", defMode, err)
 	}
 	_, err = client.SelectGitHubAccount(ctx, "margo-web")
