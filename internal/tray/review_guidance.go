@@ -170,6 +170,12 @@ func (a *App) settingValue(st store.EffectiveSetting) string {
 	case "unknown", "(unknown)":
 		return a.T("common.unknown")
 	case "no limit", "unlimited":
+		if st.Key == "timeout" {
+			if st.Source == "default" {
+				return a.T("field.autoTime")
+			}
+			return a.T("field.noReviewLimit")
+		}
 		return a.T("service.unlimited")
 	case "false":
 		return a.T("common.off")

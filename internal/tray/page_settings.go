@@ -196,7 +196,9 @@ func (a *App) sections() []settingsSection {
 			{"field.plan", func() { planField(a, &cfg.Plan, defaults.Plan) }},
 			{"field.lang language", func() { languageField(a, &cfg.Language, defaults.Language) }},
 			number("field.lines max_lines", &cfg.MaxLines, a.T("service.unlimited")),
-			duration("field.timeout", &cfg.Timeout, a.T("service.unlimited")),
+			{"field.timeout", func() {
+				optText(a, "field.timeout", a.T("field.timeout"), a.T("field.timeoutHelp"), &cfg.Timeout, a.T("field.autoTime"))
+			}},
 		}},
 		{id: "schedule", title: "overview.when", fields: []settingsField{
 			duration("set.interval watch.interval", &w.Interval, compactDuration(watch.Interval)),

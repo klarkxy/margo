@@ -265,7 +265,11 @@ func optBool(a *App, label, help string, value **bool, inherited bool) {
 	if inherited {
 		inh = a.T("common.on")
 	}
-	labels := []string{a.Tf("common.defaultV", inh), a.T("common.on"), a.T("common.off")}
+	optBoolLabel(a, label, help, value, a.Tf("common.defaultV", inh))
+}
+
+func optBoolLabel(a *App, label, help string, value **bool, inheritLabel string) {
+	labels := []string{inheritLabel, a.T("common.on"), a.T("common.off")}
 	current := func() string {
 		if *value == nil {
 			return labels[0]

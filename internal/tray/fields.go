@@ -51,8 +51,7 @@ func (a *App) modal(title string, open *bool, content func()) {
 	}, content)
 }
 
-// formDialog mounts a responsive dialog (up to 610 DIP wide) with scrollable
-// body and CrychicUI Cancel / Save action buttons.
+// formDialog keeps the actions visible while longer forms scroll.
 func (a *App) formDialog(title string, open *bool, body func(), accept string, valid func() bool, save func()) {
 	openSig := bindSignal(a, open)
 	ui.Watch(openSig.Get, func(v, prev bool) {
@@ -73,7 +72,7 @@ func (a *App) formDialog(title string, open *bool, body func(), accept string, v
 				ui.Column().Style(fillW, s.Gap(sp1), s.Padding(0, sp2, sp2, 0)).Children(body)
 			}).Style(
 				fillW,
-				s.MaxHeight(func() s.Length { return s.Px(min(540, max(200, size.Get().Height-190))) }),
+				s.MaxHeight(func() s.Length { return s.Px(min(580, max(200, size.Get().Height-156))) }),
 			)
 			a.dialogButtons(open, accept, valid, false, func() { a.changeSetting(save) })
 		})
@@ -214,12 +213,17 @@ func init() {
 		"field.tokens":    {"每日 Token 预算", "Daily token budget", "一日のトークン予算"},
 		"field.enter":     {"输入一项后按回车确认", "Press Enter to add each item", "入力後 Enter で追加"},
 		"field.timeout":   {"审查时限", "Review time limit", "レビュー制限時間"},
-		"field.idle":      {"空闲超时", "Idle timeout", "アイドル時間"},
-		"field.lines":     {"变更行数上限", "Changed line limit", "変更行数の上限"},
-		"field.globs":     {"生成文件模式", "Generated file patterns", "生成ファイルのパターン"},
-		"field.auto":      {"自动发布", "Auto-publish", "自動公開"},
-		"field.duration":  {"使用时长格式，例如 30s、10m 或 1h", "Use a duration such as 30s, 10m or 1h", "30s、10m、1h などの時間を入力"},
-		"field.model":     {"审查模型", "Review model", "レビューモデル"},
+
+		"field.autoTime":      {"自动分配", "Automatic", "自動配分"},
+		"field.noReviewLimit": {"无单独审查时限", "No separate review limit", "レビュー単独の制限なし"},
+		"field.timeoutHelp":   {"可填 30m 等时长。后台审查默认使用准备后剩余时间的 80%。填 0s 可取消审查阶段的时限，任务总时限仍然有效。", "Enter a duration such as 30m. Background reviews default to 80% of the time left after preparation. Use 0s to remove the review limit. The job deadline still applies.", "30m などの時間を指定します。バックグラウンドでは準備後の残り時間の 80% をレビューに割り当てます。0s でレビュー単独の制限を解除してもジョブ全体の制限は残ります。"},
+
+		"field.idle":     {"空闲超时", "Idle timeout", "アイドル時間"},
+		"field.lines":    {"变更行数上限", "Changed line limit", "変更行数の上限"},
+		"field.globs":    {"生成文件模式", "Generated file patterns", "生成ファイルのパターン"},
+		"field.auto":     {"自动发布", "Auto-publish", "自動公開"},
+		"field.duration": {"使用时长格式，例如 30s、10m 或 1h", "Use a duration such as 30s, 10m or 1h", "30s、10m、1h などの時間を入力"},
+		"field.model":    {"审查模型", "Review model", "レビューモデル"},
 	})
 }
 
