@@ -77,7 +77,6 @@ func TestDeliveryTakeoverAfterRefresh(t *testing.T) {
 			release := sync.OnceFunc(func() { close(f.release) })
 			defer release()
 			old := a.prs.detail
-			click(t, tt, a.T("severity.critical")+"   1")
 			tt.Advance(time.Second)
 			click(t, tt, a.T("pr.include"))
 			click(t, tt, a.T("delivery.confirm.takeover"))
@@ -191,7 +190,6 @@ func TestDeliveryLocksEditsOnlyWhileUnsafe(t *testing.T) {
 				a.snap = &s
 				syncFrame(a, tt)
 			}
-			click(t, tt, a.T("severity.critical")+"   1")
 			tt.Advance(time.Second)
 			if !tt.HasText(a.T("pr.include")) {
 				t.Fatal("missing publication checkbox")

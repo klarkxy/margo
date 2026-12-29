@@ -42,9 +42,13 @@ type prDetails struct {
 	opened                                 map[string]*bool
 }
 
-func (d *prDetails) expanded(key string) *bool {
+func (d *prDetails) expanded(key string) *bool { return d.disclosure(key, false) }
+
+// disclosure returns the remembered state of a collapsible, which starts at
+// open until the reader changes it.
+func (d *prDetails) disclosure(key string, open bool) *bool {
 	if d.opened[key] == nil {
-		d.opened[key] = new(bool)
+		d.opened[key] = &open
 	}
 	return d.opened[key]
 }

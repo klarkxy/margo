@@ -186,7 +186,6 @@ func TestDeferredSelectionRequiresSuccessfulTransfer(t *testing.T) {
 			if !tt.HasText(a.T("delivery.deferred")) || !strings.Contains(strings.Join(tt.Texts(), " "), "16:30:00") {
 				t.Fatal(tt.Texts())
 			}
-			click(t, tt, a.T("severity.critical")+"   1")
 			tt.Advance(time.Second)
 			click(t, tt, a.T("pr.include"))
 			if !a.prs.dialog.open || a.prs.dialog.action != "takeover" || len(a.prs.detail.drops()) != 0 || f.called("takeover draft-dorothy-7") {
