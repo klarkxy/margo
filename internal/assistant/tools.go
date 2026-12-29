@@ -4,8 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"maps"
-	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -17,13 +15,14 @@ import (
 const maxToolOutputBytes = 16 * 1024
 
 type toolOutcome struct {
-	Summary string
-	Changes []FieldChange
-	Output  string
-	IsError bool
-	Confirm *ConfirmInfo
-	Pending *pendingAction
-	Mutated bool // true when service state/config changed so clients should refresh
+	Suggestion *QueueSuggestion
+	Summary    string
+	Changes    []FieldChange
+	Output     string
+	IsError    bool
+	Confirm    *ConfirmInfo
+	Pending    *pendingAction
+	Mutated    bool // true when service state/config changed so clients should refresh
 }
 
 func toolDefs() []llm.ToolDef {
@@ -192,6 +191,7 @@ func toolDefs() []llm.ToolDef {
 				"pr":{"type":"string","description":"Target PR (owner/repo#number or URL) for request_review, retry_review, or cancel_review."},
 				"repo":{"type":"string","description":"Optional owner/repo filter for batch_retry_failed."},
 				"model":{"type":"string","description":"Optional model override for request_review/retry_review."},
+				"timeout":{"type":"string","description":"Optional per-review time limit for this run, for example 15m."},
 				"effort":{"type":"string","enum":["low","medium","high"]},
 				"intensity":{"type":"string","enum":["light","medium","heavy"]},
 				"plan":{"type":"string","enum":["survey","groups"]},
@@ -214,9 +214,9 @@ func toolDefs() []llm.ToolDef {
 			},"required":["repo"]}`),
 
 		def("get_usage",
-			"Read Margo review and token usage metrics for a time window (today, 7d, 30d, all).",
+			"Read Margo review and token usage metrics for a time window (today, 24h, 7d, 30d, all).",
 			`{"type":"object","properties":{
-				"window":{"type":"string","enum":["today","7d","30d","all"],"description":"Time window (default: today)."}
+				"window":{"type":"string","enum":["today","24h","7d","30d","all"],"description":"Time window (default: today)."}
 			}}`),
 	}
 }
@@ -257,7 +257,7 @@ func errOutcome(err error) toolOutcome {
 	}
 }
 
-func (s *Service) executeTool(ctx context.Context, msgID, toolID, name string, rawArgs json.RawMessage) toolOutcome {
+func (s *toolSession) executeTool(ctx context.Context, msgID, toolID, name string, rawArgs json.RawMessage) toolOutcome {
 	if s.backend == nil {
 		return errOutcome(fmt.Errorf("assistant backend is unavailable"))
 	}
@@ -274,11 +274,19 @@ func (s *Service) executeTool(ctx context.Context, msgID, toolID, name string, r
 		}
 
 	case "get_config":
-		cfg, rev, active, err := s.backend.LoadConfig()
+		cfg, rev, active, err := s.config()
 		if err != nil {
 			return errOutcome(err)
 		}
 		issues := store.ValidateConfigDraft(cfg)
+		// Draft provider endpoints and key sources belong to the local editor.
+		if s.plan != nil {
+			for i := range cfg.Providers {
+				cfg.Providers[i].BaseURL = ""
+				cfg.Providers[i].APIKeyEnv = ""
+			}
+			cfg.GitHub.Accounts = nil
+		}
 		eff, _ := store.ExplainConfig(cfg, store.ExplainScope{RepoIndex: -1, PersonIndex: -1})
 		return toolOutcome{
 			Summary: "Loaded configuration",
@@ -328,7 +336,7 @@ func (s *Service) executeTool(ctx context.Context, msgID, toolID, name string, r
 		if err := decodeArgs(rawArgs, &in); err != nil {
 			return errOutcome(fmt.Errorf("invalid arguments: %w", err))
 		}
-		cfg, _, _, err := s.backend.LoadConfig()
+		cfg, _, _, err := s.config()
 		if err != nil {
 			return errOutcome(err)
 		}
@@ -364,7 +372,11 @@ func (s *Service) executeTool(ctx context.Context, msgID, toolID, name string, r
 		if err := decodeArgs(rawArgs, &in); err != nil {
 			return errOutcome(fmt.Errorf("invalid arguments: %w", err))
 		}
-		res, err := s.backend.GetPRDetail(ctx, in.PR)
+		var focus *Focus
+		if s.plan != nil {
+			focus = s.plan.focus
+		}
+		res, err := s.backend.GetPRDetail(ctx, in.PR, focus)
 		if err != nil {
 			return errOutcome(err)
 		}
@@ -388,6 +400,9 @@ func (s *Service) executeTool(ctx context.Context, msgID, toolID, name string, r
 		}
 		if in.Window == "" {
 			in.Window = "today"
+			if s.plan != nil && s.plan.focus != nil && s.plan.focus.Area == "usage" && s.plan.focus.Window != "" {
+				in.Window = s.plan.focus.Window
+			}
 		}
 		res, err := s.backend.GetUsage(ctx, in.Window)
 		if err != nil {
@@ -400,643 +415,7 @@ func (s *Service) executeTool(ctx context.Context, msgID, toolID, name string, r
 	}
 }
 
-func (s *Service) proposeConfigSave(ctx context.Context, msgID, toolID string, prev, next store.Config, rev string, deletePool string) toolOutcome {
-	for i := range next.Repos {
-		next.Repos[i].Name = strings.TrimSpace(next.Repos[i].Name)
-	}
-	if issues := store.ValidateConfigDraft(next); len(issues) > 0 {
-		return errOutcome(fmt.Errorf("invalid configuration: %s: %s", issues[0].Field, issues[0].Message))
-	}
-	if err := store.ValidateModelTransition(prev, next); err != nil {
-		return errOutcome(err)
-	}
-	changes := diffConfigs(prev, next)
-	if len(changes) == 0 {
-		return toolOutcome{
-			Summary: "No configuration changes needed",
-			Output:  marshalToolJSON(map[string]any{"status": "unchanged", "changes": []FieldChange{}}),
-		}
-	}
-
-	// Gate auto-post scope expansions with WatchPreview verification.
-	if next.AnyAutoPostEnabled() && (affectsScope(prev, next) || store.AutoPostMayExpand(prev, next)) {
-		preview, err := s.backend.PreviewWatch(next, rev)
-		if err != nil {
-			return errOutcome(fmt.Errorf("preview watch scope: %w", err))
-		}
-		if preview.RequiresConfirmation || store.AutoPostMayExpand(prev, next) {
-			details := []string{}
-			if preview.Login != "" {
-				details = append(details, "Publishing as @"+preview.Login)
-			}
-			for _, a := range preview.Added {
-				details = append(details, "+ "+a)
-			}
-			for _, r := range preview.Removed {
-				details = append(details, "- "+r)
-			}
-			if len(preview.UnknownOwners) > 0 {
-				details = append(details, "Unresolved owners: "+strings.Join(preview.UnknownOwners, ", "))
-			}
-			if !preview.UnknownCountsKnown || preview.UnknownOpenPRs > 0 {
-				details = append(details, "Some matching PR counts are still unknown.")
-			}
-			for _, ch := range changes {
-				details = append(details, fmt.Sprintf("%s: %s -> %s", ch.Field, ch.Before, ch.After))
-			}
-			confirmID := newID("cfm")
-			nextCopy := cloneConfig(next)
-			prevCopy := preview
-			info := &ConfirmInfo{
-				ID:      confirmID,
-				Action:  ConfirmActionConfigAutoPost,
-				Title:   "Confirm automatic publication scope",
-				Summary: fmt.Sprintf("This change enables or expands automatic GitHub posting (%d setting change(s)).", len(changes)),
-				Details: details,
-				Danger:  true,
-			}
-			return toolOutcome{
-				Summary: "Awaiting confirmation for auto-post expansion",
-				Changes: changes,
-				Output:  marshalToolJSON(map[string]any{"status": "pending_confirmation", "confirm_id": confirmID, "action": info.Action, "changes": changes, "details": details}),
-				Confirm: info,
-				Pending: &pendingAction{
-					ID:             confirmID,
-					MessageID:      msgID,
-					ToolID:         toolID,
-					Action:         ConfirmActionConfigAutoPost,
-					Config:         &nextCopy,
-					ConfigRevision: rev,
-					Preview:        &prevCopy,
-					Changes:        changes,
-				},
-			}
-		}
-	}
-
-	// Gate deleting a model pool.
-	if deletePool != "" {
-		confirmID := newID("cfm")
-		nextCopy := cloneConfig(next)
-		details := []string{"Remove model pool @" + deletePool}
-		for _, ch := range changes {
-			details = append(details, fmt.Sprintf("%s: %s -> %s", ch.Field, ch.Before, ch.After))
-		}
-		info := &ConfirmInfo{
-			ID:      confirmID,
-			Action:  ConfirmActionDeletePool,
-			Title:   "Confirm removing model pool @" + deletePool,
-			Summary: "Removing this pool updates the saved configuration.",
-			Details: details,
-			Danger:  true,
-		}
-		return toolOutcome{
-			Summary: "Awaiting confirmation to remove pool @" + deletePool,
-			Changes: changes,
-			Output:  marshalToolJSON(map[string]any{"status": "pending_confirmation", "confirm_id": confirmID, "action": info.Action, "changes": changes}),
-			Confirm: info,
-			Pending: &pendingAction{
-				ID:             confirmID,
-				MessageID:      msgID,
-				ToolID:         toolID,
-				Action:         ConfirmActionDeletePool,
-				Config:         &nextCopy,
-				ConfigRevision: rev,
-				Changes:        changes,
-				PoolName:       deletePool,
-			},
-		}
-	}
-
-	saved, newRev, err := s.backend.SaveConfig(ctx, next, rev)
-	if err != nil {
-		return errOutcome(err)
-	}
-	return toolOutcome{
-		Summary: fmt.Sprintf("Updated %d setting(s)", len(changes)),
-		Changes: changes,
-		Output: marshalToolJSON(map[string]any{
-			"status":   "saved",
-			"revision": newRev,
-			"changes":  changes,
-			"model":    saved.Model,
-		}),
-		Mutated: true,
-	}
-}
-
-func (s *Service) toolUpdateSettings(ctx context.Context, msgID, toolID string, raw json.RawMessage) toolOutcome {
-	var in struct {
-		Model              *string  `json:"model"`
-		Effort             *string  `json:"effort"`
-		Intensity          *string  `json:"intensity"`
-		Plan               *string  `json:"plan"`
-		Language           *string  `json:"language"`
-		Concurrency        *int     `json:"concurrency"`
-		WorkerConcurrency  *int     `json:"worker_concurrency"`
-		ProcessPriority    *string  `json:"process_priority"`
-		MaxLines           *int     `json:"max_lines"`
-		Timeout            *string  `json:"timeout"`
-		IdleTimeout        *string  `json:"idle_timeout"`
-		InlineMinSeverity  *string  `json:"inline_min_severity"`
-		ConservativeFilter *bool    `json:"conservative_filter"`
-		GeneratedGlobs     []string `json:"generated_globs"`
-		HasGeneratedGlobs  bool     `json:"-"`
-
-		WatchInterval      *string `json:"watch_interval"`
-		WatchDebounce      *string `json:"watch_debounce"`
-		WatchJobTimeout    *string `json:"watch_job_timeout"`
-		WatchMaxRetries    *int    `json:"watch_max_retries"`
-		WatchWaitForChecks *bool   `json:"watch_wait_for_checks"`
-		WatchFollowUp      *bool   `json:"watch_followup"`
-		WatchAutoPost      *bool   `json:"watch_auto_post"`
-
-		LimitPerHour      *int   `json:"limit_per_hour"`
-		LimitPerDay       *int   `json:"limit_per_day"`
-		LimitTokensPerDay *int64 `json:"limit_tokens_per_day"`
-
-		Labels *struct {
-			Approved         *string `json:"approved"`
-			ChangesRequested *string `json:"changes_requested"`
-			NeedsDecision    *string `json:"needs_decision"`
-			ReReview         *string `json:"re_review"`
-			Reviewer         *string `json:"reviewer"`
-		} `json:"labels"`
-
-		LogsKeepDays     *int     `json:"logs_keep_days"`
-		LogsDebug        *bool    `json:"logs_debug"`
-		LogsMaxDebugRuns *int     `json:"logs_max_debug_runs"`
-		FSBackend        *string  `json:"fs_backend"`
-		ClearFields      []string `json:"clear_fields"`
-	}
-	if err := decodeArgs(raw, &in); err != nil {
-		return errOutcome(fmt.Errorf("invalid arguments: %w", err))
-	}
-	var rawMap map[string]json.RawMessage
-	_ = decodeArgs(raw, &rawMap)
-	_, in.HasGeneratedGlobs = rawMap["generated_globs"]
-
-	prev, rev, _, err := s.backend.LoadConfig()
-	if err != nil {
-		return errOutcome(err)
-	}
-	next := cloneConfig(prev)
-
-	if in.Model != nil {
-		next.Model = strings.TrimSpace(*in.Model)
-	}
-	if in.Effort != nil {
-		next.Effort = strings.TrimSpace(*in.Effort)
-	}
-	if in.Intensity != nil {
-		next.Intensity = strings.TrimSpace(*in.Intensity)
-	}
-	if in.Plan != nil {
-		next.Plan = strings.TrimSpace(*in.Plan)
-	}
-	if in.Language != nil {
-		next.Language = strings.TrimSpace(*in.Language)
-	}
-	if in.Concurrency != nil {
-		next.Concurrency = *in.Concurrency
-	}
-	if in.WorkerConcurrency != nil {
-		next.WorkerConcurrency = *in.WorkerConcurrency
-	}
-	if in.ProcessPriority != nil {
-		next.ProcessPriority = strings.TrimSpace(*in.ProcessPriority)
-	}
-	if in.MaxLines != nil {
-		next.MaxLines = *in.MaxLines
-	}
-	if in.Timeout != nil {
-		next.Timeout = strings.TrimSpace(*in.Timeout)
-	}
-	if in.IdleTimeout != nil {
-		next.IdleTimeout = strings.TrimSpace(*in.IdleTimeout)
-	}
-	if in.InlineMinSeverity != nil {
-		next.InlineMinSeverity = strings.TrimSpace(*in.InlineMinSeverity)
-	}
-	if in.ConservativeFilter != nil {
-		v := *in.ConservativeFilter
-		next.ConservativeFilter = &v
-	}
-	if in.HasGeneratedGlobs {
-		next.GeneratedGlobs = slices.Clone(in.GeneratedGlobs)
-	}
-	if in.WatchInterval != nil {
-		next.Watch.Interval = strings.TrimSpace(*in.WatchInterval)
-	}
-	if in.WatchDebounce != nil {
-		next.Watch.Debounce = strings.TrimSpace(*in.WatchDebounce)
-	}
-	if in.WatchJobTimeout != nil {
-		next.Watch.JobTimeout = strings.TrimSpace(*in.WatchJobTimeout)
-	}
-	if in.WatchMaxRetries != nil {
-		v := *in.WatchMaxRetries
-		next.Watch.MaxRetries = &v
-	}
-	if in.WatchWaitForChecks != nil {
-		v := *in.WatchWaitForChecks
-		next.Watch.WaitForChecks = &v
-	}
-	if in.WatchFollowUp != nil {
-		v := *in.WatchFollowUp
-		next.Watch.FollowUp = &v
-	}
-	if in.WatchAutoPost != nil {
-		next.Watch.AutoPost = *in.WatchAutoPost
-	}
-	if in.LimitPerHour != nil {
-		next.Watch.Limits.PerHour = *in.LimitPerHour
-	}
-	if in.LimitPerDay != nil {
-		next.Watch.Limits.PerDay = *in.LimitPerDay
-	}
-	if in.LimitTokensPerDay != nil {
-		next.Watch.Limits.TokensPerDay = *in.LimitTokensPerDay
-	}
-	if in.Labels != nil {
-		if in.Labels.Approved != nil {
-			next.Labels.Approved = strings.TrimSpace(*in.Labels.Approved)
-		}
-		if in.Labels.ChangesRequested != nil {
-			next.Labels.ChangesRequested = strings.TrimSpace(*in.Labels.ChangesRequested)
-		}
-		if in.Labels.NeedsDecision != nil {
-			next.Labels.NeedsDecision = strings.TrimSpace(*in.Labels.NeedsDecision)
-		}
-		if in.Labels.ReReview != nil {
-			next.Labels.ReReview = strings.TrimSpace(*in.Labels.ReReview)
-		}
-		if in.Labels.Reviewer != nil {
-			next.Labels.Reviewer = strings.TrimSpace(*in.Labels.Reviewer)
-		}
-	}
-	if in.LogsKeepDays != nil {
-		next.Logs.KeepDays = *in.LogsKeepDays
-	}
-	if in.LogsDebug != nil {
-		next.Logs.Debug = *in.LogsDebug
-	}
-	if in.LogsMaxDebugRuns != nil {
-		next.Logs.MaxDebugRuns = *in.LogsMaxDebugRuns
-	}
-	if in.FSBackend != nil {
-		next.FS.Backend = strings.TrimSpace(*in.FSBackend)
-	}
-	for _, f := range in.ClearFields {
-		switch strings.TrimSpace(f) {
-		case "effort":
-			next.Effort = ""
-		case "intensity":
-			next.Intensity = ""
-		case "plan":
-			next.Plan = ""
-		case "language":
-			next.Language = ""
-		case "timeout":
-			next.Timeout = ""
-		case "idle_timeout":
-			next.IdleTimeout = ""
-		case "inline_min_severity":
-			next.InlineMinSeverity = ""
-		case "conservative_filter":
-			next.ConservativeFilter = nil
-		case "generated_globs":
-			next.GeneratedGlobs = nil
-		case "process_priority":
-			next.ProcessPriority = ""
-		case "worker_concurrency":
-			next.WorkerConcurrency = 0
-		case "max_lines":
-			next.MaxLines = 0
-		case "watch_interval":
-			next.Watch.Interval = ""
-		case "watch_debounce":
-			next.Watch.Debounce = ""
-		case "watch_job_timeout":
-			next.Watch.JobTimeout = ""
-		case "watch_max_retries":
-			next.Watch.MaxRetries = nil
-		case "watch_wait_for_checks":
-			next.Watch.WaitForChecks = nil
-		case "watch_followup":
-			next.Watch.FollowUp = nil
-		case "limit_tokens_per_day":
-			next.Watch.Limits.TokensPerDay = 0
-		case "fs_backend":
-			next.FS.Backend = ""
-		}
-	}
-	return s.proposeConfigSave(ctx, msgID, toolID, prev, next, rev, "")
-}
-
-func (s *Service) toolDisableAllAutoPost(ctx context.Context) toolOutcome {
-	prev, rev, _, err := s.backend.LoadConfig()
-	if err != nil {
-		return errOutcome(err)
-	}
-	next := cloneConfig(prev)
-	if !next.DisableAllAutoPost() {
-		return toolOutcome{
-			Summary: "Automatic posting is already disabled everywhere",
-			Output:  marshalToolJSON(map[string]any{"status": "unchanged", "auto_post_enabled": false}),
-		}
-	}
-	changes := diffConfigs(prev, next)
-	_, newRev, err := s.backend.SaveConfig(ctx, next, rev)
-	if err != nil {
-		return errOutcome(err)
-	}
-	return toolOutcome{
-		Summary: "Disabled all automatic posting",
-		Changes: changes,
-		Output:  marshalToolJSON(map[string]any{"status": "saved", "revision": newRev, "changes": changes}),
-		Mutated: true,
-	}
-}
-
-func (s *Service) toolManageRepos(ctx context.Context, msgID, toolID string, raw json.RawMessage) toolOutcome {
-	var in struct {
-		SetOwners    []string `json:"set_owners"`
-		AddOwners    []string `json:"add_owners"`
-		RemoveOwners []string `json:"remove_owners"`
-		IncludeForks *bool    `json:"include_forks"`
-		UpsertRepos  []struct {
-			Name              string   `json:"name"`
-			WatchMode         *string  `json:"watch_mode"`
-			Model             *string  `json:"model"`
-			Effort            *string  `json:"effort"`
-			Intensity         *string  `json:"intensity"`
-			Plan              *string  `json:"plan"`
-			Timeout           *string  `json:"timeout"`
-			IdleTimeout       *string  `json:"idle_timeout"`
-			MaxLines          *int     `json:"max_lines"`
-			InlineMinSeverity *string  `json:"inline_min_severity"`
-			Language          *string  `json:"language"`
-			TokensPerDay      *int64   `json:"tokens_per_day"`
-			AutoPost          *bool    `json:"auto_post"`
-			ClearAutoPost     bool     `json:"clear_auto_post"`
-			GeneratedGlobs    []string `json:"generated_globs"`
-		} `json:"upsert_repos"`
-		RemoveRepos []string `json:"remove_repos"`
-	}
-	if err := decodeArgs(raw, &in); err != nil {
-		return errOutcome(fmt.Errorf("invalid arguments: %w", err))
-	}
-	var rawMap map[string]json.RawMessage
-	_ = decodeArgs(raw, &rawMap)
-	_, hasSetOwners := rawMap["set_owners"]
-
-	prev, rev, _, err := s.backend.LoadConfig()
-	if err != nil {
-		return errOutcome(err)
-	}
-	next := cloneConfig(prev)
-
-	if hasSetOwners {
-		next.Watch.Owners = nil
-		for _, o := range in.SetOwners {
-			o = strings.TrimSpace(o)
-			if o != "" && !next.Watch.HasOwner(o) {
-				next.Watch.Owners = append(next.Watch.Owners, o)
-			}
-		}
-	}
-	for _, o := range in.AddOwners {
-		o = strings.TrimSpace(o)
-		if o != "" && !next.Watch.HasOwner(o) {
-			next.Watch.Owners = append(next.Watch.Owners, o)
-		}
-	}
-	for _, rem := range in.RemoveOwners {
-		rem = strings.TrimSpace(rem)
-		next.Watch.Owners = slices.DeleteFunc(next.Watch.Owners, func(cur string) bool {
-			return strings.EqualFold(strings.TrimSpace(cur), rem)
-		})
-	}
-	if in.IncludeForks != nil {
-		next.Watch.IncludeForks = *in.IncludeForks
-	}
-
-	// Track whether generated_globs was explicitly sent per upsert_repos element.
-	var rawUpserts []map[string]json.RawMessage
-	if r, ok := rawMap["upsert_repos"]; ok {
-		_ = json.Unmarshal(r, &rawUpserts)
-	}
-	for idx, u := range in.UpsertRepos {
-		name := strings.TrimSpace(u.Name)
-		if !store.ValidRepoName(name) {
-			return errOutcome(fmt.Errorf("invalid repository name %q: expected owner/repo", u.Name))
-		}
-		ids := store.RepoIndices(next, name)
-		var rc store.RepoConfig
-		if len(ids) > 0 {
-			rc = store.CloneRepoConfig(next.Repos[ids[0]])
-		} else {
-			rc = store.RepoConfig{Name: name}
-		}
-		if u.WatchMode != nil {
-			switch strings.ToLower(strings.TrimSpace(*u.WatchMode)) {
-			case store.RepoWatchInclude:
-				rc.SetWatchMode(store.RepoWatchInclude)
-			case store.RepoWatchExclude:
-				rc.SetWatchMode(store.RepoWatchExclude)
-			case "follow", "":
-				rc.SetWatchMode("")
-			default:
-				return errOutcome(fmt.Errorf("invalid watch_mode %q", *u.WatchMode))
-			}
-		}
-		if u.Model != nil {
-			rc.Model = strings.TrimSpace(*u.Model)
-		}
-		if u.Effort != nil {
-			rc.Effort = strings.TrimSpace(*u.Effort)
-		}
-		if u.Intensity != nil {
-			rc.Intensity = strings.TrimSpace(*u.Intensity)
-		}
-		if u.Plan != nil {
-			rc.Plan = strings.TrimSpace(*u.Plan)
-		}
-		if u.Timeout != nil {
-			rc.Timeout = strings.TrimSpace(*u.Timeout)
-		}
-		if u.IdleTimeout != nil {
-			rc.IdleTimeout = strings.TrimSpace(*u.IdleTimeout)
-		}
-		if u.MaxLines != nil {
-			rc.MaxLines = *u.MaxLines
-		}
-		if u.InlineMinSeverity != nil {
-			rc.InlineMinSeverity = strings.TrimSpace(*u.InlineMinSeverity)
-		}
-		if u.Language != nil {
-			rc.Language = strings.TrimSpace(*u.Language)
-		}
-		if u.TokensPerDay != nil {
-			rc.TokensPerDay = *u.TokensPerDay
-		}
-		if u.ClearAutoPost {
-			rc.AutoPost = nil
-		} else if u.AutoPost != nil {
-			v := *u.AutoPost
-			rc.AutoPost = &v
-		}
-		if idx < len(rawUpserts) {
-			if _, hasGlobs := rawUpserts[idx]["generated_globs"]; hasGlobs {
-				rc.GeneratedGlobs = slices.Clone(u.GeneratedGlobs)
-			}
-		}
-		if len(ids) > 0 {
-			next.Repos[ids[0]] = rc
-		} else {
-			next.Repos = append(next.Repos, rc)
-		}
-	}
-	for _, rem := range in.RemoveRepos {
-		rem = strings.TrimSpace(rem)
-		next.Repos = slices.DeleteFunc(next.Repos, func(r store.RepoConfig) bool {
-			return strings.EqualFold(strings.TrimSpace(r.Name), rem)
-		})
-	}
-	return s.proposeConfigSave(ctx, msgID, toolID, prev, next, rev, "")
-}
-
-func (s *Service) toolManageRules(ctx context.Context, msgID, toolID string, raw json.RawMessage) toolOutcome {
-	var in struct {
-		ReplaceRoutes []store.RouteConfig  `json:"replace_routes"`
-		ReplacePeople []store.PersonConfig `json:"replace_people"`
-	}
-	if err := decodeArgs(raw, &in); err != nil {
-		return errOutcome(fmt.Errorf("invalid arguments: %w", err))
-	}
-	var rawMap map[string]json.RawMessage
-	_ = decodeArgs(raw, &rawMap)
-	_, hasRoutes := rawMap["replace_routes"]
-	_, hasPeople := rawMap["replace_people"]
-
-	prev, rev, _, err := s.backend.LoadConfig()
-	if err != nil {
-		return errOutcome(err)
-	}
-	next := cloneConfig(prev)
-	if hasRoutes {
-		next.Routes = in.ReplaceRoutes
-	}
-	if hasPeople {
-		next.People = in.ReplacePeople
-	}
-	return s.proposeConfigSave(ctx, msgID, toolID, prev, next, rev, "")
-}
-
-func (s *Service) toolManageModels(ctx context.Context, msgID, toolID string, raw json.RawMessage) toolOutcome {
-	var in struct {
-		UpsertPool *struct {
-			Name        string   `json:"name"`
-			Models      []string `json:"models"`
-			Strategy    string   `json:"strategy"`
-			Overflow    bool     `json:"overflow"`
-			Effort      string   `json:"effort"`
-			IdleTimeout string   `json:"idle_timeout"`
-		} `json:"upsert_pool"`
-		DeletePool          string `json:"delete_pool"`
-		UpsertModelSettings *struct {
-			Model          string `json:"model"`
-			MaxConcurrency int    `json:"max_concurrency"`
-			Effort         string `json:"effort"`
-			IdleTimeout    string `json:"idle_timeout"`
-			Protocol       string `json:"protocol"`
-		} `json:"upsert_model_settings"`
-		RemoveModelSettings string `json:"remove_model_settings"`
-	}
-	if err := decodeArgs(raw, &in); err != nil {
-		return errOutcome(fmt.Errorf("invalid arguments: %w", err))
-	}
-	prev, rev, _, err := s.backend.LoadConfig()
-	if err != nil {
-		return errOutcome(err)
-	}
-	next := cloneConfig(prev)
-	deletePool := ""
-
-	if in.UpsertPool != nil {
-		name := strings.TrimPrefix(strings.TrimSpace(in.UpsertPool.Name), "@")
-		if !store.ValidPoolName(name) {
-			return errOutcome(fmt.Errorf("invalid pool name %q", in.UpsertPool.Name))
-		}
-		if next.Pools == nil {
-			next.Pools = map[string]store.PoolConfig{}
-		}
-		// Match existing pool key case-insensitively to avoid duplicate pools.
-		for existing := range maps.Keys(next.Pools) {
-			if strings.EqualFold(existing, name) {
-				name = existing
-				break
-			}
-		}
-		next.Pools[name] = store.PoolConfig{
-			Models:      slices.Clone(in.UpsertPool.Models),
-			Strategy:    strings.TrimSpace(in.UpsertPool.Strategy),
-			Overflow:    in.UpsertPool.Overflow,
-			Effort:      strings.TrimSpace(in.UpsertPool.Effort),
-			IdleTimeout: strings.TrimSpace(in.UpsertPool.IdleTimeout),
-		}
-	}
-	if p := strings.TrimPrefix(strings.TrimSpace(in.DeletePool), "@"); p != "" {
-		foundKey := ""
-		for existing := range maps.Keys(next.Pools) {
-			if strings.EqualFold(existing, p) {
-				foundKey = existing
-				break
-			}
-		}
-		if foundKey == "" {
-			return errOutcome(fmt.Errorf("model pool @%s does not exist", p))
-		}
-		if poolReferenced(next, foundKey) {
-			return errOutcome(fmt.Errorf("model pool @%s is currently referenced by default model, repos, routes, or people; replace references first", foundKey))
-		}
-		delete(next.Pools, foundKey)
-		deletePool = foundKey
-	}
-	if in.UpsertModelSettings != nil {
-		m := strings.TrimSpace(in.UpsertModelSettings.Model)
-		if m == "" || store.IsPoolSyntax(m) {
-			return errOutcome(fmt.Errorf("invalid model reference %q", in.UpsertModelSettings.Model))
-		}
-		if next.Models == nil {
-			next.Models = map[string]store.ModelSettings{}
-		}
-		existing := next.Models[m]
-		next.Models[m] = store.ModelSettings{
-			MaxConcurrency: in.UpsertModelSettings.MaxConcurrency,
-			Effort:         strings.TrimSpace(in.UpsertModelSettings.Effort),
-			IdleTimeout:    strings.TrimSpace(in.UpsertModelSettings.IdleTimeout),
-			Protocol:       strings.TrimSpace(in.UpsertModelSettings.Protocol),
-			ContextWindow:  existing.ContextWindow,
-			MaxOutput:      existing.MaxOutput,
-		}
-	}
-	if m := strings.TrimSpace(in.RemoveModelSettings); m != "" {
-		delete(next.Models, m)
-	}
-	return s.proposeConfigSave(ctx, msgID, toolID, prev, next, rev, deletePool)
-}
-
-func poolReferenced(cfg store.Config, name string) bool {
-	match := func(s string) bool { return strings.EqualFold(strings.TrimSpace(s), "@"+name) }
-	return match(cfg.Model) ||
-		slices.ContainsFunc(cfg.Repos, func(r store.RepoConfig) bool { return match(r.Model) }) ||
-		slices.ContainsFunc(cfg.Routes, func(r store.RouteConfig) bool { return match(r.Model) }) ||
-		slices.ContainsFunc(cfg.People, func(p store.PersonConfig) bool { return match(p.Model) })
-}
-
-func (s *Service) toolManageQueue(ctx context.Context, raw json.RawMessage) toolOutcome {
+func (s *toolSession) toolManageQueue(ctx context.Context, raw json.RawMessage) toolOutcome {
 	var in struct {
 		Action    string `json:"action"`
 		PR        string `json:"pr"`
@@ -1045,6 +424,7 @@ func (s *Service) toolManageQueue(ctx context.Context, raw json.RawMessage) tool
 		Effort    string `json:"effort"`
 		Intensity string `json:"intensity"`
 		Plan      string `json:"plan"`
+		Timeout   string `json:"timeout"`
 		Full      bool   `json:"full"`
 		Fresh     bool   `json:"fresh"`
 	}
@@ -1056,8 +436,26 @@ func (s *Service) toolManageQueue(ctx context.Context, raw json.RawMessage) tool
 		Effort:    strings.TrimSpace(in.Effort),
 		Intensity: strings.TrimSpace(in.Intensity),
 		Plan:      strings.TrimSpace(in.Plan),
+		Timeout:   strings.TrimSpace(in.Timeout),
 		Full:      in.Full,
 		Fresh:     in.Fresh,
+	}
+	if s.plan != nil {
+		intent := QueueSuggestion{Action: in.Action, PR: strings.TrimSpace(in.PR), Repo: strings.TrimSpace(in.Repo), Params: params}
+		switch in.Action {
+		case "request_review", "retry_review", "cancel_review":
+			if intent.PR == "" {
+				return errOutcome(fmt.Errorf("missing pull request"))
+			}
+		case "batch_retry_failed":
+			if intent.Repo != "" && !store.ValidRepoName(intent.Repo) {
+				return errOutcome(fmt.Errorf("invalid repository"))
+			}
+		case "pause_watch", "resume_watch", "refresh_watch":
+		default:
+			return errOutcome(fmt.Errorf("unknown queue operation"))
+		}
+		return toolOutcome{Summary: "Review in workbench", Suggestion: &intent, Output: marshalToolJSON(map[string]any{"status": "suggested", "executed": false, "action": in.Action})}
 	}
 	switch in.Action {
 	case "pause_watch":
@@ -1116,7 +514,7 @@ func (s *Service) toolManageQueue(ctx context.Context, raw json.RawMessage) tool
 	}
 }
 
-func (s *Service) toolManageDraft(ctx context.Context, msgID, toolID string, raw json.RawMessage) toolOutcome {
+func (s *toolSession) toolManageDraft(ctx context.Context, msgID, toolID string, raw json.RawMessage) toolOutcome {
 	var in struct {
 		Action  string   `json:"action"`
 		DraftID string   `json:"draft_id"`
@@ -1198,7 +596,7 @@ func (s *Service) toolManageDraft(ctx context.Context, msgID, toolID string, raw
 	}
 }
 
-func (s *Service) toolAcceptInvitation(ctx context.Context, msgID, toolID string, raw json.RawMessage) toolOutcome {
+func (s *toolSession) toolAcceptInvitation(ctx context.Context, msgID, toolID string, raw json.RawMessage) toolOutcome {
 	var in struct {
 		Repo string `json:"repo"`
 	}

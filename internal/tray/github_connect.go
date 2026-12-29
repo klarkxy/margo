@@ -5,7 +5,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/ELY-Open-Source/CrychicUI/button"
 	cuiChoice "github.com/ELY-Open-Source/CrychicUI/choice"
 	"github.com/ELY-Open-Source/CrychicUI/input"
 	s "github.com/egoist/mygo/style"
@@ -128,7 +127,7 @@ func (a *App) githubAccounts() {
 			chip(func() string { a.watch(); return "@" + a.identity() }, toneNeutral)
 		})
 		ui.Spacer()
-		button.Outline(a.T("gh.verify"), func() {
+		actionButton(a.T("gh.verify"), func() {
 			a.accountAction("check", "")
 		}).Disabled(func() bool {
 			a.watch()
@@ -160,7 +159,7 @@ func (a *App) githubAccounts() {
 					if acct.Active && snap.Auth.IdentityError == "" && strings.EqualFold(acct.Login, snap.Auth.VerifiedLogin) {
 						chip(a.T("gh.current"), toneSuccess)
 					} else {
-						button.Outline(a.T("gh.switch"), func() {
+						actionButton(a.T("gh.switch"), func() {
 							g.action, g.login, g.confirm = "switch", acct.Login, true
 							a.bump()
 						}).Disabled(locked)
@@ -176,7 +175,7 @@ func (a *App) githubAccounts() {
 			}
 			if snap.Auth.ConfiguredUser != "" {
 				ui.Row().Style(fillW, s.Padding(sp1, 0)).Children(func() {
-					button.Outline(a.T("gh.default"), func() {
+					actionButton(a.T("gh.default"), func() {
 						g.action, g.login, g.confirm = "switch", "", true
 						a.bump()
 					}).Disabled(locked)
@@ -204,14 +203,14 @@ func (a *App) githubConnect() {
 			ui.Show(func() bool { a.watch(); return a.snap.Auth.WebLogin.UserCode != "" }, func() {
 				ui.Text(func() string { a.watch(); return a.snap.Auth.WebLogin.UserCode }).
 					Style(s.FontSize(fsTitle), s.FontWeight(s.Bold)).Selectable()
-				button.Outline(a.T("gh.open"), func() {
+				actionButton(a.T("gh.open"), func() {
 					c.WriteClipboard(a.snap.Auth.WebLogin.UserCode)
 					if a.OpenURL != nil {
 						a.toastErr(a.OpenURL("https://github.com/login/device"))
 					}
 				}).Disabled(a.OpenURL == nil)
 			})
-			button.Outline(a.T("common.cancel"), func() {
+			actionButton(a.T("common.cancel"), func() {
 				a.accountAction("cancel", a.snap.Auth.WebLogin.SessionID)
 			}).Disabled(func() bool { a.watch(); return !a.canCheckAccount() })
 		})
@@ -235,16 +234,16 @@ func (a *App) githubConnect() {
 				muted(a.T("gh.saveFirst")).Style(fillW)
 			})
 			ui.Row().Style(fillW, s.Gap(sp2), s.Padding(sp2, 0)).Children(func() {
-				button.Outline(a.T("gh.browser"), func() {
+				actionButton(a.T("gh.browser"), func() {
 					a.accountAction("web", "")
 				}).Disabled(func() bool {
 					return locked() || !a.snap.Auth.GHAvailable
 				}).Tooltip(a.T("gh.ghHint"))
-				button.Outline(a.T("gh.import"), func() {
+				actionButton(a.T("gh.import"), func() {
 					a.setHint(func(h *fetchHints) { h.githubGH = true })
 					a.accountAction("discover", "")
 				}).Disabled(locked)
-				button.Outline(a.T("gh.token"), func() {
+				actionButton(a.T("gh.token"), func() {
 					g.tokenOpen = true
 					a.bump()
 				}).Disabled(locked)
@@ -265,13 +264,13 @@ func (a *App) githubConnect() {
 							login := acct.Login
 							ui.Row().Key("import-"+login).Style(fillW, s.Gap(sp3), s.Align(s.Center)).Children(func() {
 								ui.Text("@" + login).Style(grow1)
-								button.Outline(a.T("gh.import"), func() {
+								actionButton(a.T("gh.import"), func() {
 									g.action, g.login, g.confirm = "import", login, true
 									a.bump()
 								}).Disabled(isLocked)
 							})
 						}
-						button.Outline(a.T("common.close"), func() {
+						actionButton(a.T("common.close"), func() {
 							g.importOpen = false
 							a.bump()
 						})

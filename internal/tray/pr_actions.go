@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	cuiChoice "github.com/ELY-Open-Source/CrychicUI/choice"
 	"github.com/ELY-Open-Source/CrychicUI/layout"
@@ -20,7 +21,7 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
-func (a *App) prActions(it PRItem, d *prDetails) {
+func (a *App) prActions(it PRItem, d *prDetails, menu *ui.Signal[bool]) {
 	disabled := func() bool {
 		a.watch()
 		return !a.canAct() || a.isBusy("pr.action") || a.isBusy("pr.preview")
@@ -46,9 +47,20 @@ func (a *App) prActions(it PRItem, d *prDetails) {
 			})
 			showDiscard = true
 		case it.Kind == kindFailed && it.Attention == attnFailed:
-			a.targetButtonDyn(primaryButton(a.T("common.retry"), func() {
-				a.reviewAgain(it)
-			}), func() bool {
+			retry := func() { a.reviewAgain(it) }
+			var retryButton ui.Element
+			tune := isTimeout(it) && a.snap.Status.RulePreviews && a.configReady() && a.snap.workbenchCurrent()
+			n, _ := a.repeatedReview(it, d)
+			if tune && n >= 2 {
+				primaryButton(a.T("trial.tune"), func() { a.openTrial(it, true) })
+				retryButton = ghostButton(a.T("common.retry"), retry)
+			} else {
+				retryButton = primaryButton(a.T("common.retry"), retry)
+				if tune {
+					actionButton(a.T("trial.tune"), func() { a.openTrial(it, true) })
+				}
+			}
+			a.targetButtonDyn(retryButton, func() bool {
 				_, retryable := a.retryTarget(it)
 				return disabled() || !retryable
 			})
@@ -62,19 +74,24 @@ func (a *App) prActions(it PRItem, d *prDetails) {
 				a.reviewAgain(it)
 			}).Disabled(disabled)
 		}
-		url := it.URL
-		actionButton(a.T("common.openGH"), func() {
-			a.toastErr(a.OpenURL(url))
-		}).Disabled(func() bool {
-			a.watch()
-			return a.OpenURL == nil
-		})
-		// Keep the one action that loses work last, away from Publish.
-		if showDiscard {
-			dangerButton(a.T("pr.discard"), func() {
-				a.askReview(it, "discard")
-			}).Disabled(disabled)
+		a.askAboutReview(it)
+		var other []secondaryAction
+		if a.snap.Status.RulePreviews && a.cfg.loaded {
+			other = append(other, secondaryAction{label: a.T("trial.effective"), disabled: !a.configReady() || !a.snap.workbenchCurrent(), run: func() { a.openTrial(it, false) }})
 		}
+		other = append(other, secondaryAction{label: a.T("common.openGH"), disabled: a.OpenURL == nil || it.URL == "", run: func() {
+			if a.OpenURL != nil {
+				a.toastErr(a.OpenURL(it.URL))
+			}
+		}})
+		if showDiscard {
+			other = append(other, secondaryAction{label: a.T("pr.discard"), danger: true, disabled: disabled(), run: func() {
+				if !disabled() && a.prs.detail == d {
+					a.askReview(it, "discard")
+				}
+			}})
+		}
+		a.moreActions(menu, other)
 	})
 }
 
@@ -196,18 +213,32 @@ func (a *App) manualDialog() {
 					muted(a.T("pr.pasteHint")).Style(fillW)
 				})
 			})
-			fieldRow(a.T("pr.model"), "", func() {
-				a.modelPicker("manual.model", &m.params.Model, a.cfg.base.Model)
-			})
-			effortField(a, &m.params.Effort, a.cfg.base.Effort)
-			cuiChoice.Check(a.T("pr.full"), fullSig).OnChange(func() {
-				m.params.Full = fullSig.Peek()
-				a.bump()
-			})
-			cuiChoice.Check(a.T("pr.fresh"), freshSig).OnChange(func() {
-				m.params.Fresh = freshSig.Peek()
-				a.bump()
-			})
+			layout.ScrollArea(func() {
+				ui.Column().Style(fillW, s.Gap(sp2), s.Padding(0, sp2, 0, 0)).Children(func() {
+					fieldRow(a.T("pr.model"), "", func() {
+						a.modelPicker("manual.model", &m.params.Model, a.cfg.base.Model)
+					})
+					effortField(a, &m.params.Effort, a.cfg.base.Effort)
+					if m.params.Intensity != "" {
+						intensityField(a, &m.params.Intensity, a.cfg.base.Intensity)
+					}
+					if m.params.Plan != "" {
+						planField(a, &m.params.Plan, a.cfg.base.Plan)
+					}
+					optText(a, "manual.timeout", a.T("field.timeout"), a.T("field.duration"), &m.params.Timeout, "")
+					ui.Show(func() bool { a.watch(); return !validManualTimeout(m.params.Timeout) }, func() {
+						ui.Text(a.T("trial.invalid")).Style(fillW, s.TextColor(colDangerInk))
+					})
+					cuiChoice.Check(a.T("pr.full"), fullSig).OnChange(func() {
+						m.params.Full = fullSig.Peek()
+						a.bump()
+					})
+					cuiChoice.Check(a.T("pr.fresh"), freshSig).OnChange(func() {
+						m.params.Fresh = freshSig.Peek()
+						a.bump()
+					})
+				})
+			}).Style(fillW, s.MaxHeight(func() s.Length { return s.Px(max(154, size.Get().Height-300)) }))
 			ui.Show(func() bool {
 				a.watch()
 				return m.retryID != ""
@@ -228,13 +259,21 @@ func (a *App) manualDialog() {
 				if m.retryID != "" && !a.retryCurrent(*m, repo, num) {
 					ok = false
 				}
-				return ok && !a.isBusy("pr.action")
+				return ok && validManualTimeout(m.params.Timeout) && !a.isBusy("pr.action")
 			}, false, func() {
 				repo, num, _, _ := resolveTarget()
 				a.submitReview(*m, repo, num)
 			})
 		})
 	})
+}
+
+func validManualTimeout(s string) bool {
+	if strings.TrimSpace(s) == "" {
+		return true
+	}
+	d, err := time.ParseDuration(strings.TrimSpace(s))
+	return err == nil && d > 0
 }
 
 func (a *App) askReview(it PRItem, action string) {

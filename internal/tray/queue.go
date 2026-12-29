@@ -149,7 +149,7 @@ func (s *Snapshot) queueStats() queueStats {
 		if it.Historical {
 			continue
 		}
-		if it.Attention != attnNone {
+		if needsDecision(it) {
 			q.attention++
 		}
 		scope := queueFor(it)
@@ -197,7 +197,7 @@ func (p *prsPage) showHistory() bool {
 func inFilter(it PRItem, filter int) bool {
 	switch filter {
 	case prFilterAttention:
-		return it.Attention != attnNone
+		return needsDecision(it)
 	case prFilterActive:
 		return it.Kind == kindQueued || it.Kind == kindRunning || it.Kind == kindCI
 	}
@@ -295,6 +295,14 @@ func (a *App) waitBarHeading(buckets []waitBucketCount) string {
 	return a.Tf("queue.wait.headingCount", total)
 }
 
+func filterStyle(on bool) s.Attr {
+	base := s.Of(s.Padding(sp1, sp1+2), s.NoShrink(true), s.Hover(s.Background(s.Palette.SurfaceHover)))
+	if on {
+		return s.Of(base, s.BorderWidth(0, 0, 2, 0), s.BorderColor(colAccentInk), s.Padding(sp1, sp1+2, sp1-2, sp1+2))
+	}
+	return base
+}
+
 // scopeBar narrows the chosen view to one state. Choosing the active state
 // again clears it.
 func (a *App) scopeBar() {
@@ -313,12 +321,12 @@ func (a *App) scopeBar() {
 				for _, c := range scopes.Get() {
 					scope := c.scope
 					label, on := a.scopeLabel(c), a.prs.scope == scope
-					fg, bg := s.Palette.TextMuted, colNeutralSoft
+					fg := s.Palette.TextMuted
 					if on {
-						fg, bg = colAccentInk, colAccentSoft
+						fg = colAccentInk
 					}
 					btn := ui.ButtonBase().Key(string(scope)).Label(label).Role(ui.RoleToggleButton).Checked(on).
-						Style(s.Padding(3, sp2), s.Radius(radius), s.Background(bg), s.NoShrink(true)).
+						Style(filterStyle(on)).
 						OnClick(func() { a.toggleScope(scope) }).
 						Children(func() {
 							ui.Text(label).Style(s.FontSize(fsSmall), s.SingleLine(true), s.TextColor(fg))
@@ -341,8 +349,7 @@ func (a *App) waitBar() {
 	}, slices.Equal)
 	ui.Show(func() bool { return len(buckets.Get()) > 0 }, func() {
 		ui.Column().Style(
-			fillW, s.Padding(sp2, sp2), s.Gap(sp1), s.Radius(radius),
-			s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(colDivider),
+			fillW, s.Padding(sp1, 0), s.Gap(sp1),
 		).Children(func() {
 			ui.Row().Style(fillW, s.Align(s.Center), s.Gap(sp2)).Children(func() {
 				ui.Text(func() string {
@@ -356,18 +363,18 @@ func (a *App) waitBar() {
 					for _, c := range buckets.Get() {
 						bucket := c.bucket
 						label, on := a.waitBucketLabel(c), a.prs.wait == bucket
-						fg, bg, border := s.Palette.Text, s.Palette.Background, colDivider
+						fg := s.Palette.TextMuted
 						if on {
-							fg, bg, border = colAccentInk, colAccentSoft, colAccentInk
+							fg = colAccentInk
 						}
 						dotColor, _ := toneColors(waitBucketTone(bucket))
 						ui.ButtonBase().Key(string(bucket)).Label(label).Role(ui.RoleToggleButton).Checked(on).
-							Style(s.Padding(2, 7), s.Radius(4), s.Background(bg), s.BorderWidth(1), s.BorderColor(border), s.NoShrink(true)).
+							Style(filterStyle(on)).
 							OnClick(func() { a.toggleWaitBucket(bucket) }).
 							Children(func() {
 								ui.Row().Style(s.Gap(5), s.Align(s.Center), s.NoShrink(true)).Children(func() {
 									ui.Box().Style(s.Width(6), s.Height(6), s.Radius(3), s.Background(dotColor), s.NoShrink(true))
-									txt := ui.Text(label).Style(s.FontSize(fsSmall-1), s.SingleLine(true), s.TextColor(fg))
+									txt := ui.Text(label).Style(s.FontSize(fsSmall), s.SingleLine(true), s.TextColor(fg))
 									if on {
 										txt.Style(s.FontWeight(s.Semibold))
 									}

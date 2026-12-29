@@ -49,7 +49,7 @@ func sortedDataTable[T any, K comparable, V ui.ListValue[T]](a *App, label strin
 		rows = ui.NewSet[K]()
 		opts.Rows = rows
 	}
-	el := data.DataTable(label, items, key, cols, cell, opts).Style(fillW)
+	el := data.DataTable(label, items, key, cols, cell, opts).Style(fillW, s.BorderWidth(0), s.Radius(0))
 	el.OnChange(func() {
 		changed := false
 		if next := sortSig.Peek(); next != t.order {
@@ -129,33 +129,17 @@ func sectionTitle[V ui.StringValue](title V, extra func()) ui.Element {
 	})
 }
 
-// labelTint keeps label backgrounds translucent, so they stay visible on a
-// selected row that already uses the soft accent surface.
-const labelTint = 0.12
-
-// tintedLabel is a small tinted label. It is squarer than the round counters
-// and set one step below fsSmall so CJK text stays readable.
-func tintedLabel[V ui.StringValue, F, B s.ColorValue](text V, fg F, bg B) ui.Element {
-	return ui.Row().Style(s.NoShrink(true), s.Align(s.Center), s.Padding(2, 7), s.Radius(4), s.Background(bg)).Children(func() {
-		ui.Text(text).Style(s.FontSize(fsSmall-1), s.FontWeight(s.Semibold), s.SingleLine(true), s.NoShrink(true), s.TextColor(fg))
-	})
-}
-
-// chip is a short status label.
+// Status labels are plain text. Only the selected row has a background.
 func chip[V ui.StringValue](text V, t tone) ui.Element {
 	fg, _ := toneColors(t)
-	return tintedLabel(text, fg, fg.Alpha(labelTint))
+	return ui.Text(text).Style(s.FontSize(fsSmall), s.FontWeight(s.Semibold), s.SingleLine(true), s.NoShrink(true), s.TextColor(fg))
 }
 
-// chipDyn is a chip whose text and tone both follow reactive getters.
 func chipDyn(text func() string, t func() tone) ui.Element {
-	return tintedLabel(text, func() s.Color {
+	return ui.Text(text).Style(s.FontSize(fsSmall), s.FontWeight(s.Semibold), s.SingleLine(true), s.NoShrink(true), s.TextColor(func() s.Color {
 		fg, _ := toneColors(t())
 		return fg
-	}, func() s.Color {
-		fg, _ := toneColors(t())
-		return fg.Alpha(labelTint)
-	})
+	}))
 }
 
 // badge is a filled CrychicUI display.Badge mapped from margo's tone.
@@ -237,13 +221,12 @@ func banner(t tone, text, action string, onAction func()) ui.Element {
 		ui.Icon(icon.Must(toneIconName(t))).Style(s.Width(15), s.Height(15), s.NoShrink(true), s.TextColor(fg))
 		ui.Text(text).Style(s.FontSize(fsBody), s.TextColor(fg), grow1)
 		if action != "" && onAction != nil {
-			button.Outline(action, onAction)
+			actionButton(action, onAction)
 		}
 	})
 }
 
-// solidEdge gives borderless buttons the border box of outlined ones, so all
-// button kinds share a height and baseline in one row.
+// Align filled and text actions without a visible outline.
 var solidEdge = s.Of(s.BorderWidth(1), s.BorderColor(s.Transparent))
 
 // primaryButton is a CrychicUI solid accent button.
@@ -251,9 +234,9 @@ func primaryButton[L ui.StringValue](label L, onClick func()) ui.Element {
 	return button.Solid(label, onClick).Style(solidEdge)
 }
 
-// actionButton is a CrychicUI outlined secondary button.
+// Secondary actions read as links until hovered or focused.
 func actionButton[L ui.StringValue](label L, onClick func()) ui.Element {
-	return button.Outline(label, onClick)
+	return button.Ghost(label, onClick).Style(solidEdge, s.TextColor(colAccentInk))
 }
 
 // ghostButton is a CrychicUI borderless tertiary button.
@@ -264,11 +247,7 @@ func ghostButton[L ui.StringValue](label L, onClick func()) ui.Element {
 // dangerButton offers an action that loses state. It stays quiet on a page;
 // only the button that commits the loss is filled, see dangerConfirmButton.
 func dangerButton[L ui.StringValue](label L, onClick func()) ui.Element {
-	return button.Outline(label, onClick).Style(
-		s.TextColor(colDangerInk),
-		s.Hover(s.BorderColor(colDangerInk)),
-		s.Pressed(s.BorderColor(colDangerInk)),
-	)
+	return button.Ghost(label, onClick).Style(solidEdge, s.TextColor(colDangerInk), s.Hover(s.Background(colDangerSoft)))
 }
 
 // dangerConfirmButton is the filled button that commits a destructive or
@@ -277,14 +256,16 @@ func dangerConfirmButton[L ui.StringValue](label L, onClick func()) ui.Element {
 	return button.Destructive(label, onClick).Style(solidEdge)
 }
 
-// cardBox returns a CrychicUI card surface container for grouped content.
-func cardBox() ui.Element {
-	return kit.Card().BaseStyle(s.Padding(sp3, sp4), s.Gap(sp2)).Style(fillW)
+func detailGroup(content func()) ui.Element {
+	return ui.Column().Style(fillW, s.Padding(sp2, 0), s.Gap(sp2)).Children(content)
 }
 
-// card renders content inside a CrychicUI card surface.
-func card(content func()) ui.Element {
-	return cardBox().Children(content)
+// Keep the native focus ring and accessible name even on an icon-only action.
+func plainIcon(label, glyph string, run func()) ui.Element {
+	return kit.Press(ui.ButtonBase().Label(label).Tooltip(label).Style(s.Width(32), s.Height(32),
+		s.Align(s.Center), s.Justify(s.Center), s.Radius(radius), s.TextColor(s.Palette.TextMuted),
+		s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Text)), s.Pressed(s.Background(colAccentSoft)))).
+		OnClick(run).Children(func() { ui.Icon(icon.Must(glyph)).Style(s.Width(16), s.Height(16)) })
 }
 
 // confirm mounts a CrychicUI ConfirmDialog or DangerDialog bound to *open.

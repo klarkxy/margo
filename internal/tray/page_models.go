@@ -6,7 +6,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/ELY-Open-Source/CrychicUI/button"
 	cuiChoice "github.com/ELY-Open-Source/CrychicUI/choice"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -122,7 +121,7 @@ func (a *App) poolsView() {
 	cfg := &a.cfg.work
 	sectionTitle(a.T("model.pools"), func() {
 		ui.Spacer()
-		button.Outline(a.T("model.newPool"), func() {
+		actionButton(a.T("model.newPool"), func() {
 			a.openPool("")
 		})
 	})
@@ -143,7 +142,7 @@ func (a *App) poolsView() {
 						muted(members).Style(s.MaxLines(2)).Tooltip(members)
 					})
 					muted(a.T("model." + fallback(pool.Strategy, store.PoolStrategyFailover)))
-					button.Outline(a.T("common.edit"), func() {
+					actionButton(a.T("common.edit"), func() {
 						a.openPool(poolName)
 					})
 					inUse := poolReferenced(*cfg, poolName)
@@ -220,11 +219,11 @@ func (a *App) poolDialog() {
 					mem := member
 					ui.Row().Key(idx).Style(fillW, s.Gap(sp2), s.Align(s.Center)).Children(func() {
 						ui.Text(fmt.Sprintf("%d    %s", idx+1, mem)).Style(s.SingleLine(true), grow1).Tooltip(mem)
-						button.IconButton(a.T("rule.up"), "chevron-up", func() {
+						plainIcon(a.T("rule.up"), "chevron-up", func() {
 							moveItem(pool.Models, idx, idx-1)
 							a.bump()
 						}).Disabled(idx == 0)
-						button.IconButton(a.T("rule.down"), "chevron-down", func() {
+						plainIcon(a.T("rule.down"), "chevron-down", func() {
 							moveItem(pool.Models, idx, idx+1)
 							a.bump()
 						}).Disabled(idx+1 == len(pool.Models))
@@ -246,7 +245,7 @@ func (a *App) poolDialog() {
 				m.member = memberSig.Peek()
 				a.bump()
 			})
-			button.Outline(a.T("common.add"), func() {
+			actionButton(a.T("common.add"), func() {
 				pool.Models = append(pool.Models, m.member)
 				m.member = ""
 				a.bump()
@@ -281,7 +280,7 @@ func (a *App) individualView() {
 	cfg := &a.cfg.work
 	sectionTitle(a.T("model.individual"), func() {
 		ui.Spacer()
-		button.Outline(a.T("common.add"), func() {
+		actionButton(a.T("common.add"), func() {
 			a.openSingle("")
 		})
 	})
@@ -303,7 +302,7 @@ func (a *App) individualView() {
 					if v.Effort != "" {
 						muted(a.T("opt." + v.Effort))
 					}
-					button.Outline(a.T("common.edit"), func() {
+					actionButton(a.T("common.edit"), func() {
 						a.openSingle(modelName)
 					})
 					dangerButton(a.T("common.remove"), func() {

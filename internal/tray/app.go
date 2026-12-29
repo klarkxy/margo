@@ -38,6 +38,7 @@ type Client interface {
 	Attempts(ctx context.Context, limit int, before string) ([]engine.AttemptView, error)
 	DraftReview(ctx context.Context, id string, drop []string) (api.DraftReview, error)
 	TestRules(ctx context.Context, in api.RuleTest) ([]store.EffectiveSetting, error)
+	CompareRules(ctx context.Context, in api.RuleComparison) ([]api.RuleEffect, error)
 	BatchRetryProgress(ctx context.Context, id string) (engine.BatchProgress, error)
 	StopBatchRetry(ctx context.Context, id string) (engine.BatchProgress, error)
 	PRAttempts(ctx context.Context, key state.PRKey, limit int) ([]engine.AttemptView, error)
@@ -82,7 +83,8 @@ type Client interface {
 	ProbeProvider(ctx context.Context, name, model string) ([]store.DoctorResult, string, error)
 	Assistant(ctx context.Context) (assistant.Snapshot, error)
 	StreamAssistant(ctx context.Context, onEvent func(assistant.StreamEvent)) error
-	SendAssistantMessage(ctx context.Context, text, model string) (assistant.Snapshot, error)
+	ComposeAssistant(ctx context.Context, req assistant.ComposeRequest) (assistant.Snapshot, error)
+	ResolveAssistantProposal(ctx context.Context, req assistant.ProposalDecision) (assistant.ProposalResult, error)
 	ConfirmAssistantAction(ctx context.Context, id string, approved bool) (assistant.Snapshot, error)
 	StopAssistant(ctx context.Context) (assistant.Snapshot, error)
 	ClearAssistant(ctx context.Context) (assistant.Snapshot, error)
@@ -157,6 +159,7 @@ type App struct {
 	models    modelsState
 	setup     setupPage
 	cfg       configDraft
+	trial     *reviewTrial
 
 	dismissedBatches batchDismissals
 	resumeBatches    engine.BatchIndex
@@ -326,7 +329,8 @@ func (a *App) do(key string, fn func(ctx context.Context) error, done func(err e
 // query loads one panel without starting another poll on every response.
 func (a *App) query(key string, fn func(context.Context) error, done func(error)) {
 	switch key {
-	case "history", "batch", "batch.index", "pr.preview", "config.preview", "rule.preview", "rule.test":
+	case "history", "batch", "batch.index", "pr.preview", "config.preview", "rule.preview", "rule.test",
+		"assistant.send", "assistant.proposal", "assistant.confirm", "assistant.clear", "assistant.model", "assistant.stop":
 		done = a.accountCallback(done)
 	}
 	a.runAction(key, fn, done, false)
@@ -560,6 +564,7 @@ func (a *App) openPR(repo string, number int) {
 
 // navigate switches the sidebar page. UI thread only.
 func (a *App) navigate(p Page) {
+	a.assistant.drawer = false
 	a.closeWorkerStream()
 	a.invalidateTargets()
 	a.frameHints.live = false
@@ -636,7 +641,7 @@ func (a *App) toaster() {
 }
 
 func (a *App) HasUnsavedInput() bool {
-	return a.cfg.dirty() || a.assistant.input != "" || a.models.provider.secret != "" || a.settings.github.token != "" ||
+	return a.cfg.dirty() || a.settings.intent != "" || a.assistant.input != "" || a.models.provider.secret != "" || a.settings.github.token != "" ||
 		a.models.poolOpen || a.models.individualOpen || a.models.provider.edit || a.repos.rule.edit || a.repos.rule.person ||
 		a.repos.adding && a.repos.name != "" || a.repos.discovery || a.prs.manual.open && (a.prs.manual.repo != "" || a.prs.manual.number != "")
 }

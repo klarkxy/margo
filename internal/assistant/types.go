@@ -26,6 +26,7 @@ const (
 
 // Snapshot is the public read-only view of the single persisted conversation.
 type Snapshot struct {
+	Proposal   *Proposal `json:"proposal,omitempty"`
 	SessionID  string    `json:"session_id"`
 	Model      string    `json:"model,omitempty"`
 	Running    bool      `json:"running"`
@@ -37,6 +38,7 @@ type Snapshot struct {
 
 // Message is one user or assistant turn in the conversation timeline.
 type Message struct {
+	Context   *Focus    `json:"context,omitempty"`
 	ID        string    `json:"id"`
 	Role      string    `json:"role"`
 	CreatedAt time.Time `json:"created_at"`
@@ -54,15 +56,17 @@ type Block struct {
 
 // ToolBlock describes one tool invocation and its structured outcome.
 type ToolBlock struct {
-	ID      string          `json:"id"`
-	Name    string          `json:"name"`
-	Args    json.RawMessage `json:"args,omitempty"`
-	Status  string          `json:"status"`
-	Summary string          `json:"summary,omitempty"`
-	Changes []FieldChange   `json:"changes,omitempty"`
-	Output  string          `json:"output,omitempty"`
-	IsError bool            `json:"is_error,omitempty"`
-	Confirm *ConfirmInfo    `json:"confirm,omitempty"`
+	Suggestion *QueueSuggestion `json:"suggestion,omitempty"`
+	Proposed   bool             `json:"proposed,omitempty"`
+	ID         string           `json:"id"`
+	Name       string           `json:"name"`
+	Args       json.RawMessage  `json:"args,omitempty"`
+	Status     string           `json:"status"`
+	Summary    string           `json:"summary,omitempty"`
+	Changes    []FieldChange    `json:"changes,omitempty"`
+	Output     string           `json:"output,omitempty"`
+	IsError    bool             `json:"is_error,omitempty"`
+	Confirm    *ConfirmInfo     `json:"confirm,omitempty"`
 }
 
 // FieldChange captures one before -> after setting mutation for UI cards.
@@ -135,6 +139,7 @@ type PreparedInvitation struct {
 
 // pendingAction stores the server-verified execution payload for a confirmation card.
 type pendingAction struct {
+	Desktop        bool                `json:"desktop,omitempty"`
 	ID             string              `json:"id"`
 	MessageID      string              `json:"message_id"`
 	ToolID         string              `json:"tool_id"`

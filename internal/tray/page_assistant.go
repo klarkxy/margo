@@ -9,8 +9,6 @@ import (
 
 	cuiChoice "github.com/ELY-Open-Source/CrychicUI/choice"
 	"github.com/ELY-Open-Source/CrychicUI/feedback"
-	"github.com/ELY-Open-Source/CrychicUI/kit"
-	"github.com/ELY-Open-Source/CrychicUI/layout"
 	"github.com/ELY-Open-Source/CrychicUI/overlay"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -18,29 +16,23 @@ import (
 )
 
 type assistantPage struct {
-	snap          assistant.Snapshot
-	loaded        bool
-	streamErr     string
-	input         string
-	suggestion    string
-	retryAfter    time.Time
-	scroll        *ui.ScrollState
-	stickToBottom bool
-	scrollGen     uint64
-	clearConfirm  bool
-	expandedTools map[string]bool
+	drawer                 bool
+	focus, suggestionFocus assistant.Focus
+	snap                   assistant.Snapshot
+	loaded                 bool
+	streamErr              string
+	input                  string
+	suggestion             string
+	retryAfter             time.Time
+	scroll                 *ui.ScrollState
+	stickToBottom          bool
+	scrollGen              uint64
+	clearConfirm           bool
+	expandedTools          map[string]bool
 
 	streamCancel context.CancelFunc
 	streamGen    uint64
 	streamActive bool
-}
-
-// openAssistant navigates to the Margo Assistant page and optionally prefills
-// the composer with an intent prompt.
-func (a *App) openAssistant(prefill string) {
-	a.leaveSetup()
-	a.navigate(PageAssistant)
-	a.suggestAssistant(prefill)
 }
 
 func (a *App) suggestAssistant(prompt string) {
@@ -49,6 +41,7 @@ func (a *App) suggestAssistant(prompt string) {
 	}
 	if strings.TrimSpace(a.assistant.input) != "" {
 		a.assistant.suggestion = prompt
+		a.assistant.suggestionFocus = a.assistant.focus
 	} else {
 		a.assistant.input = prompt
 	}
@@ -65,7 +58,7 @@ func (a *App) stopAssistantStream() {
 
 func (a *App) ensureAssistantStream() {
 	as := &a.assistant
-	want := !a.exiting && a.snap.Online && a.snap.Status.Assistant && (Page(a.page) == PageAssistant || as.snap.Running)
+	want := !a.exiting && a.snap.Online && a.snap.Status.Assistant && (Page(a.page) == PageAssistant || as.drawer || as.snap.Running || a.snap.Status.AssistantRunning || a.snap.Status.AssistantPending)
 	if !want {
 		if as.streamActive {
 			a.stopAssistantStream()
@@ -168,7 +161,8 @@ func (a *App) canSendAssistant() bool {
 }
 
 func (a *App) assistantReady() bool {
-	return a.snap.Online && a.snap.Status.Assistant && !a.snap.Status.Draining() && !a.assistant.snap.Running &&
+	return a.snap.Online && a.snap.Status.Assistant && a.snap.Status.AssistantDrafts && a.schemaCompatible() && !a.snap.Status.Draining() && !a.assistant.snap.Running &&
+		!a.isBusy("assistant.proposal") && a.assistant.snap.Proposal == nil && !a.isBusy("config.save") && a.cfg.remoteRev == "" &&
 		!a.isBusy("assistant.send") && !a.isBusy("assistant.confirm") && !a.isBusy("assistant.clear") && !a.assistantHasPendingConfirm()
 }
 
@@ -181,11 +175,11 @@ func (a *App) sendAssistant(text string) {
 	a.assistant.streamErr = ""
 	a.assistant.stickToBottom = true
 	a.assistant.scrollGen++
-	model := a.assistant.snap.Model
+	req := a.draftRequest(text)
 	var snap assistant.Snapshot
 	a.query("assistant.send", func(ctx context.Context) error {
 		var err error
-		snap, err = a.client.SendAssistantMessage(ctx, text, model)
+		snap, err = a.client.ComposeAssistant(ctx, req)
 		return err
 	}, func(err error) {
 		if err != nil {
@@ -193,9 +187,12 @@ func (a *App) sendAssistant(text string) {
 			a.toastErr(err)
 			return
 		}
-		a.assistant.snap = snap
-		a.assistant.loaded = true
-		a.assistant.scrollGen++
+		// An SSE reply can finish before the HTTP acknowledgement arrives.
+		if !a.assistant.snap.UpdatedAt.After(snap.UpdatedAt) && !a.assistant.replyAheadOf(snap) {
+			a.assistant.snap = snap
+			a.assistant.loaded = true
+			a.assistant.scrollGen++
+		}
 		a.ensureAssistantStream()
 	})
 }
@@ -325,31 +322,36 @@ func (a *App) assistantReadyView() {
 		}
 	})
 
-	// Header bar.
-	ui.Row().Style(fillW, s.Gap(sp2), s.Padding(sp3+2, sp5, sp3, sp5), s.Align(s.Center),
-		s.BorderWidth(0, 0, 1, 0), s.BorderColor(colDivider)).Children(func() {
-		ui.Text(a.T("nav.assistant")).Style(s.FontSize(fsTitle), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text))
-		ui.Show(func() bool {
-			a.watch()
-			return as.snap.Running
-		}, func() {
-			feedback.Spin(a.T("asst.thinking"), feedback.SpinOptions{Size: feedback.SpinSmall})
-			muted(func() string {
+	// The drawer supplies its own compact header.
+	if !as.drawer {
+		ui.Row().Style(fillW, s.Gap(sp2), s.Padding(sp3+2, sp5, sp3, sp5), s.Align(s.Center),
+			s.BorderWidth(0, 0, 1, 0), s.BorderColor(colDivider)).Children(func() {
+			ui.Text(a.T("nav.assistant")).Style(s.FontSize(fsTitle), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text))
+			ui.Show(func() bool {
 				a.watch()
-				return a.assistantStatusLabel(as.snap.StatusText)
+				return as.snap.Running
+			}, func() {
+				feedback.Spin(a.T("asst.thinking"), feedback.SpinOptions{Size: feedback.SpinSmall})
+				muted(func() string {
+					a.watch()
+					return a.assistantStatusLabel(as.snap.StatusText)
+				})
+			})
+			ui.Spacer()
+			a.assistantModelPicker()
+			actionButton(a.T("asst.clear"), func() {
+				as.clearConfirm = true
+				a.bump()
+			}).Disabled(func() bool {
+				a.watch()
+				return len(as.snap.Messages) == 0 || a.isBusy("assistant.clear")
 			})
 		})
-		ui.Spacer()
-		a.assistantModelPicker()
-		actionButton(a.T("asst.clear"), func() {
-			as.clearConfirm = true
-			a.bump()
-		}).Disabled(func() bool {
-			a.watch()
-			return len(as.snap.Messages) == 0 || a.isBusy("assistant.clear")
-		})
+	}
+	a.focusBar()
+	ui.Show(func() bool { a.watch(); return as.otherDecision() }, func() {
+		banner(toneWarning, a.T("guide.otherContext"), "", nil)
 	})
-
 	ui.DynamicOn(func() string {
 		a.watch()
 		return as.streamErr
@@ -360,19 +362,19 @@ func (a *App) assistantReadyView() {
 	})
 	ui.Show(func() bool {
 		a.watch()
-		return a.cfg.dirty()
+		return !a.snap.Status.AssistantDrafts
 	}, func() {
-		banner(toneWarning, a.T("asst.unsaved"), "", nil)
+		banner(toneWarning, a.T("guide.upgrade"), "", nil)
+	}, func() {
+		ui.Show(func() bool { a.watch(); return a.cfg.remoteRev != "" }, func() {
+			banner(toneWarning, a.T("cfg.remoteChanged"), "", nil)
+		})
 	})
 
 	// Scrollable message area.
 	msgIDs := ui.NewMemoFunc(func() []string {
 		a.watch()
-		ids := make([]string, len(as.snap.Messages))
-		for i, msg := range as.snap.Messages {
-			ids[i] = msg.ID
-		}
-		return ids
+		return a.assistantMessageIDs()
 	}, slices.Equal)
 
 	ui.ScrollView().Key("assistant-scroll").TrackScroll(as.scroll).Style(growV, fillW).Children(func() {
@@ -381,12 +383,17 @@ func (a *App) assistantReadyView() {
 				ui.Show(func() bool {
 					return len(msgIDs.Get()) == 0
 				}, func() {
-					a.assistantEmptyState()
+					if as.drawer || as.focus.Area == "setup" {
+						a.focusWelcome()
+					} else {
+						a.assistantEmptyState()
+					}
 				}, func() {
 					ui.For(msgIDs, func(id string) string { return id }, func(msgID string) {
 						a.renderChatMessage(msgID)
 					})
 				})
+				a.assistantProposal()
 			})
 		})
 	})
@@ -408,6 +415,7 @@ func (a *App) assistantReadyView() {
 			Confirm: a.T("asst.replace"),
 			OnAction: func(string) {
 				as.input = sug
+				as.focus = as.suggestionFocus
 				as.suggestion = ""
 				a.bump()
 			},
@@ -537,334 +545,11 @@ func (a *App) assistantEmptyState() {
 		ui.Row().Style(fillW, s.MaxWidth(520), s.Wrap(true), s.Gap(sp2), s.Justify(s.Center)).Children(func() {
 			for i, prompt := range suggestions {
 				p := prompt
-				actionButton(p, func() {
+				ghostButton(p, func() {
 					a.suggestAssistant(p)
 				}).Key(i)
 			}
 		})
-	})
-}
-
-type chatBlockSlot struct {
-	index  int
-	kind   string
-	toolID string
-}
-
-func (a *App) findAssistantMessage(msgID string) (assistant.Message, bool, bool) {
-	msgs := a.assistant.snap.Messages
-	for i := range msgs {
-		if msgs[i].ID == msgID {
-			return msgs[i], i == len(msgs)-1, true
-		}
-	}
-	return assistant.Message{}, false, false
-}
-
-func (a *App) renderChatMessage(msgID string) {
-	initial, _, ok := a.findAssistantMessage(msgID)
-	if !ok {
-		return
-	}
-	if initial.Role == "user" {
-		ui.Row().Key(msgID).Style(fillW, s.Justify(s.End)).Children(func() {
-			ui.Column().Style(s.MaxWidth(560), s.Padding(sp2+2, sp3+2), s.Radius(10), s.Background(colAccentSoft)).Children(func() {
-				ui.Text(func() string {
-					a.watch()
-					msg, _, ok := a.findAssistantMessage(msgID)
-					if !ok {
-						return ""
-					}
-					var text strings.Builder
-					for _, blk := range msg.Blocks {
-						if blk.Kind == assistant.BlockText && blk.Text != "" {
-							if text.Len() > 0 {
-								text.WriteByte('\n')
-							}
-							text.WriteString(blk.Text)
-						}
-					}
-					return text.String()
-				}).Style(s.FontSize(fsBody), s.TextColor(s.Palette.Text), s.LineHeight(1.5)).Selectable()
-			})
-		})
-		return
-	}
-
-	slots := ui.NewMemoFunc(func() []chatBlockSlot {
-		a.watch()
-		msg, _, ok := a.findAssistantMessage(msgID)
-		if !ok {
-			return nil
-		}
-		out := make([]chatBlockSlot, 0, len(msg.Blocks))
-		for j, blk := range msg.Blocks {
-			toolID := ""
-			if blk.Tool != nil {
-				toolID = blk.Tool.ID
-			}
-			out = append(out, chatBlockSlot{index: j, kind: blk.Kind, toolID: toolID})
-		}
-		return out
-	}, slices.Equal)
-
-	ui.Column().Key(msgID).Style(fillW, s.Gap(sp2)).Children(func() {
-		ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Center)).Children(func() {
-			ui.Box().Style(s.Width(18), s.Height(18), s.Radius(5), s.Background(s.Palette.Accent),
-				s.Align(s.Center), s.Justify(s.Center)).Children(func() {
-				ui.Text("M").Style(s.FontSize(11), s.FontWeight(s.Bold), s.TextColor(s.Palette.AccentText))
-			})
-			ui.Text("Margo").Style(s.FontSize(fsSmall), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
-			ui.Show(func() bool {
-				a.watch()
-				msg, _, ok := a.findAssistantMessage(msgID)
-				return ok && msg.Model != ""
-			}, func() {
-				muted(func() string {
-					a.watch()
-					msg, _, _ := a.findAssistantMessage(msgID)
-					return msg.Model
-				}).Style(s.SingleLine(true))
-			})
-			ui.Show(func() bool {
-				a.watch()
-				msg, _, ok := a.findAssistantMessage(msgID)
-				return ok && !msg.CreatedAt.IsZero()
-			}, func() {
-				muted(func() string {
-					a.watch()
-					msg, _, _ := a.findAssistantMessage(msgID)
-					return fmtClock(msg.CreatedAt)
-				})
-			})
-		})
-
-		ui.Column().Style(fillW, s.Gap(sp2), s.Padding(0, 0, 0, 26)).Children(func() {
-			ui.For(slots, func(sl chatBlockSlot) chatBlockSlot { return sl }, func(sl chatBlockSlot) {
-				switch sl.kind {
-				case assistant.BlockText:
-					a.renderMarkdown(func() string {
-						a.watch()
-						msg, _, ok := a.findAssistantMessage(msgID)
-						if !ok || sl.index >= len(msg.Blocks) {
-							return ""
-						}
-						return msg.Blocks[sl.index].Text
-					})
-				case assistant.BlockTool:
-					if sl.toolID != "" {
-						a.renderToolBlock(msgID, sl.index, sl.toolID)
-					}
-				}
-			})
-
-			ui.Show(func() bool {
-				a.watch()
-				msg, _, ok := a.findAssistantMessage(msgID)
-				return ok && msg.Error != ""
-			}, func() {
-				ui.Row().Style(fillW, s.Gap(sp2), s.Padding(sp2, sp3), s.Radius(radius),
-					s.Background(colDangerSoft), s.Align(s.Center)).Children(func() {
-					dot(toneDanger)
-					ui.Text(func() string {
-						a.watch()
-						msg, _, _ := a.findAssistantMessage(msgID)
-						return msg.Error
-					}).Style(s.FontSize(fsSmall), s.TextColor(colDangerInk), grow1).Selectable()
-				})
-			})
-
-			ui.Show(func() bool {
-				a.watch()
-				_, isLast, ok := a.findAssistantMessage(msgID)
-				return ok && isLast && a.assistant.snap.Running
-			}, func() {
-				ui.Row().Style(s.Gap(sp2), s.Align(s.Center)).Children(func() {
-					feedback.Spin(a.T("asst.thinking"), feedback.SpinOptions{Size: feedback.SpinSmall})
-					muted(func() string {
-						a.watch()
-						return a.assistantStatusLabel(a.assistant.snap.StatusText)
-					})
-				})
-			})
-		})
-	})
-}
-
-type toolBlockKey struct {
-	status         string
-	summary        string
-	changesCount   int
-	hasConfirm     bool
-	confirmID      string
-	confirmSummary string
-	confirmDanger  bool
-	detailsCount   int
-	argsLen        int
-}
-
-func (a *App) findToolBlock(msgID string, blockIdx int) *assistant.ToolBlock {
-	msg, _, ok := a.findAssistantMessage(msgID)
-	if !ok || blockIdx < 0 || blockIdx >= len(msg.Blocks) {
-		return nil
-	}
-	return msg.Blocks[blockIdx].Tool
-}
-
-func (a *App) renderToolBlock(msgID string, blockIdx int, toolID string) {
-	stateMemo := ui.NewMemo(func() toolBlockKey {
-		a.watch()
-		tb := a.findToolBlock(msgID, blockIdx)
-		if tb == nil {
-			return toolBlockKey{}
-		}
-		k := toolBlockKey{
-			status:       tb.Status,
-			summary:      tb.Summary,
-			changesCount: len(tb.Changes),
-			argsLen:      len(tb.Args),
-		}
-		if tb.Confirm != nil {
-			k.hasConfirm = true
-			k.confirmID = tb.Confirm.ID
-			k.confirmSummary = tb.Confirm.Summary
-			k.confirmDanger = tb.Confirm.Danger
-			k.detailsCount = len(tb.Confirm.Details)
-		}
-		return k
-	})
-
-	ui.DynamicOn(stateMemo.Get, func(_ toolBlockKey) {
-		tb := a.findToolBlock(msgID, blockIdx)
-		if tb == nil {
-			return
-		}
-		a.renderToolBlockBody(tb, toolID)
-	})
-}
-
-func (a *App) renderToolBlockBody(tb *assistant.ToolBlock, toolID string) {
-	// High-risk pending confirmation card.
-	if tb.Confirm != nil && tb.Status == assistant.ToolStatusPendingConfirm {
-		confirmInfo := tb.Confirm
-		borderColor := s.Palette.Warning
-		t := toneWarning
-		if confirmInfo.Danger {
-			borderColor = colDangerInk
-			t = toneDanger
-		}
-		kit.Card().Key(toolID).BaseStyle(s.Gap(sp2), s.Padding(sp3, sp4)).Style(
-			fillW, s.Radius(8), s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(borderColor),
-		).Children(func() {
-			ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Center)).Children(func() {
-				dot(t)
-				ui.Text(a.confirmTitle(confirmInfo)).Style(s.FontSize(fsBody), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), grow1)
-				chip(a.T("asst.pendingConfirm"), t)
-			})
-			if confirmInfo.Summary != "" {
-				ui.Text(confirmInfo.Summary).Style(s.FontSize(fsBody), s.TextColor(s.Palette.TextMuted), s.LineHeight(1.45), fillW)
-			}
-			if len(confirmInfo.Details) > 0 {
-				ui.Column().Style(fillW, s.Gap(sp1), s.Padding(sp2, sp3), s.Radius(radius), s.Background(s.Palette.Background)).Children(func() {
-					for i, line := range confirmInfo.Details {
-						ui.Text(line).Key(i).Style(s.Font("monospace"), s.FontSize(fsSmall), s.TextColor(s.Palette.Text), fillW).Selectable()
-					}
-				})
-			}
-			disabled := func() bool {
-				a.watch()
-				return a.isBusy("assistant.confirm") || a.assistant.snap.Running || !a.snap.Online
-			}
-			ui.Row().Style(fillW, s.Gap(sp2), s.Justify(s.End), s.Margin(sp1, 0, 0, 0)).Children(func() {
-				actionButton(a.T("common.cancel"), func() {
-					a.confirmAssistant(confirmInfo.ID, false)
-				}).Disabled(disabled)
-				if confirmInfo.Danger {
-					dangerConfirmButton(a.T("asst.confirmAction"), func() {
-						a.confirmAssistant(confirmInfo.ID, true)
-					}).Disabled(disabled)
-				} else {
-					primaryButton(a.T("asst.confirmAction"), func() {
-						a.confirmAssistant(confirmInfo.ID, true)
-					}).Disabled(disabled)
-				}
-			})
-		})
-		return
-	}
-
-	t := toneSuccess
-	statusLabel := a.T("asst.toolDone")
-	switch tb.Status {
-	case assistant.ToolStatusRunning:
-		t, statusLabel = toneInfo, a.T("asst.toolRunning")
-	case assistant.ToolStatusError:
-		t, statusLabel = toneDanger, a.T("common.failed")
-	case assistant.ToolStatusRejected:
-		t, statusLabel = toneNeutral, a.T("asst.toolCanceled")
-	}
-
-	// Mutation / diff card (shows exact before -> after changes inline).
-	if len(tb.Changes) > 0 || tb.Confirm != nil || tb.Status == assistant.ToolStatusError {
-		kit.Card().Key(toolID).BaseStyle(s.Gap(sp2), s.Padding(sp2+2, sp3)).Style(
-			fillW, s.Background(s.Palette.Surface), s.BorderColor(colDivider),
-		).Children(func() {
-			ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Center)).Children(func() {
-				dot(t)
-				ui.Text(a.toolDisplayName(tb.Name)).Style(s.FontSize(fsSmall), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
-				if tb.Summary != "" {
-					muted(tb.Summary).Style(s.SingleLine(true), grow1).Tooltip(tb.Summary)
-				} else {
-					ui.Spacer()
-				}
-				chip(statusLabel, t)
-			})
-			if len(tb.Changes) > 0 {
-				ui.Column().Style(fillW, s.Gap(sp1)).Children(func() {
-					for i, ch := range tb.Changes {
-						ui.Row().Key(i).Style(fillW, s.Gap(sp2), s.Align(s.Center)).Children(func() {
-							ui.Text(ch.Field).Style(s.Font("monospace"), s.FontSize(fsSmall), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
-							ui.Text(ch.Before+"  →  "+ch.After).Style(s.FontSize(fsSmall), s.TextColor(s.Palette.Text), grow1).Selectable()
-						})
-					}
-				})
-			}
-		})
-		return
-	}
-
-	// Compact collapsible pill for read-only / simple action steps.
-	open := func() bool {
-		a.watch()
-		return a.assistant.expandedTools[toolID]
-	}
-	argsText := string(tb.Args)
-	ui.Column().Key(toolID).Style(fillW, s.Gap(sp1), s.Padding(sp1+2, sp3), s.Radius(radius), s.Background(s.Palette.Surface)).Children(func() {
-		ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Center), s.Cursor(s.CursorPointer)).OnClick(func() {
-			if a.assistant.expandedTools == nil {
-				a.assistant.expandedTools = map[string]bool{}
-			}
-			a.assistant.expandedTools[toolID] = !a.assistant.expandedTools[toolID]
-			a.bump()
-		}).Children(func() {
-			if tb.Status == assistant.ToolStatusRunning {
-				feedback.Spin(a.T("asst.toolRunning"), feedback.SpinOptions{Size: feedback.SpinSmall})
-			} else {
-				dot(t)
-			}
-			ui.Text(a.toolDisplayName(tb.Name)).Style(s.FontSize(fsSmall), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
-			if tb.Summary != "" {
-				muted(tb.Summary).Style(s.SingleLine(true), grow1)
-			} else {
-				ui.Spacer()
-			}
-			muted(statusLabel)
-		})
-		if argsText != "" {
-			layout.Collapse(open, func() {
-				ui.Text(argsText).Style(s.Font("monospace"), s.FontSize(fsSmall), s.TextColor(s.Palette.TextMuted), fillW).Selectable()
-			})
-		}
 	})
 }
 
@@ -874,8 +559,8 @@ func (a *App) assistantComposer() {
 
 	ui.Column().Style(fillW, s.Align(s.Center), s.Padding(sp3, sp5, sp4, sp5),
 		s.BorderWidth(1, 0, 0, 0), s.BorderColor(colDivider)).Children(func() {
-		kit.Card().BaseStyle(s.Gap(sp2), s.Padding(sp2+2, sp3)).Style(
-			fillW, s.MaxWidth(760), s.Radius(10), s.Background(s.Palette.Surface),
+		ui.Column().Style(
+			fillW, s.Gap(sp2), s.MaxWidth(760),
 		).Children(func() {
 			ui.TextArea(inputSig).
 				Placeholder(a.T("asst.placeholder")).
@@ -900,16 +585,28 @@ func (a *App) assistantComposer() {
 					a.watch()
 					return !a.snap.Online || !a.snap.Status.Assistant
 				}).
-				Style(fillW, s.MinHeight(44), s.MaxHeight(136), s.BorderWidth(0), s.Background(s.Transparent))
+				Style(fillW, s.MinHeight(44), s.MaxHeight(136), s.BorderWidth(0), s.Padding(sp2, sp3), s.Background(s.Palette.Surface))
 
 			ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Center)).Children(func() {
 				ui.Show(func() bool {
 					a.watch()
-					return a.assistantHasPendingConfirm()
+					return a.assistantHasPendingConfirm() || as.snap.Proposal != nil
 				}, func() {
-					muted(a.T("asst.resolveFirst")).Style(s.TextColor(s.Palette.Warning), grow1)
+					muted(func() string {
+						a.watch()
+						if as.otherDecision() {
+							return a.T("guide.pendingHere")
+						}
+						return a.T("asst.resolveFirst")
+					}).Style(s.TextColor(s.Palette.Warning), grow1)
 				}, func() {
-					muted(a.T("asst.hint")).Style(grow1)
+					muted(func() string {
+						a.watch()
+						if a.cfg.dirty() {
+							return a.T("guide.currentDraft")
+						}
+						return a.T("asst.hint")
+					}).Style(grow1)
 				})
 				ui.Show(func() bool {
 					a.watch()
@@ -968,7 +665,7 @@ func init() {
 	register(map[string]msg{
 		"nav.assistant":       {"助手", "Assistant", "アシスタント"},
 		"asst.welcomeTitle":   {"Margo 助手", "Margo Assistant", "Margo アシスタント"},
-		"asst.welcomeBody":    {"像普通模型一样自然聊天，或直接让我修改设置、管理监控仓库与规则、检查 PR 状态和调整队列。", "Chat naturally like any AI assistant, or ask me to update settings, manage repositories and rules, inspect PRs, and control the queue.", "通常の AI のように会話したり、設定変更・リポジトリやルールの管理・PR の確認・キュー操作を直接依頼できます。"},
+		"asst.welcomeBody":    {"询问审查进度，排查失败，或说说你希望怎样审查。设置建议会先交给你核对。", "Ask about a review, diagnose a failure or describe how to review. You can check proposed settings before saving.", "進捗や失敗の原因、希望するレビュー方法を相談できます。設定案は保存前に確認できます。"},
 		"asst.needModel":      {"尚未配置可用模型，请先在设置中接入网关并选择默认模型。", "No ready model yet. Connect a provider and pick a default model in Settings first.", "利用可能なモデルがありません。先に設定でプロバイダーと既定モデルを設定してください。"},
 		"asst.openModels":     {"配置网关与模型", "Configure provider & model", "プロバイダーとモデルを設定"},
 		"asst.placeholder":    {"给 Margo 助手发消息…", "Message Margo Assistant…", "Margo アシスタントにメッセージ…"},

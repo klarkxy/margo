@@ -193,7 +193,7 @@ func (a *App) publicationStatus(it PRItem, d *prDetails) {
 		if pub.Reason == engine.ReasonRecheckPending && rechecksDone {
 			pub.Reason = ""
 		}
-		card(func() {
+		detailGroup(func() {
 			ui.Text(a.T("delivery.deferred")).Style(fillW, s.FontWeight(s.Semibold), s.TextColor(s.Palette.Warning))
 			ui.Text(a.publicationPlan(pub)).Style(fillW).Selectable()
 			if st.CanTakeOver {

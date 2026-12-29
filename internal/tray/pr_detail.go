@@ -149,6 +149,9 @@ func (a *App) details(it PRItem) *prDetails {
 
 func (a *App) prDetail(key string) {
 	size := ui.Current().Size()
+	// Keep an open menu across timeline updates, never across targets.
+	var menuFor *prDetails
+	var menu *ui.Signal[bool]
 	ui.Effect(func() {
 		a.watch()
 		needLive := false
@@ -178,6 +181,9 @@ func (a *App) prDetail(key string) {
 					return
 				}
 				d := a.details(it)
+				if menuFor != d {
+					menuFor, menu = d, ui.NewSignal(false)
+				}
 				title := it.Title
 				if title == "" {
 					title = prID(it.View.Key)
@@ -200,12 +206,11 @@ func (a *App) prDetail(key string) {
 						}
 					}
 					chip(label, statusTone).Style(s.NoShrink(true))
-					if reason := a.reason(it); reason != "" && reason != label {
-						ui.Text(reason).Tooltip(reason).Style(grow1, s.MaxLines(3)).Selectable()
-					}
+					a.reviewStatusText(it, d, label)
 				})
 				a.publicationStatus(it, d)
-				a.prActions(it, d)
+				a.reviewGuidance(it, d)
+				a.prActions(it, d, menu)
 				a.showReceipt(it)
 				if it.Kind == kindRunning {
 					a.liveReview(it, d)
@@ -392,17 +397,28 @@ func (a *App) conclusion(d *prDetails, it PRItem) {
 		a.collapsible(k, fmt.Sprintf("%s   %d", a.T("severity."+k), len(group)), d.disclosure("severity-"+k, open), func() {
 			for _, item := range group {
 				f := item
-				ink, _ := toneColors(severityTone(k))
-				ui.Column().Key(f.ID).Style(fillW, s.Padding(sp3, sp4), s.Gap(sp2), s.Background(s.Palette.Surface),
-					s.Radius(radius), s.BorderWidth(0, 0, 0, 3), s.BorderColor(ink)).Children(func() {
-					ui.Text(f.Title).Style(fillW, s.FontWeight(s.Semibold)).Selectable()
+				ui.Column().Key(f.ID).Style(fillW, s.Padding(sp2, 0, sp3, 0), s.Gap(sp2)).Children(func() {
+					ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Center)).Children(func() {
+						dot(severityTone(k))
+						ui.Text(f.Title).Style(grow1, s.FontWeight(s.Semibold)).Selectable()
+					})
 					muted(fmt.Sprintf("%s:%d", f.Path, f.StartLine)).Style(fillW).Selectable()
 					for _, body := range []string{f.Scenario, f.Example, f.Fix} {
 						if body != "" {
 							renderMD(body)
 						}
 					}
-					a.findingChoice(it, d, f)
+					ui.Row().Style(fillW, s.Align(s.Center), s.Wrap(true), s.Gap(sp2)).Children(func() {
+						a.findingChoice(it, d, f)
+						if f.ID != "" && it.Draft != nil && it.Draft.ID == d.draft.ID {
+							ui.Spacer()
+							a.askButton(a.T("guide.askFinding"), func() {
+								focus := reviewFocus(it)
+								focus.Finding = f.ID
+								a.askAt(focus, a.T("guide.findingPrompt"))
+							})
+						}
+					})
 				})
 			}
 		})

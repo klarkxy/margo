@@ -31,6 +31,37 @@ type WorkbenchPull struct {
 	Review ReviewState `json:"review"`
 }
 
+// NeedsDecision is shared by the inbox, the tray count and the assistant.
+// Leave the reason code intact for detailed queue diagnostics.
+func (r ReviewState) NeedsDecision(v engine.PRView) bool {
+	if r.Attention == "" {
+		return false
+	}
+	if r.State != "queued" || v.Current == nil || v.Current.NextAt.IsZero() {
+		return true
+	}
+	reason := r.Reason
+	if reason == "" {
+		reason = v.Current.Reason
+	}
+	if reason == "" {
+		reason = string(v.Reason)
+	}
+	if r.Attention == "verify" {
+		switch policy.Reason(reason) {
+		case policy.ReasonVerificationPending, policy.ReasonReviewersUnknown, policy.ReasonScanUnverified, policy.ReasonPartialDiscovery:
+			return false
+		}
+	}
+	if r.Attention == "blocked" {
+		switch policy.Reason(reason) {
+		case policy.ReasonQuotaHour, policy.ReasonQuotaDay, policy.ReasonTokenBudgetGlobal, policy.ReasonTokenBudgetRepo:
+			return false
+		}
+	}
+	return true
+}
+
 // DescribePull is also used when a newer draft snapshot arrives independently
 // of the pull list. A publication receipt must be reconciled even after a push.
 func DescribePull(v engine.PRView, d *store.DraftSummary) ReviewState {
@@ -72,7 +103,7 @@ func DescribePull(v engine.PRView, d *store.DraftSummary) ReviewState {
 	case v.Reason == policy.ReasonQuotaHour || v.Reason == policy.ReasonQuotaDay ||
 		v.Reason == policy.ReasonTokenBudgetGlobal || v.Reason == policy.ReasonTokenBudgetRepo:
 		// Budget waits remain eligible for automatic admission when the
-		// window rolls over. Keep them visible in both the queue and inbox.
+		// window rolls over. NeedsDecision checks for a scheduled recheck.
 		r.State, r.Attention = "queued", "blocked"
 	case v.Reason == policy.ReasonRuleSkip:
 		// The matched rule is the requested outcome. It needs no intervention.
@@ -208,13 +239,21 @@ func (c *Client) TestRules(ctx context.Context, in RuleTest) ([]store.EffectiveS
 }
 
 func testRules(in RuleTest, snap *engine.Snapshot) ([]store.EffectiveSetting, error) {
+	scope, err := ruleScope(in, snap)
+	if err != nil {
+		return nil, err
+	}
+	return store.ExplainConfig(in.Config, scope)
+}
+
+func ruleScope(in RuleTest, snap *engine.Snapshot) (store.ExplainScope, error) {
 	repo := strings.TrimSpace(in.Ref)
 	cfg := in.Config
 	scope := store.ExplainScope{RepoIndex: -1, PersonIndex: -1, Author: strings.TrimSpace(strings.TrimPrefix(in.Author, "@")), Me: snap.Me}
 	if !store.ValidRepoName(repo) {
 		owner, name, n, err := gh.ParseRef(repo)
 		if err != nil {
-			return nil, fmt.Errorf("expected owner/repo or a pull request URL")
+			return scope, fmt.Errorf("expected owner/repo or a pull request URL")
 		}
 		key := state.NewPRKey(owner, name, n)
 		repo = key.FullName()
@@ -240,7 +279,7 @@ func testRules(in RuleTest, snap *engine.Snapshot) ([]store.EffectiveSetting, er
 		}
 	}
 	if scope.Author == "" {
-		return nil, fmt.Errorf("author required for a pull request outside the inventory")
+		return scope, fmt.Errorf("author required for a pull request outside the inventory")
 	}
 	scope.RepoName = repo
 	if ids := store.RepoIndices(cfg, repo); len(ids) > 0 {
@@ -254,9 +293,10 @@ func testRules(in RuleTest, snap *engine.Snapshot) ([]store.EffectiveSetting, er
 			break
 		}
 	}
-	return store.ExplainConfig(cfg, scope)
+	return scope, nil
 }
 func (h *Handler) registerWorkbench() {
+	h.mux.HandleFunc("POST /api/rules/compare", h.compareRules)
 	h.mux.HandleFunc("POST /api/rules/test", func(w http.ResponseWriter, r *http.Request) {
 		in := decodeWatch[RuleTest](w, r)
 		if in == nil {

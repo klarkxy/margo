@@ -20,7 +20,7 @@ type Backend interface {
 	ListProviders(ctx context.Context) (any, error)
 	ListRepos(ctx context.Context, filter, query string) (any, error)
 	ListPulls(ctx context.Context, filter, repo, query string, limit int) (any, error)
-	GetPRDetail(ctx context.Context, pr string) (any, error)
+	GetPRDetail(ctx context.Context, pr string, focus *Focus) (any, error)
 	GetUsage(ctx context.Context, window string) (any, error)
 
 	SetPaused(ctx context.Context, paused bool) error

@@ -1,9 +1,9 @@
 package tray
 
 import (
-	"github.com/ELY-Open-Source/CrychicUI/button"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/klarkxy/margo/internal/assistant"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -85,8 +85,11 @@ func (a *App) finishSetup() {
 }
 
 func (a *App) openSetupDestination() {
-	if a.snap.Status.Assistant {
-		a.navigate(PageAssistant)
+	if a.snap.Status.AssistantDrafts && a.modelReady() && a.setupSteps()[0] {
+		a.jumpSettings("overview")
+		if a.assistant.input == "" && a.snap.Status.Assistant {
+			a.askAt(assistant.Focus{Area: "setup"}, "")
+		}
 	} else {
 		a.jumpRepos(repoFilterAll)
 	}
@@ -102,8 +105,11 @@ func (a *App) setupView() {
 	})
 
 	pageHeader(a.T("setup.welcome"), func() {
-		button.Outline(a.T("setup.later"), func() {
-			a.finishSetup()
+		actionButton(a.T("setup.later"), func() {
+			a.setup.force, a.setup.started = false, false
+			a.setup.skip = [2]bool{}
+			a.setSetupHidden(true)
+			a.navigate(PagePRs)
 		})
 	})
 
@@ -132,7 +138,7 @@ func (a *App) setupView() {
 					ui.Show(func() bool { return stepsMemo.Get()[idx] }, func() {
 						chip(a.T("common.done"), toneSuccess)
 					}, func() {
-						button.Outline(func() string {
+						actionButton(func() string {
 							a.watch()
 							if st.skip[idx] {
 								return a.T("setup.continue")

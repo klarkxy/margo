@@ -6,7 +6,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/ELY-Open-Source/CrychicUI/button"
 	cuiChoice "github.com/ELY-Open-Source/CrychicUI/choice"
 	"github.com/ELY-Open-Source/CrychicUI/feedback"
 	"github.com/ELY-Open-Source/CrychicUI/input"
@@ -23,6 +22,7 @@ type advancedState struct {
 }
 
 type settingsPage struct {
+	intent, example                    string
 	section                            int
 	jump, search                       string
 	statusOpen, alertsExpanded, labels bool
@@ -116,8 +116,11 @@ func (a *App) settingsLoadedView() {
 			state.search = searchSig.Peek()
 			a.bump()
 		})
-		ui.Show(func() bool { a.watch(); return a.snap.Status.Assistant }, func() {
-			button.Outline(a.T("set.openAssistant"), func() {
+		ui.Show(func() bool {
+			a.watch()
+			return a.snap.Status.Assistant && a.snap.Status.AssistantDrafts && (state.section != 0 || state.search != "")
+		}, func() {
+			actionButton(a.T("set.openAssistant"), func() {
 				prefill := ""
 				if state.section >= 0 && state.section < len(groups) && groups[state.section].id == "limits" {
 					prefill = a.T("asst.prefillLimits")
@@ -258,7 +261,9 @@ func (a *App) settingsBody(id, title string, body func()) {
 		if title != "" {
 			sectionTitle(title, nil)
 		}
-		muted(a.T("set."+id+"Desc")).Style(fillW, s.Padding(0, 0, sp2, 0))
+		if id != "overview" {
+			muted(a.T("set."+id+"Desc")).Style(fillW, s.Padding(0, 0, sp2, 0))
+		}
 		body()
 	})
 }
@@ -288,6 +293,7 @@ func (a *App) sections() []settingsSection {
 		}, func(n int) { number("set.surveySecond", &cfg.SurveyTurns.SecondReminder, strconv.Itoa(n)).view() })
 	}}
 	return []settingsSection{
+		{id: "overview", fields: []settingsField{{"overview.intent overview.which overview.watch overview.post", a.settingsOverview}}},
 		{id: "models", fields: []settingsField{
 			{"set.defaultModel", func() { a.modelField("settings.model", a.T("set.defaultModel"), &cfg.Model, "") }},
 			{"model.providers model.key model.url model.protocol model.test", func() { a.providersView() }},
@@ -537,7 +543,7 @@ func (a *App) about() {
 		})
 	})
 	ui.Row().Style(fillW, s.Gap(sp2), s.Margin(sp2, 0, 0, 0)).Children(func() {
-		button.Outline(a.T("set.logs"), func() {
+		actionButton(a.T("set.logs"), func() {
 			if a.OpenPath != nil {
 				a.toastErr(a.OpenPath(a.snap.Config.LogDir))
 			}
@@ -545,7 +551,7 @@ func (a *App) about() {
 			a.watch()
 			return a.snap.Config.LogDir == "" || a.OpenPath == nil
 		})
-		button.Outline(a.T("set.copy"), func() {
+		actionButton(a.T("set.copy"), func() {
 			snap := a.snap
 			body := fmt.Sprintf("Margo %s\nAPI %d\nformat %d\nstate %s\npaused %t\nactive %d\nqueued %d\nrepositories %d\nconfig issues %d",
 				snap.Status.Version, snap.Status.APIVersion, snap.Status.FormatVersion, snap.Status.Readiness,
@@ -553,7 +559,7 @@ func (a *App) about() {
 			c.WriteClipboard(body)
 			a.toast(a.T("common.copied"))
 		})
-		button.Outline(a.T("set.setup"), func() {
+		actionButton(a.T("set.setup"), func() {
 			a.setSetupHidden(false)
 			a.setup.force = true
 			a.bump()

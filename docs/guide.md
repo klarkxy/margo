@@ -12,7 +12,9 @@
 
 Install `margo` and `margo-tray` together. Run `margo gui` to open the window. The tray connects to a running service or starts one. Closing the window hides it. The first quit option stops a service started by this tray and leaves an independently started service running. Choose the other option to override this behavior. `margo serve stop` preserves queued requests and compatible checkpoints. An unfinished model call may repeat on the next start.
 
-In **Settings → Models**, add and save a provider. Set its API key or key environment variable, test the connection and choose a default model with tool support. Choose the interface language in **Settings → General** and the review language in **Settings → Review**. You can also ask **Assistant** for help with saved settings. Selecting a suggestion fills the composer so you can edit it before sending.
+In **Settings → Models**, add and save a provider. Set its API key or key environment variable, choose **More → Test provider**, then select a default model with tool support. Choose the interface language in **Settings → General** and the review language in **Settings → Review**.
+
+Use **Settings → Overview** to describe your goals or try the rules on a PR. **Ask Assistant** opens a message for you to check before sending. Proposed changes build on your current edits. Choose **Add to settings draft**, check the effects on sample PRs and save when ready. A sample only covers known facts about that PR. The selected model can receive the conversation and tool results, including unsaved settings. Enter credentials in the dedicated forms.
 
 | Built-in preset | Base URL | Protocol |
 | --- | --- | --- |
@@ -32,9 +34,11 @@ For another provider or gateway, such as OpenRouter, use a custom base URL and s
 1. In **Settings → GitHub**, sign in or import an existing `gh` login. Use an account with access to the PR and permission to post if you plan to publish. A dedicated Margo login leaves your default `gh` account unchanged.
 2. In **PR reviews → Review a PR**, paste a GitHub PR URL or `owner/repo#123`, or enter the repository and number separately. Check the target before starting. The repository can be outside your watch scope.
 3. Select a running PR under **Active** (or filter by **Reviewing**). Expand **Review focus** to see questions and paths. Use **View stream** to switch workers, filter steps or copy output. Scroll up to pause following. The service normally retains up to 32 finished workers for 90 seconds. Later, use **Runs** or open a draft to inspect findings, directions and the design assessment. Unverified `investigate` entries stay local. Publishable findings below the inline threshold appear in the summary.
-4. Preview the outgoing review. Omit any finding you do not want to publish, verify the target and account, and confirm posting to GitHub. To keep the draft off GitHub, leave it open or discard it. If publication was interrupted and its outcome is unknown, reconcile it instead of publishing again.
+4. Preview the outgoing review. Omit any finding you do not want to publish, verify the target and account, and confirm posting to GitHub. To keep the draft off GitHub, leave it open or choose **More → Discard draft**. If publication was interrupted and its outcome is unknown, reconcile it instead of publishing again.
 
 ## Set up automatic reviews
+
+On a PR, **More → Effective settings** shows where each value comes from. **Try a time limit** compares a one-off retry, repository defaults and matching rules. A one-off change opens the retry form and still requires confirmation. The background job deadline still applies. **Usage → Breakdown** identifies repeated reviews, failure streaks and missing reports.
 
 Start with one repository and local drafts. In **Repositories**, include that repository in the watch scope and check the review rules that determine which PRs are eligible. On a fresh configuration the default rule selects PRs authored by your connected account. Pick a matching PR for your first watch run, and check the effective auto-post policy before including the repository. Keep the background service running to discover and review eligible PRs. Monitor initial results in **Review** and **Runs**; use **Usage** to check model consumption.
 

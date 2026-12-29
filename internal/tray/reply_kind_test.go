@@ -79,7 +79,7 @@ func TestShotsReplyNamedReview(t *testing.T) {
 		tt, done := newScopedTester(t, a.View, 800, 560, ui.TesterOptions{Dark: dark})
 		framesUntil(t, tt, func() bool { return a.prs.detail != nil && !a.prs.detail.fetching && !a.prs.detail.loading })
 		settleFrames(tt)
-		if a.prs.detail.draft.ID != review.ID || !tt.HasText(a.T("pr.publish")) || !tt.HasText(a.T("pr.discard")) || tt.HasText(a.T("pr.reconcile")) {
+		if a.prs.detail.draft.ID != review.ID || !tt.HasText(a.T("pr.publish")) || !tt.HasText(a.T("common.more")) || tt.HasText(a.T("pr.reconcile")) {
 			t.Fatalf("incorrect review controls: %v", tt.Texts())
 		}
 		if dir := os.Getenv("MARGO_SHOTS"); dir != "" {

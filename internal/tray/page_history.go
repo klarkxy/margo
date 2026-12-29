@@ -2,16 +2,17 @@ package tray
 
 import (
 	"fmt"
+	"github.com/ELY-Open-Source/CrychicUI/navigation"
 	"path/filepath"
 	"slices"
 	"strings"
 	"time"
 
-	cuiChoice "github.com/ELY-Open-Source/CrychicUI/choice"
 	"github.com/ELY-Open-Source/CrychicUI/input"
 	"github.com/ELY-Open-Source/CrychicUI/layout"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/klarkxy/margo/internal/assistant"
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/state"
 )
@@ -134,7 +135,7 @@ func (a *App) historyView() {
 	})
 
 	ui.Row().Style(fillW, s.Gap(sp3), s.Padding(0, sp4, sp3, sp4), s.Align(s.Center)).Children(func() {
-		cuiChoice.Segments(a.T("history.status"), filterLabels, filterSig).OnChange(func() {
+		navigation.UnderlineTabs(a.T("history.status"), filterLabels, filterSig).OnChange(func() {
 			if idx := slices.Index(filterLabels, filterSig.Peek()); idx >= 0 {
 				p.filter = idx
 				a.bump()
@@ -269,7 +270,7 @@ func (a *App) historyDetail(at *engine.AttemptView) {
 					muted(fmtDuration(attempt.FinishedAt.Sub(attempt.StartedAt)))
 				}
 			})
-			card(func() {
+			detailGroup(func() {
 				if !attempt.StartedAt.IsZero() {
 					kv(a.T("history.start"), attempt.StartedAt.Local().Format(time.DateTime))
 				}
@@ -316,6 +317,9 @@ func (a *App) historyDetail(at *engine.AttemptView) {
 					repo, num := key.FullName(), key.Number
 					actionButton(a.T("history.openPR"), func() {
 						a.openPR(repo, num)
+					})
+					a.askButton(a.T("repo.askAssistant"), func() {
+						a.askAt(assistant.Focus{Area: "history", PR: attempt.PR, Attempt: attempt.ID, Head: attempt.Head}, a.T("guide.explain"))
 					})
 				}
 			})

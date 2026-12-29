@@ -8,7 +8,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/ELY-Open-Source/CrychicUI/button"
 	"github.com/ELY-Open-Source/CrychicUI/input"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -43,7 +42,7 @@ func (a *App) providersView() {
 	cfg := &a.cfg.work
 	sectionTitle(a.T("model.providers"), func() {
 		ui.Spacer()
-		button.Outline(a.T("model.new"), func() {
+		actionButton(a.T("model.new"), func() {
 			a.editProvider(-1)
 		})
 	})
@@ -56,12 +55,23 @@ func (a *App) providersView() {
 			return ""
 		}).Style(fillW)
 	})
+	var menus []*ui.Signal[bool]
+	var targets []store.ProviderConfig
 	ui.Dynamic(func() {
 		a.watch()
+		// Keep menus open over background polls, but never transfer an
+		// action to a changed, reordered or newly added provider.
+		if !slices.Equal(cfg.Providers, targets) {
+			targets = slices.Clone(cfg.Providers)
+			menus = make([]*ui.Signal[bool], len(targets))
+			for i := range menus {
+				menus[i] = ui.NewSignal(false)
+			}
+		}
 		shown := false
 		ui.Column().Style(fillW).Children(func() {
 			for j, p := range cfg.Providers {
-				a.providerRow(p, j)
+				a.providerRow(p, j, menus[j])
 				shown = true
 			}
 			if !shown {
@@ -71,7 +81,7 @@ func (a *App) providersView() {
 	})
 }
 
-func (a *App) providerRow(p store.ProviderConfig, index int) {
+func (a *App) providerRow(p store.ProviderConfig, index int, menu *ui.Signal[bool]) {
 	m := &a.models
 	g := &m.provider
 	saved := a.providerMatches(p.Name)
@@ -85,7 +95,7 @@ func (a *App) providerRow(p store.ProviderConfig, index int) {
 	}
 	name := fallback(p.Name, a.T("common.default"))
 	ui.Column().Key("provider-"+p.Name).Style(
-		fillW, s.Gap(sp2), s.Padding(sp3, 0),
+		fillW, s.Gap(sp1), s.Padding(sp2, 0),
 		s.BorderWidth(0, 0, 1, 0), s.BorderColor(colDivider),
 	).Children(func() {
 		ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Center)).Children(func() {
@@ -97,45 +107,39 @@ func (a *App) providerRow(p store.ProviderConfig, index int) {
 			} else {
 				chip(status.KeySource, toneSuccess)
 			}
-			if index >= 0 {
-				idx := index
-				provName := p.Name
-				button.Outline(a.T("common.edit"), func() {
-					a.editProvider(idx)
-				}).Disabled(busy)
-				dangerButton(a.T("common.remove"), func() {
-					*g = providerForm{remove: true, name: provName, index: idx, rev: a.cfg.revision}
+			other := []secondaryAction{{label: a.T("common.edit"), disabled: busy, run: func() { a.editProvider(index) }}}
+			if saved {
+				keyAction := func() {
+					*g = providerForm{keyOpen: true, name: p.Name, rev: a.cfg.revision}
 					a.bump()
-				}).Disabled(busy)
-			}
-		})
-		muted(fallback(p.Protocol, a.T("set.automatic")) + "   " + p.BaseURL).Style(fillW).Selectable()
-		if status.KeyStoreError != "" {
-			ui.Text(status.KeyStoreError).Style(s.TextColor(colDangerInk), fillW)
-		}
-		if saved {
-			provName := p.Name
-			ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Center)).Children(func() {
-				if index >= 0 {
-					button.Outline(a.T("model.key"), func() {
-						*g = providerForm{keyOpen: true, name: provName, rev: a.cfg.revision}
-						a.bump()
-					}).Disabled(busy)
 				}
-				button.Outline(a.T("model.fetch"), func() {
-					a.fetchModels(provName)
-				}).Disabled(busy)
-				button.Outline(a.T("model.test"), func() {
-					*g = providerForm{test: true, name: provName, rev: a.cfg.revision}
-					if list := m.catalog[provName]; len(list) > 0 {
-						g.model = list[0].ID
+				if status.KeySource == "" || status.KeySource == "none" {
+					actionButton(a.T("model.key"), keyAction).Disabled(busy)
+				} else {
+					other = append(other, secondaryAction{label: a.T("model.key"), disabled: busy, run: keyAction})
+				}
+				actionButton(a.T("model.fetch"), func() { a.fetchModels(p.Name) }).Disabled(busy)
+				other = append(other, secondaryAction{label: a.T("model.test"), disabled: busy, run: func() {
+					*g = providerForm{test: true, name: p.Name, rev: a.cfg.revision}
+					if rows := m.catalog[p.Name]; len(rows) > 0 {
+						g.model = rows[0].ID
 					}
 					a.bump()
-				}).Disabled(busy)
-				if names, ok := m.catalog[provName]; ok {
-					muted(a.Tf("model.count", len(names)))
-				}
-			})
+				}})
+			}
+			other = append(other, secondaryAction{label: a.T("common.remove"), danger: true, disabled: busy, run: func() {
+				*g = providerForm{remove: true, name: p.Name, index: index, rev: a.cfg.revision}
+				a.bump()
+			}})
+			a.moreActions(menu, other)
+		})
+		line := fallback(p.Protocol, a.T("set.automatic")) + "   " + p.BaseURL
+		if names, ok := m.catalog[p.Name]; saved && ok {
+			line += "   ·   " + a.Tf("model.count", len(names))
+		}
+		muted(line).Style(fillW).Selectable()
+		if status.KeyStoreError != "" {
+			ui.Text(status.KeyStoreError).Style(s.TextColor(colDangerInk), fillW)
 		}
 	})
 }
@@ -467,7 +471,7 @@ func (a *App) providerDialogs() {
 				})
 			})
 			ui.Row().Style(s.Gap(sp2), fillW, s.Justify(s.End)).Children(func() {
-				button.Outline(a.T("common.close"), func() {
+				actionButton(a.T("common.close"), func() {
 					g.test = false
 					a.bump()
 				})
@@ -475,7 +479,7 @@ func (a *App) providerDialogs() {
 					a.watch()
 					return g.selected != "" && g.testedModel == strings.TrimSpace(g.model)
 				}, func() {
-					button.Outline(a.T("model.choose"), func() {
+					actionButton(a.T("model.choose"), func() {
 						cfg.Model = modelRef(g.name, g.testedModel)
 						g.test = false
 						a.bump()
