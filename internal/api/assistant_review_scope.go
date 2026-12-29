@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/gh"
@@ -17,15 +18,18 @@ import (
 // Recheck the local identity after the journal and book reads.
 func (b *apiAssistantBackend) reviewResult(snap *engine.Snapshot, result any) (any, error) {
 	h := b.h
-	switched := !strings.EqualFold(snap.Me, h.engine.Snapshot().Me)
-	if w, ok := h.watcher.(*watch.Watcher); ok {
-		switched = switched || w.GitHub() != h.currentGitHub() || !strings.EqualFold(w.DiscoveryLogin(), snap.Me) || w.DiscoveryIdentityExpired()
-	}
+	// Compare the watcher and identity cache against the same client.
+	// Account changes replace the client before updating discovery.
 	h.githubMu.RLock()
 	defer h.githubMu.RUnlock()
+	switched := !strings.EqualFold(snap.Me, h.engine.Snapshot().Me)
+	if w, ok := h.watcher.(*watch.Watcher); ok {
+		switched = switched || h.github == nil && snap.Me != "" || w.GitHub() != h.github ||
+			!strings.EqualFold(w.DiscoveryLogin(), snap.Me) || w.DiscoveryIdentityExpired()
+	}
 	if switched ||
 		h.github != nil && h.github.User != "" && !strings.EqualFold(snap.Me, h.github.User) ||
-		h.identityCache.ready && !strings.EqualFold(snap.Me, h.identityCache.login) {
+		h.identityCache.matches(h.github) && !strings.EqualFold(snap.Me, h.identityCache.login) {
 		return nil, errors.New("review identity changed")
 	}
 	return result, nil
@@ -47,11 +51,15 @@ func assistantReviews(snap *engine.Snapshot) assistantReviewScope {
 	}
 	s.readable = make(map[string]bool, len(inv.Repos))
 	for _, r := range inv.Repos {
+		if r.Scan == "blocked" || slices.Contains(r.Sources, "blocked") {
+			continue
+		}
 		switch r.ReadPulls {
 		case string(gh.AccessAvailable), "ok":
 			s.readable[store.RepoKey(r.Name)] = true
 		case "", string(gh.AccessUndetermined):
-			s.readable[store.RepoKey(r.Name)] = slices.Contains(r.Sources, "owner")
+			s.readable[store.RepoKey(r.Name)] = slices.Contains(r.Sources, "owner") &&
+				r.WriteReview != string(gh.AccessPending) && r.WriteReview != string(gh.AccessNoAccess)
 		}
 	}
 	return s
@@ -75,6 +83,12 @@ func (s assistantReviewScope) attempt(at engine.AttemptView) bool {
 	var publisher string
 	if at.Publish != nil {
 		publisher = at.Publish.Account
+		// A terminal skip can replace the only account on an older
+		// deferred review. Repository visibility cannot recover its owner.
+		if publisher == "" && at.ReviewLogin == "" &&
+			(at.Publish.Reason == engine.ReasonAccountChanged || at.Publish.Reason == engine.ReasonAccountUnverified) {
+			return false
+		}
 	}
 	return ok && at.ID != "" && s.allows(repo, at.ReviewLogin, publisher)
 }
@@ -123,8 +137,11 @@ func (s assistantReviewScope) pull(v engine.PRView, known bool) *engine.PRView {
 	if c := v.Current; c != nil && (foreign(c.Latest) || foreign(c.LastFailure)) {
 		v.Current = nil
 	}
-	if v.Current == nil {
-		v.Action, v.Reason = "", ""
+	// The book's posted flag covers all users. Respect the engine's
+	// unknown state when it has withheld another user's run decision.
+	v.HasPostedDraft = nil
+	if v.Current == nil || v.Current.State == "unknown" && v.Current.Reason == "" {
+		v.Action, v.Reason, v.At = "", "", time.Time{}
 	}
 	if !known && !s.readable[v.Key.FullName()] && v.Last == nil && v.Running == nil && v.Request == nil &&
 		(v.Current == nil || v.Current.Latest == nil && v.Current.LastFailure == nil) {

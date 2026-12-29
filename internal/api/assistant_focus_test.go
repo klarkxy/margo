@@ -11,6 +11,7 @@ import (
 	"github.com/klarkxy/margo/internal/engine/enginetest"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 	"github.com/klarkxy/margo/internal/watch"
@@ -112,6 +113,16 @@ func TestAssistantReviewScope(t *testing.T) {
 	if out := check(f); out["draft_unavailable"] != true {
 		t.Errorf("whole draft retargeted: %+v", out)
 	}
+	b.h.github = &gh.Client{}
+	b.h.identityCache = cachedGitHubIdentity{client: b.h.github, ready: true, login: "other", token: "previous"}
+	if _, err := b.reviewResult(h.Engine.Snapshot(), true); err != nil {
+		t.Fatal("obsolete identity cache overrode a refreshed account")
+	}
+	b.h.identityCache.token = b.h.github.CurrentToken()
+	if got, err := b.reviewResult(h.Engine.Snapshot(), true); err == nil || got != nil {
+		t.Fatal("ignored current verified identity")
+	}
+	b.h.identityCache = cachedGitHubIdentity{}
 	b.h.github = &gh.Client{User: "other"}
 	if v, err := b.GetPRDetail(t.Context(), key.String(), nil); err == nil || v != nil {
 		t.Fatal("previous account remained visible during client change")
@@ -129,6 +140,8 @@ func TestAssistantReviewEvidence(t *testing.T) {
 		{Name: "acme/unknown", Sources: []string{"open_work"}, ReadPulls: string(gh.AccessUndetermined)},
 		{Name: "acme/denied", Sources: []string{"owner"}, ReadPulls: string(gh.AccessNoAccess)},
 		{Name: "acme/pending", Sources: []string{"owner"}, ReadPulls: string(gh.AccessPending)},
+		{Name: "acme/blocked", Sources: []string{"owner"}, ReadPulls: string(gh.AccessUndetermined), Scan: "blocked", WriteReview: string(gh.AccessPending)},
+		{Name: "acme/invited", Sources: []string{"owner"}, WriteReview: string(gh.AccessPending)},
 	}}}
 	scope := assistantReviews(snap)
 	for _, tc := range []struct {
@@ -137,6 +150,7 @@ func TestAssistantReviewEvidence(t *testing.T) {
 	}{
 		{"visible", "", "", true}, {"listed", "", "", true}, {"unknown", "", "", false},
 		{"denied", "", "", false}, {"pending", "", "", false}, {"missing", "", "", false},
+		{"blocked", "", "", false}, {"invited", "", "", false},
 		{"manual", "ME", "", true}, {"manual", "", "me", true},
 		{"visible", "", "other", false}, {"visible", "me", "other", false}, {"visible", "other", "me", false},
 	} {
@@ -145,10 +159,36 @@ func TestAssistantReviewEvidence(t *testing.T) {
 			t.Errorf("wrong review visibility: %+v", tc)
 		}
 	}
+	for _, reason := range []string{engine.ReasonAccountChanged, engine.ReasonAccountUnverified} {
+		at := engine.AttemptView{ID: "held", PR: "acme/visible#1", Publish: &state.Publication{Status: "skipped", Reason: reason}}
+		if scope.attempt(at) {
+			t.Errorf("treated an unverified publication as legacy history: %s", reason)
+		}
+	}
 	for _, tc := range []struct{ me, login, version string }{{"", "", "v1"}, {"me", "other", "v1"}, {"me", "me", ""}} {
 		snap.Me, snap.Watch.Login, snap.Watch.InventoryVersion = tc.me, tc.login, tc.version
 		if assistantReviews(snap).attempt(engine.AttemptView{ID: "a", PR: "acme/visible#1"}) {
 			t.Errorf("unverified inventory: %+v", tc)
+		}
+	}
+}
+
+func TestAssistantReviewUsesScopedDecisions(t *testing.T) {
+	s := assistantReviewScope{login: "me"}
+	posted := true
+	for _, reason := range []policy.Reason{policy.ReasonFailed, policy.ReasonRetryBackoff} {
+		row := engine.PRView{
+			Key: state.NewPRKey("acme", "app", 1), HasPostedDraft: &posted,
+			Action: policy.ActionWait, Reason: reason, At: time.Now(),
+			Current: &engine.RunStatus{State: "unknown"},
+		}
+		v := s.pull(row, true)
+		if v == nil || v.HasPostedDraft != nil || v.Reason != "" || v.Action != "" || !v.At.IsZero() {
+			t.Fatalf("inherited global draft or retry facts: %+v", v)
+		}
+		row.Current = &engine.RunStatus{State: "retry", Reason: string(reason)}
+		if v := s.pull(row, true); v == nil || v.Reason != reason || v.At.IsZero() {
+			t.Fatal("removed a scoped decision")
 		}
 	}
 }
