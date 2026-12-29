@@ -64,6 +64,7 @@ func (c *Client) finishRead() {
 
 func ReadErrorCode(err error) string {
 	var api *APIError
+	var pageErr *PullPageError
 	switch {
 	case err == nil:
 		return ""
@@ -77,12 +78,19 @@ func ReadErrorCode(err error) string {
 		return "invalid_reply_link"
 	case errors.Is(err, errReplyPage):
 		return "invalid_reply_page"
+	case errors.As(err, &pageErr) && pageErr.Failure == PullFailureOverlap:
+		return "overlapping_pages"
+	case errors.As(err, &pageErr) && (pageErr.Failure == PullFailurePageTimeout || pageErr.Failure == PullFailureRoundBudget):
+		return "timeout"
 	case errors.As(err, &api):
 		if api.RateLimited {
 			return "rate_limited"
 		}
 		return "http_" + strconv.Itoa(api.Status)
 	default:
+		if f, ok := ReadFailureOf(err); ok && f.Kind == ReadTimeout {
+			return "timeout"
+		}
 		return "read_failed"
 	}
 }

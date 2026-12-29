@@ -41,8 +41,211 @@ func TestPullPageMetrics(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 		defer cancel()
 		_, _, err = c.ListOpenPulls(WithPullMetrics(ctx, &canceled), "o", "r", PullsCache{})
-		if !errors.Is(err, context.DeadlineExceeded) || canceled != (PullMetrics{Queue: 100 * time.Millisecond}) || requests != 2 {
+		wantCanceled := PullMetrics{
+			Queue:       100 * time.Millisecond,
+			FailedPage:  1,
+			FailedQueue: 100 * time.Millisecond,
+			Failure:     PullFailureRoundBudget,
+		}
+		if !errors.Is(err, context.DeadlineExceeded) || canceled != wantCanceled || requests != 2 {
 			t.Fatalf("queued cancellation %+v, %v", canceled, err)
+		}
+		pageErr, ok := PullPageErrorOf(err)
+		if !ok || pageErr.Page != 1 || pageErr.Failure != PullFailureRoundBudget || pageErr.FailedQueue != 100*time.Millisecond || pageErr.FailedHTTP != 0 {
+			t.Fatalf("page error %+v ok=%v", pageErr, ok)
+		}
+	})
+}
+
+func TestPullPageFailureDiagnostics(t *testing.T) {
+	t.Run("single page timeout vs round budget", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			const first = "/repos/o/r/pulls?state=open&per_page=100"
+			trusted := PullsCache{
+				Version: PullsCacheVersion,
+				Pages: []PullsPage{{
+					Path:  first,
+					ETag:  "trusted-1",
+					Pulls: []Pull{{Number: 99, State: "open", HeadSHA: "trusted-sha"}},
+				}},
+			}
+
+			// Single-page 30s timeout on page 3 while round budget (75s) is still alive.
+			s1 := NewReadScheduler()
+			defer s1.Close()
+			c1 := &Client{BaseURL: "https://fixture.invalid", Scheduler: s1, HTTP: &http.Client{Transport: scheduledTransport(func(r *http.Request) (*http.Response, error) {
+				page := 1
+				fmt.Sscan(r.URL.Query().Get("page"), &page)
+				delay := 2 * time.Second
+				if page == 3 {
+					delay = 40 * time.Second
+				}
+				select {
+				case <-time.After(delay):
+				case <-r.Context().Done():
+					return nil, r.Context().Err()
+				}
+				h := http.Header{"ETag": {fmt.Sprintf("p%d", page)}}
+				if page < 4 {
+					h.Set("Link", fmt.Sprintf(`</repos/o/r/pulls?page=%d>; rel="next"`, page+1))
+				}
+				return &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader("[" + pullJSON(page) + "]"))}, nil
+			})}}
+			roundCtx1, cancel1 := context.WithTimeout(t.Context(), 75*time.Second)
+			defer cancel1()
+			var m1 PullMetrics
+			pulls1, after1, err1 := c1.ListOpenPulls(WithPullMetrics(roundCtx1, &m1), "o", "r", trusted)
+			if err1 == nil || pulls1 != nil || !reflect.DeepEqual(after1, trusted) {
+				t.Fatalf("page timeout result pulls=%v after=%+v err=%v", pulls1, after1, err1)
+			}
+			if m1.Pages != 2 || m1.Requests != 3 || m1.FailedPage != 3 || m1.OverlapPage != 0 || m1.Failure != PullFailurePageTimeout {
+				t.Fatalf("page timeout metrics = %+v", m1)
+			}
+			if m1.FailedHTTP != 30*time.Second || m1.HTTP != 34*time.Second || m1.Queue != 0 || m1.FailedQueue != 0 {
+				t.Fatalf("page timeout durations = %+v", m1)
+			}
+			f1, ok := ReadFailureOf(err1)
+			if !ok || f1.Kind != ReadTimeout || ReadErrorCode(err1) != "timeout" || !errors.Is(err1, context.DeadlineExceeded) {
+				t.Fatalf("page timeout classification f=%+v code=%q err=%v", f1, ReadErrorCode(err1), err1)
+			}
+			if !strings.Contains(err1.Error(), "page 3") || !strings.Contains(err1.Error(), string(PullFailurePageTimeout)) {
+				t.Fatalf("page timeout message = %q", err1.Error())
+			}
+
+			// Round budget exhaustion during HTTP on page 3 (26s + 26s + remaining 23s < 30s).
+			s2 := NewReadScheduler()
+			defer s2.Close()
+			c2 := &Client{BaseURL: "https://fixture.invalid", Scheduler: s2, HTTP: &http.Client{Transport: scheduledTransport(func(r *http.Request) (*http.Response, error) {
+				page := 1
+				fmt.Sscan(r.URL.Query().Get("page"), &page)
+				select {
+				case <-time.After(26 * time.Second):
+				case <-r.Context().Done():
+					return nil, r.Context().Err()
+				}
+				h := http.Header{"ETag": {fmt.Sprintf("p%d", page)}}
+				if page < 4 {
+					h.Set("Link", fmt.Sprintf(`</repos/o/r/pulls?page=%d>; rel="next"`, page+1))
+				}
+				return &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader("[" + pullJSON(page) + "]"))}, nil
+			})}}
+			roundCtx2, cancel2 := context.WithTimeout(t.Context(), 75*time.Second)
+			defer cancel2()
+			var m2 PullMetrics
+			pulls2, after2, err2 := c2.ListOpenPulls(WithPullMetrics(roundCtx2, &m2), "o", "r", trusted)
+			if err2 == nil || pulls2 != nil || !reflect.DeepEqual(after2, trusted) {
+				t.Fatalf("round budget result pulls=%v after=%+v err=%v", pulls2, after2, err2)
+			}
+			if m2.Pages != 2 || m2.Requests != 3 || m2.FailedPage != 3 || m2.Failure != PullFailureRoundBudget {
+				t.Fatalf("round budget metrics = %+v", m2)
+			}
+			if m2.FailedHTTP != 23*time.Second || m2.HTTP != 75*time.Second {
+				t.Fatalf("round budget durations = %+v", m2)
+			}
+			f2, ok := ReadFailureOf(err2)
+			if !ok || f2.Kind != ReadCanceled || ReadErrorCode(err2) != "timeout" || !errors.Is(err2, context.DeadlineExceeded) {
+				t.Fatalf("round budget classification f=%+v code=%q err=%v", f2, ReadErrorCode(err2), err2)
+			}
+			if !strings.Contains(err2.Error(), "page 3") || !strings.Contains(err2.Error(), string(PullFailureRoundBudget)) {
+				t.Fatalf("round budget message = %q", err2.Error())
+			}
+
+			// Round budget exhaustion while waiting in scheduler queue before page 2 HTTP.
+			s3 := NewReadScheduler()
+			defer s3.Close()
+			c3 := &Client{BaseURL: "https://fixture.invalid", Scheduler: s3, HTTP: &http.Client{Transport: scheduledTransport(func(r *http.Request) (*http.Response, error) {
+				time.Sleep(200 * time.Millisecond)
+				h := http.Header{"Link": {`</repos/o/r/pulls?page=2>; rel="next"`}}
+				return &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader("[" + pullJSON(1) + "]"))}, nil
+			})}}
+			roundCtx3, cancel3 := context.WithTimeout(t.Context(), 500*time.Millisecond)
+			defer cancel3()
+			var m3 PullMetrics
+			_, after3, err3 := c3.ListOpenPulls(WithPullMetrics(roundCtx3, &m3), "o", "r", trusted)
+			if err3 == nil || !reflect.DeepEqual(after3, trusted) {
+				t.Fatalf("queue budget after=%+v err=%v", after3, err3)
+			}
+			if m3.Pages != 1 || m3.Requests != 1 || m3.FailedPage != 2 || m3.Failure != PullFailureRoundBudget ||
+				m3.FailedQueue != 300*time.Millisecond || m3.Queue != 300*time.Millisecond || m3.FailedHTTP != 0 || m3.HTTP != 200*time.Millisecond {
+				t.Fatalf("queue budget metrics = %+v", m3)
+			}
+		})
+	})
+
+	t.Run("adjacent page overlap 3 and 4", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			const first = "/repos/o/r/pulls?state=open&per_page=100"
+			trusted := PullsCache{
+				Version: PullsCacheVersion,
+				Pages: []PullsPage{{
+					Path:  first,
+					ETag:  "trusted",
+					Pulls: []Pull{{Number: 1, State: "open", HeadSHA: "h1"}},
+				}},
+			}
+			s := NewReadScheduler()
+			defer s.Close()
+			c := &Client{BaseURL: "https://fixture.invalid", Scheduler: s, HTTP: &http.Client{Transport: scheduledTransport(func(r *http.Request) (*http.Response, error) {
+				page := 1
+				fmt.Sscan(r.URL.Query().Get("page"), &page)
+				httpDelay := time.Duration(page) * 100 * time.Millisecond
+				time.Sleep(httpDelay)
+				h := http.Header{"ETag": {fmt.Sprintf("e%d", page)}}
+				if page < 4 {
+					h.Set("Link", fmt.Sprintf(`</repos/o/r/pulls?page=%d>; rel="next"`, page+1))
+				}
+				prNum := page
+				if page == 4 {
+					prNum = 3 // Duplicate PR from page 3.
+				}
+				return &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader("[" + pullJSON(prNum) + "]"))}, nil
+			})}}
+			var m PullMetrics
+			pulls, after, err := c.ListOpenPulls(WithPullMetrics(t.Context(), &m), "o", "r", trusted)
+			if err == nil || pulls != nil || !reflect.DeepEqual(after, trusted) {
+				t.Fatalf("overlap result pulls=%v after=%+v err=%v", pulls, after, err)
+			}
+			if m.Pages != 3 || m.Requests != 4 || m.FailedPage != 4 || m.OverlapPage != 3 || m.Failure != PullFailureOverlap {
+				t.Fatalf("overlap metrics = %+v", m)
+			}
+			// Page 1: 0ms queue + 100ms HTTP; page 2: 900ms + 200ms; page 3: 800ms + 300ms; page 4: 700ms + 400ms.
+			if m.FailedQueue != 700*time.Millisecond || m.FailedHTTP != 400*time.Millisecond ||
+				m.Queue != 2400*time.Millisecond || m.HTTP != 1000*time.Millisecond {
+				t.Fatalf("overlap durations = %+v", m)
+			}
+			if ReadErrorCode(err) != "overlapping_pages" {
+				t.Fatalf("ReadErrorCode = %q, want overlapping_pages", ReadErrorCode(err))
+			}
+			if !strings.Contains(err.Error(), "overlapping pull pages 3 and 4") || !strings.Contains(err.Error(), "page 4") {
+				t.Fatalf("overlap message = %q", err.Error())
+			}
+		})
+	})
+
+	t.Run("diagnostics redact tokens and raw body", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !r.URL.Query().Has("page") {
+				w.Header().Set("Link", `</repos/o/r/pulls?page=2>; rel="next"`)
+				fmt.Fprint(w, "["+pullJSON(1)+"]")
+				return
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+			fmt.Fprint(w, `{"message":"Authorization ghp_secret_490","private":"raw-body-secret-490"}`)
+		}))
+		defer srv.Close()
+		c := testClient(srv)
+		c.Token = "ghp_secret_490"
+		var m PullMetrics
+		_, _, err := c.ListOpenPulls(WithPullMetrics(t.Context(), &m), "o", "r", PullsCache{})
+		pageErr, ok := PullPageErrorOf(err)
+		if !ok || m.FailedPage != 2 || m.Pages != 1 || m.Failure != PullFailureServer || ReadErrorCode(err) != "http_503" {
+			t.Fatalf("server failure m=%+v pageErr=%+v err=%v", m, pageErr, err)
+		}
+		combined := fmt.Sprintf("%v %+v %+v", err, pageErr, m)
+		for _, marker := range []string{"ghp_secret_490", "Authorization", "raw-body-secret-490"} {
+			if strings.Contains(combined, marker) {
+				t.Fatalf("diagnostic leaked %q: %s", marker, combined)
+			}
 		}
 	})
 }
