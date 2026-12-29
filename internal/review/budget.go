@@ -367,9 +367,25 @@ func (b *timeBudget) fired() bool {
 	return b.expired
 }
 
+// A released worker may be waiting on wall time while the active clock
+// is paused. Preview the next slot's cap without charging the queue wait.
+func (b *timeBudget) retryWindow() (time.Duration, time.Duration) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	left, total, _ := b.remainingLocked()
+	if b.jobWindow != nil {
+		left = min(left, b.jobWindow())
+	}
+	return left, total
+}
+
 func (b *timeBudget) remaining() (time.Duration, time.Duration, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	return b.remainingLocked()
+}
+
+func (b *timeBudget) remainingLocked() (time.Duration, time.Duration, bool) {
 	if b.timeout <= 0 {
 		return 0, 0, false
 	}

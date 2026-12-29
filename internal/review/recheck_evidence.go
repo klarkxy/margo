@@ -506,6 +506,13 @@ func runRecheckWithCheckpoint(
 	}
 	defer gateLease.release()
 
+	wrapCfg := peerWrapUpConfig{Total: 1, TimeMessage: recheckTimeMessage}
+	if budget, _ := ctx.Value(budgetKey{}).(*timeBudget); budget != nil {
+		wrapCfg.RemainingTime = budget.remaining
+	}
+	wrapUp := newPeerWrapUpCoordinator(ctx, wrapCfg)
+	defer wrapUp.Close()
+	var retryErr error
 	baseToolset := toolset
 	forceLowEffort := false
 
@@ -522,8 +529,16 @@ func runRecheckWithCheckpoint(
 			return out
 		}
 
-		out.rechecks = nil
 		ownsTurn = false
+		if retryErr != nil && !workerRetryFits(ctx, 0) {
+			slot.release()
+			slot = agentSlot{}
+			finish(retryErr)
+			return out
+		}
+
+		var timing workerTurnTiming
+		out.rechecks = nil
 		attemptErr := func() error {
 			defer slot.release()
 			liveWorker.SlotAcquired(slot.Name, slot.spilled)
@@ -565,7 +580,12 @@ func runRecheckWithCheckpoint(
 				Finish:          jsonFinish(rechecksSchemaFor(opts.Experiments.ReasoningFirst), logger),
 				RetryFinish:     validateRebuttals,
 				OnReadPage:      fileReader.recordPage,
-				OnToolResults:   fileReader.recordToolResults,
+				WrapUpSignal:    wrapUp.Signal(0),
+				OnStart:         func(cp *agent.TurnCheckpoint) { wrapUp.start(0, cp) },
+				OnToolResults: func(prior []llm.Message, calls []*llm.ToolUse, results []llm.Part) {
+					fileReader.recordToolResults(prior, calls, results)
+					wrapUp.afterTools(0, timing.slowest)
+				},
 				MaxTurns:        60,
 				ContextWindow:   slot.ContextWindow,
 				ToolOutputCap:   reviewToolOutputCap,
@@ -574,7 +594,7 @@ func runRecheckWithCheckpoint(
 				CanFailover:     opts.canFailover,
 				Logger:          logger,
 				Observer:        agentObserverInterface(obs),
-				OnLiveEvent:     wrapLiveEventWithBudget(liveWorker.OnAgentEvent, opts.budgetTracker),
+				OnLiveEvent:     timing.observe(wrapLiveEventWithBudget(liveWorker.OnAgentEvent, opts.budgetTracker)),
 				History:         history,
 				OnFirstResponse: onFirstResponse,
 			}
@@ -693,11 +713,13 @@ func runRecheckWithCheckpoint(
 		}
 
 		delay, retry := shouldRetryWorkerInPass(ctx, opts, slot, attemptErr, report.Stats, attempt+1)
-		if !retry {
+		if !retry || timing.stalled(attemptErr, slot.IdleTimeout) {
 			finish(attemptErr)
 			return out
 		}
+		retryErr = slot.wrap(attemptErr)
 		gateLease.release()
+		wrapUp.pauseForRetry(0)
 		if ownsTurn {
 			resetFailedRecheck(cp, attemptErr, report.Stats)
 		}
