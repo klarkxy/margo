@@ -212,6 +212,7 @@ func (a *App) resetAccountUI(login string) {
 	p.rule.preview, p.rule.showPreview = api.WatchPreview{}, false
 	p.rule.result, p.rule.resultConfig, p.rule.errorText = nil, nil, ""
 	a.cfg.confirm = nil
+	a.cfg.typing, a.cfg.queued = nil, nil
 	a.settings.github = accountForm{}
 }
 

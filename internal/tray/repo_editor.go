@@ -62,7 +62,11 @@ func (a *App) repoDetailFor(name string) {
 		if !store.EqualRepoConfig(draft, last) {
 			a.storeRepo(store.CloneRepoConfig(draft))
 			last = store.CloneRepoConfig(draft)
-			a.bump()
+			if a.cfg.typing == nil {
+				a.applyConfigEdits()
+			} else {
+				a.bump()
+			}
 			return
 		}
 		cur := a.currentRepoConfig(name)

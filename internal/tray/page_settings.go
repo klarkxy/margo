@@ -431,7 +431,7 @@ func (a *App) sections() []settingsSection {
 				ui.Row().Style(fillW, s.Gap(sp2), s.Padding(sp2, 0), s.Align(s.Center)).Children(func() {
 					cuiChoice.Toggle(a.T("set.debug"), debugSig).OnChange(func() {
 						cfg.Logs.Debug = debugSig.Peek()
-						a.bump()
+						a.applyConfigEdits()
 					})
 				})
 			}},
@@ -458,8 +458,9 @@ func (a *App) retryField() {
 	}
 	sig := bindValue(a, format)
 	fieldRow(a.T("set.retries"), a.T("set.zeroRetries"), func() {
-		ui.TextInput(sig).Placeholder(a.Tf("common.defaultV", strconv.Itoa(store.DefaultWatchMaxRetries))).
-			Label(a.T("set.retries")).Style(s.Width(144)).OnChange(func() {
+		input := ui.TextInput(sig).Placeholder(a.Tf("common.defaultV", strconv.Itoa(store.DefaultWatchMaxRetries)))
+		input.Key("set.retries").Label(a.T("set.retries")).Style(s.Width(144))
+		a.settingInput(input, func() {
 			v := strings.TrimSpace(sig.Peek())
 			if v == "" {
 				*m = nil
@@ -467,11 +468,12 @@ func (a *App) retryField() {
 			} else if n, err := strconv.Atoi(v); err == nil && n >= 0 {
 				*m = &n
 				a.bump()
+			} else {
+				sig.Set(format())
 			}
 		})
 		resetMark(a, func() bool { a.watch(); return *m != nil }, func() {
 			*m = nil
-			a.bump()
 		})
 	})
 }
@@ -506,22 +508,14 @@ func (a *App) autoPostField() {
 			a.watch()
 			return !a.configReady()
 		}).OnChange(func() {
-			on := autoSig.Peek()
-			if on {
-				cfg.Watch.AutoPost = true
-			} else if a.cfg.base.Watch.AutoPost {
-				a.disablePosting()
-			} else {
-				cfg.Watch.AutoPost = false
-			}
-			a.bump()
+			a.changeSetting(func() { cfg.Watch.AutoPost = autoSig.Peek() })
 		})
 		infoTip(a.T("set.autoHelp"))
-		ui.Spacer()
+		muted(a.T("set.defaultScope")).Style(grow1)
 		ui.Show(func() bool { a.watch(); return a.cfg.base.AnyAutoPostEnabled() }, func() {
 			dangerButton(a.T("set.stopAuto"), func() {
 				a.disablePosting()
-			}).Disabled(func() bool { a.watch(); return !a.configReady() })
+			}).Disabled(func() bool { a.watch(); return !a.configReady() }).Tooltip(a.T("set.stopAutoHelp"))
 		})
 	})
 }
@@ -580,56 +574,59 @@ func init() {
 		"set.reviewDesc":       {"设置审查的深度、强度、输出语言和时限。留空使用默认值。", "Set review depth, intensity, language and time limit. Leave fields blank for defaults.", "レビューの深さ、強度、言語、制限時間を設定します。空欄では既定値を使います。"},
 		"set.turnsHint":        {"调查受轮数上限约束；各审查方向独立计数，提醒后仍可使用工具且轮数不限。留空使用默认值。", "Survey stops at its turn limit; each reviewer gets recurring reminders with no turn limit. Leave fields blank for defaults.", "調査は最大ターン数で終了します。方向別レビューは定期的に通知し、ターン数を制限しません。空欄では既定値を使います。"},
 		"set.scheduleDesc":     {"控制何时开始审查、同时运行多少任务，以及失败后如何重试。", "Choose when reviews start, how many run at once and when to retry.", "レビューの開始条件、同時実行数、再試行を設定します。"},
-		"set.limitsDesc":       {"进度条显示服务当前用量。修改上限后，保存才会生效。", "Bars show current usage against saved limits. Save to apply new limits.", "バーには保存済み上限に対する使用量を表示します。新しい上限は保存後に反映されます。"},
-		"set.generalDesc":      {"语言、主题和通知只影响本机，修改后立即生效；高级中的日志与文件系统设置保存后生效。", "Language, theme and notifications apply immediately on this device. Advanced log and file system settings apply after saving.", "言語、テーマ、通知はこの端末にすぐ反映されます。詳細設定のログとファイルシステムは保存後に反映されます。"},
-		"set.aboutDesc":        {"检查服务版本、查看日志或重新打开初始设置。", "Check the service version, open logs or run setup again.", "サービスのバージョン確認、ログの表示、初期設定の再開ができます。"},
-		"set.search":           {"搜索设置", "Search settings", "設定を検索"},
-		"set.noResults":        {"没有匹配的设置", "No matching settings", "該当する設定なし"},
-		"set.review":           {"审查", "Review", "レビュー"},
-		"set.schedule":         {"调度", "Scheduling", "スケジュール"},
-		"set.limits":           {"额度", "Limits", "上限"},
-		"set.models":           {"模型", "Models", "モデル"},
-		"set.github":           {"GitHub 与发布", "GitHub", "GitHub"},
-		"set.general":          {"通用", "General", "一般"},
-		"set.about":            {"关于", "About", "情報"},
-		"set.defaultModel":     {"默认模型", "Default model", "既定のモデル"},
-		"set.filter":           {"保守过滤", "Conservative filtering", "保守的なフィルター"},
-		"set.interval":         {"轮询间隔", "Poll interval", "ポーリング間隔"},
-		"set.debounce":         {"推送后等待", "Delay after push", "プッシュ後の待機"},
-		"set.concurrent":       {"并行审查上限", "Concurrent reviews", "同時レビュー上限"},
-		"set.workers":          {"Worker 并发", "Worker concurrency", "ワーカー数"},
-		"set.automatic":        {"自动", "Automatic", "自動"},
-		"set.retries":          {"自动重试次数", "Automatic retries", "自動再試行回数"},
-		"set.zeroRetries":      {"填 0 关闭重试，留空恢复默认值", "Enter 0 to disable retries or clear for the default", "0 で無効、空欄で既定値"},
-		"set.ci":               {"启动前等待 CI", "Wait for CI", "CI を待機"},
-		"set.jobTimeout":       {"后台任务总时限", "Background time limit", "ジョブ制限時間"},
-		"set.follow":           {"跟进审查", "Follow-up reviews", "フォローアップ"},
-		"set.priority":         {"进程优先级", "Process priority", "プロセス優先度"},
-		"set.labels":           {"标签同步", "Label sync", "ラベル同期"},
-		"set.approved":         {"已通过", "Approved", "承認済み"},
-		"set.changes":          {"需要修改", "Changes requested", "変更要求"},
-		"set.decision":         {"待决策", "Decision needed", "要判断"},
-		"set.reReview":         {"重新审查", "Re-review", "再レビュー"},
-		"set.reviewer":         {"审查人", "Reviewer", "レビュアー"},
-		"set.uiLang":           {"界面语言", "Display language", "表示言語"},
-		"set.theme":            {"主题", "Theme", "テーマ"},
-		"set.system":           {"跟随系统", "System", "システム"},
-		"set.light":            {"浅色", "Light", "ライト"},
-		"set.dark":             {"深色", "Dark", "ダーク"},
-		"set.notify":           {"桌面通知", "Notifications", "デスクトップ通知"},
-		"set.advanced":         {"高级", "Advanced", "詳細設定"},
-		"set.keep":             {"日志保留天数", "Log retention (days)", "ログ保持日数"},
-		"set.debug":            {"调试日志", "Debug logs", "デバッグログ"},
-		"set.debugRuns":        {"调试记录上限", "Debug run limit", "デバッグ記録の上限"},
-		"set.backend":          {"文件系统后端", "File system", "ファイルシステム"},
-		"set.autoHelp":         {"开启需确认后保存。关闭会立即停止所有仓库及规则的自动发布。", "Enabling needs confirmation on save. Turning off stops all repository and rule auto-posting immediately.", "有効化は保存時に確認します。無効化は全ルールとリポジトリに即時適用します。"},
-		"set.stopAuto":         {"立即全部停用", "Stop all now", "今すぐ全停止"},
-		"set.configPath":       {"配置文件", "Configuration file", "設定ファイル"},
-		"set.logs":             {"打开日志目录", "Open logs", "ログを開く"},
-		"set.copy":             {"复制诊断信息", "Copy diagnostics", "診断情報をコピー"},
-		"set.setup":            {"启动引导", "Setup", "初期設定"},
-		"set.modelsDesc":       {"接入模型供应商并选择默认模型或模型池。API 密钥直接保存在系统凭据库中。", "Connect model providers and choose a default model or pool. API keys are stored in the OS credential store.", "モデルプロバイダーを接続し、既定のモデルまたはプールを選択します。API キーはシステムの資格情報に保存されます。"},
-		"set.githubDesc":       {"用于读取 PR 和发布审查意见的 GitHub 身份。", "GitHub identity used to read PRs and publish reviews.", "PR の読み取りやレビュー公開に使用する GitHub アカウントです。"},
-		"set.openAssistant":    {"打开 Margo 助手", "Open Margo Assistant", "Margo アシスタントを開く"},
+
+		"set.limitsDesc":    {"进度条显示服务当前用量和生效中的上限。", "Bars show current usage and active limits.", "バーは現在の使用量と適用中の上限を示します。"},
+		"set.generalDesc":   {"语言、主题和通知只影响本机，修改后立即生效；高级中的日志与文件系统设置保存后生效。", "Language, theme and notifications apply immediately on this device. Advanced log and file system settings apply after saving.", "言語、テーマ、通知はこの端末にすぐ反映されます。詳細設定のログとファイルシステムは保存後に反映されます。"},
+		"set.aboutDesc":     {"检查服务版本、查看日志或重新打开初始设置。", "Check the service version, open logs or run setup again.", "サービスのバージョン確認、ログの表示、初期設定の再開ができます。"},
+		"set.search":        {"搜索设置", "Search settings", "設定を検索"},
+		"set.noResults":     {"没有匹配的设置", "No matching settings", "該当する設定なし"},
+		"set.review":        {"审查", "Review", "レビュー"},
+		"set.schedule":      {"调度", "Scheduling", "スケジュール"},
+		"set.limits":        {"额度", "Limits", "上限"},
+		"set.models":        {"模型", "Models", "モデル"},
+		"set.github":        {"GitHub 与发布", "GitHub", "GitHub"},
+		"set.general":       {"通用", "General", "一般"},
+		"set.about":         {"关于", "About", "情報"},
+		"set.defaultModel":  {"默认模型", "Default model", "既定のモデル"},
+		"set.filter":        {"保守过滤", "Conservative filtering", "保守的なフィルター"},
+		"set.interval":      {"轮询间隔", "Poll interval", "ポーリング間隔"},
+		"set.debounce":      {"推送后等待", "Delay after push", "プッシュ後の待機"},
+		"set.concurrent":    {"并行审查上限", "Concurrent reviews", "同時レビュー上限"},
+		"set.workers":       {"Worker 并发", "Worker concurrency", "ワーカー数"},
+		"set.automatic":     {"自动", "Automatic", "自動"},
+		"set.retries":       {"自动重试次数", "Automatic retries", "自動再試行回数"},
+		"set.zeroRetries":   {"填 0 关闭重试，留空恢复默认值", "Enter 0 to disable retries or clear for the default", "0 で無効、空欄で既定値"},
+		"set.ci":            {"启动前等待 CI", "Wait for CI", "CI を待機"},
+		"set.jobTimeout":    {"后台任务总时限", "Background time limit", "ジョブ制限時間"},
+		"set.follow":        {"跟进审查", "Follow-up reviews", "フォローアップ"},
+		"set.priority":      {"进程优先级", "Process priority", "プロセス優先度"},
+		"set.labels":        {"标签同步", "Label sync", "ラベル同期"},
+		"set.approved":      {"已通过", "Approved", "承認済み"},
+		"set.changes":       {"需要修改", "Changes requested", "変更要求"},
+		"set.decision":      {"待决策", "Decision needed", "要判断"},
+		"set.reReview":      {"重新审查", "Re-review", "再レビュー"},
+		"set.reviewer":      {"审查人", "Reviewer", "レビュアー"},
+		"set.uiLang":        {"界面语言", "Display language", "表示言語"},
+		"set.theme":         {"主题", "Theme", "テーマ"},
+		"set.system":        {"跟随系统", "System", "システム"},
+		"set.light":         {"浅色", "Light", "ライト"},
+		"set.dark":          {"深色", "Dark", "ダーク"},
+		"set.notify":        {"桌面通知", "Notifications", "デスクトップ通知"},
+		"set.advanced":      {"高级", "Advanced", "詳細設定"},
+		"set.keep":          {"日志保留天数", "Log retention (days)", "ログ保持日数"},
+		"set.debug":         {"调试日志", "Debug logs", "デバッグログ"},
+		"set.debugRuns":     {"调试记录上限", "Debug run limit", "デバッグ記録の上限"},
+		"set.backend":       {"文件系统后端", "File system", "ファイルシステム"},
+		"set.defaultScope":  {"仅更改默认值，保留仓库和规则的单独设置。", "Changes the default and keeps repository and rule overrides.", "既定値のみ変更し、リポジトリやルールの個別設定は維持します。"},
+		"set.stopAutoHelp":  {"立即关闭默认、仓库和规则中的所有自动发布。", "Immediately stop auto-publishing everywhere, including repository and rule overrides.", "既定値、リポジトリ、ルールの自動公開をすべて直ちに停止します。"},
+		"set.autoHelp":      {"开启默认自动发布需确认。关闭后，未单独设置的 PR 只生成草稿。", "Enabling auto-publish by default requires confirmation. When off, reviews without overrides stay in drafts.", "既定の自動公開を有効にするには確認が必要です。オフにすると個別設定のないレビューは下書きになります。"},
+		"set.stopAuto":      {"立即全部停用", "Stop all now", "今すぐ全停止"},
+		"set.configPath":    {"配置文件", "Configuration file", "設定ファイル"},
+		"set.logs":          {"打开日志目录", "Open logs", "ログを開く"},
+		"set.copy":          {"复制诊断信息", "Copy diagnostics", "診断情報をコピー"},
+		"set.setup":         {"启动引导", "Setup", "初期設定"},
+		"set.modelsDesc":    {"接入模型供应商并选择默认模型或模型池。API 密钥直接保存在系统凭据库中。", "Connect model providers and choose a default model or pool. API keys are stored in the OS credential store.", "モデルプロバイダーを接続し、既定のモデルまたはプールを選択します。API キーはシステムの資格情報に保存されます。"},
+		"set.githubDesc":    {"用于读取 PR 和发布审查意见的 GitHub 身份。", "GitHub identity used to read PRs and publish reviews.", "PR の読み取りやレビュー公開に使用する GitHub アカウントです。"},
+		"set.openAssistant": {"打开 Margo 助手", "Open Margo Assistant", "Margo アシスタントを開く"},
 	})
 }

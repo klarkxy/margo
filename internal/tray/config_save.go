@@ -107,13 +107,19 @@ func (a *App) saveConfig() {
 		return err
 	}, func(err error) {
 		if !a.proposalCurrent(&p) {
+			if d.queued != nil {
+				a.flushConfigEdits()
+				return
+			}
 			a.toast(a.T("cfg.changed"))
 			return
 		}
 		if err != nil {
+			d.queued = nil
 			d.saveErr = a.configErrorText(err)
 			return
 		}
+		d.queued = nil
 		if p.preview.RequiresConfirmation || store.AutoPostMayExpand(d.base, p.config) {
 			p.open = true
 			d.confirm = &p
@@ -135,7 +141,11 @@ func (a *App) confirmConfig() {
 	})
 	ui.Watch(openSig.Get, func(v, prev bool) {
 		if !v && prev && d.confirm != nil {
+			p := d.confirm
 			d.confirm = nil
+			if a.proposalCurrent(p) {
+				d.discard()
+			}
 			a.bump()
 		}
 	})
@@ -219,6 +229,7 @@ func (a *App) commitConfig(p saveProposal, stop bool) {
 	receipt := &configReceipt{proposed: p.config, stop: stop}
 	changed := errors.New(a.T("cfg.changed"))
 	confirmed := p.preview.RequiresConfirmation || store.AutoPostMayExpand(d.base, p.config)
+	d.writing = true
 	a.do("config.save", func(ctx context.Context) error {
 		if confirmed {
 			latest, err := a.client.PreviewWatch(ctx, p.config, p.revision)
@@ -240,8 +251,10 @@ func (a *App) commitConfig(p saveProposal, stop bool) {
 		receipt.revision, receipt.completed = saved.Revision, time.Now()
 		return err
 	}, func(err error) {
+		d.writing = false
 		current := epoch == a.snap.accountEpoch && a.currentAccount(epoch)
 		if err != nil {
+			d.queued = nil
 			if !current {
 				return
 			}
@@ -250,6 +263,7 @@ func (a *App) commitConfig(p saveProposal, stop bool) {
 			return
 		}
 		if !current || d.remoteRev != "" && d.remoteRev != saved.Revision {
+			d.queued = nil
 			// Never adopt another session's retry authorization. Keep just
 			// the provider names that may need checking after a late save.
 			saved.KeyCleanup = nil
@@ -276,6 +290,7 @@ func (a *App) commitConfig(p saveProposal, stop bool) {
 		a.requestReload(func(r *reloadFlags) {
 			r.config, r.inventory, r.metrics, r.providers, r.auth = true, true, true, true, true
 		})
+		a.flushConfigEdits()
 	})
 }
 

@@ -1,0 +1,97 @@
+package tray
+
+import (
+	"reflect"
+
+	"github.com/egoist/mygo/ui"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+// A second committed field can arrive while the previous update is waiting
+// for the service. Coalesce complete edits, never keystrokes or poll results.
+type configEdit struct {
+	work  store.Config
+	epoch uint64
+}
+
+func (a *App) currentEdit() *configEdit {
+	return &configEdit{work: cloneConfig(a.cfg.work), epoch: a.snap.accountEpoch}
+}
+
+func (a *App) matchesEdit(edit *configEdit) bool {
+	return edit != nil && edit.epoch == a.snap.accountEpoch && reflect.DeepEqual(edit.work, cloneConfig(a.cfg.work))
+}
+
+// Shared controls can also be editing an isolated dialog (a rule, a
+// provider, or parameters for just one review). Only a change to the actual
+// configuration is an instruction to update the service.
+func (a *App) changeSetting(change func()) {
+	before := a.currentEdit()
+	change()
+	if !a.matchesEdit(before) {
+		a.applyConfigEdits()
+	} else {
+		a.bump()
+	}
+}
+
+// Track the original draft once per edit. Keep the working value current
+// for validation and conflict detection, but don't write a partially typed
+// duration, model limit or label. Enter and focus loss share one commit.
+func (a *App) settingInput(input *ui.TextInputElement, change func()) {
+	var edit *configEdit
+	finish := func() {
+		if edit == nil {
+			return
+		}
+		before := edit
+		edit = nil
+		if a.cfg.typing != before {
+			return
+		}
+		a.cfg.typing = nil
+		if before.epoch == a.snap.accountEpoch && !a.matchesEdit(before) {
+			a.applyConfigEdits()
+		}
+	}
+	input.OnSubmit(finish).OnFocusLeave(finish).OnChange(func() {
+		if edit == nil || a.cfg.typing != edit {
+			edit = a.currentEdit()
+			a.cfg.typing = edit
+		}
+		change()
+	})
+}
+
+// Only explicit UI actions enter this path. Reconnecting or reloading a
+// snapshot must never grant permission to retry an old write.
+func (a *App) applyConfigEdits() {
+	d := &a.cfg
+	defer a.bump()
+	if !d.loaded || a.exiting {
+		return
+	}
+	if a.isBusy("config.save") || a.isBusy("config.preview") {
+		d.queued = a.currentEdit()
+		return
+	}
+	d.queued = nil
+	if !d.dirty() {
+		d.saveErr = ""
+		return
+	}
+	if !a.configReady() || a.snap.accountPending || a.snap.Status.Draining() {
+		d.saveErr = a.T("cfg.notApplied")
+		return
+	}
+	a.saveConfig()
+}
+
+func (a *App) flushConfigEdits() {
+	d := &a.cfg
+	edit := d.queued
+	d.queued = nil
+	if edit != nil && d.confirm == nil && d.pendingSave == nil && a.matchesEdit(edit) && a.currentAccount(edit.epoch) {
+		a.applyConfigEdits()
+	}
+}
