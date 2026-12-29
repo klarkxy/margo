@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 )
 
@@ -24,6 +25,19 @@ func newID(prefix string) string {
 	return prefix + "-" + hex.EncodeToString(b[:])
 }
 
+// Legacy services resume a write-capable turn after any confirmation.
+// Keep both the desktop payload and its interactive card out of their view.
+type conversationFile struct {
+	persistedConversation
+	DesktopPending *desktopApproval `json:"desktop_pending,omitempty"`
+}
+
+type desktopApproval struct {
+	Action *pendingAction `json:"action"`
+	Tool   *ToolBlock     `json:"tool"`
+	Index  int            `json:"index"`
+}
+
 func loadConversation(dir string) persistedConversation {
 	if dir == "" {
 		return freshConversation()
@@ -32,9 +46,21 @@ func loadConversation(dir string) persistedConversation {
 	if err != nil {
 		return freshConversation()
 	}
-	var conv persistedConversation
-	if err := json.Unmarshal(data, &conv); err != nil || conv.Version != conversationVersion {
+	var file conversationFile
+	if err := json.Unmarshal(data, &file); err != nil || file.Version != conversationVersion {
 		return freshConversation()
+	}
+	conv := file.persistedConversation
+	if d := file.DesktopPending; d != nil && d.Action != nil && d.Tool != nil && d.Tool.Confirm != nil && d.Tool.Confirm.ID == d.Action.ID {
+		for i := range conv.Messages {
+			m := &conv.Messages[i]
+			if m.ID == d.Action.MessageID && d.Index >= 0 && d.Index < len(m.Blocks) {
+				if tb := m.Blocks[d.Index].Tool; tb != nil && tb.ID == d.Action.ToolID {
+					d.Action.Desktop = true
+					conv.Pending, m.Blocks[d.Index].Tool = d.Action, d.Tool
+				}
+			}
+		}
 	}
 	if conv.SessionID == "" {
 		conv.SessionID = newID("asst")
@@ -86,7 +112,26 @@ func saveConversation(dir string, conv persistedConversation) error {
 			conv.Messages = append([]Message(nil), conv.Messages[start:]...)
 		}
 	}
-	data, err := json.MarshalIndent(conv, "", "  ")
+	file := conversationFile{persistedConversation: conv}
+	if p := file.Pending; p != nil && p.Desktop {
+		file.Pending = nil
+		for i, m := range conv.Messages {
+			if m.ID != p.MessageID {
+				continue
+			}
+			for j, b := range m.Blocks {
+				if tb := b.Tool; tb != nil && tb.Confirm != nil && tb.Confirm.ID == p.ID {
+					file.DesktopPending = &desktopApproval{Action: p, Tool: tb, Index: j}
+					file.Messages = slices.Clone(conv.Messages)
+					file.Messages[i].Blocks = slices.Clone(m.Blocks)
+					file.Messages[i].Blocks[j].Tool = &ToolBlock{ID: tb.ID, Name: tb.Name, Args: tb.Args,
+						Status: ToolStatusRejected, Summary: "Desktop confirmation unavailable", Output: `{"status":"unavailable"}`}
+					break
+				}
+			}
+		}
+	}
+	data, err := json.MarshalIndent(file, "", "  ")
 	if err != nil {
 		return err
 	}

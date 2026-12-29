@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"iter"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -110,13 +112,99 @@ func TestDesktopConfirmNeverRunsUnguidedFollowup(t *testing.T) {
 	if len(b.postedIDs) != 0 {
 		t.Fatal("published before approval")
 	}
+	// A downgraded service reads only the original conversation fields.
+	data, err := os.ReadFile(filepath.Join(dir, conversationFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var legacy persistedConversation
+	if err := json.Unmarshal(data, &legacy); err != nil || legacy.Pending != nil {
+		t.Fatalf("legacy service could resume desktop action: %v", err)
+	}
+	for _, m := range legacy.Messages {
+		for _, block := range m.Blocks {
+			if tb := block.Tool; tb != nil && (tb.Status == ToolStatusPendingConfirm || tb.Confirm != nil) {
+				t.Fatal("downgrade left an actionable card")
+			}
+		}
+	}
 	s = NewService(Options{Backend: b, StateDir: dir, Stream: scriptedStream(desktopCall("update_settings", `{"concurrency":5}`))})
+	if !s.NeedsDecision() || s.Snapshot().Messages[1].Blocks[0].Tool.Confirm.ID != id {
+		t.Fatal("desktop confirmation was not restored")
+	}
 	if _, err := s.Confirm(t.Context(), id, true); err != nil {
 		t.Fatal(err)
 	}
 	waitIdle(t, s)
 	if len(b.postedIDs) != 1 || b.savedCount != 0 || s.Active() {
 		t.Fatal("wrong approval scope")
+	}
+}
+
+type slowDiscardBackend struct {
+	*fakeBackend
+	started chan struct{}
+}
+
+func (b *slowDiscardBackend) PrepareDiscardDraft(ctx context.Context, id string) (*PreparedDiscard, error) {
+	close(b.started)
+	<-ctx.Done()
+	return b.fakeBackend.PrepareDiscardDraft(ctx, id)
+}
+
+func TestDesktopStopDuringPreparation(t *testing.T) {
+	b := &slowDiscardBackend{newFakeBackend(), make(chan struct{})}
+	dir := t.TempDir()
+	s := NewService(Options{Backend: b, StateDir: dir, Stream: scriptedStream(
+		desktopCall("update_settings", `{"concurrency":7}`),
+		desktopCall("manage_draft", `{"action":"discard","draft_id":"d1"}`),
+	)})
+	if _, err := s.Compose(ComposeRequest{Text: "prepare"}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-b.started:
+	case <-time.After(5 * time.Second):
+		s.Stop()
+		t.Fatal("preparation never started")
+	}
+	s.Stop()
+	waitIdle(t, s)
+	for _, svc := range []*Service{s, NewService(Options{StateDir: dir, Backend: b})} {
+		tb := svc.Snapshot().Messages[1].Blocks[1].Tool
+		if svc.NeedsDecision() || tb.Confirm != nil || tb.Status != ToolStatusRejected || !strings.Contains(tb.Output, "canceled") {
+			t.Fatalf("stopped preparation left a decision: %+v", tb)
+		}
+	}
+	if _, err := s.Compose(ComposeRequest{Text: "next"}); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, s)
+	if len(b.discarded) != 0 || b.savedCount != 0 {
+		t.Fatal("stopped turn changed state")
+	}
+}
+
+func TestDesktopToolRoundLimit(t *testing.T) {
+	b := newFakeBackend()
+	rounds := make([][]llm.Event, maxToolRounds)
+	for i := range rounds {
+		rounds[i] = desktopCall("get_config", "{}")
+	}
+	rounds[0] = desktopCall("update_settings", `{"concurrency":7}`)
+	rounds[maxToolRounds-1] = desktopCall("update_settings", `{"concurrency":6}`)
+	s := NewService(Options{Backend: b, Stream: scriptedStream(rounds...)})
+	if _, err := s.Compose(ComposeRequest{Text: "adjust"}); err != nil {
+		t.Fatal(err)
+	}
+	snap := waitIdle(t, s)
+	p := snap.Proposal
+	if !strings.Contains(snap.Error, "incomplete") || snap.Messages[1].Error != snap.Error || p == nil || len(p.Changes) != 1 || p.Changes[0].After != "6" {
+		t.Fatalf("expected incomplete turn with final net proposal, got %q, %+v", snap.Error, p)
+	}
+	out, err := s.ResolveProposal(ProposalDecision{ID: p.ID, Accept: true, Draft: &b.cfg, Revision: b.rev})
+	if err != nil || out.Config == nil || out.Config.Concurrency != 6 || b.savedCount != 0 || s.NeedsDecision() {
+		t.Fatalf("incorrect draft handoff: %+v, %v", out, err)
 	}
 }
 

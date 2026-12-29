@@ -226,13 +226,11 @@ func (s *Service) SetModel(model string) Snapshot {
 // Stop cancels any active streaming assistant turn.
 func (s *Service) Stop() Snapshot {
 	s.mu.Lock()
-	cancel := s.cancelRun
-	s.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Serialize cancellation with the decision to publish a tool result.
+	if s.cancelRun != nil {
+		s.cancelRun()
+	}
 	return s.snapshotLocked()
 }
 
@@ -529,12 +527,12 @@ func (s *Service) findMessageIndexLocked(msgID string) int {
 }
 
 func (s *Service) runLoop(ctx context.Context, seq uint64, msgID string, plan *draftPlan) {
-	finished := false
+	publishPlan := false
 	defer func() {
 		s.mu.Lock()
 		s.activeRuns--
 		if s.runSeq == seq {
-			if finished && ctx.Err() == nil && plan != nil && plan.changed() {
+			if publishPlan && ctx.Err() == nil && plan != nil && plan.changed() {
 				s.proposal = plan
 			}
 			if s.cancelRun != nil {
@@ -617,7 +615,7 @@ func (s *Service) runLoop(ctx context.Context, seq uint64, msgID string, plan *d
 			return
 		}
 		if len(toolCalls) == 0 {
-			finished = true
+			publishPlan = true
 			return
 		}
 
@@ -669,12 +667,17 @@ func (s *Service) runLoop(ctx context.Context, seq uint64, msgID string, plan *d
 				return
 			}
 			status := ToolStatusDone
-			if outcome.IsError {
+			// Preparation may finish successfully after Stop. Never install its
+			// payload, but keep real results for writes that already happened.
+			if ctx.Err() != nil && !outcome.Mutated {
+				status = ToolStatusRejected
+				outcome = toolOutcome{Summary: "Canceled by user", Output: `{"status":"canceled_by_user"}`}
+			} else if outcome.IsError {
 				status = ToolStatusError
 			} else if outcome.Pending != nil {
 				status = ToolStatusPendingConfirm
 				outcome.Pending.Desktop = plan != nil
-				finished = true
+				publishPlan = true
 				s.conv.Pending = outcome.Pending
 				pausedForConfirm = true
 			}
@@ -706,6 +709,12 @@ func (s *Service) runLoop(ctx context.Context, seq uint64, msgID string, plan *d
 		if pausedForConfirm {
 			return
 		}
+	}
+	if ctx.Err() == nil {
+		// Each desktop edit has passed validation. Offer the net diff for
+		// review without treating the model's unfinished turn as a success.
+		publishPlan = true
+		s.failRun(seq, msgID, fmt.Errorf("assistant reached the limit of %d tool rounds. The response is incomplete. Review any proposed changes before accepting them.", maxToolRounds))
 	}
 }
 
