@@ -2,7 +2,6 @@ package tray
 
 import (
 	"fmt"
-	"github.com/ELY-Open-Source/CrychicUI/navigation"
 	"slices"
 	"strings"
 	"time"
@@ -51,7 +50,7 @@ func (a *App) visiblePRs() []PRItem {
 		if p.wait != "" && waitBucketFor(it) != p.wait {
 			continue
 		}
-		if !inFilter(it, p.filter) {
+		if p.scope == "" && !inFilter(it, p.filter) {
 			continue
 		}
 		if !matchesPRQuery(it, q) {
@@ -91,10 +90,6 @@ func clampFilter(idx, n int) int {
 
 func (a *App) prList() {
 	p := &a.prs
-	filterLabels := []string{a.T("pr.attention"), a.T("pr.active"), a.T("pr.all")}
-	filterSig := bindValue(a, func() string {
-		return filterLabels[clampFilter(p.filter, len(filterLabels))]
-	})
 	querySig := bindSignal(a, &p.query)
 
 	listMemo := ui.NewMemoFunc(func() []PRItem {
@@ -158,7 +153,7 @@ func (a *App) prList() {
 	ui.Column().Style(fillStyle).Children(func() {
 		ui.Column().Style(fillW, s.Gap(sp2), s.Padding(sp4, sp3, sp3, sp3)).Children(func() {
 			ui.Row().Style(fillW, s.Align(s.Center), s.Gap(sp2)).Children(func() {
-				ui.Text(a.T("pr.listTitle")).Style(s.FontSize(fsTitle), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text), grow1)
+				ui.Text(a.T("pr.listTitle")).Style(s.FontSize(fsTitle), s.When(func() bool { a.watch(); return p.split < 300 }, s.FontSize(fsSection)), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text), grow1)
 				actionButton(a.T("pr.manual"), func() {
 					p.manual = manualForm{open: true}
 					a.bump()
@@ -167,17 +162,7 @@ func (a *App) prList() {
 					return !a.snap.Online || a.snap.Status.Draining()
 				})
 			})
-			navigation.UnderlineTabs(a.T("nav.prs"), filterLabels, filterSig).OnChange(func() {
-				if idx := slices.Index(filterLabels, filterSig.Peek()); idx >= 0 {
-					p.filter, p.scope, p.wait = idx, "", ""
-					p.filterChosen = true
-					p.scrollToSelected = true
-					if p.showHistory() {
-						a.ensureHistory()
-					}
-					a.bump()
-				}
-			})
+			a.prFilters(listMemo)
 			ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Center)).Children(func() {
 				input.SearchInput(querySig, input.SearchInputOptions{Placeholder: a.T("pr.search")}).
 					Style(grow1).OnChange(func() {
@@ -186,8 +171,6 @@ func (a *App) prList() {
 					a.bump()
 				})
 			})
-			a.scopeBar()
-			a.waitBar()
 		})
 
 		ui.Show(func() bool {

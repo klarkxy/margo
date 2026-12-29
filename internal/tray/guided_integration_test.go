@@ -190,10 +190,10 @@ func TestGuidedAutomaticFooterUsesWaitingBuckets(t *testing.T) {
 		t.Fatalf("waiting breakdown %+v", summary)
 	}
 	click(t, tt, a.T("inbox.view"))
-	if a.prs.filter != prFilterActive || a.prs.scope != "" || a.prs.wait != "" || !tt.HasText(a.Tf("queue.wait.headingCount", 10)) {
+	if a.prs.filter != prFilterActive || a.prs.scope != "" || a.prs.wait != "" || tt.HasText(a.T("queue.wait.heading")) {
 		t.Fatalf("active view %v", tt.Texts())
 	}
-	click(t, tt, waitBucketButton(a, waitCIFailed))
+	pickStatus(t, tt, a, waitBucketButton(a, waitCIFailed))
 	if len(a.visiblePRs()) != 1 || a.prs.selected != "acme/web-app#15" {
 		t.Fatal("bucket no longer selects the right PR")
 	}
