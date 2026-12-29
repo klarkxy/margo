@@ -292,6 +292,7 @@ type StatusSummary struct {
 }
 
 type attemptIndexMeta struct {
+	pr            string
 	outcome       string
 	publishStatus string
 	metricDay     int64
@@ -351,6 +352,7 @@ type Engine struct {
 	attempts             map[string]*AttemptView
 	order                []string
 	attemptPositions     map[string]int
+	attemptsByPR         map[string][]int
 	attemptMeta          []attemptIndexMeta
 	outcomeCounts        map[string]int
 	publishCounts        map[string]int

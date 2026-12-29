@@ -287,6 +287,9 @@ func (h *Handler) registerWorkbench() {
 			writeJSON(w, 503, map[string]string{"error": "service is starting"})
 			return
 		}
+		if checkETagMatch(w, r, fmt.Sprintf(`"pr-t-%d-%s-%s"`, snap.Version, before, key)) {
+			return
+		}
 		if before == "" {
 			for _, p := range snap.PRs {
 				if p.Key == key {
