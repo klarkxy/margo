@@ -6,6 +6,7 @@ func init() {
 		"stage.retryingCount": {"重试中 %d/%d", "Retrying %d/%d", "再試行中 %d/%d"},
 
 		"stream.finished":    {"已完成（%d）", "Completed (%d)", "完了（%d）"},
+		"stream.earlier":     {"此前轮次（%d）", "Earlier passes (%d)", "以前の実行（%d）"},
 		"stream.queued":      {"排队中（%d）", "Queued (%d)", "待機中（%d）"},
 		"stream.assessment":  {"方向评估", "Design assessment", "設計方針の評価"},
 		"stream.planned":     {"审查方向（%d）", "Review directions (%d)", "レビュー観点（%d）"},

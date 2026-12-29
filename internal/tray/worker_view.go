@@ -326,7 +326,7 @@ func (app *App) workerUsage(usage llm.Usage) {
 func (app *App) workerPicker(pr string, viewMemo *ui.Memo[streamSnapshot]) {
 	computeChoices := func(worker review.LiveWorker) ([]review.LiveWorker, []string, string) {
 		workers := app.attemptWorkers(pr, worker.AttemptID)
-		if !slices.ContainsFunc(workers, func(item review.LiveWorker) bool { return item.ID == worker.ID }) {
+		if !slices.ContainsFunc(workers, func(item review.LiveWorker) bool { return sameLiveWorker(item, worker) }) {
 			workers = append(workers, worker)
 		}
 		var choices []string
@@ -337,7 +337,7 @@ func (app *App) workerPicker(pr string, viewMemo *ui.Memo[streamSnapshot]) {
 				label = fmt.Sprintf("%s (%d)", label, index+1)
 			}
 			choices = append(choices, label)
-			if item.ID == worker.ID {
+			if sameLiveWorker(item, worker) {
 				selected = label
 			}
 		}
@@ -353,7 +353,7 @@ func (app *App) workerPicker(pr string, viewMemo *ui.Memo[streamSnapshot]) {
 		return selected + "\x00" + strings.Join(choices, "\x01")
 	}, func(_ string) {
 		worker := viewMemo.Peek().worker
-		workers, choices, selected := computeChoices(worker)
+		_, choices, selected := computeChoices(worker)
 		if len(choices) == 0 {
 			return
 		}
@@ -364,7 +364,9 @@ func (app *App) workerPicker(pr string, viewMemo *ui.Memo[streamSnapshot]) {
 			Disabled(len(choices) < 2).
 			Style(grow1).
 			OnChange(func() {
-				if index := slices.Index(choices, selSig.Peek()); index >= 0 && workers[index].ID != worker.ID {
+				// The labels can stay the same across a model change.
+				workers, choices, _ := computeChoices(worker)
+				if index := slices.Index(choices, selSig.Peek()); index >= 0 && !sameLiveWorker(workers[index], worker) {
 					app.openWorkerStream(pr, workers[index])
 				}
 			})

@@ -1,6 +1,7 @@
 package tray
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -83,6 +84,166 @@ func TestLiveDirectionsStayReadableOnRefresh(t *testing.T) {
 	}
 }
 
+func TestLiveDirectionFollowsQueuedRowAcrossGroups(t *testing.T) {
+	a, tt := newWindow(t, sampleClient())
+	showManyDirections(a)
+	plan := a.snap.Live.PRs[0].Directions
+	for _, i := range []int{0, 2, 3, 4} {
+		plan[i].State = ""
+	}
+	plan[0].PassID = 1
+	syncFrame(a, tt)
+	click(t, tt, a.Tf("stream.queued", 4))
+	click(t, tt, plan[0].Label)
+	if !tt.HasText(plan[0].Focus) {
+		t.Fatal("queued details missing")
+	}
+	w := review.LiveWorker{ID: "first", AttemptID: "att-run", PassID: 1, Name: plan[0].WorkerName, Label: plan[0].Label, State: review.WorkerRunning}
+	a.snap.Live.Workers = append(a.snap.Live.Workers, w)
+	syncFrame(a, tt)
+	if !tt.HasText(plan[0].Focus) || !tt.HasText(a.T("stream.view")) {
+		t.Fatal("selection did not follow the running worker")
+	}
+	a.snap.Live.Workers[2].State = review.WorkerDone
+	plan[0].State = "done"
+	syncFrame(a, tt)
+	if !tt.HasText(plan[0].Focus) || !tt.HasText(a.Tf("stream.finished", 5)) {
+		t.Fatal("selection was hidden by the completed group", tt.Texts())
+	}
+	a.snap.Live.Workers = a.snap.Live.Workers[:2]
+	syncFrame(a, tt)
+	if !tt.HasText(plan[0].Focus) || tt.HasText(a.T("stream.view")) {
+		t.Fatal("expired replay replaced the selected plan")
+	}
+	click(t, tt, a.Tf("stream.finished", 5))
+	click(t, tt, a.Tf("stream.finished", 6))
+	syncFrame(a, tt)
+	if tt.HasText(plan[0].Focus) {
+		t.Fatal("explicitly folded group reopened on refresh")
+	}
+}
+
+func TestLiveReviewScopeRestoresVisibleSelection(t *testing.T) {
+	a, tt := newWindow(t, sampleClient())
+	showManyDirections(a)
+	target, ok := a.selectedPR()
+	if !ok || target.Key != sampleStreamPR {
+		t.Fatal("missing running PR")
+	}
+	items := make([]PRItem, 30)
+	for i := range items {
+		key := prKey("example/app", i+1)
+		items[i] = PRItem{Key: key, Repo: "example/app", Number: i + 1, Title: key, Kind: kindQueued}
+	}
+	items[24] = target
+	a.snap.Items = items
+	syncFrame(a, tt)
+	click(t, tt, scopeButton(a, queueRunning))
+	settleFrames(tt)
+	label := target.Key + " " + target.Title + " " + a.T(kindKey(target.Kind))
+	row, found := tt.AccessByRole(ui.RoleListItem, label)
+	if a.prs.selected != target.Key || a.prs.row != 24 || !found || !row.Selected || row.Offscreen || row.Bounds.H <= 0 {
+		t.Fatalf("selected %q at %d, found=%v, bounds=%v", a.prs.selected, a.prs.row, found, row.Bounds)
+	}
+	tt.ClickAt(ui.Point{X: row.Bounds.X + row.Bounds.W/2, Y: row.Bounds.Y + row.Bounds.H/2})
+	tt.Frame()
+	tt.Key(0, ui.KeyDown)
+	settleFrames(tt)
+	if a.prs.selected != items[25].Key {
+		t.Fatalf("keyboard moved to %q, want %q", a.prs.selected, items[25].Key)
+	}
+}
+
+func TestLiveDirectionKeepsOpenReplayOnFailover(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		a, tt := newWindow(t, sampleClient())
+		showManyDirections(a)
+		live := &a.snap.Live
+		d := &live.PRs[0].Directions[1]
+		old := &live.Workers[0]
+		old.State, old.Error, d.State = review.WorkerFailed, "first pass failed", "failed"
+		if !legacy {
+			d.PassID, old.PassID = 1, 1
+		}
+		syncFrame(a, tt)
+		click(t, tt, d.Label)
+		next := *old
+		next.ID, next.Model, next.State, next.Error = "second", "example/second", review.WorkerRunning, ""
+		d.State = ""
+		if !legacy {
+			d.PassID, next.PassID = 2, 2
+		}
+		live.Workers = append(live.Workers, next)
+		syncFrame(a, tt)
+		if !tt.HasText(old.Model) || tt.HasText(next.Model) || !tt.HasText(a.T("stream.view")) {
+			t.Fatalf("legacy=%v: expanded replay switched models: %v", legacy, tt.Texts())
+		}
+		live.Workers = live.Workers[1:]
+		syncFrame(a, tt)
+		if tt.HasText(a.T("stream.view")) || tt.HasText(old.Error) {
+			t.Fatalf("legacy=%v: expired replay left a stale action", legacy)
+		}
+	}
+}
+
+func TestLiveDirectionStreamRejectsRecycledID(t *testing.T) {
+	client := sampleClient()
+	a, tt := newWindow(t, client)
+	defer a.closeWorkerStream()
+	showManyDirections(a)
+	a.snap.Live.PRs[0].Directions[1].PassID = 2
+	a.snap.Live.Workers[0].PassID = 2
+	current := a.snap.Live.Workers[0]
+	old := current
+	old.PassID = 1
+	client.streamWorker = func(ctx context.Context, id string, emit func(review.LiveStreamPacket)) error {
+		emit(review.LiveStreamPacket{Op: "worker", Worker: &current})
+		emit(review.LiveStreamPacket{Op: "add", Entry: &review.LiveStreamEntry{Seq: 1, Kind: "text", Text: "second pass output"}})
+		emit(review.LiveStreamPacket{Op: "eof", Worker: &current})
+		return ctx.Err()
+	}
+	a.openWorkerStream(sampleStreamPR, old)
+	syncFrame(a, tt)
+	framesUntil(t, tt, func() bool { return tt.HasText(a.T("pr.changed")) })
+	if tt.HasText("second pass output") {
+		t.Fatal("accepted output from a later pass")
+	}
+	click(t, tt, a.T("stream.switch"))
+	click(t, tt, current.Label)
+	framesUntil(t, tt, func() bool { return tt.HasText("second pass output") })
+}
+
+func TestLiveDirectionReplayAcrossPasses(t *testing.T) {
+	old := review.LiveWorker{ID: "first", PassID: 1, Name: "reviewer-d1", Kind: "reviewer", Label: "1. Scope", State: review.WorkerFailed, Error: "old error"}
+	d := review.LiveDirection{WorkerName: old.Name, Label: old.Label, Focus: "scope", State: "failed", PassID: old.PassID}
+	first := liveRows("run", []review.LiveDirection{d}, []review.LiveWorker{old})[0]
+	d.PassID = 2
+	for _, state := range []string{"", "reused", "failed", "done"} {
+		d.State = state
+		rows := liveRows("run", []review.LiveDirection{d}, []review.LiveWorker{old})
+		if len(rows) != 2 || rows[0].worker.ID != "" || rows[0].worker.State != review.WorkerState(fallback(state, "queued")) ||
+			rows[0].key == first.key || rows[1].key != first.key || rows[1].worker.ID != old.ID {
+			t.Fatalf("previous replay leaked into %q: %+v", state, rows)
+		}
+	}
+	d.State = ""
+	queued := liveRows("run", []review.LiveDirection{d}, nil)[0]
+	next := old
+	next.ID, next.PassID, next.State, next.Error = "second", d.PassID, review.WorkerRunning, ""
+	rows := liveRows("run", []review.LiveDirection{d}, []review.LiveWorker{old, next})
+	if len(rows) != 2 || rows[0].key != queued.key || rows[0].worker.ID != next.ID || rows[1].key != first.key {
+		t.Fatalf("selection jumped between passes: %+v", rows)
+	}
+	d.PassID, old.PassID = 0, 0 // Older services do not identify the current pass.
+	for _, state := range []string{"", "reused"} {
+		d.State = state
+		rows = liveRows("run", []review.LiveDirection{d}, []review.LiveWorker{old})
+		if len(rows) != 2 || rows[0].worker.ID != "" || rows[1].worker.ID != old.ID {
+			t.Fatalf("legacy %q plan inherited a stale failure: %+v", state, rows)
+		}
+	}
+}
+
 func TestLiveDirectionStateAndReplayIdentity(t *testing.T) {
 	d := review.LiveDirection{WorkerName: "reviewer-d1", Label: "1. Scope", State: "failed"}
 	w := review.LiveWorker{ID: "new", Name: d.WorkerName, Label: d.Label, State: review.WorkerDone, StartedAt: time.Now()}
@@ -116,6 +277,8 @@ func TestWorkbenchShotsLiveProgress(t *testing.T) {
 		for _, dim := range [][2]float32{{1168, 720}, {800, 560}} {
 			a := newTestApp(sampleClient())
 			showManyDirections(a)
+			a.snap.Live.PRs[0].Directions[1].PassID = 2
+			a.snap.Live.Workers[0].PassID = 2
 			tt, done := newScopedTester(t, a.View, dim[0], dim[1], ui.TesterOptions{Dark: dark})
 			shot := func(name string) {
 				tt.MoveTo(ui.Point{X: 1, Y: 1})
@@ -127,6 +290,9 @@ func TestWorkbenchShotsLiveProgress(t *testing.T) {
 			}
 			shot("active")
 			click(t, tt, a.snap.Live.PRs[0].Directions[1].Label)
+			if !tt.HasText(a.snap.Live.PRs[0].Directions[1].Focus) {
+				t.Fatal("live detail screenshot requires an expanded direction")
+			}
 			shot("details")
 			for i := range a.snap.Live.PRs[0].Directions {
 				a.snap.Live.PRs[0].Directions[i].State = ""
@@ -141,6 +307,15 @@ func TestWorkbenchShotsLiveProgress(t *testing.T) {
 			shot("queue")
 			click(t, tt, a.Tf("stream.queued", 9))
 			shot("queue-open")
+			click(t, tt, a.Tf("stream.queued", 9))
+			previous := a.snap.Live.Workers[0]
+			previous.ID, previous.Model, previous.PassID = "earlier", "example/previous", 1
+			previous.State, previous.Error = review.WorkerFailed, "Model unavailable"
+			a.snap.Live.Workers = append(a.snap.Live.Workers, previous)
+			syncFrame(a, tt)
+			shot("earlier")
+			click(t, tt, a.Tf("stream.earlier", 1))
+			shot("earlier-open")
 			done()
 		}
 	}

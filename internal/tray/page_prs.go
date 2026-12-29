@@ -41,8 +41,8 @@ type prDetails struct {
 	draft                                  store.Draft
 	dropped                                map[string]bool
 	opened                                 map[string]*bool
-	liveRow                                string
-	liveFolded                             bool
+	liveRow, liveReplay                    string
+	liveGroup                              string
 }
 
 func (d *prDetails) expanded(key string) *bool { return d.disclosure(key, false) }

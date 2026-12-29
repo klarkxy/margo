@@ -56,6 +56,10 @@ func (app *App) closeWorkerStream() {
 	app.mu.Unlock()
 }
 
+func sameLiveWorker(a, b review.LiveWorker) bool {
+	return a.ID == b.ID && a.AttemptID == b.AttemptID && a.PassID == b.PassID
+}
+
 func (app *App) openWorkerStream(pr string, worker review.LiveWorker) {
 	if worker.ID == "" || worker.AttemptID == "" || !app.snap.Online || app.snap.accountPending || app.exiting ||
 		worker.PR != "" && !strings.EqualFold(worker.PR, pr) {
@@ -81,7 +85,7 @@ func (app *App) openWorkerStream(pr string, worker review.LiveWorker) {
 			if ctx.Err() != nil || feed.ended {
 				return
 			}
-			if meta := packet.Worker; meta != nil && (meta.ID != worker.ID || meta.AttemptID != worker.AttemptID ||
+			if meta := packet.Worker; meta != nil && (!sameLiveWorker(*meta, worker) ||
 				meta.PR != "" && !strings.EqualFold(meta.PR, pr)) {
 				feed.err = errStreamChanged
 				cancel()

@@ -1,6 +1,7 @@
 package tray
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/ELY-Open-Source/CrychicUI/icon"
@@ -47,17 +48,36 @@ func (r liveRow) expandable() bool {
 	return d.Focus != "" || len(d.Questions)+len(d.Files) > 0 || w.ID != "" || w.Error != "" || w.LastActivity != ""
 }
 
+func directionKey(attempt, name string, pass uint64) string {
+	return fmt.Sprintf("plan-%s-%d-%s", attempt, pass, name)
+}
+
+func workerRowKey(attempt string, w review.LiveWorker) string {
+	if w.PassID != 0 {
+		return directionKey(attempt, w.Name, w.PassID)
+	}
+	return "worker-" + attempt + "-" + w.ID
+}
+
 func liveRows(attempt string, plan []review.LiveDirection, workers []review.LiveWorker) []liveRow {
 	rows := make([]liveRow, 0, len(plan)+len(workers))
 	shown := make([]bool, len(workers))
 	for _, d := range plan {
-		r := liveRow{key: "plan-" + attempt + "-" + d.WorkerName, direction: d,
+		r := liveRow{key: directionKey(attempt, d.WorkerName, d.PassID), direction: d,
 			worker: review.LiveWorker{Label: d.Label, Name: d.WorkerName, State: review.WorkerState(fallback(d.State, "queued"))}}
-		// Multiple passes can retain streams with the same name. Attach the
-		// live (otherwise most recent) worker and keep earlier replays separate.
 		best := -1
 		for i, w := range workers {
-			if shown[i] || w.Name != d.WorkerName || (w.Label != "" && w.Label != d.Label) {
+			if shown[i] || w.Name != d.WorkerName || w.PassID != d.PassID {
+				continue
+			}
+			if d.PassID != 0 {
+				best = i
+				break
+			}
+			// Legacy services only supply names. Reused directions never
+			// launch, and a queued direction cannot own a finished stream.
+			if (w.Label != "" && w.Label != d.Label) || d.State == "reused" ||
+				(d.State == "" || d.State == "queued") && w.State.Terminal() || d.State == "done" && w.State != review.WorkerDone {
 				continue
 			}
 			if best < 0 || workers[best].State.Terminal() && !w.State.Terminal() ||
@@ -78,15 +98,25 @@ func liveRows(attempt string, plan []review.LiveDirection, workers []review.Live
 	}
 	for i, w := range workers {
 		if !shown[i] {
-			rows = append(rows, liveRow{key: "worker-" + attempt + "-" + w.ID, worker: w})
+			rows = append(rows, liveRow{key: workerRowKey(attempt, w), worker: w})
 		}
 	}
 	return rows
 }
 
 func (app *App) directionRows(d *prDetails, attempt string, plan []review.LiveDirection, workers []review.LiveWorker, running bool) {
-	var current, waiting, finished []liveRow
+	var current, waiting, finished, earlier []liveRow
 	for _, r := range liveRows(attempt, plan, workers) {
+		// A legacy plan can hand its name to a different worker. Follow
+		// the opened replay if it moves to a separate row or is replaced.
+		if d.liveReplay != "" && (r.key == d.liveReplay ||
+			r.key == d.liveRow && r.worker.ID != "" && workerRowKey(attempt, r.worker) != d.liveReplay) {
+			d.liveRow = d.liveReplay
+		}
+		if len(plan) > 0 && r.direction.WorkerName == "" && r.worker.Kind == "reviewer" && r.worker.State.Terminal() {
+			earlier = append(earlier, r)
+			continue
+		}
 		switch r.worker.State {
 		case review.WorkerDone, "reused":
 			finished = append(finished, r)
@@ -96,9 +126,9 @@ func (app *App) directionRows(d *prDetails, attempt string, plan []review.LiveDi
 			current = append(current, r)
 		}
 	}
-	draw := func(rows []liveRow, folded bool) {
+	draw := func(rows []liveRow, group string) {
 		for _, r := range rows {
-			app.directionRow(d, r, folded)
+			app.directionRow(d, r, group)
 		}
 	}
 	group := func(name string, rows []liveRow, fold bool) {
@@ -106,16 +136,16 @@ func (app *App) directionRows(d *prDetails, attempt string, plan []review.LiveDi
 			return
 		}
 		if !fold {
-			draw(rows, false)
+			draw(rows, "")
 			return
 		}
 		key := name + "-" + attempt
 		open := d.expanded(key)
-		// Keep an expanded task in view when it finishes during a refresh.
-		if !*open && d.liveRow != "" && !d.liveFolded {
+		// A fold only hides a selection last shown inside this group.
+		if !*open && d.liveRow != "" && d.liveGroup != key {
 			for i, r := range rows {
 				if r.key == d.liveRow && r.expandable() {
-					app.directionRow(d, r, false)
+					app.directionRow(d, r, "")
 					rows = append(rows[:i], rows[i+1:]...)
 					break
 				}
@@ -123,18 +153,19 @@ func (app *App) directionRows(d *prDetails, attempt string, plan []review.LiveDi
 		}
 		if len(rows) > 0 {
 			app.collapsible(key, app.Tf(name, len(rows)), open, func() {
-				ui.Column().Style(fillW).Children(func() { draw(rows, true) })
+				ui.Column().Style(fillW).Children(func() { draw(rows, key) })
 			})
 		}
 	}
 	ui.Column().Style(fillW).Children(func() {
-		draw(current, false)
+		draw(current, "")
 		group("stream.queued", waiting, running && len(waiting) > 3)
 		group("stream.finished", finished, running)
+		group("stream.earlier", earlier, running)
 	})
 }
 
-func (app *App) directionRow(d *prDetails, r liveRow, folded bool) {
+func (app *App) directionRow(d *prDetails, r liveRow, group string) {
 	w := r.worker
 	label := app.workerLabel(w)
 	status := app.workerStateLabel(w)
@@ -146,17 +177,23 @@ func (app *App) directionRow(d *prDetails, r liveRow, folded bool) {
 	}
 	canOpen := r.expandable()
 	open := canOpen && d.liveRow == r.key
+	if open {
+		d.liveGroup = group
+		if w.PassID == 0 && w.ID != "" {
+			d.liveReplay = workerRowKey(w.AttemptID, w)
+		}
+	}
 	ui.Column().Key(r.key).Style(fillW).Children(func() {
 		var row ui.Element
 		if canOpen {
 			row = ui.ButtonBase().Label(label+"  "+status).Role(ui.RoleToggleButton).Checked(open).
 				Style(s.Direction(s.Horizontal), s.Hover(s.Background(s.Palette.SurfaceHover)), s.Pressed(s.Background(colAccentSoft))).
 				OnClick(func() {
+					d.liveReplay = ""
 					if open {
 						d.liveRow = ""
 					} else {
 						d.liveRow = r.key
-						d.liveFolded = folded
 					}
 					app.bump()
 				})
