@@ -772,7 +772,7 @@ func readConfigRevision(lastGood *Config, persistMigration bool) (Config, string
 	// Disk config is authoritative for routes (even when empty after migration).
 	cfg.Routes = nil
 	parsed := &configOnDisk{Config: &cfg}
-	if err := json.Unmarshal(data, &parsed); err != nil {
+	if err := unmarshalConfigJSON(data, &parsed); err != nil {
 		return invalid(fmt.Errorf("%w: parse %s: %w", ErrInvalidConfig, path, err))
 	}
 	if parsed == nil {
@@ -1093,7 +1093,11 @@ func writeConfigData(path string, data []byte, revision string, typedOverwrite b
 		if current != MissingConfigRevision {
 			// Typed writes cannot round-trip fields from a newer or custom config.
 			// Leave those bytes untouched instead of silently dropping them.
-			if unknown, err := UnknownConfigKeys(raw); err == nil && len(unknown) != 0 {
+			unknown, err := UnknownConfigKeys(raw)
+			if errors.Is(err, errDuplicateConfigKey) {
+				return "", fmt.Errorf("%w: %w; correct config.json before saving", ErrInvalidConfig, err)
+			}
+			if err == nil && len(unknown) != 0 {
 				const maxPaths = 5
 				paths := make([]string, 0, min(len(unknown), maxPaths))
 				for _, key := range unknown[:min(len(unknown), maxPaths)] {

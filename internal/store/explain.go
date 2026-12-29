@@ -1,7 +1,6 @@
 package store
 
 import (
-	"encoding/json"
 	"fmt"
 	"reflect"
 	"slices"
@@ -495,7 +494,7 @@ const (
 
 func LegacyConfigNotices(data []byte) ([]ConfigNotice, error) {
 	var raw map[string]any
-	if err := json.Unmarshal(data, &raw); err != nil {
+	if err := unmarshalConfigJSON(data, &raw); err != nil {
 		return nil, err
 	}
 	out := []ConfigNotice{}
@@ -559,7 +558,7 @@ var configType = reflect.TypeOf(configOnDisk{})
 
 func UnknownConfigKeys(data []byte) ([]UnknownKey, error) {
 	var raw any
-	if err := json.Unmarshal(data, &raw); err != nil {
+	if err := unmarshalConfigJSON(data, &raw); err != nil {
 		return nil, err
 	}
 	var out []UnknownKey
