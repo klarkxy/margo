@@ -634,27 +634,63 @@ func (s *toolSession) toolManageModels(ctx context.Context, msgID, toolID string
 		delete(next.Pools, foundKey)
 		deletePool = foundKey
 	}
+	remove := strings.TrimSpace(in.RemoveModelSettings)
 	if p := in.UpsertModelSettings; p != nil {
 		m := strings.TrimSpace(p.Model)
 		if m == "" || store.IsPoolSyntax(m) {
 			return errOutcome(fmt.Errorf("invalid model reference %q", p.Model))
 		}
-		if next.Models == nil {
-			next.Models = map[string]store.ModelSettings{}
+		hasEdits := p.MaxConcurrency != nil || p.Effort != nil || p.IdleTimeout != nil || p.Protocol != nil
+		bare := modelSettingsFallback(next, m)
+		base, exists := next.Models[m]
+		// A bare ID can be shared across providers. A key that is itself
+		// provider-qualified (e.g. vendor/x in gateway/vendor/x) is not shared.
+		if !exists && hasEdits && bare != "" && modelSettingsFallback(next, bare) == "" {
+			// Exact keys shadow these fields together. Numeric limits fall back independently.
+			inherited := next.Models[bare]
+			base.Protocol, base.Effort, base.IdleTimeout = inherited.Protocol, inherited.Effort, inherited.IdleTimeout
 		}
-		settings := next.Models[m]
+		settings := base
 		if p.MaxConcurrency != nil {
 			settings.MaxConcurrency = *p.MaxConcurrency
 		}
 		setString(&settings.Effort, p.Effort)
 		setString(&settings.IdleTimeout, p.IdleTimeout)
 		setString(&settings.Protocol, p.Protocol)
-		next.Models[m] = settings
+		// A model-only upsert explicitly requests an override, even if empty.
+		if !hasEdits || settings != base {
+			if next.Models == nil {
+				next.Models = map[string]store.ModelSettings{}
+			}
+			next.Models[m] = settings
+		}
+		if p.MaxConcurrency != nil && *p.MaxConcurrency == 0 && bare != "" {
+			// ModelConcurrency skips zero and checks the canonical key before
+			// the bare ID. Never clear another key on the caller's behalf.
+			for _, key := range []string{store.CanonicalModelEndpoint(next, m), bare} {
+				if limit := next.Models[key].MaxConcurrency; key != remove && limit > 0 {
+					return errOutcome(fmt.Errorf("cannot clear max_concurrency for %q: models[%q] would still limit it to %d; changing that key may affect other models", m, key, limit))
+				}
+			}
+		}
 	}
-	if m := strings.TrimSpace(in.RemoveModelSettings); m != "" {
-		delete(next.Models, m)
+	if remove != "" {
+		delete(next.Models, remove)
 	}
 	return s.proposeConfigSave(ctx, msgID, toolID, prev, next, rev, deletePool)
+}
+
+// modelSettingsFallback returns the bare ID for a qualified or escaped selection.
+func modelSettingsFallback(cfg store.Config, model string) string {
+	provider, bare, err := store.ParseModelSelection(model)
+	if err != nil || bare == model {
+		return ""
+	}
+	// With a single unnamed provider, vendor/model is itself the upstream ID.
+	if provider != "" && !slices.ContainsFunc(cfg.Providers, func(p store.ProviderConfig) bool { return p.Name == provider }) {
+		return ""
+	}
+	return bare
 }
 
 func poolReferenced(cfg store.Config, name string) bool {
