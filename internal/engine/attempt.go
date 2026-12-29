@@ -709,7 +709,7 @@ func (e *Engine) startAutoPost(pr *prState, attemptID, draftID, head string, tri
 		var refused *autoPostGate
 		// Check before dispatch and again with the runner's live GetPR
 		// before starting a new publish intent. No extra network read.
-		allow := func(live *gh.PR) bool {
+		allow := func(live *gh.PR, current store.Config) bool {
 			gate, err := callActorDuringDrain(e, ctx, live != nil, func() (autoPostGate, error) {
 				// A deferred draft may only resume under its own account. The
 				// check runs again here, after the queue was read, so a switch
@@ -717,7 +717,7 @@ func (e *Engine) startAutoPost(pr *prState, attemptID, draftID, head string, tri
 				if reason := e.accountRefusal(account); reason != "" {
 					return autoPostGate{reason: reason}, nil
 				}
-				return e.autoPostGate(pr, key, version, trigger, head, live), nil
+				return e.autoPostGate(pr, key, version, trigger, head, live, current), nil
 			})
 			if err != nil {
 				if g := gateRefusal(err); g != nil {
@@ -734,8 +734,8 @@ func (e *Engine) startAutoPost(pr *prState, attemptID, draftID, head string, tri
 			}
 			return true
 		}
-		if allow(nil) {
-			gate := func(live gh.PR) bool { return allow(&live) }
+		if allow(nil, store.Config{}) {
+			gate := func(live gh.PR, current store.Config) bool { return allow(&live, current) }
 			publication = e.publisher.AutoPost(ctx, draftID, gate)
 		}
 		cancel()

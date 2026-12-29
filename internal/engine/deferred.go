@@ -459,7 +459,7 @@ type autoPostGate struct {
 	ok     bool
 }
 
-func (e *Engine) autoPostGate(pr *prState, key state.PRKey, version pullVersion, trigger policy.Trigger, head string, live *gh.PR) autoPostGate {
+func (e *Engine) autoPostGate(pr *prState, key state.PRKey, version pullVersion, trigger policy.Trigger, head string, live *gh.PR, current store.Config) autoPostGate {
 	if version != e.pullVersion(key) || e.prs[key] != pr {
 		return autoPostGate{changed: true, reason: policy.Reason(ReasonScopeChanged)}
 	}
@@ -490,12 +490,53 @@ func (e *Engine) autoPostGate(pr *prState, key state.PRKey, version pullVersion,
 		}
 		e.observeOpenPull(key, live.Pull(), e.clock.Now())
 	}
-	ok, reason := policy.ShouldAutoPost(e.input(pr, e.clock.Now()), trigger)
+	in := e.input(pr, e.clock.Now())
+	ok, reason := policy.ShouldAutoPost(in, trigger)
+	if ok && live != nil {
+		// A new configuration may narrow permission before the next poll.
+		// Keep the actor's veto above and resolve the same PR against both.
+		in.Repo = e.watcher.Scope(current, in.RepoName)
+		in.Routes = store.EffectiveRoutes(current)
+		ctx := e.routeContextForPR(pr)
+		// Poll observations can retain a previous reviewer list on the same
+		// head. Only the live response may confirm a new rule's conditions.
+		if !live.ReviewersKnown && ctx.ReviewersKnown {
+			in.Pull = openObservation(nil, live.Pull(), in.Now)
+			ctx.ReviewersKnown, ctx.RequestedReviewers = false, nil
+		}
+		in.AutoPost, _ = current.EffectiveAutoPostFor(ctx)
+		ok, reason = policy.ShouldAutoPost(in, trigger)
+		if (ok && !autoPostOverrideKnown(in.Routes, ctx)) || (!ok && deferrableAutoPostReason(reason)) {
+			// The old policy would immediately retry this hold. Keep the draft local.
+			ok, reason = false, ReasonScopeChanged
+		}
+	}
 	out := autoPostGate{reason: reason, ok: ok}
 	if live != nil {
 		out.observed, out.version = true, e.pullVersion(key)
 	}
 	return out
+}
+
+// ShouldAutoPost checks the review action. An earlier rule without an
+// action may still override auto_post. Never fall through an unknown
+// condition to a more permissive repository or global default.
+func autoPostOverrideKnown(routes []store.RouteConfig, ctx store.RouteContext) bool {
+	if ctx.Me != "" && (ctx.ReviewersKnown || ctx.HasPostedDraft) {
+		return true
+	}
+	for _, r := range routes {
+		if r.AutoPost == nil && r.Action == "" {
+			continue
+		}
+		switch store.MatchRouteConditionsState(r, ctx) {
+		case store.RouteMatchYes:
+			return true // first override or deciding action
+		case store.RouteMatchIdentityUnknown, store.RouteMatchReviewersUnknown:
+			return false
+		}
+	}
+	return true
 }
 
 // settleAutoPost records the outcome of a refused publication gate. A hold

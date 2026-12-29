@@ -98,7 +98,9 @@ type Executor interface {
 }
 
 type Publisher interface {
-	AutoPost(ctx context.Context, draftID string, allow func(gh.PR) bool) state.Publication
+	// Supply the live pull and a strict config read at the point of publication.
+	// Both must pass the engine's gate before creating an automatic intent.
+	AutoPost(ctx context.Context, draftID string, allow func(gh.PR, store.Config) bool) state.Publication
 	Reconcile(ctx context.Context, draftID, intentID string) error
 }
 

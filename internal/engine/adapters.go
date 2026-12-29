@@ -269,7 +269,7 @@ func incompletePublication(draftID string, pending bool) state.Publication {
 	return state.Publication{Status: "skipped", Reason: ReasonDraftIncomplete, Warnings: []string{warning}}
 }
 
-func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow func(gh.PR) bool) state.Publication {
+func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow func(gh.PR, store.Config) bool) state.Publication {
 	cfg, err := p.loadForPost()
 	if err != nil {
 		return state.Publication{Status: "failed", Error: llm.SanitizeErrorText(err.Error())}
@@ -295,8 +295,26 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 	if ghClient != nil && !strings.EqualFold(strings.TrimSpace(cfg.GitHub.User), strings.TrimSpace(ghClient.User)) {
 		return state.Publication{Status: "skipped"}
 	}
+	// Config may change while the runner verifies the pull or reply thread.
+	// Read strictly again outside the actor, immediately before BeginPublish.
+	var refusal state.Publication
+	check := func(live gh.PR) bool {
+		if allow == nil {
+			return false
+		}
+		current, err := p.loadForPost()
+		if err != nil {
+			refusal = state.Publication{Status: "failed", Error: llm.SanitizeErrorText(err.Error())}
+			return false
+		}
+		if !strings.EqualFold(strings.TrimSpace(current.GitHub.User), strings.TrimSpace(cfg.GitHub.User)) {
+			refusal = state.Publication{Status: "skipped", Reason: ReasonAccountChanged}
+			return false
+		}
+		return allow(live, current)
+	}
 	posted, err := runner.Post(ctx, runner.Deps{
-		Config: cfg, Ledger: p.Book, GitHub: ghClient, NewGitHub: p.NewGitHub, SkipDraft: true, AllowAutoPost: allow,
+		Config: cfg, Ledger: p.Book, GitHub: ghClient, NewGitHub: p.NewGitHub, SkipDraft: true, AllowAutoPost: check,
 		CanWriteReview: p.CanWriteReview, WriteReviewAvailable: p.WriteReviewAvailable, Now: p.Now,
 	}, draftID, nil, func(store.Draft, string) bool { return true })
 	out := state.Publication{Status: "posted", ReviewID: posted.ReviewID, HTMLURL: posted.HTMLURL, Warnings: posted.Warnings}
@@ -320,6 +338,9 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 		return incompletePublication(draftID, errors.Is(err, store.ErrRecheckPending))
 	}
 	if errors.Is(err, runner.ErrAutoPostSkipped) {
+		if refusal.Status != "" {
+			return refusal
+		}
 		return state.Publication{Status: "skipped", Warnings: []string{"Auto-post skipped: review eligibility could not be confirmed. The draft remains local."}}
 	}
 	if errors.Is(err, runner.ErrDraftPR) {
