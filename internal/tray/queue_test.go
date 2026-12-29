@@ -533,3 +533,356 @@ func TestQueueScanAlertOpensRepositoryList(t *testing.T) {
 		}
 	}
 }
+
+func waitBucketButton(a *App, b waitBucket) string {
+	for _, c := range a.waitBucketCounts() {
+		if c.bucket == b {
+			return a.waitBucketLabel(c)
+		}
+	}
+	return string(b)
+}
+
+func mixedWaitingPRs(now time.Time) []engine.PRView {
+	makePR := func(num int, title, author, runState string, action policy.Action, reason policy.Reason, next time.Duration) engine.PRView {
+		v := engine.PRView{
+			Key:      mustKey("acme/web-app#" + string(rune('0'+num/10)) + string(rune('0'+num%10))),
+			Title:    title,
+			Author:   author,
+			Head:     "abc12345",
+			State:    "open",
+			Tracked:  true,
+			Eligible: true,
+			Action:   action,
+			Reason:   reason,
+			Current:  &engine.RunStatus{State: runState, Reason: string(reason)},
+		}
+		if next > 0 {
+			v.At = now.Add(next)
+			v.Current.NextAt = v.At
+		}
+		return v
+	}
+	readyManual := makePR(12, "feat: support manual queue trigger", "alice", "candidate", policy.ActionRun, policy.ReasonManualRequest, 0)
+	readyManual.Request = &state.Request{ID: "req-12", Via: "cli", RequestedAt: now.Add(-time.Minute)}
+	verifyPending := makePR(16, "fix: refresh pull state before review", "frank", "verify", policy.ActionWait, policy.ReasonVerificationPending, 0)
+	verifyPending.VerificationPending = true
+	return []engine.PRView{
+		makePR(11, "feat: schedule next ready pull request", "alice", "candidate", policy.ActionRun, policy.ReasonReady, 0),
+		readyManual,
+		makePR(13, "ci: run integration suite", "bob", "ci", policy.ActionWait, policy.ReasonChecksPending, 5*time.Minute),
+		makePR(14, "ci: query check status", "carol", "ci", policy.ActionWait, policy.ReasonChecksUnknown, 2*time.Minute),
+		makePR(15, "fix: broken unit tests in parser", "dave", "ci", policy.ActionWait, policy.ReasonChecksFailed, 15*time.Minute),
+		verifyPending,
+		makePR(17, "chore: resolve reviewer assignments", "grace", "verify", policy.ActionWait, policy.ReasonReviewersUnknown, 0),
+		makePR(18, "docs: wait for push debounce", "heidi", "candidate", policy.ActionWait, policy.ReasonDebounce, 4*time.Minute),
+		makePR(19, "fix: retry after transient timeout", "ivan", "retry", policy.ActionWait, policy.ReasonRetryBackoff, 8*time.Minute),
+		makePR(20, "perf: wait for repo token budget", "judy", "candidate", policy.ActionWait, policy.ReasonTokenBudgetRepo, 30*time.Minute),
+	}
+}
+
+func TestWaitBucketClassificationAndSumInvariant(t *testing.T) {
+	now := time.Now()
+	cases := []struct {
+		name     string
+		view     engine.PRView
+		want     waitBucket
+		wantChip string
+	}{
+		{
+			name: "ready",
+			view: engine.PRView{Key: mustKey("o/r#1"), Action: policy.ActionRun, Reason: policy.ReasonReady,
+				Current: &engine.RunStatus{State: "candidate", Reason: string(policy.ReasonReady)}},
+			want: waitReady, wantChip: "queue.wait.ready",
+		},
+		{
+			name: "manual_request_ready",
+			view: engine.PRView{Key: mustKey("o/r#2"), Action: policy.ActionRun, Reason: policy.ReasonManualRequest,
+				Request: &state.Request{ID: "r1", Via: "cli"},
+				Current: &engine.RunStatus{State: "candidate", Reason: string(policy.ReasonManualRequest)}},
+			want: waitReady, wantChip: "queue.wait.ready",
+		},
+		{
+			name: "retry_backoff_elapsed_ready",
+			view: engine.PRView{Key: mustKey("o/r#3"), Action: policy.ActionRun, Reason: policy.ReasonReady,
+				Current: &engine.RunStatus{State: "retry", Reason: string(policy.ReasonReady)}},
+			want: waitReady, wantChip: "queue.wait.ready",
+		},
+		{
+			name: "checks_pending",
+			view: engine.PRView{Key: mustKey("o/r#4"), Action: policy.ActionWait, Reason: policy.ReasonChecksPending,
+				Current: &engine.RunStatus{State: "ci", Reason: string(policy.ReasonChecksPending)}},
+			want: waitCIPending, wantChip: "queue.wait.ci",
+		},
+		{
+			name: "checks_unknown",
+			view: engine.PRView{Key: mustKey("o/r#5"), Action: policy.ActionWait, Reason: policy.ReasonChecksUnknown,
+				Current: &engine.RunStatus{State: "ci", Reason: string(policy.ReasonChecksUnknown)}},
+			want: waitCIPending, wantChip: "queue.wait.ci",
+		},
+		{
+			name: "checks_failed",
+			view: engine.PRView{Key: mustKey("o/r#6"), Action: policy.ActionWait, Reason: policy.ReasonChecksFailed,
+				Current: &engine.RunStatus{State: "ci", Reason: string(policy.ReasonChecksFailed)}},
+			want: waitCIFailed, wantChip: "queue.wait.ciFailed",
+		},
+		{
+			name: "verification_pending",
+			view: engine.PRView{Key: mustKey("o/r#7"), Action: policy.ActionWait, Reason: policy.ReasonVerificationPending,
+				VerificationPending: true, Current: &engine.RunStatus{State: "verify", Reason: string(policy.ReasonVerificationPending)}},
+			want: waitVerify, wantChip: "queue.wait.verify",
+		},
+		{
+			name: "identity_unknown",
+			view: engine.PRView{Key: mustKey("o/r#8"), Action: policy.ActionWait, Reason: policy.ReasonIdentityUnknown,
+				Current: &engine.RunStatus{State: "verify", Reason: string(policy.ReasonIdentityUnknown)}},
+			want: waitVerify, wantChip: "queue.wait.verify",
+		},
+		{
+			name: "reviewers_unknown",
+			view: engine.PRView{Key: mustKey("o/r#9"), Action: policy.ActionWait, Reason: policy.ReasonReviewersUnknown,
+				Current: &engine.RunStatus{State: "verify", Reason: string(policy.ReasonReviewersUnknown)}},
+			want: waitVerify, wantChip: "queue.wait.verify",
+		},
+		{
+			name: "scan_unverified",
+			view: engine.PRView{Key: mustKey("o/r#10"), Action: policy.ActionWait, Reason: policy.ReasonScanUnverified,
+				Current: &engine.RunStatus{State: "verify", Reason: string(policy.ReasonScanUnverified)}},
+			want: waitVerify, wantChip: "queue.wait.verify",
+		},
+		{
+			name: "partial_discovery",
+			view: engine.PRView{Key: mustKey("o/r#11"), Action: policy.ActionWait, Reason: policy.ReasonPartialDiscovery,
+				Current: &engine.RunStatus{State: "verify", Reason: string(policy.ReasonPartialDiscovery)}},
+			want: waitVerify, wantChip: "queue.wait.verify",
+		},
+		{
+			name: "persistence_failed",
+			view: engine.PRView{Key: mustKey("o/r#12"), Action: policy.ActionWait, Reason: policy.ReasonPersistenceFailed,
+				Current: &engine.RunStatus{State: "verify", Reason: string(policy.ReasonPersistenceFailed)}},
+			want: waitVerify, wantChip: "queue.wait.verify",
+		},
+		{
+			name: "debounce",
+			view: engine.PRView{Key: mustKey("o/r#13"), Action: policy.ActionWait, Reason: policy.ReasonDebounce,
+				Current: &engine.RunStatus{State: "candidate", Reason: string(policy.ReasonDebounce)}},
+			want: waitOther, wantChip: "kind.queued",
+		},
+		{
+			name: "retry_backoff",
+			view: engine.PRView{Key: mustKey("o/r#14"), Action: policy.ActionWait, Reason: policy.ReasonRetryBackoff,
+				Current: &engine.RunStatus{State: "retry", Reason: string(policy.ReasonRetryBackoff), NextAt: now.Add(time.Minute)}},
+			want: waitOther, wantChip: "queue.retry",
+		},
+		{
+			name: "paused",
+			view: engine.PRView{Key: mustKey("o/r#15"), Action: policy.ActionWait, Reason: policy.ReasonPaused,
+				Current: &engine.RunStatus{State: "candidate", Reason: string(policy.ReasonPaused)}},
+			want: waitOther, wantChip: "kind.queued",
+		},
+		{
+			name: "held",
+			view: engine.PRView{Key: mustKey("o/r#16"), Action: policy.ActionWait, Reason: policy.ReasonHeld,
+				Current: &engine.RunStatus{State: "candidate", Reason: string(policy.ReasonHeld)}},
+			want: waitOther, wantChip: "kind.queued",
+		},
+		{
+			name: "breaker_open",
+			view: engine.PRView{Key: mustKey("o/r#17"), Action: policy.ActionWait, Reason: policy.ReasonBreakerOpen,
+				Current: &engine.RunStatus{State: "candidate", Reason: string(policy.ReasonBreakerOpen)}},
+			want: waitOther, wantChip: "kind.queued",
+		},
+		{
+			name: "quota_hour",
+			view: engine.PRView{Key: mustKey("o/r#18"), Action: policy.ActionWait, Reason: policy.ReasonQuotaHour,
+				Current: &engine.RunStatus{State: "candidate", Reason: string(policy.ReasonQuotaHour)}},
+			want: waitOther, wantChip: "kind.queued",
+		},
+		{
+			name: "quota_day",
+			view: engine.PRView{Key: mustKey("o/r#19"), Action: policy.ActionWait, Reason: policy.ReasonQuotaDay,
+				Current: &engine.RunStatus{State: "candidate", Reason: string(policy.ReasonQuotaDay)}},
+			want: waitOther, wantChip: "kind.queued",
+		},
+		{
+			name: "token_budget_global",
+			view: engine.PRView{Key: mustKey("o/r#20"), Action: policy.ActionWait, Reason: policy.ReasonTokenBudgetGlobal,
+				Current: &engine.RunStatus{State: "candidate", Reason: string(policy.ReasonTokenBudgetGlobal)}},
+			want: waitOther, wantChip: "kind.queued",
+		},
+		{
+			name: "token_budget_repo",
+			view: engine.PRView{Key: mustKey("o/r#21"), Action: policy.ActionWait, Reason: policy.ReasonTokenBudgetRepo,
+				Current: &engine.RunStatus{State: "candidate", Reason: string(policy.ReasonTokenBudgetRepo)}},
+			want: waitOther, wantChip: "kind.queued",
+		},
+		{
+			name: "access_blocked",
+			view: engine.PRView{Key: mustKey("o/r#22"), Action: policy.ActionWait, Reason: policy.ReasonAccessBlocked,
+				Current: &engine.RunStatus{State: "verify", Reason: string(policy.ReasonAccessBlocked)}},
+			want: waitOther, wantChip: "kind.queued",
+		},
+		{
+			name: "github_read_rate_limit",
+			view: engine.PRView{Key: mustKey("o/r#23"), Action: policy.ActionWait, Reason: "github_read_rate_limit",
+				Current: &engine.RunStatus{State: "github", Reason: "github_read_rate_limit"}},
+			want: waitOther, wantChip: "kind.queued",
+		},
+		{
+			name: "future_unknown_wait_reason",
+			view: engine.PRView{Key: mustKey("o/r#24"), Action: policy.ActionWait, Reason: "future_wait_reason",
+				Current: &engine.RunStatus{State: "candidate", Reason: "future_wait_reason"}},
+			want: waitOther, wantChip: "kind.queued",
+		},
+	}
+
+	a := NewApp(sampleClient())
+	a.lang = "zh"
+	views := make([]engine.PRView, 0, len(cases)+2)
+	for _, tc := range cases {
+		views = append(views, tc.view)
+		it := classifyPRs([]engine.PRView{tc.view}, nil)[0]
+		if queueFor(it) != queueWaiting {
+			t.Fatalf("%s: expected queueWaiting, got %q (kind=%q)", tc.name, queueFor(it), it.Kind)
+		}
+		if got := waitBucketFor(it); got != tc.want {
+			t.Errorf("%s: waitBucketFor = %q, want %q", tc.name, got, tc.want)
+		}
+		if label, _ := a.itemStatusChip(it); label != a.T(tc.wantChip) {
+			t.Errorf("%s: chip = %q, want %q", tc.name, label, a.T(tc.wantChip))
+		}
+	}
+
+	// Non-waiting states must return empty bucket and must not affect the waiting sum.
+	running := engine.PRView{Key: mustKey("o/r#90"), Current: &engine.RunStatus{State: "running"}}
+	done := engine.PRView{Key: mustKey("o/r#91"), Reason: policy.ReasonAlreadyReviewed, Current: &engine.RunStatus{State: "done"}}
+	views = append(views, running, done)
+	items := classifyPRs(views, nil)
+	for _, it := range items {
+		if queueFor(it) != queueWaiting && waitBucketFor(it) != "" {
+			t.Errorf("non-waiting %s returned bucket %q", it.Key, waitBucketFor(it))
+		}
+	}
+
+	snap := &Snapshot{Online: true, Items: items}
+	stats := snap.queueStats()
+	sum := 0
+	for _, b := range waitBuckets {
+		sum += stats.waitingCounts[b]
+	}
+	if sum != stats.counts[queueWaiting] || sum != len(cases) {
+		t.Fatalf("sum invariant violated: sum=%d waiting=%d cases=%d breakdown=%v",
+			sum, stats.counts[queueWaiting], len(cases), stats.waitingCounts)
+	}
+	wantCounts := map[waitBucket]int{
+		waitReady:     3,
+		waitCIPending: 2,
+		waitCIFailed:  1,
+		waitVerify:    6,
+		waitOther:     12,
+	}
+	for b, want := range wantCounts {
+		if got := stats.waitingCounts[b]; got != want {
+			t.Errorf("bucket %s = %d, want %d", b, got, want)
+		}
+	}
+}
+
+func TestWaitBreakdownFilteringAndClearing(t *testing.T) {
+	f := sampleClient()
+	f.prs = append(f.prs[:1], mixedWaitingPRs(time.Now())...) // 1 running + 10 waiting
+	f.drafts = nil
+	a, tt := newWindow(t, f)
+
+	// Switch to Active: both scopeBar and waitBar should show the breakdown immediately.
+	click(t, tt, a.T("pr.active"))
+	if a.prs.filter != prFilterActive || a.prs.scope != "" || a.prs.wait != "" {
+		t.Fatalf("unexpected active state: filter=%d scope=%q wait=%q", a.prs.filter, a.prs.scope, a.prs.wait)
+	}
+	wantBuckets := []waitBucketCount{
+		{waitReady, 2},
+		{waitCIPending, 2},
+		{waitCIFailed, 1},
+		{waitVerify, 2},
+		{waitOther, 3},
+	}
+	gotBuckets := a.waitBucketCounts()
+	if len(gotBuckets) != len(wantBuckets) {
+		t.Fatalf("waitBucketCounts = %v, want %v", gotBuckets, wantBuckets)
+	}
+	for i := range wantBuckets {
+		if gotBuckets[i] != wantBuckets[i] {
+			t.Errorf("bucket[%d] = %v, want %v", i, gotBuckets[i], wantBuckets[i])
+		}
+	}
+	if !tt.HasText(a.Tf("queue.wait.headingCount", 10)) {
+		t.Fatalf("missing waiting breakdown heading in %q", tt.Texts())
+	}
+	if !tt.HasText(a.Tf("queue.wait.sidebar", 10, 2)) {
+		t.Fatalf("missing sidebar waiting summary in %q", tt.Texts())
+	}
+
+	// Click each waiting sub-bucket pill and verify filtered rows + selected PR sync.
+	for _, want := range wantBuckets {
+		click(t, tt, waitBucketButton(a, want.bucket))
+		rows := a.visiblePRs()
+		if a.prs.scope != queueWaiting || a.prs.wait != want.bucket || len(rows) != want.count {
+			t.Fatalf("%s: scope=%q wait=%q rows=%d want=%d", want.bucket, a.prs.scope, a.prs.wait, len(rows), want.count)
+		}
+		for _, row := range rows {
+			if waitBucketFor(row) != want.bucket {
+				t.Fatalf("unexpected row %s in bucket %s", row.Key, want.bucket)
+			}
+		}
+		if sel, ok := a.selectedPR(); !ok || waitBucketFor(sel) != want.bucket {
+			t.Fatalf("selected PR mismatch for %s: %v %v", want.bucket, sel.Key, ok)
+		}
+	}
+
+	// Clicking the active sub-bucket clears wait while keeping scope=queueWaiting.
+	click(t, tt, waitBucketButton(a, waitOther))
+	if a.prs.scope != queueWaiting || a.prs.wait != "" || len(a.visiblePRs()) != 10 {
+		t.Fatalf("clearing active sub-bucket failed: scope=%q wait=%q rows=%d", a.prs.scope, a.prs.wait, len(a.visiblePRs()))
+	}
+
+	// Select Ready, then apply a query that empties Ready -> chip stays at count 0 and can be cleared.
+	click(t, tt, waitBucketButton(a, waitReady))
+	a.prs.query = "parser"
+	syncFrame(a, tt)
+	if len(a.visiblePRs()) != 0 {
+		t.Fatalf("expected 0 rows for mismatched query+waitBucket, got %d", len(a.visiblePRs()))
+	}
+	click(t, tt, a.T(string(waitReady))+" 0")
+	if a.prs.wait != "" || len(a.visiblePRs()) != 1 || a.visiblePRs()[0].Key != "acme/web-app#15" {
+		t.Fatalf("clearing emptied sub-bucket failed: wait=%q rows=%v", a.prs.wait, a.visiblePRs())
+	}
+
+	// Switching top-level filter clears both scope and wait.
+	a.prs.query = ""
+	syncFrame(a, tt)
+	click(t, tt, waitBucketButton(a, waitCIFailed))
+	click(t, tt, a.T("pr.all"))
+	if a.prs.scope != "" || a.prs.wait != "" {
+		t.Fatalf("filter change did not clear wait sub-bucket: scope=%q wait=%q", a.prs.scope, a.prs.wait)
+	}
+	// On unscoped All, waitBar is hidden until Waiting scope is selected.
+	if got := a.waitBucketCounts(); len(got) != 0 {
+		t.Fatalf("unscoped All should not show waitBar, got %v", got)
+	}
+	click(t, tt, scopeButton(a, queueWaiting))
+	if len(a.waitBucketCounts()) != len(wantBuckets) {
+		t.Fatalf("All + queueWaiting should show waitBar, got %v", a.waitBucketCounts())
+	}
+
+	// Tooltip includes waiting breakdown across all three languages.
+	for _, lang := range []string{"zh", "en", "ja"} {
+		a.mu.Lock()
+		a.lang = lang
+		a.mu.Unlock()
+		tip := a.Tooltip()
+		wantBreakdown := formatWaitingBreakdown(lang, a.summary.waitingCounts)
+		if wantBreakdown == "" || !strings.Contains(tip, wantBreakdown) {
+			t.Errorf("%s tooltip missing waiting breakdown %q: %q", lang, wantBreakdown, tip)
+		}
+	}
+}

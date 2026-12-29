@@ -566,6 +566,7 @@ func (a *App) navigate(p Page) {
 	a.frameHints.githubGH = false
 	if p == PagePRs {
 		a.prs.scope = ""
+		a.prs.wait = ""
 	}
 	a.page = string(p)
 	a.bump()

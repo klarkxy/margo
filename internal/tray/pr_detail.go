@@ -192,7 +192,7 @@ func (a *App) prDetail(key string) {
 				}
 				muted(ref).Style(fillW).Selectable()
 				ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Center), s.Margin(sp2, 0, sp1, 0)).Children(func() {
-					label, statusTone := a.T(kindKey(it.Kind)), kindTone(it.Kind)
+					label, statusTone := a.itemStatusChip(it)
 					if it.Kind == kindDone && it.Draft != nil && it.Draft.Status == store.DraftPosted {
 						label = a.postedLabel(it.Draft)
 						if it.Draft.PostedPartial {

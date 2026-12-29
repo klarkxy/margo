@@ -17,6 +17,7 @@ type prsPage struct {
 	filter           int
 	filterChosen     bool
 	scope            queueScope
+	wait             waitBucket
 	query, selected  string
 	target           string
 	receipts         map[string]postReceipt

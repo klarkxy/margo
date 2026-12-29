@@ -242,6 +242,19 @@ func (a *App) serviceBlock() {
 					return ""
 				})
 			})
+			ui.Show(func() bool {
+				a.watch()
+				stats := a.snap.queueStats()
+				return stats.counts != nil && stats.counts[queueWaiting] > 0
+			}, func() {
+				muted(func() string {
+					a.watch()
+					return a.sidebarWaitingSummary(a.snap.queueStats())
+				}).Style(s.SingleLine(true)).Tooltip(func() string {
+					a.watch()
+					return a.waitingBreakdownText(a.snap.queueStats().waitingCounts)
+				})
+			})
 			button.Outline(func() string {
 				a.watch()
 				if a.snap.Status.Paused {
@@ -285,6 +298,9 @@ func (a *App) serviceDetails() {
 			}
 			if w := st.Workers; w != nil {
 				kv(a.T("service.workers"), fmt.Sprintf("%d/%d", w.Active, w.Limit))
+			}
+			if stats := a.snap.queueStats(); stats.counts != nil && stats.counts[queueWaiting] > 0 {
+				kv(a.T("queue.waiting"), a.Tf("queue.wait.detail", stats.counts[queueWaiting], a.waitingBreakdownText(stats.waitingCounts)))
 			}
 			kv(a.T("service.hourStarts"), limitText(a, int64(st.Watch.Hour), int64(st.Watch.HourLimit), false))
 			kv(a.T("service.dayStarts"), limitText(a, int64(st.Watch.Day), int64(st.Watch.DayLimit), false))

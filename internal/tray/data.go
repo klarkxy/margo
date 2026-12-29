@@ -92,15 +92,16 @@ type reloadFlags struct {
 }
 
 type traySummary struct {
-	online       bool
-	paused       bool
-	state        State
-	running      int
-	waiting      int
-	attention    int
-	queueUnknown bool
-	degraded     bool
-	readiness    string
+	online        bool
+	paused        bool
+	state         State
+	running       int
+	waiting       int
+	waitingCounts map[waitBucket]int
+	attention     int
+	queueUnknown  bool
+	degraded      bool
+	readiness     string
 }
 
 // requestReload marks data to read again and wakes the poller.
@@ -456,7 +457,7 @@ func summarize(s *Snapshot) traySummary {
 		sum.readiness = h.Readiness
 	}
 	queue := s.queueStats()
-	sum.waiting, sum.attention = queue.counts[queueWaiting], queue.attention
+	sum.waiting, sum.waitingCounts, sum.attention = queue.counts[queueWaiting], queue.waitingCounts, queue.attention
 	sum.queueUnknown = queue.counts == nil
 	sum.degraded = sum.queueUnknown || s.ConfigErr != nil || pollFailed(s.Status)
 	switch {
@@ -516,6 +517,9 @@ func (a *App) Tooltip() string {
 		lines = append(lines, trf(lang, "tray.unknownCounts", sum.running))
 	} else {
 		lines = append(lines, trf(lang, "tray.counts", sum.running, sum.waiting, sum.attention))
+		if detail := formatWaitingBreakdown(lang, sum.waitingCounts); detail != "" {
+			lines = append(lines, detail)
+		}
 	}
 	if sum.readiness == api.DaemonRecoveryFailed {
 		lines = append(lines, tr(lang, "service.recoveryFailed"))
