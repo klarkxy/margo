@@ -52,7 +52,7 @@ func TestWorkbenchShots(t *testing.T) {
 			}
 			s.Status.Concurrency, s.Status.Running = 5, 6
 			a.snap = &s
-			a.selectQueue(queueWaiting)
+			showScope(a, queueWaiting)
 		}},
 		{"queue-draft-timeout", PagePRs, "zh", func(a *App) {
 			s := *a.snap
@@ -65,7 +65,7 @@ func TestWorkbenchShots(t *testing.T) {
 			a.snap = &s
 		}},
 		{"queue-stale", PagePRs, "ja", func(a *App) {
-			a.selectQueue(queueWaiting)
+			showScope(a, queueWaiting)
 			s := *a.snap
 			s.PRsErr, s.Status.Running, s.Status.Paused = context.DeadlineExceeded, 0, true
 			a.snap = &s
@@ -85,7 +85,7 @@ func TestWorkbenchShots(t *testing.T) {
 					at.Error = "model API returned HTTP 429: usage_limit_reached"
 				}
 			}
-			a.selectQueue(queueFailed)
+			showScope(a, queueFailed)
 		}},
 		{"workers", PagePRs, "zh", func(a *App) {
 			a.openPR("klarkxy/margo", 414)

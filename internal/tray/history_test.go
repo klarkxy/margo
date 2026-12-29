@@ -270,19 +270,18 @@ func TestHistoryFiltersBothViewsAcrossIncrementalAndFullRefresh(t *testing.T) {
 func TestHistoryFooterFollowsQueueScope(t *testing.T) {
 	a, f := newBrowser(t, sampleAttempts())
 	f.err = errors.New("history unavailable")
-	a.prs.filter, a.prs.filterChosen = prFilterAll, true
-	a.selectQueue(queueFailed)
+	showScope(a, queueFailed)
 	tt := openTester(t, a.View, 1180, 760, ui.TesterOptions{})
 	settleFrames(tt)
 	if a.isBusy("history") || !a.prs.history.checked.IsZero() || tt.HasText(a.T("pr.history")) {
 		t.Fatal("queue shortcut requested or offered historical rows")
 	}
-	click(t, tt, a.T("queue.back"))
+	click(t, tt, scopeButton(a, queueFailed))
 	framesUntil(t, tt, func() bool { return !a.isBusy("history") })
 	if !a.prs.showHistory() || !tt.HasText(a.Tf("history.failedRead", f.err.Error())) {
 		t.Fatal("returning to All did not load history and show its footer")
 	}
-	click(t, tt, a.T("queue.failed"))
+	click(t, tt, scopeButton(a, queueFailed))
 	if a.prs.scope != queueFailed || tt.HasText(f.err.Error()) {
 		t.Fatal("history footer leaked into the failed queue")
 	}

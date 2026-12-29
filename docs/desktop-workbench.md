@@ -38,7 +38,8 @@ tray offline until you start or reconnect the service.
    `owner/repo#123`, or enter the repository and number separately.
    Requests initiated here produce a local draft. The inbox
    groups pending decisions by PR. **Active** shows reviews in progress,
-   including queued and CI waits. **All** adds history in pages.
+   including queued and CI waits. **All** adds history in pages. The states
+   under the search box narrow the chosen view. Choose one again to clear it.
 4. Select a PR to see its current revision, findings and timeline. Expand
    an attempt to inspect its failure or open its log directory. An older
    review is read-only. A single retry creates a local draft. The batch retry
@@ -52,7 +53,7 @@ tray offline until you start or reconnect the service.
 
 ## Follow a review
 
-Select **Running** and a PR. **Directions and workers** shows the plan,
+Select **Active** and a running PR. **Directions and workers** shows the plan,
 including pending directions and work reused from checkpoints. Expand
 **Review focus** for the questions and relevant paths. Progress counts
 completed and reused directions from the review engine. A finished

@@ -114,9 +114,6 @@ func (a *App) currentNavID() string {
 	if a.setupNeeded() {
 		return ""
 	}
-	if a.page == string(PagePRs) && a.prs.scope != "" {
-		return string(a.prs.scope)
-	}
 	return a.page
 }
 
@@ -149,18 +146,13 @@ func (a *App) navigation() {
 		ui.SidebarItem(string(PageRepos), repoIcon, a.T("nav.repos"))
 		ui.SidebarItem(string(PageUsage), usageIcon, a.T("nav.usage"))
 		ui.SidebarItem(string(PageSettings), settingsIcon, a.T("nav.settings"))
-		a.queueNavigation(stats)
 	}).Style(fillW, growV, s.Background(s.Transparent)).Label("Margo").OnChange(func() {
 		chosen := navSel.Peek()
 		if a.setupNeeded() {
 			a.setup.force = false
 			a.setSetupHidden(true)
 		}
-		if slices.Contains(queueScopes[:], queueScope(chosen)) {
-			a.selectQueue(queueScope(chosen))
-		} else {
-			a.navigate(Page(chosen))
-		}
+		a.navigate(Page(chosen))
 	})
 }
 

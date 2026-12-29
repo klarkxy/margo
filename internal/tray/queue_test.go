@@ -16,47 +16,126 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
-func TestCurrentQueueShortcuts(t *testing.T) {
-	f := sampleClient()
-	a, tt := newWindow(t, f)
+// showScope opens one state of the unfiltered list.
+func showScope(a *App, scope queueScope) {
+	a.navigate(PagePRs)
+	a.prs.filter, a.prs.scope = prFilterAll, ""
+	a.toggleScope(scope)
+}
+
+func scopeButton(a *App, scope queueScope) string {
+	for _, c := range a.scopeCounts() {
+		if c.scope == scope {
+			return a.scopeLabel(c)
+		}
+	}
+	return string(scope)
+}
+
+func TestScopesNarrowTheChosenView(t *testing.T) {
+	a, tt := newWindow(t, sampleClient())
 	if rows := a.visiblePRs(); len(rows) != 2 {
 		t.Fatalf("a routine rule skip should not require action: %d", len(rows))
 	}
-	a.prs.query = "no matches"
 	a.prs.history.rows = []PRItem{{Kind: kindFailed, Key: "past/review#2", Historical: true}}
-	for _, tc := range []struct {
-		scope queueScope
-		count int
-	}{{queueWaiting, 2}, {queueRunning, 1}, {queueFailed, 1}, {queueDraft, 1}, {queueDone, 1}, {queueSkipped, 1}} {
-		click(t, tt, a.T(string(tc.scope)))
-		rows := a.visiblePRs()
-		if a.prs.scope != tc.scope || len(rows) != tc.count || a.prs.query != "" {
-			t.Fatalf("shortcut %q: scope=%q count=%d query=%q", tc.scope, a.prs.scope, len(rows), a.prs.query)
+	for _, view := range []struct {
+		label  string
+		filter int
+		scopes map[queueScope]int
+	}{
+		{"pr.attention", prFilterAttention, map[queueScope]int{queueFailed: 1, queueDraft: 1}},
+		{"pr.active", prFilterActive, map[queueScope]int{queueRunning: 1, queueWaiting: 2}},
+		{"pr.all", prFilterAll, map[queueScope]int{queueWaiting: 2, queueRunning: 1, queueFailed: 1, queueDraft: 1, queueDone: 1, queueSkipped: 1}},
+	} {
+		click(t, tt, a.T(view.label))
+		if a.prs.filter != view.filter || a.prs.scope != "" {
+			t.Fatalf("%s kept scope %q", view.label, a.prs.scope)
 		}
-		for _, row := range rows {
-			if row.Historical || queueFor(row) != tc.scope {
-				t.Fatalf("unexpected %s in %q", row.Key, tc.scope)
+		if got := a.scopeCounts(); len(got) != len(view.scopes) {
+			t.Fatalf("%s offers %v", view.label, got)
+		}
+		for scope, count := range view.scopes {
+			click(t, tt, scopeButton(a, scope))
+			rows := a.visiblePRs()
+			if a.prs.scope != scope || a.prs.filter != view.filter || len(rows) != count {
+				t.Fatalf("%s/%s: scope=%q count=%d", view.label, scope, a.prs.scope, len(rows))
+			}
+			for _, row := range rows {
+				if row.Historical || queueFor(row) != scope {
+					t.Fatalf("unexpected %s in %q", row.Key, scope)
+				}
+			}
+			if row, ok := a.selectedPR(); !ok || queueFor(row) != scope {
+				t.Fatalf("detail and visible list differ: %s", row.Key)
 			}
 		}
-		if row, ok := a.selectedPR(); !ok || queueFor(row) != tc.scope {
-			t.Fatalf("detail and visible list differ: %s", row.Key)
-		}
 	}
-	click(t, tt, a.T("queue.back"))
-	if a.prs.scope != "" || a.prs.filter != prFilterAttention {
-		t.Fatal("lost previous inbox filter")
+	scope := a.prs.scope
+	click(t, tt, scopeButton(a, scope))
+	if a.prs.scope != "" || a.prs.filter != prFilterAll {
+		t.Fatal("choosing the active scope again did not clear it")
 	}
-	a.selectQueue(queueFailed)
+	showScope(a, queueFailed)
 	a.openPR("klarkxy/dorothy", 7)
 	tt.Frame()
 	if a.prs.scope != "" || a.prs.selected != "klarkxy/dorothy#7" {
 		t.Fatalf("notification stuck under queue scope: %s", a.prs.selected)
 	}
-	a.selectQueue(queueWaiting)
+	showScope(a, queueWaiting)
 	a.OpenInbox()
 	tt.Frame()
 	if a.prs.scope != "" || len(a.visiblePRs()) != 2 {
 		t.Fatal("tray inbox did not exit the waiting queue")
+	}
+}
+
+func TestEmptiedScopeCanBeCleared(t *testing.T) {
+	a, tt := newWindow(t, sampleClient())
+	showScope(a, queueRunning)
+	s := *a.snap
+	s.Items = nil
+	a.snap = &s
+	syncFrame(a, tt)
+	click(t, tt, a.T(string(queueRunning))+" 0")
+	if a.prs.scope != "" {
+		t.Fatal("an emptied scope trapped the list")
+	}
+}
+
+func TestScopeCountsMatchActiveQuery(t *testing.T) {
+	a, tt := newWindow(t, sampleClient())
+	click(t, tt, a.T("pr.all"))
+	a.prs.query = "fei-craft/ds-bot"
+	syncFrame(a, tt)
+	want := []scopeCount{{queueWaiting, 2}, {queueFailed, 1}}
+	got := a.scopeCounts()
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("scope counts under query = %v, want %v", got, want)
+	}
+	click(t, tt, scopeButton(a, queueWaiting))
+	if rows := a.visiblePRs(); a.prs.scope != queueWaiting || len(rows) != 2 {
+		t.Fatalf("waiting scope under query: scope=%q rows=%d", a.prs.scope, len(rows))
+	}
+	click(t, tt, scopeButton(a, queueFailed))
+	if rows := a.visiblePRs(); a.prs.scope != queueFailed || len(rows) != 1 || rows[0].Key != "fei-craft/ds-bot#4616" {
+		t.Fatalf("failed scope under query: scope=%q rows=%v", a.prs.scope, rows)
+	}
+	// When the query excludes every item in the active scope, the chip stays
+	// visible at count 0 so the user can clear it.
+	a.prs.query = "klarkxy/margo"
+	syncFrame(a, tt)
+	if rows := a.visiblePRs(); len(rows) != 0 {
+		t.Fatalf("expected 0 visible rows under mismatched query+scope, got %d", len(rows))
+	}
+	click(t, tt, a.T(string(queueFailed))+" 0")
+	if a.prs.scope != "" {
+		t.Fatalf("active scope did not clear at count 0: %q", a.prs.scope)
+	}
+	if rows := a.visiblePRs(); len(rows) != 1 || rows[0].Key != "klarkxy/margo#414" {
+		t.Fatalf("clearing scope under query showed unexpected rows: %v", rows)
+	}
+	if scopes := a.scopeCounts(); len(scopes) != 0 {
+		t.Fatalf("single matching state should hide scope bar when unscoped, got %v", scopes)
 	}
 }
 
@@ -274,7 +353,7 @@ func TestQueueUnknownAttentionMenuAndBadge(t *testing.T) {
 				syncFrame(a, tt)
 				_, inbox := a.MenuStatus()
 				if !known {
-					if inbox != a.T("tray.inboxUnknown") || strings.Count(strings.Join(tt.Texts(), ""), "—") != len(queueScopes)+1 {
+					if inbox != a.T("tray.inboxUnknown") || strings.Count(strings.Join(tt.Texts(), ""), "—") != 1 {
 						t.Errorf("unknown attention displayed as zero: menu=%q badges=%q", inbox, tt.Texts())
 					}
 				} else if inbox != a.Tf("tray.inbox", attention) || tt.HasText("—") {
@@ -395,11 +474,12 @@ func TestQueueLegacyWorkbenchClassifications(t *testing.T) {
 	}
 }
 
-func TestQueueBeforeFirstPollKeepsDefaultFilter(t *testing.T) {
-	f := sampleClient()
-	f.drafts, f.prs = nil, f.prs[:1]
-	a := NewApp(f)
-	a.selectQueue(queueRunning)
+func TestScopeKeepsViewAcrossPolls(t *testing.T) {
+	f := &queueRefreshClient{fakeClient: sampleClient(), failDrafts: true}
+	a := newTestApp(sampleClient())
+	a.client = f
+	a.prs.filter, a.prs.filterChosen = prFilterActive, false
+	a.toggleScope(queueRunning)
 	if _, err := a.Refresh(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -409,9 +489,8 @@ func TestQueueBeforeFirstPollKeepsDefaultFilter(t *testing.T) {
 		t.Fatalf("scope=%q filter=%d chosen=%v", a.prs.scope, a.prs.filter, a.prs.filterChosen)
 	}
 	a.prs.filter = prFilterAll
-	a.selectQueue(queueRunning)
-	if a.prs.filter != prFilterAll || a.prs.showHistory() {
-		t.Fatal("shortcut changed explicit filter or included history")
+	if a.prs.showHistory() {
+		t.Fatal("a scoped list included history")
 	}
 }
 

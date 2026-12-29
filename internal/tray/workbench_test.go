@@ -282,7 +282,7 @@ func TestRepositorySummaryAndAssistantHandoff(t *testing.T) {
 func TestRepositoryAndRuleInteraction(t *testing.T) {
 	client := sampleClient()
 	app, tester := newWindow(t, client)
-	app.selectQueue(queueRunning)
+	showScope(app, queueRunning)
 	syncFrame(app, tester)
 	click(t, tester, app.T("nav.repos"))
 	click(t, tester, "Fei-Craft/DS-Bot")
