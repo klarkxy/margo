@@ -50,11 +50,62 @@ func TestWorkerTimeSlowBreakerStopsWithoutNewTurns(t *testing.T) {
 					len(res.Rechecks) != 0 || !target && (len(res.IncompleteDirections) != 1 || res.Coverage.ReviewedDirections() != 0) {
 					t.Fatalf("lost breaker or credited incomplete work: err=%v failures=%v coverage=%+v", err, res.Failures, res.Coverage)
 				}
+				if breaker.FailedTime != 4*time.Minute {
+					t.Fatalf("failed requests took %v, want two idle windows without backoff", breaker.FailedTime)
+				}
 				elapsed := time.Since(start)
 				t.Logf("streams=%d elapsed=%v active=%v", drops, elapsed, res.ActiveTime)
 				if drops != 2 || elapsed < 4*time.Minute || elapsed >= 4*time.Minute+3*time.Second ||
 					res.ActiveTime != elapsed || res.ActiveTimeRemaining != 24*time.Minute-elapsed || pool.InUse() != 0 {
 					t.Fatalf("stalled worker restarted or mischarged: streams=%d elapsed=%v active=%v left=%v", drops, elapsed, res.ActiveTime, res.ActiveTimeRemaining)
+				}
+			})
+		})
+	}
+}
+
+func TestWorkerTimeFastDropsExcludeBackoff(t *testing.T) {
+	for _, stage := range []string{"reviewer", "recheck"} {
+		t.Run(stage, func(t *testing.T) {
+			input, dir := testInput(), t.TempDir()
+			target := stage == "recheck"
+			answer := `{"findings":[]}`
+			if target {
+				input.Prior = []source.PriorFinding{{Finding: findingForTest("f1")}}
+				answer = `{"rechecks":[{"id":"f1","status":"open","note":"still present"}]}`
+			}
+			synctest.Test(t, func(t *testing.T) {
+				var calls, attempts int
+				client := &scriptedStreamer{fn: func(_ context.Context, _ llm.Request) ([]llm.Event, error) {
+					calls++
+					if !target {
+						switch calls {
+						case 1:
+							return terminalEvents("", "Survey facts."), nil
+						case 2:
+							return terminalEvents("", directionsJSON(1)), nil
+						}
+					}
+					attempts++
+					switch attempts {
+					case 1:
+						time.Sleep(50 * time.Second)
+						return nil, &llm.HTTPError{StatusCode: 503, RetryAfter: time.Minute}
+					case 2, 3, 4:
+						return nil, &llm.StreamClosedError{Truncated: true}
+					}
+					return terminalEvents("", answer), nil
+				}}
+				res, err := Run(t.Context(), Options{
+					Input: input, Model: "fake", Client: client, TargetOnly: target,
+					Artifacts: &Artifacts{Dir: dir}, WorkerRetries: 1, RetryIncomplete: true,
+					IdleTimeout: 2 * time.Minute, Timeout: 24 * time.Minute,
+				})
+				// Backoff counts against the budget, but only 50s went into requests.
+				if err != nil || attempts != 5 || res.ActiveTime < 122*time.Second || len(res.Failures) != 0 ||
+					len(res.IncompleteDirections) != 0 || !target && res.Coverage.ReviewedDirections() != 1 ||
+					target && (len(res.Rechecks) != 1 || res.Rechecks[0].ExecutionFailed) {
+					t.Fatalf("attempts=%d active=%v coverage=%+v rechecks=%v err=%v", attempts, res.ActiveTime, res.Coverage, res.Rechecks, err)
 				}
 			})
 		})

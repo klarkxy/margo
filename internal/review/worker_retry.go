@@ -93,7 +93,7 @@ func (w *workerTurnTiming) observe(next func(agent.LiveEvent)) func(agent.LiveEv
 func (w workerTurnTiming) stalled(err error, idle time.Duration) bool {
 	var breaker *llm.StreamBreakerError
 	return !w.progressed && !w.started.IsZero() && errors.As(err, &breaker) && breaker.Drops >= 2 &&
-		time.Since(w.started) >= max(idle, workerRetryMinBudget())
+		breaker.FailedTime >= max(idle, workerRetryMinBudget())
 }
 
 // This is admission only. Backoff doesn't consume active time when all
