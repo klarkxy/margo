@@ -96,6 +96,8 @@ func isEmptyOrTruncatedStreamDrop(ctx context.Context, err error, attemptUsage l
 }
 
 type streamOptions struct {
+	observer            StreamObserver
+	remainingTime       func() (remaining, total time.Duration, ok bool)
 	canFailover         func() bool
 	first               func()
 	event               func(llm.Event)
@@ -105,6 +107,20 @@ type streamOptions struct {
 	totalDrops          *int
 	maxConsecutiveDrops int
 	degradedEffortCap   *string
+}
+
+// Never turn a wait that would exhaust the parent or active budget into
+// another potentially billable request. Keep failover timing unchanged.
+func (opts streamOptions) canSpreadRetry(ctx context.Context, delay time.Duration) bool {
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= delay {
+		return false
+	}
+	if opts.remainingTime != nil {
+		if remaining, _, ok := opts.remainingTime(); ok && remaining <= delay {
+			return false
+		}
+	}
+	return opts.canFailover == nil || !opts.canFailover()
 }
 
 // The stream reader enforces output inactivity. Active streams and replays
@@ -121,13 +137,22 @@ func callWithRetries(ctx context.Context, client Streamer, req llm.Request, opts
 	var last error
 	var failedUsage llm.Usage
 	var failedTime time.Duration
+	var metrics StreamMetrics
+	if opts.observer != nil {
+		defer func() {
+			if metrics != (StreamMetrics{}) {
+				opts.observer.OnStreamMetrics(metrics)
+			}
+		}()
+	}
 	for attempt := 0; attempt < 4; attempt++ {
-		observe := opts.event
-		info := retryInfo{start: time.Now(), attempt: attempt + 1}
-		if opts.retry != nil {
-			observe = info.observe(observe)
+		// The backoff timer and cancellation can become ready together.
+		if err := ctx.Err(); err != nil {
+			return streamReply{}, failedUsage, err
 		}
-		reply, err := consumeStream(ctx, client, req, opts.first, observe)
+		metrics.Retries = attempt
+		info := retryInfo{start: time.Now(), attempt: attempt + 1}
+		reply, err := consumeStream(ctx, client, req, opts.first, info.observe(opts.event))
 		// A terminal frame may arrive concurrently with the deadline.
 		// Account for its usage but never append a late answer to history.
 		if err == nil {
@@ -151,6 +176,19 @@ func callWithRetries(ctx context.Context, client Streamer, req llm.Request, opts
 		info.elapsed = time.Since(info.start)
 		failedTime += info.elapsed
 		last = err
+		var idleErr *llm.StreamIdleError
+		var phase *StreamIdleMetrics
+		if errors.As(err, &idleErr) {
+			switch {
+			case idleErr.BeforeHeaders:
+				phase = &metrics.IdleBeforeHeaders
+			case info.firstOutput.IsZero():
+				phase = &metrics.IdleBeforeOutput
+			default:
+				phase = &metrics.IdleAfterOutput
+			}
+			phase.Count++
+		}
 		if ctx.Err() != nil {
 			if errors.Is(err, ctx.Err()) {
 				return streamReply{}, failedUsage, err
@@ -164,12 +202,20 @@ func callWithRetries(ctx context.Context, client Streamer, req llm.Request, opts
 			idle = 2 * time.Minute
 		}
 		slow := attempt >= 1 && failedTime >= idle
+		// Silence alone says nothing about reasoning effort. Preserve the
+		// request and its cache prefix, without granting another attempt.
+		// A wrapped rejection or a truncated stream keeps its own retry policy.
+		silent := idleErr != nil && info.firstOutput.IsZero() && reply.usage == (llm.Usage{}) &&
+			!errors.As(err, new(*llm.HTTPError)) && !errors.As(err, new(*llm.StreamClosedError))
 		if isEmptyOrTruncatedStreamDrop(ctx, err, reply.usage) {
 			drops++
 			if opts.totalDrops != nil {
 				*opts.totalDrops++
 			}
-			nextEffort := stepDownEffort(req.Effort)
+			nextEffort := req.Effort
+			if !silent {
+				nextEffort = stepDownEffort(req.Effort)
+			}
 			log(opts.logger, "stream_drop", map[string]any{
 				"attempt":           attempt + 1,
 				"consecutive_drops": drops,
@@ -199,6 +245,11 @@ func callWithRetries(ctx context.Context, client Streamer, req llm.Request, opts
 		if !ok {
 			return streamReply{}, failedUsage, err
 		}
+		if attempt == 0 && silent && info.elapsed >= idle && opts.canSpreadRetry(ctx, delay) {
+			// Spread simultaneous timeouts over the latter half of the
+			// already sampled delay, without extending the retry window.
+			delay = delay/2 + retryJitter(delay/2)
+		}
 		if flash, ok := client.(*flashRecovery); ok {
 			flash.observeInput(req, reply.usage)
 			if limitErr := flash.boundOutput(&req, failedUsage.Total()); limitErr != nil {
@@ -209,12 +260,17 @@ func callWithRetries(ctx context.Context, client Streamer, req llm.Request, opts
 			info.delay = delay
 			opts.retry(last, info)
 		}
+		start := time.Now()
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return streamReply{}, failedUsage, ctx.Err()
 		case <-timer.C:
+		}
+		wait := time.Since(start).Milliseconds()
+		metrics.RetryWaitMs += wait
+		if phase != nil {
+			phase.RetryWaitMs += wait
 		}
 	}
 	return streamReply{}, failedUsage, last
