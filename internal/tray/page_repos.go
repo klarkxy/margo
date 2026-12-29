@@ -60,7 +60,7 @@ func (a *App) reposView() {
 }
 
 func (a *App) reposLoadedView(p *reposPage) {
-	tabNames := []string{a.T("repo.list"), a.T("repo.rules")}
+	tabNames := []string{a.T("repo.list"), a.T("rule.test")}
 	tabSig := bindValue(a, func() string {
 		if p.tab == 1 {
 			return tabNames[1]
@@ -86,10 +86,8 @@ func (a *App) reposLoadedView(p *reposPage) {
 				a.watch()
 				return a.isBusy("rule.preview") || !a.configReady()
 			})
-			primaryButton(a.T("rule.add"), func() {
-				a.editRule(-1)
-			})
 		})
+		actionButton(a.T("repo.rules"), func() { a.jumpSettings("rules") })
 	})
 
 	// Tabs pad their labels by sp3; the inset lines them up with the title.

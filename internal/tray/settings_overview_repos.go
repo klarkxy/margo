@@ -149,3 +149,17 @@ func (a *App) repoConflicts(name string) {
 		}
 	})
 }
+
+func (a *App) settingsRules() {
+	ui.Row().Style(fillW, s.Align(s.Center), s.Gap(sp2)).Children(func() {
+		ui.Text(a.T("rule.ordered")).Style(s.FontWeight(s.Semibold))
+		infoTip(a.T("rule.orderHint"))
+		ui.Spacer()
+		actionButton(a.T("rule.preview"), a.previewRules).Disabled(func() bool {
+			a.watch()
+			return a.isBusy("rule.preview") || !a.configReady()
+		})
+		actionButton(a.T("rule.add"), func() { a.editRule(-1) })
+	})
+	a.orderedRules()
+}

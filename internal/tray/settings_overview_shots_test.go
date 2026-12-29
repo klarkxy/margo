@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/klarkxy/margo/internal/store"
 )
 
 // Exercise the real settings page, including the smallest supported window,
@@ -30,6 +31,7 @@ func TestWorkbenchShotsInlineSettings(t *testing.T) {
 			t.Run(theme+"-"+tc.lang, func(t *testing.T) {
 				f := sampleClient()
 				f.config.Config.Watch.MaxJobs = 2
+				f.config.Config.Routes = append(f.config.Config.Routes, store.DefaultRoutes()...)
 				a := newTestApp(f)
 				a.drain()
 				a.navigate(PageSettings)
@@ -50,6 +52,14 @@ func TestWorkbenchShotsInlineSettings(t *testing.T) {
 				switch tc.lang {
 				case "zh":
 					shot("summary")
+					click(t, tt, a.T("overview.watch"))
+					click(t, tt, a.T("overview.which"))
+					shot("scope-rules")
+					click(t, tt, a.T("rule.add"))
+					shot("rule-editor")
+					click(t, tt, a.T("common.cancel"))
+					click(t, tt, a.T("overview.which"))
+					click(t, tt, a.T("overview.watch"))
 					click(t, tt, a.T("overview.review"))
 					click(t, tt, a.T("overview.when"))
 					shot("review-schedule")
@@ -71,6 +81,8 @@ func TestWorkbenchShotsInlineSettings(t *testing.T) {
 					settleFrames(tt)
 					click(t, tt, "Acme/Web-App")
 					shot("repo-detail")
+					click(t, tt, a.T("rule.test"))
+					shot("repo-test")
 				case "ja":
 					jump("watch")
 					shot("scope")
@@ -79,6 +91,8 @@ func TestWorkbenchShotsInlineSettings(t *testing.T) {
 					tt.Key(0, ui.KeyTab)
 					tt.Frame()
 					shot("manual-scope")
+					jump("rules")
+					shot("rules")
 					jump("limits")
 					shot("limits")
 					jump("advanced")

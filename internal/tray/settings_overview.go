@@ -5,7 +5,6 @@ import (
 	"strings"
 
 	"github.com/ELY-Open-Source/CrychicUI/icon"
-	"github.com/ELY-Open-Source/CrychicUI/kit"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/assistant"
@@ -31,21 +30,6 @@ func (a *App) settingsOverview(groups []settingsSection, query, target string) {
 		a.settingsIntent()
 	}
 	found := showIntent || showTrial
-	if query == "" {
-		ui.Dynamic(func() {
-			a.watch()
-			row := func(title, detail, action string, open func()) {
-				kit.Press(ui.ButtonBase().Key(title).Label(a.T(action)).Tooltip(a.T(action))).Style(
-					fillW, s.Direction(s.Horizontal), s.Gap(sp3), s.Align(s.Center), s.Padding(sp3, 0),
-					s.Hover(s.Background(s.Palette.SurfaceHover)), s.Pressed(s.Background(colAccentSoft))).OnClick(open).Children(func() {
-					ui.Text(a.T(title)).Style(s.Width(132), s.NoShrink(true), s.FontWeight(s.Semibold))
-					ui.Text(detail).Style(grow1, s.MaxLines(2), s.TextColor(s.Palette.TextMuted)).Tooltip(detail)
-					ui.Icon(icon.Must("chevron-right")).Style(s.Width(14), s.Height(14), s.TextColor(colFaint))
-				})
-			}
-			row("overview.which", a.settingsSummary("rules"), "overview.rules", func() { a.jumpRepos(repoFilterAll); a.repos.tab = 1; a.bump() })
-		})
-	}
 	list := ui.AccordionBase()
 	list.Root.Style(fillW).Children(func() {
 		for i, g := range groups {
