@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"maps"
 	"slices"
+	"sort"
 	"time"
 
 	"github.com/klarkxy/margo/internal/policy"
@@ -239,6 +240,20 @@ func (e *Engine) removeFromWatchDay(day int64, slot int) {
 	}
 }
 
+func (e *Engine) removeFromPR(pr string, pos int) {
+	positions := e.attemptsByPR[pr]
+	idx := sort.SearchInts(positions, pos)
+	if idx >= len(positions) || positions[idx] != pos {
+		return
+	}
+	positions = slices.Delete(positions, idx, idx+1)
+	if len(positions) == 0 {
+		delete(e.attemptsByPR, pr)
+	} else {
+		e.attemptsByPR[pr] = positions
+	}
+}
+
 func (e *Engine) evictAttemptAt(pos int) {
 	if pos < 0 || pos >= len(e.attemptMeta) {
 		return
@@ -254,6 +269,9 @@ func (e *Engine) evictAttemptAt(pos int) {
 	if meta.hasWatchDay {
 		e.removeFromWatchDay(meta.watchDay, meta.watchSlot)
 	}
+	if meta.pr != "" {
+		e.removeFromPR(meta.pr, pos)
+	}
 	*meta = attemptIndexMeta{}
 	if pos < len(e.order) {
 		e.order[pos] = ""
@@ -265,6 +283,9 @@ func (e *Engine) evictAttemptAt(pos int) {
 func (e *Engine) indexStartedAttempt(view *AttemptView) {
 	if e.attemptPositions == nil {
 		e.attemptPositions = make(map[string]int)
+	}
+	if e.attemptsByPR == nil {
+		e.attemptsByPR = make(map[string][]int)
 	}
 	if e.outcomeCounts == nil {
 		e.outcomeCounts = make(map[string]int)
@@ -282,8 +303,12 @@ func (e *Engine) indexStartedAttempt(view *AttemptView) {
 		e.lastByRequest[view.RequestID] = view.ID
 	}
 	e.order = append(e.order, view.ID)
+	if view.PR != "" {
+		e.attemptsByPR[view.PR] = append(e.attemptsByPR[view.PR], pos)
+	}
 
 	meta := attemptIndexMeta{
+		pr:      view.PR,
 		outcome: view.Outcome,
 	}
 	adjustCount(e.outcomeCounts, outcomeCountKey(view.Outcome), 1)
@@ -439,21 +464,31 @@ func (e *Engine) attemptsPage(beforeID string, limit int) []AttemptView {
 // index. A detail view then finds its own records even when they fall outside
 // the newest global page.
 func (e *Engine) prAttemptsPage(key state.PRKey, beforeID string, limit int) []AttemptView {
-	end := len(e.order)
+	positions := e.attemptsByPR[key.String()]
+	end := len(positions)
 	if beforeID != "" {
-		var ok bool
-		if end, ok = e.attemptPositions[beforeID]; !ok {
+		beforePos, ok := e.attemptPositions[beforeID]
+		if !ok {
 			return []AttemptView{}
 		}
+		end = sort.SearchInts(positions, beforePos)
 	}
-	want := key.String()
-	out := make([]AttemptView, 0, min(end, 32))
+	if end == 0 {
+		return []AttemptView{}
+	}
+	size := end
+	if limit > 0 {
+		size = min(size, limit)
+	}
+	out := make([]AttemptView, 0, size)
 	for i := end - 1; i >= 0 && (limit <= 0 || len(out) < limit); i-- {
-		view := e.attempts[e.order[i]]
-		if view == nil || view.PR != want {
+		pos := positions[i]
+		if pos < 0 || pos >= len(e.order) {
 			continue
 		}
-		out = append(out, view.displayAttempt())
+		if view := e.attempts[e.order[pos]]; view != nil {
+			out = append(out, view.displayAttempt())
+		}
 	}
 	return out
 }

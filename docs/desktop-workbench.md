@@ -8,17 +8,35 @@ from the previous service. A warning appears when the service lacks
 workbench support. Update it to enable guarded publication, rule testing,
 follow-up and fork controls, and full trend data.
 
+## Window and service
+
+Place `margo-tray` beside `margo`. Run `margo gui` to open the window or bring
+the existing one forward. The tray connects to the current local service,
+starting one only when necessary. Closing the window hides it in the tray.
+
+The first quit option stops the service if this tray started it. For a
+service started separately, the first option leaves it running. You can
+choose the other action explicitly. Stopping a shared service disconnects
+other clients. A confirmation shows active and queued work. Pausing polling
+only prevents discovery of new work.
+
+Use `margo serve stop` to stop the local service without starting a
+replacement. The service waits for writes, preserves queued requests and
+marks interrupted work for recovery. A later start can reuse compatible
+checkpoints. Incomplete model calls may repeat. A stop leaves the running
+tray offline until you start or reconnect the service.
+
 ## Start a review
 
-1. Open Margo from the tray. Connect a GitHub account, add a provider and
-   choose a model, then select the accounts or individual repositories to
-   monitor. Skipped steps are available again through **Settings → About**.
+1. Connect a GitHub account and configure a provider and default model.
+   Skipped steps are available again through **Settings → About**.
 2. Save the provider before setting a key or fetching its models. The OS
    credential store holds keys. A provider test sends requests and can
    incur charges. You can type a model ID when a provider does not list
    its models. Use `provider/model` for a provider or `@name` for a pool.
-3. Open **PRs**. Use **+** to request a review of a named repository and
-   PR number. Requests initiated here produce a local draft. The inbox
+3. Open **PR reviews → Review a PR**. Paste a GitHub PR URL or
+   `owner/repo#123`, or enter the repository and number separately.
+   Requests initiated here produce a local draft. The inbox
    groups pending decisions by PR. **Active** shows reviews in progress,
    including queued and CI waits. **All** adds history in pages.
 4. Select a PR to see its current revision, findings and timeline. Expand
@@ -32,7 +50,33 @@ follow-up and fork controls, and full trend data.
    If a previous write is uncertain, use **Check publication** before
    considering another submission. Discarding a draft requires confirmation.
 
+## Follow a review
+
+Select **Running** and a PR. **Directions and workers** shows the plan,
+including pending directions and work reused from checkpoints. Expand
+**Review focus** for the questions and relevant paths. Progress counts
+completed and reused directions from the review engine. A finished
+worker can disappear from the recent list while its direction remains.
+
+Choose **View stream** beside a worker and use the picker to switch workers
+in the same attempt. **Steps only** hides model text. Scroll up to pause
+following and choose **Jump to bottom** to resume. **Copy transcript**
+copies the displayed mode. Reported input cache rates use all input tokens
+for the selected worker or turn, including new input and cache writes.
+
+Replay uses the service's in-memory buffer of up to 250 events or about
+64 KiB per worker. The service normally retains up to 32 finished workers
+for 90 seconds. Closing the stream or hiding the window unsubscribes without
+canceling a review. After expiry, the timeline and draft remain available.
+New review drafts list planned directions separately from the design assessment.
+
 ## Edit safely
+
+Use the **Settings** search to find a control across sections. You can
+also ask **Assistant** to help with saved settings. Selecting a suggestion
+fills the composer. Review the message before sending it. The assistant
+can act on a message, so resolve any pending confirmation before sending
+another one. Save or discard conflicting local changes first.
 
 The service configuration has one unsaved draft across pages. **Done** in an
 editor updates this draft. **Save** sends the revision it was based on. A
@@ -63,7 +107,10 @@ row opens the corresponding PRs.
 | --- | --- |
 | `GET /api/pulls?view=workbench` | The usual pull rows with a nested `review` object for state, attention, reason and draft ID. The GitHub state is unchanged. |
 | `GET /api/pulls/{owner}/{repo}/{number}/timeline` | Current request and scheduled wait on the first page, plus attempts and publication records. Pass the returned `before` cursor for earlier attempts. |
-| `GET /api/status` | The `workbench` capability and `direction_limits` for each intensity let the tray display limits from the running engine. |
+| `GET /api/status` | Reports daemon readiness, health, watch limits, active counts and the `workbench` capability for the tray. |
+| `GET /api/live` | Running PRs with planned directions, active workers and recent workers, linked by attempt ID. |
+| `GET /api/live/workers/{id}/stream` | Replays the retained events and streams live updates over SSE until the worker finishes. |
+| `POST /api/serve/stop` | When `can_stop` is true, send the current `handoff_id` from status. An accepted request drains the identified service. |
 | `GET /api/alerts` | Service problems also included in `GET /api/status`. The tray adds local conditions such as an unavailable service. |
 | `POST /api/rules/test` | Accepts `config`, `ref` and optional `author`. Returns effective values with their sources. No GitHub request or configuration write. |
 | `GET /api/metrics` | Includes the bounded `trend` series computed from the same window as the summary. |

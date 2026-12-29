@@ -119,6 +119,7 @@ type Draft struct {
 	Findings             []finding.Finding   `json:"findings"`
 	Excluded             []DraftExcluded     `json:"excluded,omitempty"`
 	LogDir               string              `json:"log_dir,omitempty"`
+	ReviewDirections     []string            `json:"review_directions,omitempty"`
 	IncompleteDirections []string            `json:"incomplete_directions,omitempty"`
 	Coverage             *CoverageSummary    `json:"coverage,omitempty"`
 	Warnings             []string            `json:"warnings,omitempty"`

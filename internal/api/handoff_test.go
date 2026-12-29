@@ -93,6 +93,8 @@ func TestHandoffSerializesMutationAndPinsInstance(t *testing.T) {
 	}
 	claim := HandoffRequest{ID: h.handoff.id, Revision: "rev"}
 	requireStatus(NewClient("http://"+addr, "").RequestHandoff(ctx, claim), 401)
+	requireStatus(NewClient("http://"+addr, "").do(ctx, http.MethodPost, stopPath, claim, nil), 401)
+	requireStatus(c.do(ctx, http.MethodPost, stopPath, HandoffRequest{ID: "old"}, nil), 409)
 	requireStatus(c.RequestHandoff(ctx, HandoffRequest{ID: "old", Revision: "rev"}), 409)
 	done := make(chan error, 1)
 	go func() { done <- c.do(ctx, http.MethodPost, "/api/example-write", nil, nil) }()
@@ -102,6 +104,7 @@ func TestHandoffSerializesMutationAndPinsInstance(t *testing.T) {
 		t.Fatal(ctx.Err())
 	}
 	requireStatus(c.do(ctx, http.MethodPost, handoffPath, claim, nil), 409)
+	requireStatus(c.do(ctx, http.MethodPost, stopPath, claim, nil), 409)
 	if calls.Load() != 0 {
 		t.Fatal("handoff began during a write")
 	}
@@ -116,6 +119,7 @@ func TestHandoffSerializesMutationAndPinsInstance(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireStatus(c.do(ctx, http.MethodPost, "/api/example-write", nil, nil), 503)
+	requireStatus(c.do(ctx, http.MethodPost, stopPath, claim, nil), 409)
 	before := reloads.Load()
 	s, err := c.Status(ctx)
 	if err != nil || s.Readiness != DaemonRestarting || reloads.Load() != before {

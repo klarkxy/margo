@@ -32,15 +32,15 @@ func TestFlashRecoveryRequiresExplicitExhaustion(t *testing.T) {
 		{"low final max tokens", flashModel, "low", "max_tokens", nil, true},
 		{"ordinary empty", flashModel, "low", "stop", nil, false},
 		{"incomplete", flashModel, "low", "incomplete", nil, false},
-		{"medium", flashModel, "medium", "length", nil, false},
-		{"high", flashModel, "high", "length", nil, false},
-		{"unset", flashModel, "", "length", nil, false},
+		{"medium", flashModel, "medium", "length", nil, true},
+		{"high", flashModel, "high", "length", nil, true},
+		{"unset", flashModel, "", "length", nil, true},
 		{"explicit none", flashModel, "none", "length", nil, false},
 		{"other model", "other", "low", "length", nil, false},
 		{"unrelated API error", flashModel, "low", "", &llm.StreamError{Type: "api_error", Summary: "an empty reply"}, false},
 		{"timeout", flashModel, "low", "", &llm.StreamError{Type: "timeout", Summary: reasoningCut}, false},
 		{"bare stream drop", flashModel, "low", "", &llm.StreamClosedError{Truncated: true}, false},
-		{"unspecified effort", flashModel, "", "", &llm.StreamError{Type: "api_error", Summary: reasoningCut}, false},
+		{"unspecified effort", flashModel, "", "", &llm.StreamError{Type: "api_error", Summary: reasoningCut}, true},
 		{"different route", "other", "low", "", &llm.StreamError{Type: "api_error", Summary: reasoningCut}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -204,7 +204,7 @@ func (s *deadlineFlash) Stream(ctx context.Context, req llm.Request) iter.Seq2[l
 	return s.flashStreamer.Stream(ctx, req)
 }
 
-func TestFlashRecoverySharesTurnDeadline(t *testing.T) {
+func TestFlashRecoverySharesParentDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		start := time.Now()
 		parent, cancel := context.WithTimeout(t.Context(), 12*time.Minute)
@@ -219,12 +219,8 @@ func TestFlashRecoverySharesTurnDeadline(t *testing.T) {
 			!time.Now().Equal(s.deadlines[0]) || !strings.Contains(lastUserText(t, s.requests[1]), "Output limit reached") {
 			t.Fatalf("recovery changed deadline: deadlines=%v elapsed=%v err=%v", s.deadlines, time.Since(start), err)
 		}
-		if parent.Err() != nil {
-			if !errors.Is(err, context.DeadlineExceeded) || llm.IsFailoverEligibleError(err) {
-				t.Fatalf("lost parent deadline: %v", err)
-			}
-		} else if !llm.IsFailoverEligibleError(err) {
-			t.Fatalf("lost provider timeout: %v", err)
+		if !errors.Is(err, context.DeadlineExceeded) || llm.IsFailoverEligibleError(err) || parent.Err() == nil {
+			t.Fatalf("lost parent deadline: %v", err)
 		}
 	})
 }
@@ -290,5 +286,334 @@ func TestFlashLegacyCorrectionKeepsChargesButDropsRepairPrompt(t *testing.T) {
 	if s.requests[0].MaxTokens != 58 || s.requests[1].MaxTokens != 46 || !reflect.DeepEqual(s.requests[0].Messages, legacy.Messages[:1]) ||
 		strings.Contains(lastUserText(t, s.requests[1]), "Output limit reached") {
 		t.Fatal("legacy correction reset the billed balance, reissued recovery, or leaked a stale prompt")
+	}
+}
+
+type stableFlashStreamer struct{ *fakeStreamer }
+
+func (stableFlashStreamer) NeedsBoundedOutput(model string) bool {
+	return (&llm.Client{}).NeedsBoundedOutput(model)
+}
+
+func (stableFlashStreamer) ToolChoiceNoneBreaksCache(model string) bool {
+	return (&llm.Client{}).ToolChoiceNoneBreaksCache(model)
+}
+
+type effortAndBoundedStreamer struct{ *fakeStreamer }
+
+func (effortAndBoundedStreamer) NeedsBoundedOutput(model string) bool {
+	return (&llm.Client{}).NeedsBoundedOutput(model)
+}
+
+func (effortAndBoundedStreamer) EffortScopedCache(model string) bool {
+	return model == flashModel
+}
+
+func TestFlashSlowReasoningTruncGetsCompactHintBeforeBreaker(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cut := &llm.StreamError{Type: "api_error", Summary: reasoningCut}
+		st := scriptedFlash{&scriptedDropStreamer{handlers: []func(int, llm.Request, func(llm.Event, error) bool){
+			// Attempt 0 (high, 90s): transient idle drop.
+			func(_ int, _ llm.Request, yield func(llm.Event, error) bool) {
+				time.Sleep(90 * time.Second)
+				yield(llm.Event{}, &llm.StreamIdleError{Idle: time.Minute})
+			},
+			// Attempt 1 (low, 90s -> failedTime=3m >= idle=2m): ReasoningOnlyTruncation arms flashRecovery.
+			func(_ int, _ llm.Request, yield func(llm.Event, error) bool) {
+				time.Sleep(90 * time.Second)
+				yield(llm.Event{Kind: llm.EventUsage, Usage: &llm.Usage{Output: 25600, Reasoning: 25600}}, nil)
+				yield(llm.Event{}, cut)
+			},
+			// Attempt 2: slow && drops>=2 MUST NOT abort before flashRecovery's 1 compact-hint replay.
+			func(_ int, _ llm.Request, yield func(llm.Event, error) bool) {
+				for _, ev := range textEvents("recovered", "stop") {
+					if !yield(ev, nil) {
+						return
+					}
+				}
+			},
+		}}}
+		cfg := RunConfig{Model: flashModel, Effort: "high", IdleTimeout: 2 * time.Minute, MaxTurns: 4}
+		res, err := Run(t.Context(), st, cfg, []llm.Part{{Text: "review"}})
+		if err != nil || res.Text != "recovered" || len(st.calls) != 3 {
+			t.Fatalf("calls=%d text=%q err=%v", len(st.calls), res.Text, err)
+		}
+		if !strings.Contains(lastUserText(t, st.calls[2].req), "Output limit reached") {
+			t.Fatalf("expected compact recovery hint on attempt 3, got %q", lastUserText(t, st.calls[2].req))
+		}
+	})
+}
+
+func TestFlashWrapUpAndFormatRetryKeepWireToolChoiceAndRefuseTools(t *testing.T) {
+	// 1. Turn-1 cfg.ToolChoice=none (e.g. conservative-filter): wire stays empty, tool calls still refused client-side.
+	t.Run("turn1 disabled keeps wire tool_choice empty", func(t *testing.T) {
+		invoked := false
+		tool := callbackTool{name: "noop", schema: `{"type":"object"}`, fn: func(context.Context, json.RawMessage) (string, error) {
+			invoked = true
+			return "bad", nil
+		}}
+		s := stableFlashStreamer{&fakeStreamer{responses: [][]llm.Event{
+			toolEvents("noop", `{}`),
+			textEvents(`{"ok":true}`, "stop"),
+		}}}
+		res, err := Run(t.Context(), s, RunConfig{
+			Model: flashModel, Effort: "low", Tools: []Tool{tool}, ToolChoice: llm.ToolChoiceNone, MaxTurns: 4,
+		}, []llm.Part{{Text: "filter"}})
+		if err != nil || invoked || res.Text != `{"ok":true}` || len(s.requests) != 2 {
+			t.Fatalf("invoked=%v reqs=%d text=%q err=%v", invoked, len(s.requests), res.Text, err)
+		}
+		for i, req := range s.requests {
+			if req.ToolChoice != "" || len(req.Tools) != 1 {
+				t.Fatalf("turn %d mutated wire ToolChoice=%q tools=%d", i+1, req.ToolChoice, len(req.Tools))
+			}
+		}
+		results := toolResultsFromReq(s.requests[1])
+		if len(results) != 1 || !results[0].IsError || !strings.Contains(results[0].Content, "disabled") {
+			t.Fatalf("expected client-side refusal result, got %+v", results)
+		}
+	})
+
+	// 2. Limit reminder + format retry keep wire ToolChoice empty while enforcing client-side refusal.
+	t.Run("wrapup and format retry preserve wire tool_choice", func(t *testing.T) {
+		invoked := 0
+		tool := callbackTool{name: "noop", schema: `{"type":"object"}`, fn: func(context.Context, json.RawMessage) (string, error) {
+			invoked++
+			return "ok", nil
+		}}
+		s := stableFlashStreamer{&fakeStreamer{responses: [][]llm.Event{
+			toolEvents("noop", `{}`), // turn 1: turnsLeft=2 -> limit_reminder
+			toolEvents("noop", `{}`), // turn 2: toolsDisabled -> refused client-side
+			textEvents("bad-json", "stop"),
+			textEvents(`{"ok":true}`, "stop"),
+		}}}
+		res, err := Run(t.Context(), s, RunConfig{
+			Model: flashModel, Effort: "low", Tools: []Tool{tool}, MaxTurns: 3,
+			Finish: acceptFlashJSON,
+		}, []llm.Part{{Text: "review"}})
+		if err == nil {
+			t.Fatalf("expected ErrTurnLimit after 3 turns, got res=%+v", res)
+		}
+		if invoked != 1 || len(s.requests) != 3 {
+			t.Fatalf("invoked=%d reqs=%d", invoked, len(s.requests))
+		}
+		for i, req := range s.requests {
+			if req.ToolChoice != "" {
+				t.Fatalf("turn %d sent ToolChoice=%q, want empty", i+1, req.ToolChoice)
+			}
+		}
+	})
+
+	// 3. Real *llm.Client implements ToolChoiceNoneBreaksCache for Flash.
+	if !StableToolChoiceCache(&llm.Client{Provider: llm.Provider{Protocol: llm.ProtocolOpenAIChat}}, flashModel) {
+		t.Fatal("expected StableToolChoiceCache=true for OpenAIChat Flash")
+	}
+	if StableToolChoiceCache(&llm.Client{Provider: llm.Provider{Protocol: llm.ProtocolOpenAIChat}}, "gpt-4o") {
+		t.Fatal("expected StableToolChoiceCache=false for non-Flash")
+	}
+}
+
+func TestRunConfigMaxInputTokensCapsFuseWithoutShrinkingFlashOutputLimit(t *testing.T) {
+	tool := testTool{name: "read_file", schema: `{"type":"object"}`, out: strings.Repeat("x", 12000)}
+	turn1 := toolEvents("read_file", `{}`)
+	turn1[len(turn1)-2].Usage = &llm.Usage{UncachedInput: 2500, Output: 50}
+	s := stableFlashStreamer{&fakeStreamer{responses: [][]llm.Event{turn1, textEvents("done", "stop")}}}
+	cfg := RunConfig{
+		Model:          flashModel,
+		Effort:         "low",
+		ContextWindow:  1 << 20, // 1M window -> full 25,600 MaxTokens
+		MaxInputTokens: 4000,    // triggers safety fuse at 4000 without shrinking MaxTokens
+		MaxTurns:       8,
+		Tools:          []Tool{tool},
+	}
+	res, err := Run(t.Context(), s, cfg, []llm.Part{{Text: "survey"}})
+	if err != nil || res.Stats.StopReason != StopReasonContextWindow || len(s.requests) != 2 {
+		t.Fatalf("stats=%+v reqs=%d err=%v", res.Stats, len(s.requests), err)
+	}
+	if s.requests[0].MaxTokens != maxOutputTokenReserve {
+		t.Fatalf("turn 1 MaxTokens=%d, want full %d", s.requests[0].MaxTokens, maxOutputTokenReserve)
+	}
+	if s.requests[1].ToolChoice != "" {
+		t.Fatalf("expected stable wire ToolChoice on Flash wrap-up, got %q", s.requests[1].ToolChoice)
+	}
+	if cfg.PromptFits([]llm.Message{llm.TextMessage("user", strings.Repeat("x", 20000))}) {
+		t.Fatal("PromptFits ignored MaxInputTokens")
+	}
+}
+
+func TestRunConfigTurnOutputCapWaterFillsAndPreservesDedupReceipts(t *testing.T) {
+	priorBody := makeBodyRead("pkg/a.go", 1, 25, 100)
+	history := []llm.Message{
+		{Role: "assistant", Parts: []llm.Part{{Kind: llm.PartToolUse, ToolUse: &llm.ToolUse{ID: "h1", Name: "read_file", Args: json.RawMessage(`{"path":"pkg/a.go","start_line":1,"end_line":25}`)}}}},
+		{Role: "user", Parts: []llm.Part{{Kind: llm.PartToolResult, ToolResult: &llm.ToolResult{ToolUseID: "h1", Content: priorBody}}}},
+	}
+	bigB := strings.Repeat("b", 2400)
+	bigC := strings.Repeat("c", 2400)
+	cfg := RunConfig{
+		ToolOutputCap: 8192,
+		TurnOutputCap: 2000,
+		Tools: []Tool{
+			funcTool{name: "read_file", fn: func(_ context.Context, raw json.RawMessage) (string, error) {
+				if strings.Contains(string(raw), "pkg/a.go") {
+					return priorBody, nil
+				}
+				if strings.Contains(string(raw), "pkg/b.go") {
+					return bigB, nil
+				}
+				return bigC, nil
+			}},
+		},
+	}
+	results := executeCalls(t.Context(), cfg, history, []*llm.ToolUse{
+		{ID: "c1", Name: "read_file", Args: json.RawMessage(`{"path":"pkg/a.go","start_line":1,"end_line":25}`)},
+		{ID: "c2", Name: "read_file", Args: json.RawMessage(`{"path":"pkg/b.go"}`)},
+		{ID: "c3", Name: "read_file", Args: json.RawMessage(`{"path":"pkg/c.go"}`)},
+	})
+	if !IsDedupReceipt(results[0].ToolResult.Content) {
+		t.Fatalf("expected dedup receipt preserved, got %q", results[0].ToolResult.Content)
+	}
+	total := len(results[0].ToolResult.Content) + len(results[1].ToolResult.Content) + len(results[2].ToolResult.Content)
+	if total > cfg.TurnOutputCap {
+		t.Fatalf("turn output %d exceeded TurnOutputCap %d", total, cfg.TurnOutputCap)
+	}
+	if len(results[1].ToolResult.Content) < 800 || len(results[2].ToolResult.Content) < 800 {
+		t.Fatalf("unfair water-fill split: b=%d c=%d", len(results[1].ToolResult.Content), len(results[2].ToolResult.Content))
+	}
+}
+
+func TestOnFirstResponseNotReleasedOnStreamRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fired := 0
+		firedBeforeSecond := false
+		st := &scriptedDropStreamer{handlers: []func(int, llm.Request, func(llm.Event, error) bool){
+			func(_ int, _ llm.Request, yield func(llm.Event, error) bool) {
+				yield(llm.Event{}, &llm.HTTPError{StatusCode: 503})
+			},
+			func(_ int, _ llm.Request, yield func(llm.Event, error) bool) {
+				firedBeforeSecond = fired > 0
+				for _, ev := range textEvents("ok", "stop") {
+					if !yield(ev, nil) {
+						return
+					}
+				}
+			},
+		}}
+		cfg := RunConfig{
+			Model:           "m",
+			OnFirstResponse: func() { fired++ },
+		}
+		res, err := Run(t.Context(), st, cfg, []llm.Part{{Text: "task"}})
+		if err != nil || res.Text != "ok" || fired != 1 || firedBeforeSecond {
+			t.Fatalf("fired=%d firedBeforeSecond=%v err=%v", fired, firedBeforeSecond, err)
+		}
+	})
+}
+
+func TestEffortScopedContextFusePreservesEffortWithBoundedOutput(t *testing.T) {
+	turn := toolEvents("noop", `{}`)
+	turn[len(turn)-2].Usage = &llm.Usage{UncachedInput: 30000, Output: 2}
+	s := effortAndBoundedStreamer{&fakeStreamer{responses: [][]llm.Event{turn, textEvents("done", "stop")}}}
+	cfg := RunConfig{
+		Model: flashModel, Effort: "high", Tools: []Tool{dummyTool{}}, MaxTurns: 8, ContextWindow: 32000,
+	}
+	res, err := Run(t.Context(), s, cfg, []llm.Part{{Text: "task"}})
+	if err != nil || res.Stats.StopReason != StopReasonContextWindow || len(s.requests) != 2 {
+		t.Fatalf("stats=%+v reqs=%d err=%v", res.Stats, len(s.requests), err)
+	}
+	if s.requests[1].Effort != "high" {
+		t.Fatalf("effort-scoped bounded route mutated effort to %q on context fuse", s.requests[1].Effort)
+	}
+}
+
+func TestTurnOutputCapRestoresIntraTurnReceiptsAndEnforcesCap(t *testing.T) {
+	bodyFull := makeBodyRead("pkg/x.go", 1, 60, 100)
+	bodySub := makeBodyRead("pkg/x.go", 10, 50, 100)
+	bodyPart := makeBodyRead("pkg/x.go", 20, 75, 100)
+	batchBody := "=== [1/2] ===\n" + bodySub + "=== [2/2] ===\n" + makeBodyRead("pkg/y.go", 1, 10, 10)
+
+	cfg := RunConfig{
+		ToolOutputCap: 8192,
+		TurnOutputCap: 2200,
+		Tools: []Tool{
+			funcTool{name: "read_file", fn: func(_ context.Context, raw json.RawMessage) (string, error) {
+				switch {
+				case strings.Contains(string(raw), `"start_line":10`):
+					return bodySub, nil
+				case strings.Contains(string(raw), `"start_line":20`):
+					return bodyPart, nil
+				default:
+					return bodyFull, nil
+				}
+			}},
+			stubTool{name: "read_files", out: batchBody},
+		},
+	}
+
+	// Whole-read and inline-partial intra-turn receipts pointing to call 0 (compacted by TurnOutputCap)
+	// must be restored cleanly and still bounded within TurnOutputCap.
+	results := executeCalls(t.Context(), cfg, nil, []*llm.ToolUse{
+		{ID: "c1", Name: "read_file", Args: json.RawMessage(`{"path":"pkg/x.go","start_line":1,"end_line":60}`)},
+		{ID: "c2", Name: "read_file", Args: json.RawMessage(`{"path":"pkg/x.go","start_line":10,"end_line":50}`)},
+		{ID: "c3", Name: "read_file", Args: json.RawMessage(`{"path":"pkg/x.go","start_line":20,"end_line":75}`)},
+	})
+	total := 0
+	for i, r := range results {
+		c := r.ToolResult.Content
+		total += len(c)
+		if strings.Contains(c, dedupReceiptPrefix) {
+			t.Fatalf("call %d retained dangling intra-turn dedup receipt after sibling compaction:\n%s", i, c)
+		}
+	}
+	if total > cfg.TurnOutputCap {
+		t.Fatalf("restored intra-turn receipts bypassed TurnOutputCap: %d > %d", total, cfg.TurnOutputCap)
+	}
+
+	// Batch read_files intra-turn section receipt pointing to compacted call 0 must also be restored & bounded.
+	batchResults := executeCalls(t.Context(), cfg, nil, []*llm.ToolUse{
+		{ID: "b1", Name: "read_file", Args: json.RawMessage(`{"path":"pkg/x.go","start_line":1,"end_line":60}`)},
+		{ID: "b2", Name: "read_files", Args: json.RawMessage(`{"files":[{"path":"pkg/x.go","start_line":10,"end_line":50},{"path":"pkg/y.go"}]}`)},
+	})
+	batchTotal := len(batchResults[0].ToolResult.Content) + len(batchResults[1].ToolResult.Content)
+	if strings.Contains(batchResults[1].ToolResult.Content, dedupReceiptPrefix) {
+		t.Fatalf("batch retained dangling intra-turn receipt:\n%s", batchResults[1].ToolResult.Content)
+	}
+	if batchTotal > cfg.TurnOutputCap {
+		t.Fatalf("restored batch result bypassed TurnOutputCap: %d > %d", batchTotal, cfg.TurnOutputCap)
+	}
+}
+
+func TestOnToolResultsSeesPostCompactionAndSkipsDisabledTurns(t *testing.T) {
+	store := &OutputStore{Dir: t.TempDir()}
+	defer store.Close()
+	big := makeBodyRead("pkg/big.go", 1, 80, 80) // > 2500 bytes -> compacted under ToolOutputCap=1024
+	var observed [][]string
+	s := &fakeStreamer{responses: [][]llm.Event{
+		toolEvents("read_file", `{"path":"pkg/big.go"}`),
+		toolEvents("read_file", `{"path":"pkg/big.go"}`), // turn 2 has turnsLeft=1 -> limit_reminder disabled on turn 2? MaxTurns=3 -> turn 1 triggers limit_reminder -> turn 2 is toolsDisabled
+		textEvents("done", "stop"),
+	}}
+	cfg := RunConfig{
+		Model:         "m",
+		MaxTurns:      3,
+		ToolOutputCap: 1024,
+		Tools:         []Tool{stubTool{name: "read_file", out: big}, store},
+		OnToolResults: func(_ []llm.Message, _ []*llm.ToolUse, results []llm.Part) {
+			var contents []string
+			for _, p := range results {
+				if p.ToolResult != nil {
+					contents = append(contents, p.ToolResult.Content)
+				}
+			}
+			observed = append(observed, contents)
+		},
+	}
+	res, err := Run(t.Context(), s, cfg, []llm.Part{{Text: "task"}})
+	if err != nil || res.Text != "done" {
+		t.Fatalf("res=%+v err=%v", res, err)
+	}
+	if len(observed) != 1 || len(observed[0]) != 1 {
+		t.Fatalf("expected OnToolResults once (skipping disabled turn), got %d calls", len(observed))
+	}
+	if !strings.HasSuffix(observed[0][0], compactedSuffix) || len(observed[0][0]) > 1024 {
+		t.Fatalf("OnToolResults did not see post-compaction content (len=%d)", len(observed[0][0]))
 	}
 }

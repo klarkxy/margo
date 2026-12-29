@@ -101,7 +101,7 @@ go build -o margo-tray ./cmd/margo-tray
 ./margo-tray
 ```
 
-托盘应用会连接已在运行的本地服务，或自动拉起本地服务（`margo-tray serve`）；窗口未显示时，从托盘菜单选择**打开 Margo**。
+将两个程序放在同一目录，用 `margo gui` 打开窗口。在**执行中**选择 PR，可以查看审查方向和每个 Worker 的流式输出。关闭窗口会隐藏到托盘，退出托盘时可选择停止或保留后台服务。也可以在终端运行 `margo serve stop` 停止服务。
 
 ## 下一步
 

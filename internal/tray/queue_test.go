@@ -18,7 +18,7 @@ import (
 
 func TestCurrentQueueShortcuts(t *testing.T) {
 	f := sampleClient()
-	a, tt := newWindow(f)
+	a, tt := newWindow(t, f)
 	if rows := a.visiblePRs(); len(rows) != 2 {
 		t.Fatalf("a routine rule skip should not require action: %d", len(rows))
 	}
@@ -175,7 +175,7 @@ func TestQueueHealthShowsFailedScanAndRecovery(t *testing.T) {
 	last := time.Now().Add(-time.Hour)
 	f.status.Health = &api.DaemonHealth{LastSuccessfulPollAt: &last, PollSummary: &api.PollSummary{FailureKind: "identity"}}
 	f.status.Alerts = api.ServiceAlerts(f.status, time.Now())
-	a, tt := newWindow(f)
+	a, tt := newWindow(t, f)
 	if !tt.HasText(a.T("alert.poll_identity")) || !tt.HasText(fmtClock(last)) || !summarize(a.snap).degraded {
 		t.Fatalf("failed scan not visible: %q", tt.Texts())
 	}
@@ -229,7 +229,7 @@ func TestQueueFirstPartialRefreshKeepsReadableRows(t *testing.T) {
 			f.prs, f.drafts = []engine.PRView{row}, nil
 			a := NewApp(f)
 			a.SetWindowVisible(true)
-			tt := ui.NewTester(a.View, 1180, 760)
+			tt := openTester(t, a.View, 1180, 760, ui.TesterOptions{})
 			refresh := func() {
 				t.Helper()
 				if events, err := a.Refresh(t.Context()); err != nil || len(events) != 0 {
@@ -265,14 +265,13 @@ func TestQueueUnknownAttentionMenuAndBadge(t *testing.T) {
 			f := &queueRefreshClient{fakeClient: sampleClient()}
 			f.status.Language = lang
 			a := NewApp(f)
-			tt := ui.NewTester(a.navigation, 200, 820)
+			tt := openTester(t, a.navigation, 200, 820, ui.TesterOptions{})
 			check := func(known bool, attention int) {
 				t.Helper()
 				if _, err := a.Refresh(t.Context()); err != nil && !f.offline {
 					t.Fatal(err)
 				}
-				a.drain()
-				tt.Frame()
+				syncFrame(a, tt)
 				_, inbox := a.MenuStatus()
 				if !known {
 					if inbox != a.T("tray.inboxUnknown") || strings.Count(strings.Join(tt.Texts(), ""), "—") != len(queueScopes)+1 {
@@ -445,13 +444,13 @@ func TestQueueScanAlertOpensRepositoryList(t *testing.T) {
 	for _, code := range []string{"poll_timeout", "poll_failed", "scan_failed"} {
 		a.snap.Status.Alerts = []api.Alert{{Code: code, Count: 1}}
 		a.setup.force = true
-		a.repos.tab, a.repos.selected, a.repos.query = 1, "old/repo", "old"
+		a.repos.selected, a.repos.query = "old/repo", "old"
 		a.collectAlerts()[0].run()
 		want := repoFilterAll
 		if code == "scan_failed" {
 			want = repoFilterProblem
 		}
-		if a.setupNeeded() || a.page != string(PageRepos) || a.repos.tab != 0 || a.repos.filter != want || a.repos.selected != "" || a.repos.query != "" {
+		if a.setupNeeded() || a.page != string(PageRepos) || a.repos.filter != want || a.repos.selected != "" || a.repos.query != "" {
 			t.Errorf("%s left scan details hidden", code)
 		}
 	}

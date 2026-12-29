@@ -23,6 +23,47 @@ type serviceClaim struct {
 	login    string
 }
 
+func Stop(ctx context.Context) error {
+	client, err := api.DiscoverContext(ctx)
+	if errors.Is(err, api.ErrNotRunning) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	status, err := client.Status(ctx)
+	if err != nil {
+		return err
+	}
+	if status.CanStop {
+		if err := client.StopService(ctx, status); err != nil {
+			return err
+		}
+		dir, err := store.StateDir()
+		if err != nil {
+			return err
+		}
+		owner := flock.New(filepath.Join(dir, "serve.lock"))
+		if err := waitForOwner(ctx, owner, status.HandoffID); err != nil {
+			return err
+		}
+		return owner.Unlock()
+	}
+	target, err := api.HandoffTarget(status)
+	if err != nil {
+		return err
+	}
+	dir, err := store.StateDir()
+	if err != nil {
+		return err
+	}
+	claim, err := claimService(ctx, dir, target, gh.NewClientFor)
+	if err != nil {
+		return err
+	}
+	return claim.Unlock()
+}
+
 // Keep opportunistic CLI and tray starts out of the gap between owners.
 // The startup lock is held only until the normal lifetime lock is acquired.
 // A failed candidate never asks a different instance to stop.

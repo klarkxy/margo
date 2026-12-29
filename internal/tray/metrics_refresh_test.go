@@ -48,7 +48,7 @@ func TestMetricsRefreshKeepsSuccessfulTimeAndRespectsRange(t *testing.T) {
 	a := NewApp(f)
 	a.SetWindowVisible(true)
 	a.navigate(PageUsage)
-	tt := ui.NewTester(a.View, 1180, 760)
+	tt := openTester(t, a.View, 1180, 760, ui.TesterOptions{})
 	refresh := func() {
 		t.Helper()
 		a.requestReload(func(r *reloadFlags) { r.metrics = true })
@@ -114,7 +114,7 @@ func TestLiveRefreshRejectsStaleWorkersAndRecovers(t *testing.T) {
 	f.live = sampleLiveWorkers()
 	a := NewApp(f)
 	a.SetWindowVisible(true)
-	tt := ui.NewTester(a.View, 1180, 760)
+	tt := openTester(t, a.View, 1180, 760, ui.TesterOptions{})
 	refresh := func() {
 		t.Helper()
 		if _, err := a.Refresh(t.Context()); err != nil {
@@ -124,7 +124,7 @@ func TestLiveRefreshRejectsStaleWorkersAndRecovers(t *testing.T) {
 	}
 	refresh()
 	a.openPR("klarkxy/margo", 414)
-	tt.Frame()
+	syncFrame(a, tt)
 	refresh()
 	if !tt.HasText(a.Tf("pr.progress", 1, 1)) || !tt.HasText("read_file") || tt.HasText("Unrelated job") || !tt.HasText("HTTP 429") {
 		t.Fatalf("live worker status: %v", tt.Texts())
@@ -243,8 +243,8 @@ func TestTodayHidesYesterdayWhileRefreshFails(t *testing.T) {
 	if _, err := a.Refresh(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	tt := ui.NewTester(a.View, 1180, 760)
-	tt.Frame()
+	tt := openTester(t, a.View, 1180, 760, ui.TesterOptions{})
+	settleFrames(tt)
 	if !tt.HasText("metrics unreachable") || tt.HasText("90.0%") || tt.HasText(a.Tf("usage.updated", fmtClock(yesterday))) {
 		t.Fatal("yesterday's totals or timestamp shown after today's failure")
 	}
@@ -253,9 +253,9 @@ func TestTodayHidesYesterdayWhileRefreshFails(t *testing.T) {
 func TestLivePollDuringFrameAndOnExit(t *testing.T) {
 	f := sampleClient()
 	f.live = sampleLiveWorkers()
-	a, tt := newWindow(f)
+	a, tt := newWindow(t, f)
 	a.openPR("klarkxy/margo", 414)
-	tt.Frame()
+	syncFrame(a, tt)
 	refresh := func() {
 		t.Helper()
 		if _, err := a.Refresh(t.Context()); err != nil {
@@ -268,7 +268,7 @@ func TestLivePollDuringFrameAndOnExit(t *testing.T) {
 	s := *a.snap
 	s.PRsErr = errors.New("retry")
 	a.snap = &s
-	tt.Frame()
+	syncFrame(a, tt)
 	polled := false
 	a.Wake = func() {
 		polled = true
@@ -291,7 +291,7 @@ func TestLivePollDuringFrameAndOnExit(t *testing.T) {
 		t.Fatal("live data did not reload on return")
 	}
 	a.openPR("fei-craft/ds-bot", 4616)
-	tt.Frame()
+	syncFrame(a, tt)
 	refresh()
 	if a.hints.live || a.last.LiveLoaded || len(a.last.Live.Workers) != 0 {
 		t.Fatal("stopped review kept polling workers")

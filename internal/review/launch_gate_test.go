@@ -332,3 +332,103 @@ func TestWarmPlannerDoesNotSerializeVerbatimReviewers(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestLaunchGateDeferredArmDoesNotExpireDuringQueueWait(t *testing.T) {
+	gate := newLaunchGateWithTimeout(30 * time.Millisecond)
+	leader, err := gate.AcquireDeferred(context.Background())
+	if err != nil || !leader.isLeader {
+		t.Fatalf("leader AcquireDeferred failed: isLeader=%v err=%v", leader.isLeader, err)
+	}
+	defer leader.release()
+
+	siblingWoke := make(chan struct{})
+	go func() {
+		l, err := gate.AcquireDeferred(context.Background())
+		if err == nil {
+			defer l.release()
+			close(siblingWoke)
+		}
+	}()
+
+	// Simulate pool queue wait longer than holdTimeout before arm() is called.
+	time.Sleep(60 * time.Millisecond)
+	select {
+	case <-siblingWoke:
+		t.Fatal("sibling woke before leader armed holdTimeout")
+	default:
+	}
+
+	leader.arm()
+	select {
+	case <-siblingWoke:
+	case <-time.After(time.Second):
+		t.Fatal("sibling stayed blocked after armed holdTimeout expired")
+	}
+}
+
+func TestLaunchGateHandoffTransfersLeadershipOnSpill(t *testing.T) {
+	gate := newLaunchGateWithTimeout(time.Minute)
+	leader, err := gate.AcquireDeferred(context.Background())
+	if err != nil || !leader.isLeader {
+		t.Fatalf("leader AcquireDeferred failed: %v", err)
+	}
+	defer leader.release()
+
+	gotLeader := make(chan launchGateLease, 2)
+	gotFollower := make(chan struct{}, 2)
+	for range 2 {
+		go func() {
+			l, err := gate.AcquireDeferred(context.Background())
+			if err != nil {
+				return
+			}
+			if l.isLeader {
+				gotLeader <- l
+			} else {
+				gotFollower <- struct{}{}
+			}
+		}()
+	}
+
+	time.Sleep(25 * time.Millisecond)
+	// First leader spills to overflow -> handoff transfers leadership to exactly ONE sibling.
+	leader.handoff()
+	// Subsequent defer release from spilled leader must NOT open the barrier.
+	leader.release()
+
+	var second launchGateLease
+	select {
+	case second = <-gotLeader:
+	case <-time.After(time.Second):
+		t.Fatal("no sibling claimed leadership after handoff")
+	}
+
+	time.Sleep(25 * time.Millisecond)
+	select {
+	case <-gotFollower:
+		t.Fatal("other sibling woke before second leader released barrier")
+	default:
+	}
+
+	second.release()
+	select {
+	case <-gotFollower:
+	case <-time.After(time.Second):
+		t.Fatal("remaining sibling did not wake after second leader released")
+	}
+}
+
+func TestNewLaunchGateForIdleBoundsHoldTimeout(t *testing.T) {
+	if got := newLaunchGateForIdle(0).holdTimeout; got != defaultLaunchGateHoldTimeout {
+		t.Fatalf("idle=0 hold=%v want %v", got, defaultLaunchGateHoldTimeout)
+	}
+	if got := newLaunchGateForIdle(20 * time.Second).holdTimeout; got != minLaunchGateHoldTimeout {
+		t.Fatalf("idle=20s hold=%v want %v", got, minLaunchGateHoldTimeout)
+	}
+	if got := newLaunchGateForIdle(90 * time.Second).holdTimeout; got != 45*time.Second {
+		t.Fatalf("idle=90s hold=%v want 45s", got)
+	}
+	if got := newLaunchGateForIdle(5 * time.Minute).holdTimeout; got != maxLaunchGateHoldTimeout {
+		t.Fatalf("idle=5m hold=%v want %v", got, maxLaunchGateHoldTimeout)
+	}
+}

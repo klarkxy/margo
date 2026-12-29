@@ -601,7 +601,7 @@ func TestBaseGrepLongPathListUsesFullTreeFallback(t *testing.T) {
 
 	env := Env{RepoDir: dir, Base: base, Worktree: true}
 	out := callTool(t, env, "grep", `{"pattern":"long_path_needle","mode":"files","base":true}`)
-	if !strings.HasPrefix(out, "SIDE: base\nREVISION: "+base+"\n") || !strings.Contains(out, "Found 100 files (showing 100, offset 0)\n") {
+	if !strings.HasPrefix(out, "SIDE: base\nREVISION: "+base+"\n") || !strings.Contains(out, "Found 100 files (showing 40, offset 0)\n") {
 		t.Fatalf("long path base grep failed:\n%s", out)
 	}
 }

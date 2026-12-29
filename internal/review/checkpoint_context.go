@@ -185,7 +185,7 @@ func hasHiddenDiffReferences(msgs []llm.Message, start int, common CommonPrompts
 
 func plannerInitial(opts Options, common CommonPrompts, history []llm.Message) []llm.Part {
 	hints := plannerHints(common.changeHintsFor(opts.Input), history)
-	task := planTaskWithOptionsAndMax(opts.Input, hints, opts.Language, opts.Experiments.ReasoningFirst, opts.effectiveScaleBudget().MaxDirections)
+	task := planTaskWithOptions(opts.Input, hints, opts.Language, opts.Experiments.ReasoningFirst)
 	return []llm.Part{{Kind: llm.PartText, Text: task}}
 }
 
@@ -220,7 +220,7 @@ func stripLegacyWrapUp(messages []llm.Message) {
 			continue
 		}
 		switch msg.Parts[n-1].Text {
-		case defaultPeerWrapUpMessage, defaultSoftBudgetWrapUpMessage, defaultSoftTimeWrapUpMessage, defaultSoftTurnWrapUpMessage, surveyTimeMessage, surveyTurnMessage, directionOutputMessage:
+		case defaultPeerWrapUpMessage, defaultSoftBudgetWrapUpMessage, defaultSoftTimeWrapUpMessage, legacyReviewerTurnMessage, surveyTimeMessage, legacySurveyTurnMessage, surveyTurnMessage, surveySecondTurnMessage, directionOutputMessage:
 			messages[i].Parts = msg.Parts[: n-1 : n-1]
 		}
 	}

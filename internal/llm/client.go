@@ -10,11 +10,11 @@ import (
 	"iter"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/klarkxy/margo/internal/store"
@@ -41,31 +41,74 @@ type Client struct {
 	UserAgent   string
 	IdleTimeout time.Duration
 
-	chatCacheKeyRejected atomic.Bool
-	rejectedFields       sync.Map
+	rejectedFields sync.Map
 }
 
 type rejectedFieldKey struct {
+	baseURL  string
 	protocol string
 	field    string
 	model    string
 }
 
-func (c *Client) isFieldRejected(protocol, field, model string) bool {
-	_, ok := c.rejectedFields.Load(rejectedFieldKey{
+var (
+	rejectedFieldsMu    sync.RWMutex
+	rejectedFieldsCache = map[rejectedFieldKey]struct{}{}
+)
+
+func ResetRejectedFieldsForTest() {
+	rejectedFieldsMu.Lock()
+	clear(rejectedFieldsCache)
+	rejectedFieldsMu.Unlock()
+}
+
+func rejectedFieldBaseURL(raw string) string {
+	base := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if base == "" {
+		return ""
+	}
+	if u, err := url.Parse(base); err == nil && u.Scheme != "" && u.Host != "" {
+		u.Scheme = strings.ToLower(u.Scheme)
+		u.Host = strings.ToLower(u.Host)
+		u.Path = strings.TrimSuffix(strings.TrimRight(u.Path, "/"), "/v1")
+		u.RawPath = ""
+		return u.String()
+	}
+	return strings.TrimSuffix(base, "/v1")
+}
+
+func rejectedFieldCacheKey(baseURL, protocol, field, model string) rejectedFieldKey {
+	return rejectedFieldKey{
+		baseURL:  rejectedFieldBaseURL(baseURL),
 		protocol: protocol,
 		field:    field,
 		model:    strings.ToLower(strings.TrimSpace(model)),
-	})
+	}
+}
+
+func (c *Client) isFieldRejected(protocol, field, model string) bool {
+	key := rejectedFieldCacheKey(c.Provider.BaseURL, protocol, field, model)
+	if _, ok := c.rejectedFields.Load(key); ok {
+		return true
+	}
+	if key.baseURL == "" {
+		return false
+	}
+	rejectedFieldsMu.RLock()
+	_, ok := rejectedFieldsCache[key]
+	rejectedFieldsMu.RUnlock()
 	return ok
 }
 
 func (c *Client) markFieldRejected(protocol, field, model string) {
-	c.rejectedFields.Store(rejectedFieldKey{
-		protocol: protocol,
-		field:    field,
-		model:    strings.ToLower(strings.TrimSpace(model)),
-	}, struct{}{})
+	key := rejectedFieldCacheKey(c.Provider.BaseURL, protocol, field, model)
+	c.rejectedFields.Store(key, struct{}{})
+	if key.baseURL == "" {
+		return
+	}
+	rejectedFieldsMu.Lock()
+	rejectedFieldsCache[key] = struct{}{}
+	rejectedFieldsMu.Unlock()
 }
 
 var defaultHTTPTransport = newSharedTransport()
@@ -147,54 +190,25 @@ func endpoint(base, path string) string {
 	return base + path
 }
 
+func firstUserText(messages []Message) string {
+	for _, m := range messages {
+		if m.Role != "user" {
+			continue
+		}
+		for _, p := range m.Parts {
+			if p.Kind == PartText {
+				return p.Text
+			}
+		}
+	}
+	return ""
+}
+
 func effectiveSessionID(req Request) string {
 	if req.SessionID != "" {
 		return req.SessionID
 	}
 	return PromptCacheKey(req.System, firstUserText(req.Messages))
-}
-
-func (c *Client) newRequest(ctx context.Context, protocol string, payload any, sessionID string) (*http.Request, error) {
-	var path string
-	switch protocol {
-	case ProtocolOpenAIChat:
-		path = "/v1/chat/completions"
-	case ProtocolOpenAIResponses:
-		path = "/v1/responses"
-	case ProtocolAnthropic:
-		path = "/v1/messages"
-	default:
-		return nil, fmt.Errorf("unknown protocol %q", protocol)
-	}
-	if _, err := ValidateBaseURL(c.Provider.BaseURL); err != nil {
-		return nil, fmt.Errorf("provider %q: %w", c.Provider.Name, err)
-	}
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return nil, err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint(c.Provider.BaseURL, path), bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "text/event-stream")
-	if c.UserAgent != "" {
-		req.Header.Set("User-Agent", c.UserAgent)
-	}
-	if key := apiKey(c.Provider); key != "" {
-		req.Header.Set("Authorization", "Bearer "+key)
-		if protocol == ProtocolAnthropic {
-			req.Header.Set("x-api-key", key)
-		}
-	}
-	if sessionID != "" {
-		req.Header.Set("session_id", sessionID)
-	}
-	if protocol == ProtocolAnthropic {
-		req.Header.Set("anthropic-version", "2023-06-01")
-	}
-	return req, nil
 }
 
 type streamBody struct {
@@ -222,7 +236,7 @@ func notifyUnauthorized(ctx context.Context) {
 	}
 }
 
-// ObserveStreamResult also covers streamers that do not use Client.post.
+// ObserveStreamResult also covers streamers that do not use Client.doModelRequest.
 // A late completion is billed by the caller but cannot signal recovery.
 func ObserveStreamResult(ctx context.Context, err error) {
 	if err != nil {
@@ -237,19 +251,10 @@ func ObserveStreamResult(ctx context.Context, err error) {
 	}
 }
 
-func (c *Client) post(ctx context.Context, protocol string, payload any, sessionID string, idle time.Duration) (*http.Response, error) {
-	req, err := c.newRequest(ctx, protocol, payload, sessionID)
-	if err != nil {
-		return nil, &RequestError{Err: err}
-	}
+func (c *Client) doModelRequest(ctx context.Context, protocol string, req *http.Request, idle time.Duration) (*http.Response, context.CancelFunc, error) {
 	httpClient := c.httpClient()
-	if c.Provider.InstanceID != "" {
-		if err := verifyMagpieIdentity(ctx, c.Provider.BaseURL, c.Provider.InstanceID, httpClient); err != nil {
-			return nil, fmt.Errorf("provider %q: %w", c.Provider.Name, err)
-		}
-	}
-	// The SSE reader cannot detect silence before the first response
-	// headers. The caller's turn deadline still covers the response body.
+	// Bound the wait for headers. The SSE reader takes over idle detection
+	// once the response starts.
 	sendCtx, cancel := context.WithCancel(ctx)
 	timer := time.AfterFunc(idle, cancel)
 	resp, err := httpClient.Do(req.WithContext(sendCtx))
@@ -260,15 +265,15 @@ func (c *Client) post(ctx context.Context, protocol string, payload any, session
 			resp.Body.Close()
 		}
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, nil, ctx.Err()
 		}
 		if expired {
-			return nil, &StreamIdleError{Idle: idle, BeforeHeaders: true}
+			return nil, nil, &StreamIdleError{Idle: idle, BeforeHeaders: true}
 		}
 		if isTransientTransportError(err) {
-			return nil, &TransportError{Err: err}
+			return nil, nil, &TransportError{Err: err}
 		}
-		return nil, &RequestError{Err: err}
+		return nil, nil, &RequestError{Err: err}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		// A stalled error body must not conceal an explicit rejection or
@@ -283,29 +288,197 @@ func (c *Client) post(ctx context.Context, protocol string, payload any, session
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		bodyTimer.Stop()
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, nil, ctx.Err()
 		}
 		e := newProviderHTTPError(resp.StatusCode, resp.Header, received, string(b), apiKey(c.Provider))
-		if resp.StatusCode == 400 || resp.StatusCode == 422 {
-			lowerBody := strings.ToLower(e.Body)
-			switch protocol {
-			case ProtocolOpenAIChat:
-				e.chatCacheKeyRejected = strings.Contains(lowerBody, "prompt_cache_key") || fieldRejectedError(b, "prompt_cache_key")
-				e.chatReasoningEffortRejected = isUnsupportedFieldError(b, lowerBody, "reasoning_effort")
-			case ProtocolOpenAIResponses:
-				if !strings.Contains(lowerBody, "encrypted_content") && !strings.Contains(lowerBody, "include") {
-					e.responsesReasoningRejected = isUnsupportedFieldError(b, lowerBody, "reasoning.effort", "reasoning")
-				} else if strings.Contains(lowerBody, "reasoning.effort") {
-					e.responsesReasoningRejected = isUnsupportedFieldError(b, lowerBody, "reasoning.effort")
-				}
-			case ProtocolAnthropic:
-				e.anthropicThinkingRejected = isUnsupportedFieldError(b, lowerBody, "thinking", "budget_tokens")
-			}
-		}
-		return nil, e
+		classifyHTTPFieldRejection(e, protocol, b)
+		return nil, nil, e
 	}
 	resp.Body = &streamBody{ReadCloser: resp.Body, cancel: cancel}
-	return resp, nil
+	return resp, cancel, nil
+}
+
+func classifyHTTPFieldRejection(e *HTTPError, protocol string, rawBody []byte) {
+	if e == nil || (e.StatusCode != 400 && e.StatusCode != 422) {
+		return
+	}
+	lowerBody := strings.ToLower(e.Body)
+	switch protocol {
+	case ProtocolOpenAIChat:
+		e.chatCacheKeyRejected = strings.Contains(lowerBody, "prompt_cache_key") || fieldRejectedError(rawBody, "prompt_cache_key")
+		e.chatReasoningEffortRejected = isUnsupportedFieldError(rawBody, lowerBody, "reasoning_effort")
+	case ProtocolOpenAIResponses:
+		if !strings.Contains(lowerBody, "encrypted_content") && !strings.Contains(lowerBody, "include") {
+			e.responsesReasoningRejected = isUnsupportedFieldError(rawBody, lowerBody, "reasoning.effort", "reasoning")
+		} else if strings.Contains(lowerBody, "reasoning.effort") {
+			e.responsesReasoningRejected = isUnsupportedFieldError(rawBody, lowerBody, "reasoning.effort")
+		}
+	case ProtocolAnthropic:
+		e.anthropicThinkingRejected = isUnsupportedFieldError(rawBody, lowerBody, "thinking", "budget_tokens")
+	}
+}
+
+func fieldRejectedError(body []byte, field string) bool {
+	var failure struct {
+		Error struct {
+			Param string `json:"param"`
+		} `json:"error"`
+		Detail []struct {
+			Loc []any `json:"loc"`
+		} `json:"detail"`
+	}
+	if json.Unmarshal(body, &failure) != nil {
+		return false
+	}
+	if failure.Error.Param == field {
+		return true
+	}
+	for _, detail := range failure.Detail {
+		for _, loc := range detail.Loc {
+			if loc == field {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isUnsupportedFieldError reports whether an HTTP 400/422 error body indicates
+// that one of fields is unknown/unsupported as a request parameter (rather than
+// an invalid enum value or a combination conflict with another parameter such
+// as tool_choice or max_tokens).
+func isUnsupportedFieldError(body []byte, sanitizedLower string, fields ...string) bool {
+	var failure struct {
+		Error struct {
+			Type    string `json:"type"`
+			Code    string `json:"code"`
+			Param   string `json:"param"`
+			Message string `json:"message"`
+		} `json:"error"`
+		Detail []struct {
+			Type string `json:"type"`
+			Loc  []any  `json:"loc"`
+			Msg  string `json:"msg"`
+		} `json:"detail"`
+	}
+	parsed := json.Unmarshal(body, &failure) == nil
+
+	matchesField := func(s string) bool {
+		lower := strings.ToLower(s)
+		for _, f := range fields {
+			if lower == f || strings.Contains(lower, f) {
+				return true
+			}
+		}
+		return false
+	}
+
+	paramMatch := false
+	locMatch := false
+	locExtra := false
+	locValueErr := false
+	msgLower := sanitizedLower
+	if parsed {
+		if failure.Error.Message != "" {
+			msgLower = strings.ToLower(failure.Error.Message)
+		}
+		if failure.Error.Param != "" && matchesField(failure.Error.Param) {
+			paramMatch = true
+		}
+		for _, detail := range failure.Detail {
+			hit := false
+			for _, loc := range detail.Loc {
+				if s, ok := loc.(string); ok && matchesField(s) {
+					hit = true
+					break
+				}
+			}
+			if !hit {
+				continue
+			}
+			locMatch = true
+			dType := strings.ToLower(detail.Type)
+			dMsg := strings.ToLower(detail.Msg)
+			if strings.Contains(dType, "enum") || strings.Contains(dType, "literal") || strings.Contains(dType, "value_error") {
+				locValueErr = true
+			}
+			if dType == "extra_forbidden" || containsAnySubstr(dMsg,
+				"extra", "not permitted", "unknown", "unsupported", "unrecognized", "not allowed", "unexpected",
+			) {
+				locExtra = true
+			}
+		}
+	}
+
+	if !paramMatch && !locMatch && !matchesField(msgLower) {
+		return false
+	}
+	if locValueErr {
+		return false
+	}
+	if parsed {
+		switch strings.ToLower(strings.TrimSpace(failure.Error.Code)) {
+		case "invalid_value", "invalid_enum", "enum":
+			return false
+		}
+	}
+	// Reject value/range errors and cross-parameter conflicts so they never
+	// disable effort/thinking permanently for the model.
+	if containsAnySubstr(msgLower,
+		"invalid value",
+		"must be one of",
+		"supported values",
+		"allowed values",
+		"valid values",
+		"expected one of",
+		"tool_choice",
+		"cannot be used with",
+		"cannot be combined",
+		"max_tokens",
+		"must be greater than",
+		"must be less than",
+		"at least",
+		"minimum",
+		"maximum",
+	) {
+		return false
+	}
+
+	if locExtra {
+		return true
+	}
+	if parsed {
+		switch strings.ToLower(strings.TrimSpace(failure.Error.Code)) {
+		case "unknown_parameter", "unsupported_parameter", "extra_forbidden", "unrecognized_request_argument":
+			return true
+		}
+	}
+	return containsAnySubstr(msgLower,
+		"unknown parameter",
+		"unknown field",
+		"unrecognized",
+		"extra field",
+		"extra inputs are not permitted",
+		"unexpected keyword",
+		"unexpected field",
+		"additional properties are not allowed",
+		"unsupported parameter",
+		"unsupported field",
+		"unsupported option",
+		"not supported",
+		"does not support",
+		"not allowed",
+		"not permitted",
+	)
+}
+
+func containsAnySubstr(s string, subs ...string) bool {
+	for _, sub := range subs {
+		if strings.Contains(s, sub) {
+			return true
+		}
+	}
+	return false
 }
 
 func parseRetryAfter(header http.Header, now time.Time) time.Duration {

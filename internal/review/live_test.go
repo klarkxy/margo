@@ -11,6 +11,40 @@ import (
 	"github.com/klarkxy/margo/internal/llm"
 )
 
+func TestLiveDirectionsSurviveWorkerEviction(t *testing.T) {
+	tracker := NewLiveTracker()
+	now := time.Now()
+	tracker.now = func() time.Time { return now }
+	plan := []Direction{
+		{Name: "scope", Focus: "review coverage", Questions: []string{"Covered?"}, Files: []string{"main.go", ".env.local"}},
+		{Name: "queue"}, {Name: "replay"}, {Name: "pending"},
+	}
+	clearPlan := tracker.trackDirections("first", plan)
+	worker := tracker.StartWorker("first", "o/r#1", "reviewer-d1", "reviewer", "1. scope", "model")
+	worker.Finish(nil)
+	tracker.finishDirection("first", &reviewerOutcome{group: 1})
+	tracker.finishDirection("first", &reviewerOutcome{group: 2, reused: true})
+	tracker.finishDirection("first", &reviewerOutcome{group: 3, err: context.DeadlineExceeded})
+	now = now.Add(2 * time.Minute)
+	if len(tracker.Snapshot()) != 0 || tracker.Directions("second") != nil {
+		t.Fatal("unexpected retained worker or plan from another attempt")
+	}
+	rows := tracker.Directions("first")
+	if len(rows) != 4 || rows[0].WorkerName != "reviewer-d1" || rows[0].Label != "1. scope" || rows[0].State != "done" ||
+		rows[1].State != "reused" || rows[2].State != "failed" || rows[3].State != "" || len(rows[0].Files) != 1 {
+		t.Fatalf("directions = %+v", rows)
+	}
+	rows[0].Questions[0] = "changed"
+	plan[0].Files[0] = "changed"
+	if row := tracker.Directions("first")[0]; row.Questions[0] != "Covered?" || row.Files[0] != "main.go" {
+		t.Fatal("mutable plan leaked")
+	}
+	clearPlan()
+	if tracker.Directions("first") != nil {
+		t.Fatal("plan retained beyond review")
+	}
+}
+
 func TestWorkerPoolSnapshotReportsBucketsAndWaiters(t *testing.T) {
 	pool := NewWorkerPool(3)
 	pool.SetPolicy(
@@ -109,12 +143,18 @@ func TestLiveTrackerLifecycleCoalescingAndReplay(t *testing.T) {
 	w.Finish(nil)
 
 	var ops []string
-	var sawAppend bool
+	var sawAppend, sawUsage bool
 	for pkt := range ch {
 		ops = append(ops, pkt.Op)
+		if pkt.Entry != nil && pkt.Entry.Kind == "turn_done" && pkt.Entry.Usage.UncachedInput == 100 && pkt.Entry.Usage.Output == 25 {
+			sawUsage = true
+		}
 		if pkt.Op == "append" && pkt.Entry != nil && pkt.Entry.Text == "world" {
 			sawAppend = true
 		}
+	}
+	if !sawUsage {
+		t.Fatal("turn usage missing from worker stream")
 	}
 	if !sawAppend {
 		t.Fatalf("expected live append packet for coalesced delta, got ops=%v", ops)

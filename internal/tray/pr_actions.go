@@ -9,52 +9,70 @@ import (
 	"strconv"
 	"strings"
 
+	cuiChoice "github.com/ELY-Open-Source/CrychicUI/choice"
+	"github.com/ELY-Open-Source/CrychicUI/layout"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/engine"
+	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/store"
 )
 
-func (a *App) prActions(c *ui.Context, it PRItem, d *prDetails) {
-	disabled := !a.canAct() || a.isBusy("pr.action") || a.isBusy("pr.preview")
-	ui.Row(c).FillWidth().Wrap().Gap(sp2).AlignItems(ui.Center).Children(func() {
+func (a *App) prActions(it PRItem, d *prDetails) {
+	disabled := func() bool {
+		a.watch()
+		return !a.canAct() || a.isBusy("pr.action") || a.isBusy("pr.preview")
+	}
+	ui.Row().Style(fillW, s.Wrap(true), s.Gap(sp2), s.Align(s.Center)).Children(func() {
 		switch {
 		case it.Attention == attnReconcile:
-			if ui.PrimaryButton(c, a.T("pr.reconcile")).Disabled(disabled).Clicked() {
+			primaryButton(a.T("pr.reconcile"), func() {
 				a.askReview(it, "reconcile")
-			}
+			}).Disabled(disabled)
 		case it.Kind == kindRunning && (it.View.Publishing || it.Draft != nil && it.Draft.Posting):
-			muted(c, a.T("stage.publishing"))
+			muted(a.T("stage.publishing"))
 		case it.Kind == kindRunning || it.View.Request != nil:
-			if a.targetButton(ui.Button(c, a.T("pr.stop")), disabled).Clicked() {
+			a.targetButtonDyn(actionButton(a.T("pr.stop"), func() {
 				a.askReview(it, "stop")
-			}
+			}), disabled)
 		case it.Draft != nil && it.Draft.Status == store.DraftOpen && it.Kind != kindClosed:
-			if ui.PrimaryButton(c, a.T("pr.publish")).Disabled(disabled || !a.snap.Status.Workbench || !d.readyToPost(it)).Clicked() {
+			primaryButton(a.T("pr.publish"), func() {
 				a.previewPublication(it, d)
-			}
-			if dangerButton(c, a.T("pr.discard")).Disabled(disabled).Clicked() {
+			}).Disabled(func() bool {
+				return disabled() || !a.snap.Status.Workbench || !d.readyToPost(it)
+			})
+			dangerButton(a.T("pr.discard"), func() {
 				a.askReview(it, "discard")
-			}
+			}).Disabled(disabled)
 		case it.Kind == kindFailed && it.Attention == attnFailed:
-			if modelFailure(it.failureAttempt()) && ui.Button(c, a.T("failure.models")).Clicked() {
-				a.jumpSettings("models")
+			if modelFailure(it.failureAttempt()) {
+				actionButton(a.T("failure.models"), func() {
+					a.jumpSettings("models")
+				})
 			}
-			_, retryable := a.retryTarget(it)
-			if a.targetButton(ui.PrimaryButton(c, a.T("common.retry")), disabled || !retryable).Clicked() {
+			a.targetButtonDyn(primaryButton(a.T("common.retry"), func() {
 				a.reviewAgain(it)
-			}
+			}), func() bool {
+				_, retryable := a.retryTarget(it)
+				return disabled() || !retryable
+			})
 		case it.Kind != kindClosed:
-			if ui.Button(c, a.T("pr.review")).Disabled(disabled).Clicked() {
+			actionButton(a.T("pr.review"), func() {
 				a.reviewAgain(it)
-			}
+			}).Disabled(disabled)
 		}
-		if ui.Button(c, a.T("common.openGH")).Disabled(a.OpenURL == nil).Clicked() {
-			a.toastErr(a.OpenURL(it.URL))
-		}
+		url := it.URL
+		actionButton(a.T("common.openGH"), func() {
+			a.toastErr(a.OpenURL(url))
+		}).Disabled(func() bool {
+			a.watch()
+			return a.OpenURL == nil
+		})
 	})
 }
+
 func (a *App) reviewAgain(it PRItem) {
 	m := manualForm{open: true, repo: it.Repo, number: strconv.Itoa(it.Number)}
 	// Failed attempts never fall back to an unpinned manual submission.
@@ -71,41 +89,145 @@ func (a *App) reviewAgain(it PRItem) {
 		}
 	}
 	a.prs.manual = m
+	a.bump()
 }
-func (a *App) manualDialog(c *ui.Context) {
+
+func pastedPR(text string) (string, int, bool) {
+	owner, repo, number, err := gh.ParseRef(strings.TrimSpace(text))
+	if err != nil || !store.ValidRepoName(owner+"/"+repo) {
+		return "", 0, false
+	}
+	return owner + "/" + repo, number, true
+}
+
+func (a *App) manualDialog() {
 	m := &a.prs.manual
-	ui.Modal(c.Key("manual"), &m.open, func() {
-		ui.Column(c).Width(495).Gap(sp3).Children(func() {
-			ui.Text(c, a.T("pr.manual")).FontSize(fsTitle).Bold()
-			names := []string{}
-			for _, r := range a.snap.Inventory.Repos {
-				if r.InScope {
-					names = append(names, r.Name)
-				}
+	openSig := bindSignal(a, &m.open)
+	ui.Watch(openSig.Get, func(v, prev bool) {
+		if !v && prev && m.open {
+			m.open = false
+			a.bump()
+		}
+	})
+	repoSig := bindSignal(a, &m.repo)
+	numSig := bindSignal(a, &m.number)
+	fullSig := bindSignal(a, &m.params.Full)
+	freshSig := bindSignal(a, &m.params.Fresh)
+	namesMemo := ui.NewMemoFunc(func() []string {
+		a.watch()
+		names := []string{}
+		for _, r := range a.snap.Inventory.Repos {
+			if r.InScope {
+				names = append(names, r.Name)
 			}
-			ui.Row(c).FillWidth().Gap(sp2).AlignItems(ui.Center).Disabled(m.retryID != "").Children(func() {
-				ui.Combobox(c, &m.repo, names).Grow(1).Placeholder("owner/repo").Label(a.T("nav.repos"))
-				ui.Text(c, "#")
-				ui.TextInput(c, &m.number).Width(100).Placeholder("123").Label(a.T("pr.number"))
+		}
+		return names
+	}, slices.Equal)
+
+	resolveTarget := func() (repo string, num int, pasted bool, numberErr error) {
+		if m.retryID == "" {
+			repo, num, pasted = pastedPR(m.repo)
+		}
+		if !pasted {
+			repo = strings.TrimSpace(m.repo)
+			num, numberErr = strconv.Atoi(strings.TrimSpace(m.number))
+		}
+		return
+	}
+
+	size := ui.Current().Size()
+	ui.Dialog(openSig, func(panel ui.Element) {
+		panel.Style(
+			s.MaxWidth(func() s.Length { return s.Px(min(max(320, size.Get().Width-48), 560)) }),
+			s.MaxHeight(func() s.Length { return s.Px(max(280, size.Get().Height-48)) }),
+		)
+		ui.Column().Style(
+			s.Width(func() s.Length { return s.Px(min(495, max(320, size.Get().Width-96))) }),
+			s.Gap(sp3),
+		).Children(func() {
+			ui.Text(a.T("pr.manual")).Style(s.FontSize(fsTitle), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text))
+			ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Center)).Disabled(func() bool {
+				a.watch()
+				return m.retryID != ""
+			}).Children(func() {
+				ui.Combobox(repoSig, namesMemo).Placeholder(a.T("pr.paste")).Label(a.T("nav.repos")).
+					Style(grow1).OnChange(func() {
+					m.repo = repoSig.Peek()
+					a.bump()
+				})
+				ui.Show(func() bool {
+					a.watch()
+					_, _, pasted, _ := resolveTarget()
+					return !pasted
+				}, func() {
+					ui.Row().Style(s.Gap(sp2), s.Align(s.Center)).Children(func() {
+						ui.Text("#")
+						ui.TextInput(numSig).Placeholder("123").Label(a.T("pr.number")).
+							Style(s.Width(100)).OnChange(func() {
+							m.number = numSig.Peek()
+							a.bump()
+						})
+					})
+				})
 			})
-			fieldRow(c, a.T("pr.model"), "", func() { a.modelPicker(c, "manual.model", &m.params.Model, a.cfg.base.Model) })
-			effortField(c, a, &m.params.Effort, a.cfg.base.Effort)
-			ui.Checkbox(c, &m.params.Full, a.T("pr.full"))
-			ui.Checkbox(c, &m.params.Fresh, a.T("pr.fresh"))
-			repo := strings.TrimSpace(m.repo)
-			num, err := strconv.Atoi(strings.TrimSpace(m.number))
-			ok := store.ValidRepoName(repo) && err == nil && num > 0 && a.canAct()
-			if m.retryID != "" {
-				if !a.retryCurrent(*m, repo, num) {
-					ui.Text(c, a.T("pr.changed")).TextColor(pal(c).Danger)
+			ui.Show(func() bool {
+				a.watch()
+				_, _, pasted, _ := resolveTarget()
+				return pasted
+			}, func() {
+				chip(func() string {
+					a.watch()
+					repo, num, pasted, _ := resolveTarget()
+					if !pasted {
+						return ""
+					}
+					return prRef(repo, num)
+				}, toneInfo).Style(s.AlignSelf(s.Start))
+			}, func() {
+				ui.Show(func() bool {
+					a.watch()
+					return m.retryID == ""
+				}, func() {
+					muted(a.T("pr.pasteHint")).Style(fillW)
+				})
+			})
+			fieldRow(a.T("pr.model"), "", func() {
+				a.modelPicker("manual.model", &m.params.Model, a.cfg.base.Model)
+			})
+			effortField(a, &m.params.Effort, a.cfg.base.Effort)
+			cuiChoice.Check(a.T("pr.full"), fullSig).OnChange(func() {
+				m.params.Full = fullSig.Peek()
+				a.bump()
+			})
+			cuiChoice.Check(a.T("pr.fresh"), freshSig).OnChange(func() {
+				m.params.Fresh = freshSig.Peek()
+				a.bump()
+			})
+			ui.Show(func() bool {
+				a.watch()
+				return m.retryID != ""
+			}, func() {
+				ui.Show(func() bool {
+					a.watch()
+					repo, num, _, _ := resolveTarget()
+					return !a.retryCurrent(*m, repo, num)
+				}, func() {
+					ui.Text(a.T("pr.changed")).Style(s.TextColor(colDangerInk))
+				}, func() {
+					muted(a.T("pr.retryLocal")).Style(fillW)
+				})
+			})
+			a.dialogButtons(&m.open, a.T("pr.start"), func() bool {
+				repo, num, _, numberErr := resolveTarget()
+				ok := store.ValidRepoName(repo) && numberErr == nil && num > 0 && a.canAct()
+				if m.retryID != "" && !a.retryCurrent(*m, repo, num) {
 					ok = false
-				} else {
-					muted(c, a.T("pr.retryLocal")).FillWidth()
 				}
-			}
-			if a.dialogButtons(c, &m.open, a.T("pr.start"), ok && !a.isBusy("pr.action"), false) {
+				return ok && !a.isBusy("pr.action")
+			}, false, func() {
+				repo, num, _, _ := resolveTarget()
 				a.submitReview(*m, repo, num)
-			}
+			})
 		})
 	})
 }
@@ -122,6 +244,7 @@ func (a *App) askReview(it PRItem, action string) {
 		dialog.id, dialog.intent, dialog.draftHead = it.Draft.ID, it.Draft.PublishIntentID, it.Draft.HeadSHA
 	}
 	a.prs.dialog = dialog
+	a.bump()
 }
 
 func (a *App) openHistorical(id, key string) {
@@ -228,73 +351,100 @@ func (a *App) reviewValid(q reviewDialog) bool {
 		strings.EqualFold(q.head, q.preview.HeadSHA) && prKey(q.preview.Owner+"/"+q.preview.Repo, q.preview.Number) == q.key
 }
 
-func (a *App) prDialogs(c *ui.Context) {
+func (a *App) prDialogs() {
 	q := &a.prs.dialog
-	ui.Modal(c.Key("confirm-review"), &q.open, func() {
-		w, h := c.Size()
-		ui.Column(c).Width(min(680, w-96)).Gap(sp3).Children(func() {
-			ui.Text(c, a.T("pr."+q.action)).FontSize(fsSection).Bold()
-			ui.Text(c, q.key+"  "+shortHead(fallback(q.draftHead, q.head))).Selectable()
-			if q.draftHead != "" && q.head != "" && !strings.EqualFold(q.draftHead, q.head) {
-				ui.Text(c, a.Tf("delivery.otherHead", shortHead(q.head))).FillWidth().TextColor(pal(c).Warning)
-			}
-			if q.action == "publish" || q.action == "older" {
-				if q.action == "publish" {
-					ui.Text(c, a.Tf("pr.publishAs", q.identity, len(q.preview.Comments), len(q.drops))).FillWidth()
+	openSig := bindSignal(a, &q.open)
+	ui.Watch(openSig.Get, func(v, prev bool) {
+		if !v && prev && q.open {
+			q.open = false
+			a.bump()
+		}
+	})
+	size := ui.Current().Size()
+	ui.Dialog(openSig, func(panel ui.Element) {
+		panel.Style(
+			s.MaxWidth(func() s.Length { return s.Px(min(max(320, size.Get().Width-48), 728)) }),
+			s.MaxHeight(func() s.Length { return s.Px(max(280, size.Get().Height-48)) }),
+		)
+		ui.Column().Style(
+			s.Width(func() s.Length { return s.Px(min(680, max(320, size.Get().Width-96))) }),
+			s.Gap(sp3),
+		).Children(func() {
+			ui.Dynamic(func() {
+				a.watch()
+				if !q.open {
+					return
 				}
-				ui.Scroll(c).Height(min(470, h-255)).FillWidth().Children(func() {
-					ui.Column(c).FillWidth().Gap(sp2).Padding(sp2).Children(func() {
-						if q.action == "older" {
-							if q.preview.Incomplete {
-								chip(c, a.T("pr.partial"), toneWarning).AlignSelf(ui.Start)
+				ui.Text(a.T("pr."+q.action)).Style(s.FontSize(fsSection), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text))
+				ui.Text(q.key + "  " + shortHead(fallback(q.draftHead, q.head))).Selectable()
+				if q.draftHead != "" && q.head != "" && !strings.EqualFold(q.draftHead, q.head) {
+					ui.Text(a.Tf("delivery.otherHead", shortHead(q.head))).Style(fillW, s.TextColor(s.Palette.Warning))
+				}
+				if q.action == "publish" || q.action == "older" {
+					if q.action == "publish" {
+						ui.Text(a.Tf("pr.publishAs", q.identity, len(q.preview.Comments), len(q.drops))).Style(fillW)
+					}
+					layout.ScrollArea(func() {
+						ui.Column().Style(fillW, s.Gap(sp2), s.Padding(sp2)).Children(func() {
+							if q.action == "older" {
+								if q.preview.Incomplete {
+									chip(a.T("pr.partial"), toneWarning).Style(s.AlignSelf(s.Start))
+								}
+								if q.preview.Partial {
+									a.partialPublication(q.preview.PlannedVerdict)
+								}
+								if q.preview.PendingRechecks > 0 {
+									ui.Text(a.Tf("delivery.pending", q.preview.PendingRechecks)).Style(fillW, s.TextColor(s.Palette.Warning))
+								}
+								a.recheckDetails(q.preview.Rechecks, q.preview.PendingRecheckIDs, q.preview.Partial)
+							} else if q.preview.Incomplete || q.detail != nil && coverageIncomplete(q.detail.draft) {
+								ui.Text(a.T("delivery.confirmPartial")).Style(fillW, s.TextColor(s.Palette.Warning))
 							}
-							if q.preview.Partial {
-								a.partialPublication(c, q.preview.PlannedVerdict)
+							if q.action == "publish" && q.preview.ResolutionReplies > 0 {
+								muted(a.Tf("delivery.resolutions", q.preview.ResolutionReplies)).Style(fillW)
 							}
-							if q.preview.PendingRechecks > 0 {
-								ui.Text(c, a.Tf("delivery.pending", q.preview.PendingRechecks)).TextColor(pal(c).Warning).FillWidth()
+							if q.preview.BodyTruncated {
+								ui.Text(a.T("delivery.truncated")).Style(fillW, s.TextColor(s.Palette.Warning))
 							}
-							a.recheckDetails(c, q.preview.Rechecks, q.preview.PendingRecheckIDs, q.preview.Partial)
-						} else if q.preview.Incomplete || q.detail != nil && coverageIncomplete(q.detail.draft) {
-							ui.Text(c, a.T("delivery.confirmPartial")).TextColor(pal(c).Warning).FillWidth()
-						}
-						if q.action == "publish" && q.preview.ResolutionReplies > 0 {
-							muted(c, a.Tf("delivery.resolutions", q.preview.ResolutionReplies)).FillWidth()
-						}
-						if q.preview.BodyTruncated {
-							ui.Text(c, a.T("delivery.truncated")).TextColor(pal(c).Warning).FillWidth()
-						}
-						renderMD(c, q.preview.Body)
-						for _, line := range q.preview.Comments {
-							ui.Text(c, fmt.Sprintf("%s:%d", line.Path, line.Line)).FontWeight(600).FillWidth()
-							renderMD(c, line.Body)
-						}
+							renderMD(q.preview.Body)
+							for _, line := range q.preview.Comments {
+								ui.Text(fmt.Sprintf("%s:%d", line.Path, line.Line)).Style(fillW, s.FontWeight(s.Semibold))
+								renderMD(line.Body)
+							}
+						})
+					}).Style(
+						fillW,
+						s.Height(func() s.Length { return s.Px(min(470, max(160, size.Get().Height-255))) }),
+					)
+				} else {
+					if q.action == "reconcile" && q.identity != "" {
+						ui.Text(a.Tf("delivery.account", q.identity)).Style(fillW)
+					}
+					ui.Text(a.T("pr.ask." + q.action)).Style(fillW)
+				}
+				if q.action == "older" {
+					actionButton(a.T("common.close"), func() {
+						q.open = false
+						a.bump()
 					})
+					return
+				}
+				valid := a.reviewValid(*q)
+				if !valid {
+					ui.Text(a.T("pr.changed")).Style(s.TextColor(colDangerInk))
+				}
+				label := a.T("pr." + q.action)
+				switch q.action {
+				case "takeover", "reconcile", "publish":
+					label = a.T("delivery.confirm." + q.action)
+				}
+				snapshot := *q
+				a.dialogButtons(&q.open, label, func() bool {
+					return a.reviewValid(snapshot) && !a.isBusy("pr.action")
+				}, q.action == "discard" || q.action == "stop", func() {
+					a.executeReview(snapshot)
 				})
-			} else {
-				if q.action == "reconcile" && q.identity != "" {
-					ui.Text(c, a.Tf("delivery.account", q.identity)).FillWidth()
-				}
-				ui.Text(c, a.T("pr.ask."+q.action)).FillWidth()
-			}
-			if q.action == "older" {
-				if ui.Button(c, a.T("common.close")).Clicked() {
-					q.open = false
-				}
-				return
-			}
-			valid := a.reviewValid(*q)
-			if !valid {
-				ui.Text(c, a.T("pr.changed")).TextColor(pal(c).Danger)
-			}
-			label := a.T("pr." + q.action)
-			switch q.action {
-			case "takeover", "reconcile", "publish":
-				label = a.T("delivery.confirm." + q.action)
-			}
-			if a.dialogButtons(c, &q.open, label, valid && !a.isBusy("pr.action"), q.action == "discard" || q.action == "stop") {
-				a.executeReview(*q)
-			}
+			})
 		})
 	})
 }

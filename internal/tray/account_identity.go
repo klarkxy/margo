@@ -211,7 +211,6 @@ func (a *App) resetAccountUI(login string) {
 	p.rule.result, p.rule.resultConfig, p.rule.errorText = nil, nil, ""
 	a.cfg.confirm = nil
 	a.settings.github = accountForm{}
-	a.setup.repo = ""
 }
 
 // Apply an explicit result immediately, and invalidate reads already in

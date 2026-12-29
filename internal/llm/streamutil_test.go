@@ -10,47 +10,99 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"charm.land/fantasy"
 )
 
+type testFantasyConsumer struct {
+	handle   func(fantasy.StreamPart, func(Event, error) bool) bool
+	finish   func(func(Event, error) bool)
+	mapError func(error, func(Event, error) bool) error
+}
+
+func (c testFantasyConsumer) HandlePart(part fantasy.StreamPart, emit func(Event, error) bool) bool {
+	if c.handle != nil {
+		return c.handle(part, emit)
+	}
+	return true
+}
+
+func (c testFantasyConsumer) Finish(emit func(Event, error) bool) {
+	if c.finish != nil {
+		c.finish(emit)
+		return
+	}
+	emit(Event{}, &StreamClosedError{Truncated: true})
+}
+
+func (c testFantasyConsumer) MapError(err error, emit func(Event, error) bool) error {
+	if c.mapError != nil {
+		return c.mapError(err, emit)
+	}
+	return mapFantasyStreamError(context.Background(), "test", err)
+}
+
 func TestSSEEarlyExitUnblocksQueuedWriter(t *testing.T) {
-	for _, input := range []string{": ping\n\n", "data: text\n\n"} {
+	for _, input := range []string{": ping\n\n", `data: {"type":"response.output_text.delta","delta":"more"}` + "\n\n"} {
 		synctest.Test(t, func(t *testing.T) {
-			resp := &http.Response{Body: io.NopCloser(strings.NewReader("data: first\n\n" + strings.Repeat(input, 50)))}
-			for ev, err := range iterateSSE(t.Context(), resp, time.Second, func() bool { return false },
-				func(msg sseMessage, yield func(Event, error) bool) bool {
-					synctest.Wait() // Scanner is blocked on the full queue.
-					return yield(Event{Kind: EventTextDelta, Text: msg.Data}, nil)
-				}) {
+			payload := `data: {"type":"response.output_text.delta","delta":"first"}` + "\n\n" + strings.Repeat(input, 50)
+			client := timeoutTestClient(ProtocolOpenAIResponses, func(*http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"text/event-stream"}},
+					Body:       io.NopCloser(strings.NewReader(payload)),
+				}, nil
+			})
+			client.IdleTimeout = time.Second
+			for ev, err := range client.Stream(t.Context(), Request{Model: "m"}) {
+				synctest.Wait()
 				if err != nil || ev.Text != "first" {
 					t.Fatalf("first event = %+v, %v", ev, err)
 				}
 				break
 			}
-			// The bubble cannot exit with a goroutine stuck on a send.
+			// The bubble cannot exit with a goroutine stuck on a pipe or channel send.
 		})
 	}
 }
 
 func TestSSETerminalDoesNotWaitForEOF(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		r, w := io.Pipe()
-		defer w.Close()
-		go func() { _, _ = io.WriteString(w, "data: done\n\n") }()
-		done := false
-		start := time.Now()
-		for ev, err := range iterateSSE(t.Context(), &http.Response{Body: r}, time.Minute, func() bool { return done },
-			func(msg sseMessage, yield func(Event, error) bool) bool {
-				done = true
-				return yield(Event{Kind: EventDone}, nil)
-			}) {
-			if err != nil || ev.Kind != EventDone {
-				t.Fatalf("unexpected event: %+v, %v", ev, err)
-			}
-		}
-		if !done || time.Since(start) != 0 {
-			t.Fatalf("terminal event waited %s", time.Since(start))
-		}
-	})
+	for _, tc := range []struct {
+		protocol string
+		frame    string
+	}{
+		{ProtocolOpenAIResponses, `data: {"type":"response.completed","response":{}}` + "\n\n"},
+		{ProtocolAnthropic, `data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}` + "\n\n" + `data: {"type":"message_stop"}` + "\n\n"},
+		{ProtocolOpenAIChat, `data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}` + "\n\n" + `data: [DONE]` + "\n\n"},
+	} {
+		t.Run(tc.protocol, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r, w := io.Pipe()
+				defer w.Close()
+				go func() { _, _ = io.WriteString(w, tc.frame) }()
+				client := timeoutTestClient(tc.protocol, func(*http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": {"text/event-stream"}},
+						Body:       r,
+					}, nil
+				})
+				done := false
+				start := time.Now()
+				for ev, err := range client.Stream(t.Context(), Request{Model: "m"}) {
+					if err != nil {
+						t.Fatalf("unexpected error: %v", err)
+					}
+					if ev.Kind == EventDone {
+						done = true
+					}
+				}
+				if !done || time.Since(start) != 0 {
+					t.Fatalf("terminal event waited %s (done=%v)", time.Since(start), done)
+				}
+			})
+		})
+	}
 }
 
 func TestMalformedSSEIsTerminal(t *testing.T) {
@@ -78,17 +130,28 @@ func TestMalformedSSEIsTerminal(t *testing.T) {
 }
 
 func TestSSEMultilineAndFinalUnterminatedEvent(t *testing.T) {
-	stop := make(chan struct{})
-	defer close(stop)
-	input := "event: chunk\r\ndata: a\r\ndata: b\r\n\r\ndata: final"
-	ch := sseMessages(strings.NewReader(input), stop)
-	for _, want := range []sseMessage{{Event: "chunk", Data: "a\nb"}, {Data: "final"}} {
-		if got, ok := <-ch; !ok || got.Err != nil || got.Message != want {
-			t.Fatalf("event = %+v, want %+v", got, want)
-		}
+	type frame struct {
+		event string
+		data  string
 	}
-	if _, ok := <-ch; ok {
-		t.Fatal("extra event after EOF")
+	input := "event: chunk\r\ndata: a\r\ndata: b\r\n\r\ndata: final"
+	var got []frame
+	pipe := newSSEFramePipe(io.NopCloser(strings.NewReader(input)), func(event string, data []byte, emit func(string, []byte) error) error {
+		got = append(got, frame{event: event, data: string(data)})
+		return emit(event, data)
+	})
+	defer pipe.Close()
+	if _, err := io.ReadAll(pipe); err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	want := []frame{{event: "chunk", data: "a\nb"}, {data: "final"}}
+	if len(got) != len(want) {
+		t.Fatalf("frames = %+v, want %+v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("frame[%d] = %+v, want %+v", i, got[i], want[i])
+		}
 	}
 }
 
@@ -107,12 +170,13 @@ func TestIterateSSEIdleTimeoutErrorType(t *testing.T) {
 		server.Close()
 	}()
 
-	resp, err := http.Get(server.URL)
-	if err != nil {
-		t.Fatal(err)
+	client := &Client{
+		Provider:    Provider{Name: "test", Protocol: ProtocolOpenAIResponses, BaseURL: server.URL},
+		HTTPClient:  server.Client(),
+		IdleTimeout: 50 * time.Millisecond,
 	}
 	var streamErr error
-	for _, err := range iterateSSE(context.Background(), resp, 50*time.Millisecond, func() bool { return false }, func(sseMessage, func(Event, error) bool) bool { return true }) {
+	for _, err := range client.Stream(context.Background(), Request{Model: "m"}) {
 		if err != nil {
 			streamErr = err
 		}
@@ -143,26 +207,20 @@ func TestIterateSSEKeepaliveDoesNotResetIdleTimer(t *testing.T) {
 			}
 			time.Sleep(30 * time.Millisecond)
 		}
-		if _, err := w.Write([]byte("data: hello\n\n")); err == nil && flusher != nil {
+		if _, err := w.Write([]byte("data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n")); err == nil && flusher != nil {
 			flusher.Flush()
 		}
 	}))
 	defer server.Close()
 
-	resp, err := http.Get(server.URL)
-	if err != nil {
-		t.Fatal(err)
+	client := &Client{
+		Provider:    Provider{Name: "test", Protocol: ProtocolOpenAIResponses, BaseURL: server.URL},
+		HTTPClient:  server.Client(),
+		IdleTimeout: 100 * time.Millisecond,
 	}
-	handled := false
 	var events []Event
 	var streamErr error
-	for ev, err := range iterateSSE(context.Background(), resp, 100*time.Millisecond, func() bool { return handled }, func(msg sseMessage, yield func(Event, error) bool) bool {
-		if msg.Data != "hello" {
-			return true
-		}
-		handled = true
-		return yield(Event{Kind: EventTextDelta, Text: msg.Data}, nil)
-	}) {
+	for ev, err := range client.Stream(context.Background(), Request{Model: "m"}) {
 		if err != nil {
 			streamErr = err
 			continue
@@ -170,7 +228,7 @@ func TestIterateSSEKeepaliveDoesNotResetIdleTimer(t *testing.T) {
 		events = append(events, ev)
 	}
 	var idle *StreamIdleError
-	if !errors.As(streamErr, &idle) || len(events) != 0 || handled {
+	if !errors.As(streamErr, &idle) || len(events) != 0 {
 		t.Fatalf("heartbeat extended idle deadline: events %v, error %v", events, streamErr)
 	}
 }
@@ -179,16 +237,17 @@ func TestIterateSSEPrematureEOFSetsTruncated(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("data: partial\n\n"))
+		_, _ = w.Write([]byte(`data: {"type":"response.output_text.delta","delta":"partial"}` + "\n\n"))
 	}))
 	defer server.Close()
 
-	resp, err := http.Get(server.URL)
-	if err != nil {
-		t.Fatal(err)
+	client := &Client{
+		Provider:    Provider{Name: "test", Protocol: ProtocolOpenAIResponses, BaseURL: server.URL},
+		HTTPClient:  server.Client(),
+		IdleTimeout: time.Second,
 	}
 	var streamErr error
-	for _, err := range iterateSSE(context.Background(), resp, time.Second, func() bool { return false }, func(sseMessage, func(Event, error) bool) bool { return true }) {
+	for _, err := range client.Stream(context.Background(), Request{Model: "m"}) {
 		if err != nil {
 			streamErr = err
 		}
@@ -214,12 +273,16 @@ func (r *cancelReadCloser) Close() error { return nil }
 func TestIterateSSEContextCancelDoesNotWrapAsTruncatedStreamClosed(t *testing.T) {
 	t.Run("scanner read error on canceled context yields context.Canceled", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
-		resp := &http.Response{
-			StatusCode: http.StatusOK,
-			Body:       &cancelReadCloser{cancel: cancel, err: errors.New("read on closed body")},
-		}
+		client := timeoutTestClient(ProtocolOpenAIResponses, func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"text/event-stream"}},
+				Body:       &cancelReadCloser{cancel: cancel, err: errors.New("read on closed body")},
+			}, nil
+		})
+		client.IdleTimeout = time.Second
 		var streamErr error
-		for _, err := range iterateSSE(ctx, resp, time.Second, func() bool { return false }, func(sseMessage, func(Event, error) bool) bool { return true }) {
+		for _, err := range client.Stream(ctx, Request{Model: "m"}) {
 			if err != nil {
 				streamErr = err
 			}
@@ -235,12 +298,16 @@ func TestIterateSSEContextCancelDoesNotWrapAsTruncatedStreamClosed(t *testing.T)
 
 	t.Run("premature EOF on canceled context yields context.Canceled", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
-		resp := &http.Response{
-			StatusCode: http.StatusOK,
-			Body:       &cancelReadCloser{cancel: cancel, err: io.EOF},
-		}
+		client := timeoutTestClient(ProtocolOpenAIResponses, func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"text/event-stream"}},
+				Body:       &cancelReadCloser{cancel: cancel, err: io.EOF},
+			}, nil
+		})
+		client.IdleTimeout = time.Second
 		var streamErr error
-		for _, err := range iterateSSE(ctx, resp, time.Second, func() bool { return false }, func(sseMessage, func(Event, error) bool) bool { return true }) {
+		for _, err := range client.Stream(ctx, Request{Model: "m"}) {
 			if err != nil {
 				streamErr = err
 			}

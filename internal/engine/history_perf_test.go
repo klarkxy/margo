@@ -436,3 +436,185 @@ func TestIndexStartedAttemptDuplicateIDEvictsPrior(t *testing.T) {
 		t.Fatalf("attemptsInWindow = %+v, want %+v", gotWindow, wantWindow)
 	}
 }
+
+func fullScanPRAttemptsPage(e *Engine, key state.PRKey, beforeID string, limit int) []AttemptView {
+	end := len(e.order)
+	if beforeID != "" {
+		var ok bool
+		if end, ok = e.attemptPositions[beforeID]; !ok {
+			return []AttemptView{}
+		}
+	}
+	want := key.String()
+	out := make([]AttemptView, 0, min(end, 32))
+	for i := end - 1; i >= 0 && (limit <= 0 || len(out) < limit); i-- {
+		view := e.attempts[e.order[i]]
+		if view == nil || view.PR != want {
+			continue
+		}
+		out = append(out, view.displayAttempt())
+	}
+	return out
+}
+
+func TestPRAttemptsPageParity(t *testing.T) {
+	assertParity := func(t *testing.T, e *Engine, keys []state.PRKey, cursors []string, limits []int) {
+		t.Helper()
+		for _, k := range keys {
+			positions := e.attemptsByPR[k.String()]
+			for i := 1; i < len(positions); i++ {
+				if positions[i] <= positions[i-1] {
+					t.Fatalf("attemptsByPR[%q] not strictly ascending: %v", k.String(), positions)
+				}
+			}
+			for _, before := range cursors {
+				for _, limit := range limits {
+					got := e.prAttemptsPage(k, before, limit)
+					want := fullScanPRAttemptsPage(e, k, before, limit)
+					if got == nil {
+						t.Fatalf("prAttemptsPage(%s, %q, %d) returned nil slice, want non-nil", k, before, limit)
+					}
+					if !reflect.DeepEqual(got, want) {
+						t.Fatalf("prAttemptsPage(%s, %q, %d) mismatch:\ngot  = %+v\nwant = %+v", k, before, limit, got, want)
+					}
+				}
+			}
+		}
+	}
+
+	prA := state.NewPRKey("Org", "Repo", 1)
+	prB := state.NewPRKey("Org", "Repo", 2)
+	prC := state.NewPRKey("Org", "Repo", 3)
+	prEmpty := state.NewPRKey("Org", "Repo", 99)
+
+	t.Run("empty history", func(t *testing.T) {
+		e := &Engine{attempts: map[string]*AttemptView{}, prs: map[state.PRKey]*prState{}}
+		assertParity(t, e, []state.PRKey{prA, prEmpty}, []string{"", "missing"}, []int{-1, 0, 1, 10})
+	})
+
+	t.Run("single PR pagination", func(t *testing.T) {
+		e := &Engine{attempts: map[string]*AttemptView{}, prs: map[state.PRKey]*prState{}}
+		e.pr(prA)
+		ids := []string{"a1", "a2", "a3", "a4", "a5"}
+		for _, id := range ids {
+			e.indexStartedAttempt(&AttemptView{ID: id, PR: prA.String(), Outcome: state.OutcomeSucceeded})
+		}
+		cursors := append([]string{"", "missing"}, ids...)
+		assertParity(t, e, []state.PRKey{prA, prEmpty}, cursors, []int{-1, 0, 1, 2, 5, 10})
+	})
+
+	t.Run("multi PR interleaving and cross-PR cursors", func(t *testing.T) {
+		e := &Engine{attempts: map[string]*AttemptView{}, prs: map[state.PRKey]*prState{}}
+		for _, k := range []state.PRKey{prA, prB, prC} {
+			e.pr(k)
+		}
+		seq := []struct {
+			id string
+			pr state.PRKey
+		}{
+			{"b0", prB},
+			{"a1", prA},
+			{"b1", prB},
+			{"c1", prC},
+			{"a2", prA},
+			{"b2", prB},
+			{"a3", prA},
+			{"c2", prC},
+		}
+		cursors := []string{"", "unknown"}
+		for _, item := range seq {
+			e.indexStartedAttempt(&AttemptView{ID: item.id, PR: item.pr.String(), Outcome: state.OutcomeSucceeded})
+			cursors = append(cursors, item.id)
+		}
+		assertParity(t, e, []state.PRKey{prA, prB, prC, prEmpty}, cursors, []int{-1, 0, 1, 2, 3, 10})
+	})
+
+	t.Run("duplicate ID re-indexing and eviction", func(t *testing.T) {
+		e := &Engine{attempts: map[string]*AttemptView{}, prs: map[state.PRKey]*prState{}}
+		for _, k := range []state.PRKey{prA, prB, prC} {
+			e.pr(k)
+		}
+		e.indexStartedAttempt(&AttemptView{ID: "a1", PR: prA.String(), Outcome: state.OutcomeFailed})
+		e.indexStartedAttempt(&AttemptView{ID: "b1", PR: prB.String(), Outcome: state.OutcomeSucceeded})
+		e.indexStartedAttempt(&AttemptView{ID: "a2", PR: prA.String(), Outcome: state.OutcomeSucceeded})
+		e.indexStartedAttempt(&AttemptView{ID: "c1", PR: prC.String(), Outcome: state.OutcomeSucceeded})
+
+		// Re-index a1 under the same PR (evicts pos 0, appends at pos 4).
+		e.indexStartedAttempt(&AttemptView{ID: "a1", PR: prA.String(), Outcome: state.OutcomeSucceeded})
+		cursors := []string{"", "missing", "a1", "a2", "b1", "c1"}
+		assertParity(t, e, []state.PRKey{prA, prB, prC}, cursors, []int{-1, 0, 1, 2, 5})
+
+		// Re-index c1 under prA (evicts sole attempt of prC -> prC map entry deleted).
+		e.indexStartedAttempt(&AttemptView{ID: "c1", PR: prA.String(), Outcome: state.OutcomeSucceeded})
+		if _, exists := e.attemptsByPR[prC.String()]; exists {
+			t.Fatalf("expected empty PR %s to be deleted from attemptsByPR", prC)
+		}
+		assertParity(t, e, []state.PRKey{prA, prB, prC}, cursors, []int{-1, 0, 1, 2, 5})
+
+		// Direct eviction of remaining attempt for prB cleans up prB map key.
+		e.evictAttemptAt(e.attemptPositions["b1"])
+		if _, exists := e.attemptsByPR[prB.String()]; exists {
+			t.Fatalf("expected evicted PR %s to be deleted from attemptsByPR", prB)
+		}
+		delete(e.attemptPositions, "b1")
+		assertParity(t, e, []state.PRKey{prA, prB, prC}, cursors, []int{-1, 0, 1, 2, 5})
+	})
+}
+
+func BenchmarkPRAttemptsPage(b *testing.B) {
+	targetKey := state.NewPRKey("Owner", "TargetRepo", 7)
+	for _, n := range []int{1_000, 25_000, 100_000} {
+		e := &Engine{
+			attempts: make(map[string]*AttemptView, n),
+			prs:      make(map[state.PRKey]*prState, 64),
+			events:   make(chan func(), 64),
+			loopDone: make(chan struct{}),
+		}
+		targetPR := e.pr(targetKey)
+		// Place 3 target PR attempts early/spread across global history.
+		targetPositions := map[int]bool{0: true, n / 2: true, n - 10: true}
+		for i := range n {
+			pr := e.pr(state.NewPRKey("Owner", "NoiseRepo", (i%50)+1))
+			if targetPositions[i] {
+				pr = targetPR
+			}
+			a := &AttemptView{
+				ID:      fmt.Sprintf("attempt-%06d", i),
+				PR:      pr.key.String(),
+				Outcome: state.OutcomeSucceeded,
+			}
+			e.indexStartedAttempt(a)
+			e.indexFinishedAttempt(pr, a)
+		}
+
+		b.Run(fmt.Sprintf("prAttemptsPage/%d", n), func(b *testing.B) {
+			b.ReportAllocs()
+			for range b.N {
+				page := e.prAttemptsPage(targetKey, "", 41)
+				if len(page) != 3 {
+					b.Fatalf("len(page) = %d, want 3", len(page))
+				}
+			}
+		})
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for fn := range e.events {
+				fn()
+			}
+		}()
+		b.Run(fmt.Sprintf("PRAttempts/%d", n), func(b *testing.B) {
+			b.ReportAllocs()
+			for range b.N {
+				page := e.PRAttempts(targetKey, "", 41)
+				if len(page) != 3 {
+					b.Fatalf("len(page) = %d, want 3", len(page))
+				}
+			}
+		})
+		close(e.events)
+		<-done
+		close(e.loopDone)
+	}
+}

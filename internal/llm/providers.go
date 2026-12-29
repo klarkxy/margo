@@ -122,9 +122,20 @@ func defaultSchemePort(scheme string) string {
 }
 
 type ProviderModel struct {
-	ID            string `json:"id"`
-	ContextWindow int    `json:"context_window"`
-	ToolCall      *bool  `json:"tool_call,omitempty"`
+	ID               string `json:"id"`
+	ContextWindow    int    `json:"context_window"`
+	MaxOutput        int    `json:"max_output,omitempty"`
+	Reasoning        *bool  `json:"reasoning,omitempty"`
+	ToolCall         *bool  `json:"tool_call,omitempty"`
+	ToolCallSource   string `json:"tool_call_source,omitempty"`
+	StructuredOutput *bool  `json:"structured_output,omitempty"`
+}
+
+// ProviderRejectsTools reports whether the provider itself explicitly marked
+// this model as not supporting tool calls. Snapshot metadata alone never hides
+// a model returned by a provider's catalog.
+func (m ProviderModel) ProviderRejectsTools() bool {
+	return m.ToolCall != nil && !*m.ToolCall && m.ToolCallSource != MetadataSourceSnapshot
 }
 
 func ListProviderModels(ctx context.Context, provider Provider, refresh bool) ([]ProviderModel, error) {
@@ -136,7 +147,7 @@ func ListProviderModels(ctx context.Context, provider Provider, refresh bool) ([
 		out := make([]ProviderModel, 0, len(entry.models))
 		for _, model := range entry.models {
 			toolCall := model.ToolCall
-			out = append(out, ProviderModel{ID: model.ID, ContextWindow: model.ContextWindow, ToolCall: &toolCall})
+			out = append(out, ProviderModel{ID: model.ID, ContextWindow: model.ContextWindow, ToolCall: &toolCall, ToolCallSource: MetadataSourceProvider})
 		}
 		return out, nil
 	}
@@ -149,13 +160,10 @@ func ListProviderModels(ctx context.Context, provider Provider, refresh bool) ([
 		return nil, err
 	}
 	// Only internal lookups can borrow the immutable catalog. Public
-	// callers may reorder it or change the optional tool support flag.
+	// callers may reorder it or change optional capability flags.
 	out := slices.Clone(models)
 	for i := range out {
-		if flag := out[i].ToolCall; flag != nil {
-			value := *flag
-			out[i].ToolCall = &value
-		}
+		out[i] = enrichProviderModelWithSnapshot(provider, out[i])
 	}
 	return out, nil
 }
@@ -197,17 +205,77 @@ const (
 )
 
 type rawProviderModel struct {
-	ID               string `json:"id"`
-	ContextWindow    int    `json:"context_window"`
-	ContextLength    int    `json:"context_length"`
-	MaxContextLength int    `json:"max_context_length"`
-	InputTokenLimit  int    `json:"input_token_limit"`
-	MaxInputTokens   int    `json:"max_input_tokens"`
-	MaxModelLen      int    `json:"max_model_len"`
-	ToolCall         *bool  `json:"tool_call,omitempty"`
+	ID               string          `json:"id"`
+	ContextWindow    int             `json:"context_window"`
+	ContextLength    int             `json:"context_length"`
+	MaxContextLength int             `json:"max_context_length"`
+	InputTokenLimit  int             `json:"input_token_limit"`
+	MaxInputTokens   int             `json:"max_input_tokens"`
+	MaxModelLen      int             `json:"max_model_len"`
+	MaxOutput        json.RawMessage `json:"max_output,omitempty"`
+	MaxOutputTokens  json.RawMessage `json:"max_output_tokens,omitempty"`
+	OutputTokenLimit json.RawMessage `json:"output_token_limit,omitempty"`
+	TopProvider      json.RawMessage `json:"top_provider,omitempty"`
+	Limit            json.RawMessage `json:"limit,omitempty"`
+	Reasoning        json.RawMessage `json:"reasoning,omitempty"`
+	ToolCall         *bool           `json:"tool_call,omitempty"`
+	StructuredOutput json.RawMessage `json:"structured_output,omitempty"`
+}
+
+func parseOptionalPositiveInt(raw json.RawMessage) int {
+	if len(raw) == 0 {
+		return 0
+	}
+	var v int
+	if err := json.Unmarshal(raw, &v); err != nil || v <= 0 {
+		return 0
+	}
+	return v
+}
+
+func parseOptionalBool(raw json.RawMessage) *bool {
+	if len(raw) == 0 {
+		return nil
+	}
+	var v bool
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return nil
+	}
+	return &v
+}
+
+func parseOptionalTopProvider(raw json.RawMessage) (contextLength, maxCompletion int) {
+	if len(raw) == 0 {
+		return 0, 0
+	}
+	var tp struct {
+		ContextLength       json.RawMessage `json:"context_length"`
+		MaxCompletionTokens json.RawMessage `json:"max_completion_tokens"`
+	}
+	if err := json.Unmarshal(raw, &tp); err != nil {
+		return 0, 0
+	}
+	return parseOptionalPositiveInt(tp.ContextLength), parseOptionalPositiveInt(tp.MaxCompletionTokens)
+}
+
+func parseOptionalLimit(raw json.RawMessage) (contextLimit, outputLimit int) {
+	if len(raw) == 0 {
+		return 0, 0
+	}
+	var lim struct {
+		Context json.RawMessage `json:"context"`
+		Output  json.RawMessage `json:"output"`
+	}
+	if err := json.Unmarshal(raw, &lim); err != nil {
+		return 0, 0
+	}
+	return parseOptionalPositiveInt(lim.Context), parseOptionalPositiveInt(lim.Output)
 }
 
 func (m rawProviderModel) toProviderModel() ProviderModel {
+	topCtx, topOut := parseOptionalTopProvider(m.TopProvider)
+	limCtx, limOut := parseOptionalLimit(m.Limit)
+
 	cw := m.ContextWindow
 	if cw <= 0 {
 		cw = m.ContextLength
@@ -224,10 +292,43 @@ func (m rawProviderModel) toProviderModel() ProviderModel {
 	if cw <= 0 {
 		cw = m.MaxModelLen
 	}
+	if cw <= 0 {
+		cw = topCtx
+	}
+	if cw <= 0 {
+		cw = limCtx
+	}
+	if cw < 0 {
+		cw = 0
+	}
+
+	maxOut := parseOptionalPositiveInt(m.MaxOutput)
+	if maxOut <= 0 {
+		maxOut = parseOptionalPositiveInt(m.MaxOutputTokens)
+	}
+	if maxOut <= 0 {
+		maxOut = parseOptionalPositiveInt(m.OutputTokenLimit)
+	}
+	if maxOut <= 0 {
+		maxOut = topOut
+	}
+	if maxOut <= 0 {
+		maxOut = limOut
+	}
+
+	toolCall := cloneBoolPtr(m.ToolCall)
+	toolCallSource := ""
+	if toolCall != nil {
+		toolCallSource = MetadataSourceProvider
+	}
 	return ProviderModel{
-		ID:            m.ID,
-		ContextWindow: cw,
-		ToolCall:      m.ToolCall,
+		ID:               m.ID,
+		ContextWindow:    cw,
+		MaxOutput:        maxOut,
+		Reasoning:        parseOptionalBool(m.Reasoning),
+		ToolCall:         toolCall,
+		ToolCallSource:   toolCallSource,
+		StructuredOutput: parseOptionalBool(m.StructuredOutput),
 	}
 }
 
@@ -244,46 +345,100 @@ func ResetRemoteModelsCacheForTest() {
 	remoteModelsCacheMu.Unlock()
 }
 
-func lookupModelContextWindow(models []ProviderModel, modelID string) int {
+// lookupProviderModel merges duplicate model ID entries field-by-field so an
+// earlier entry without context_window or capability fields cannot shadow valid
+// provider metadata reported by a later entry with the same ID.
+func lookupProviderModel(models []ProviderModel, modelID string) (ProviderModel, bool) {
+	var merged ModelMetadata
+	found := false
 	for _, item := range models {
-		if item.ID == modelID && item.ContextWindow > 0 {
-			return item.ContextWindow
+		if item.ID != modelID {
+			continue
 		}
+		found = true
+		merged = mergeModelMetadata(merged, ModelMetadata{
+			ContextWindow:    item.ContextWindow,
+			MaxOutput:        item.MaxOutput,
+			Reasoning:        item.Reasoning,
+			ToolCall:         item.ToolCall,
+			StructuredOutput: item.StructuredOutput,
+		})
+	}
+	if !found {
+		return ProviderModel{}, false
+	}
+	toolCallSource := ""
+	if merged.ToolCall != nil {
+		toolCallSource = MetadataSourceProvider
+	}
+	return ProviderModel{
+		ID:               modelID,
+		ContextWindow:    merged.ContextWindow,
+		MaxOutput:        merged.MaxOutput,
+		Reasoning:        merged.Reasoning,
+		ToolCall:         merged.ToolCall,
+		ToolCallSource:   toolCallSource,
+		StructuredOutput: merged.StructuredOutput,
+	}, true
+}
+
+func lookupModelContextWindow(models []ProviderModel, modelID string) int {
+	if item, ok := lookupProviderModel(models, modelID); ok && item.ContextWindow > 0 {
+		return item.ContextWindow
 	}
 	return 0
 }
 
-func cachedRemoteProviderContextWindow(provider Provider, modelID string) int {
+func cachedRemoteProviderModel(provider Provider, modelID string) (ProviderModel, bool) {
 	if strings.TrimSpace(provider.BaseURL) == "" {
-		return 0
+		return ProviderModel{}, false
 	}
 	cacheKey := remoteModelsCacheKey(provider)
 	remoteModelsCacheMu.Lock()
 	entry, ok := remoteModelsCache[cacheKey]
 	remoteModelsCacheMu.Unlock()
 	if !ok || entry.failed || time.Since(entry.fetchedAt) > remoteModelsCacheTTL {
-		return 0
+		return ProviderModel{}, false
 	}
-	return lookupModelContextWindow(entry.models, modelID)
+	return lookupProviderModel(entry.models, modelID)
+}
+
+func cachedRemoteProviderContextWindow(provider Provider, modelID string) int {
+	if item, ok := cachedRemoteProviderModel(provider, modelID); ok && item.ContextWindow > 0 {
+		return item.ContextWindow
+	}
+	return 0
 }
 
 // LookupRemoteContextWindow returns the declared context window for a non-Magpie
 // provider model, populating the TTL cache via a singleflight best-effort
-// GET /v1/models request when the cache is cold or expired. Failures are
-// non-fatal and return 0.
+// GET /v1/models request when the cache is cold or expired. When the provider
+// omits context window metadata or the lookup fails while ctx is still active,
+// it falls back to the offline models.dev snapshot before returning 0.
 func LookupRemoteContextWindow(ctx context.Context, provider Provider, modelID string) int {
 	if provider.Name == store.LocalMagpieProviderName || strings.TrimSpace(provider.BaseURL) == "" || modelID == "" {
 		return 0
 	}
-	// A lookup may join a longer catalog fetch started by the tray. Keep
-	// the shorter deadline even when this caller did not start the read.
-	ctx, cancel := context.WithTimeout(ctx, remoteContextWindowLookupTimeout)
-	defer cancel()
-	models, err := loadRemoteCatalog(ctx, provider, catalogWindow)
-	if err != nil {
+	if ctx.Err() != nil {
 		return 0
 	}
-	return lookupModelContextWindow(models, modelID)
+	// A lookup may join a longer catalog fetch started by the tray. Keep
+	// the shorter deadline even when this caller did not start the read.
+	lookupCtx, cancel := context.WithTimeout(ctx, remoteContextWindowLookupTimeout)
+	defer cancel()
+	models, err := loadRemoteCatalog(lookupCtx, provider, catalogWindow)
+	if ctx.Err() != nil {
+		return 0
+	}
+	if err == nil {
+		if cw := lookupModelContextWindow(models, modelID); cw > 0 {
+			return cw
+		}
+	}
+	if snap, ok := LookupModelSnapshot(provider, modelID); ok && snap.ContextWindow > 0 {
+		return snap.ContextWindow
+	}
+	return 0
 }
 
 // Share only successful catalogs between model listing and best-effort
@@ -453,13 +608,18 @@ func fetchRemoteProviderModels(ctx context.Context, provider Provider, timeout t
 }
 
 type ResolvedModel struct {
-	Client        *Client
-	Provider      Provider
-	Model         string
-	Protocol      string
-	Doctor        []store.DoctorResult
-	ContextWindow int
-	Warnings      []string
+	Client              *Client
+	Provider            Provider
+	Model               string
+	Protocol            string
+	Doctor              []store.DoctorResult
+	ContextWindow       int
+	MaxOutput           int
+	Reasoning           *bool
+	ToolCall            *bool
+	StructuredOutput    *bool
+	ContextWindowSource string
+	Warnings            []string
 }
 
 func ClientForModel(ctx context.Context, cfg store.Config, model string) (*ResolvedModel, error) {
@@ -475,38 +635,49 @@ func ClientForModel(ctx context.Context, cfg store.Config, model string) (*Resol
 		return nil, err
 	}
 	modelSettings, _ := store.LookupModelSettings(cfg.Models, model, modelID)
+	explicitContextWindow, explicitMaxOutput := store.LookupModelLimits(cfg, model, modelID)
 	protocol := provider.Protocol
 	if modelSettings.Protocol != "" {
 		protocol = modelSettings.Protocol
 	}
-	contextWindow := 0
+	var meta ModelMetadata
+	contextWindowSource := ""
 	var warnings []string
-	if provider.Name == "magpie" {
+	if provider.Name == store.LocalMagpieProviderName {
 		catalog, err := listMagpieModelsFor(ctx, provider, false, modelID)
 		if item, found := catalog.lookup(modelID); found {
 			if protocol == "" {
 				protocol = nativeProtocol(modelID, item.NativeEndpoints)
 			}
-			contextWindow = item.ContextWindow
+			if item.ContextWindow > 0 {
+				meta.ContextWindow = item.ContextWindow
+				contextWindowSource = MetadataSourceProvider
+			}
+			toolCall := item.ToolCall
+			meta.ToolCall = &toolCall
 		}
 		// A gateway can serve a configured direct Codex model while listing
 		// only its auto and group routes. Use the native standard window for
 		// this exact route, never a sibling route's extended-context limit.
-		if contextWindow <= 0 && modelID == magpieCodexAstra {
-			contextWindow = 272_000
+		if meta.ContextWindow <= 0 && modelID == magpieCodexAstra {
+			meta.ContextWindow = 272_000
+			contextWindowSource = MetadataSourceProvider
+		}
+		var explicitContext bool
+		meta, explicitContext = applyExplicitModelLimits(meta, explicitContextWindow, explicitMaxOutput)
+		if explicitContext {
+			contextWindowSource = MetadataSourceConfig
 		}
 		if err != nil {
 			if protocol == "" {
 				return nil, fmt.Errorf("magpie model list unavailable: %w (set the provider protocol explicitly to bypass)", err)
 			}
-			if contextWindow > 0 {
-				warnings = append(warnings, fmt.Sprintf("magpie model list unavailable: %v; using fallback context window %d", err, contextWindow))
+			if meta.ContextWindow > 0 {
+				warnings = append(warnings, fmt.Sprintf("magpie model list unavailable: %v; using fallback context window %d", err, meta.ContextWindow))
 			} else {
 				warnings = append(warnings, fmt.Sprintf("magpie model list unavailable: %v; context window unknown", err))
 			}
 		}
-	} else {
-		contextWindow = cachedRemoteProviderContextWindow(provider, modelID)
 	}
 	var results []store.DoctorResult
 	if protocol == "" {
@@ -515,7 +686,7 @@ func ClientForModel(ctx context.Context, cfg store.Config, model string) (*Resol
 		if err != nil {
 			return nil, err
 		}
-	} else if provider.Protocol == "" && modelSettings.Protocol == "" && provider.Name == "magpie" {
+	} else if provider.Protocol == "" && modelSettings.Protocol == "" && provider.Name == store.LocalMagpieProviderName {
 		if state, loadErr := store.LoadDoctorState(); loadErr == nil {
 			if cachedNative, ok := store.FindDoctorResult(state, provider.Name, modelID, protocol, doctorCacheMaxAge); ok && !DoctorResultHealthy(cachedNative) {
 				if probedProtocol, probedResults, probeErr := ProtocolForModel(ctx, provider, modelID); probeErr == nil {
@@ -531,6 +702,44 @@ func ClientForModel(ctx context.Context, cfg store.Config, model string) (*Resol
 		}
 	}
 	provider.Protocol = protocol
+	if provider.Name != store.LocalMagpieProviderName {
+		if provModel, ok := cachedRemoteProviderModel(provider, modelID); ok {
+			meta = ModelMetadata{
+				ContextWindow:    provModel.ContextWindow,
+				MaxOutput:        provModel.MaxOutput,
+				Reasoning:        cloneBoolPtr(provModel.Reasoning),
+				ToolCall:         cloneBoolPtr(provModel.ToolCall),
+				StructuredOutput: cloneBoolPtr(provModel.StructuredOutput),
+			}
+			if meta.ContextWindow > 0 {
+				contextWindowSource = MetadataSourceProvider
+			}
+		}
+		if snap, ok := LookupModelSnapshot(provider, modelID); ok {
+			if meta.ContextWindow <= 0 && snap.ContextWindow > 0 {
+				contextWindowSource = MetadataSourceSnapshot
+			}
+			meta = mergeModelMetadata(meta, snap)
+		}
+		var explicitContext bool
+		meta, explicitContext = applyExplicitModelLimits(meta, explicitContextWindow, explicitMaxOutput)
+		if explicitContext {
+			contextWindowSource = MetadataSourceConfig
+		}
+	}
 	client := &Client{Provider: provider, UserAgent: "Margo/" + Version, IdleTimeout: 120 * time.Second}
-	return &ResolvedModel{Client: client, Provider: provider, Model: modelID, Protocol: protocol, Doctor: results, ContextWindow: contextWindow, Warnings: warnings}, nil
+	return &ResolvedModel{
+		Client:              client,
+		Provider:            provider,
+		Model:               modelID,
+		Protocol:            protocol,
+		Doctor:              results,
+		ContextWindow:       meta.ContextWindow,
+		MaxOutput:           meta.MaxOutput,
+		Reasoning:           meta.Reasoning,
+		ToolCall:            meta.ToolCall,
+		StructuredOutput:    meta.StructuredOutput,
+		ContextWindowSource: contextWindowSource,
+		Warnings:            warnings,
+	}, nil
 }

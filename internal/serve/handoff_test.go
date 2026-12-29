@@ -39,6 +39,15 @@ func (x *switchingExecutor) Run(ctx context.Context, _ store.Config, a engine.At
 }
 
 func TestCheckpointHandoffKeepsQueueAndWaitsForPriorOwner(t *testing.T) {
+	exerciseServiceTransition(t, true)
+}
+
+func TestStopKeepsActiveAndQueuedRequestsUntilNextStart(t *testing.T) {
+	exerciseServiceTransition(t, false)
+}
+
+func exerciseServiceTransition(t *testing.T, restart bool) {
+	t.Helper()
 	store.IsolateUserDirsForTest(t)
 	cfg, err := store.ConfigPath()
 	if err != nil {
@@ -145,7 +154,14 @@ func TestCheckpointHandoffKeepsQueueAndWaitsForPriorOwner(t *testing.T) {
 	if _, _, err := client.RequestReview(ctx, "o/r#2", state.ReviewParams{}, "cli"); err != nil {
 		t.Fatal(err)
 	}
-	newDone = runOne(status.HandoffID, next)
+	stopped := make(chan error, 1)
+	wantReadiness := api.DaemonRestarting
+	if restart {
+		newDone = runOne(status.HandoffID, next)
+	} else {
+		wantReadiness = api.DaemonStopping
+		go func() { stopped <- Stop(ctx) }()
+	}
 	select {
 	case <-old.canceled:
 	case <-ctx.Done():
@@ -154,15 +170,17 @@ func TestCheckpointHandoffKeepsQueueAndWaitsForPriorOwner(t *testing.T) {
 	if _, err := claimService(ctx, mustStateDir(t), "", newGitHub); !errors.Is(err, ErrAlreadyRunning) {
 		t.Fatalf("opportunistic start bypassed handoff: %v", err)
 	}
-	if _, err := claimService(ctx, mustStateDir(t), status.HandoffID, newGitHub); !errors.Is(err, ErrAlreadyRunning) {
-		t.Fatalf("second handoff: %v", err)
+	if restart {
+		if _, err := claimService(ctx, mustStateDir(t), status.HandoffID, newGitHub); !errors.Is(err, ErrAlreadyRunning) {
+			t.Fatalf("second handoff: %v", err)
+		}
 	}
 	if err := client.Resume(ctx); err == nil {
 		t.Fatal("write accepted during handoff")
 	}
 	draining, err := client.Status(ctx)
-	if err != nil || draining.Readiness != api.DaemonRestarting || draining.Health == nil || draining.Health.Readiness != api.DaemonRestarting {
-		t.Fatalf("expected restarting service while worker drains, got %q, %v", draining.Readiness, err)
+	if err != nil || draining.Readiness != wantReadiness || draining.Health == nil || draining.Health.Readiness != wantReadiness {
+		t.Fatalf("expected %s service while worker drains, got %q, %v", wantReadiness, draining.Readiness, err)
 	}
 	// A concurrent editor may make config.json temporarily unreadable
 	// after acceptance. Startup must keep the agreed configuration.
@@ -170,6 +188,23 @@ func TestCheckpointHandoffKeepsQueueAndWaitsForPriorOwner(t *testing.T) {
 		t.Fatal(err)
 	}
 	close(old.release)
+	if !restart {
+		select {
+		case err := <-stopped:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-ctx.Done():
+			t.Fatal("stop did not complete")
+		}
+		if _, err := os.Stat(filepath.Join(mustStateDir(t), "serve.json")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("stop left a service record: %v", err)
+		}
+		if err := os.WriteFile(cfg, config, 0600); err != nil {
+			t.Fatal(err)
+		}
+		newDone = runOne("", next)
+	}
 	replacement, s := ready(status.HandoffID)
 	if s.Concurrency != 1 {
 		t.Fatalf("lost agreed configuration during handoff: concurrency %d", s.Concurrency)
@@ -204,6 +239,18 @@ func TestCheckpointHandoffKeepsQueueAndWaitsForPriorOwner(t *testing.T) {
 	}
 	if !seen[1] || !seen[2] {
 		t.Fatalf("unexpected attempts %v", seen)
+	}
+	if !s.CanStop {
+		t.Fatal("service did not advertise stop support")
+	}
+	if err := Stop(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := api.DiscoverContext(ctx); !errors.Is(err, api.ErrNotRunning) {
+		t.Fatalf("service still discoverable after stop: %v", err)
+	}
+	if err := Stop(ctx); err != nil {
+		t.Fatalf("repeated stop: %v", err)
 	}
 }
 

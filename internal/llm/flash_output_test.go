@@ -10,15 +10,38 @@ func TestFlashChatOutputFields(t *testing.T) {
 		wantMax, wantCompletion, wantEffort any
 	}{
 		{"unset probe", model, "", 0, nil, nil, nil},
-		{"explicit small limit", model, "none", 64, 64, nil, "none"},
-		{"explicit large limit", model, "high", 48_000, 48_000, nil, "high"},
-		{"bounded replay", model, "", 8192, 8192, nil, "low"},
-		{"other model", "group/another-model", "", 2048, nil, 2048, nil},
+		{"explicit small limit", model, "none", 64, float64(64), nil, "none"},
+		{"explicit large limit", model, "high", 48_000, float64(48_000), nil, "high"},
+		{"bounded replay", model, "", 8192, float64(8192), nil, "low"},
+		{"other model", "group/another-model", "", 2048, nil, float64(2048), nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			body := openAIChatPayload(Request{Model: tc.model, Effort: tc.effort, MaxTokens: tc.limit})
+			body := captureWireRequest(t, ProtocolOpenAIChat, Request{Model: tc.model, Effort: tc.effort, MaxTokens: tc.limit})
 			if body["max_tokens"] != tc.wantMax || body["max_completion_tokens"] != tc.wantCompletion || body["reasoning_effort"] != tc.wantEffort {
 				t.Errorf("max_tokens=%v max_completion_tokens=%v effort=%v", body["max_tokens"], body["max_completion_tokens"], body["reasoning_effort"])
+			}
+		})
+	}
+}
+
+func TestFlashToolChoiceNoneBreaksCache(t *testing.T) {
+	for _, tc := range []struct {
+		name, protocol, model string
+		want                  bool
+	}{
+		{"chat default group", ProtocolOpenAIChat, "remote-magpie/group/deepseek-v4.1-flash", true},
+		{"empty protocol direct", "", "deepseek-v4.1-flash", true},
+		{"case insensitive", ProtocolOpenAIChat, "group/DeepSeek-V4.1-Flash", true},
+		{"responses protocol", ProtocolOpenAIResponses, "remote-magpie/group/deepseek-v4.1-flash", false},
+		{"anthropic protocol", ProtocolAnthropic, "remote-magpie/group/deepseek-v4.1-flash", false},
+		{"different suffix", ProtocolOpenAIChat, "group/deepseek-v4.1-flash-preview", false},
+		{"trailing segment", ProtocolOpenAIChat, "deepseek-v4.1-flash/other", false},
+		{"other model", ProtocolOpenAIChat, "group/gpt-6.3-astra", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &Client{Provider: Provider{Protocol: tc.protocol}}
+			if got := c.ToolChoiceNoneBreaksCache(tc.model); got != tc.want {
+				t.Errorf("ToolChoiceNoneBreaksCache(%q) on protocol %q = %v, want %v", tc.model, tc.protocol, got, tc.want)
 			}
 		})
 	}

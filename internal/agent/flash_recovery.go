@@ -15,24 +15,25 @@ import (
 // instruction once, on a stream replay or a final-answer repair.
 type flashRecovery struct {
 	Streamer
-	window, repairInput int
-	input, balance      int // Current turn, shared across stream attempts.
-	structured          bool
-	low, pending, used  bool
+	window, repairInput       int
+	input, balance            int // Current turn, shared across stream attempts.
+	structured, toolsDisabled bool
+	disabled, pending, used   bool
 }
 
 func (f *flashRecovery) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
-	// An empty effort after a drop still encodes as low for bounded Flash
-	// requests. An initially unspecified effort is not an opt-in.
+	// Explicit "none" opts out of reasoning; all other efforts (including empty
+	// after step-down, which encodes as low on bounded Flash requests) remain
+	// eligible for the one-shot compact recovery hint.
 	if req.Effort != "" {
-		f.low = strings.EqualFold(strings.TrimSpace(req.Effort), "low")
+		f.disabled = strings.EqualFold(strings.TrimSpace(req.Effort), "none")
 	}
 	if f.pending {
 		f.pending = false
 		req.Messages = slices.Clone(req.Messages)
 		// Chat appends a new text part after the existing user content or
 		// inlines it in the last tool result. Never change the transcript.
-		hint := f.feedback(len(req.Tools) != 0 && req.ToolChoice != llm.ToolChoiceNone)
+		hint := f.feedback(len(req.Tools) != 0 && !f.toolsDisabled && req.ToolChoice != llm.ToolChoiceNone)
 		room := f.window - f.input - EstimateTextTokens(hint) - retryWindowMargin
 		if room > 0 && appendInlineReminder(&req.Messages, 0, hint) {
 			req.MaxTokens = min(req.MaxTokens, room)
@@ -44,7 +45,7 @@ func (f *flashRecovery) Stream(ctx context.Context, req llm.Request) iter.Seq2[l
 
 func (f *flashRecovery) failed(ctx context.Context, err error, usage llm.Usage) error {
 	var stream *llm.StreamError
-	if !f.low || ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+	if f.disabled || ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
 		!errors.As(err, &stream) || !stream.ReasoningOnlyTruncation() {
 		return err
 	}

@@ -112,25 +112,9 @@ type streamOptions struct {
 	degradedEffortCap   *string
 }
 
-// Bound the entire model turn, including retries and backoff. An endpoint
-// trickling real tokens can evade the shorter output-idle timeout.
-const maxModelTurn = 8 * time.Minute
-
-var errModelTurnLimit = &llm.StreamError{Code: "timeout", Summary: "model turn exceeded " + maxModelTurn.String()}
-
+// The stream reader enforces output inactivity. Active streams and replays
+// share the caller's budget without a separate per-turn deadline.
 func callWithRetries(ctx context.Context, client Streamer, req llm.Request, opts streamOptions) (streamReply, llm.Usage, error) {
-	turn, cancel := context.WithTimeoutCause(ctx, maxModelTurn, errModelTurnLimit)
-	defer cancel()
-	reply, usage, err := retryStream(turn, client, req, opts)
-	if err != nil && context.Cause(turn) == errModelTurnLimit {
-		// This is a provider timeout, not cancellation of the whole review.
-		// Preserve billed usage and allow the runner to switch endpoints.
-		return streamReply{}, usage, errModelTurnLimit
-	}
-	return reply, usage, err
-}
-
-func retryStream(ctx context.Context, client Streamer, req llm.Request, opts streamOptions) (streamReply, llm.Usage, error) {
 	maxConsecutiveDrops := opts.maxConsecutiveDrops
 	if maxConsecutiveDrops <= 0 {
 		maxConsecutiveDrops = defaultMaxConsecutiveStreamDrops
@@ -185,6 +169,10 @@ func retryStream(ctx context.Context, client Streamer, req llm.Request, opts str
 			idle = 2 * time.Minute
 		}
 		slow := attempt >= 1 && failedTime >= idle
+		pendingRecovery := false
+		if flash, ok := client.(*flashRecovery); ok {
+			pendingRecovery = flash.pending
+		}
 		if isEmptyOrTruncatedStreamDrop(ctx, err, reply.usage) {
 			drops++
 			if opts.totalDrops != nil {
@@ -203,8 +191,9 @@ func retryStream(ctx context.Context, client Streamer, req llm.Request, opts str
 				"error":             llm.SanitizeErrorText(err.Error()),
 			})
 			// An early stop after repeated slow drops must also prevent
-			// replaying the entire job on the same endpoint.
-			if drops >= maxConsecutiveDrops || slow && drops >= 2 {
+			// replaying the entire job on the same endpoint, while still
+			// letting Flash execute its one-shot compact recovery hint.
+			if drops >= maxConsecutiveDrops || (slow && drops >= 2 && !pendingRecovery) {
 				return streamReply{}, failedUsage, &llm.StreamBreakerError{Drops: drops, Cause: last}
 			}
 			if nextEffort != req.Effort {
@@ -216,7 +205,7 @@ func retryStream(ctx context.Context, client Streamer, req llm.Request, opts str
 		} else {
 			drops = 0
 		}
-		if attempt == 3 || slow || attempt >= 1 && err == emptyStream && opts.canFailover != nil && opts.canFailover() {
+		if attempt == 3 || (slow && !pendingRecovery) || attempt >= 1 && err == emptyStream && opts.canFailover != nil && opts.canFailover() {
 			break
 		}
 		delay, ok := retryDelayFor(err, attempt+1)

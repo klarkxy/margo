@@ -168,17 +168,24 @@ func TestDirectionCanceledRetryKeepsBilledBudget(t *testing.T) {
 func TestSurveyWrapUpResumesWithoutDuplicateTurnHint(t *testing.T) {
 	opts := Options{Input: makeDiffInput(t, 1, 20), Model: "home", Plan: "survey", Checkpoints: NewCheckpointStore(t.TempDir())}
 	var steps [][]llm.Event
-	for i := range 6 {
+	for i := range 10 {
 		steps = append(steps, wrapUpRead(string(rune('a'+i)), llm.Usage{Output: 5}))
 	}
 	first, _ := wrapUpAttempt(t, opts, append(steps, nil)...)
-	if hintCount(first[6], surveyTurnMessage) != 1 {
-		t.Fatal("missing survey reminder after six turns")
+	if hintCount(first[10], surveyTurnMessage) != 1 {
+		t.Fatal("missing survey reminder after ten turns")
 	}
-	second, res := wrapUpAttempt(t, opts, wrapUpRead("g", llm.Usage{Output: 7}),
+	middle, _ := wrapUpAttempt(t, opts, append(steps[5:], nil)...)
+	for i, req := range middle {
+		if hintCount(req, surveyTurnMessage) != 0 || (hintCount(req, surveySecondTurnMessage) == 1) != (i == 5) {
+			t.Fatalf("incorrect resumed reminders on turn %d", i+11)
+		}
+	}
+	checkWrapUpPrefix(t, first[0], middle...)
+	second, res := wrapUpAttempt(t, opts, wrapUpRead("p", llm.Usage{Output: 7}),
 		terminalEvents("", "Survey facts."), terminalEvents("", directionsJSON(1)), terminalEvents("", `{"findings":[]}`))
 	for _, req := range second[:2] {
-		if got := hintCount(req, surveyTurnMessage); got != 0 || req.ToolChoice == llm.ToolChoiceNone {
+		if got := hintCount(req, surveyTurnMessage); got != 0 || hintCount(req, surveySecondTurnMessage) != 0 || req.ToolChoice == llm.ToolChoiceNone {
 			t.Fatalf("survey hint count=%d tool choice=%q", got, req.ToolChoice)
 		}
 	}
@@ -188,21 +195,21 @@ func TestSurveyWrapUpResumesWithoutDuplicateTurnHint(t *testing.T) {
 	checkWrapUpPrefix(t, first[0], second...)
 }
 
-func TestDirectionWrapUpResumesPendingCause(t *testing.T) {
+func TestReviewerTurnAndOutputRemindersCanCoincide(t *testing.T) {
 	opts := Options{Input: makeDiffInput(t, 1, 20), Model: "home", Plan: "survey", Checkpoints: NewCheckpointStore(t.TempDir()), RetryIncomplete: true, SoftOutputTokenBudget: 120_000}
+	opts.ReviewerTurns = store.ReviewerTurns{FirstReminder: 12, Interval: 3}
 	steps := [][]llm.Event{terminalEvents("", "Survey facts."), terminalEvents("", directionsJSON(1))}
-	// Turn 12 reaches both thresholds. Only one hint fits in the channel.
 	for i := range 12 {
 		steps = append(steps, wrapUpRead(fmt.Sprintf("read-%d", i), llm.Usage{Output: 4_000}))
 	}
 	first, _ := wrapUpAttempt(t, opts, append(steps, nil)...)
 	failed := first[len(first)-1]
-	if hintCount(failed, defaultSoftTurnWrapUpMessage) != 1 || hintCount(failed, directionOutputMessage) != 0 {
-		t.Fatal("expected the turn reminder alone on the interrupted request")
+	if hintCount(failed, reviewerTurnMessage) != 1 || hintCount(failed, directionOutputMessage) != 1 {
+		t.Fatal("expected both reminders on the interrupted request")
 	}
 	next, result := wrapUpAttempt(t, opts, wrapUpRead("last", llm.Usage{}), terminalEvents("", `{"findings":[]}`))
-	if hintCount(next[1], defaultSoftTurnWrapUpMessage) != 0 || hintCount(next[1], directionOutputMessage) != 1 || next[1].ToolChoice == llm.ToolChoiceNone {
-		t.Fatal("pending output reminder lost or delivered turn reminder repeated")
+	if hintCount(next[1], reviewerTurnMessage) != 0 || hintCount(next[1], directionOutputMessage) != 0 || next[1].ToolChoice == llm.ToolChoiceNone {
+		t.Fatal("duplicate reminder on resumed direction")
 	}
 	if report := agentReportByName(t, result, "reviewer-d1"); report.Stats.Turns != 14 || report.Stats.LimitReminderFired {
 		t.Fatal(report.Stats)
@@ -210,41 +217,65 @@ func TestDirectionWrapUpResumesPendingCause(t *testing.T) {
 	checkWrapUpPrefix(t, first[0], next...)
 }
 
-func TestHeavyDirectionHardCeilingPreservesWrapUpPrefix(t *testing.T) {
-	opts := Options{Input: makeDiffInput(t, 1, 1_300), Model: "home", Plan: "survey", Intensity: store.IntensityHeavy, ContextWindow: 256_000}
-	// Xlarge plans require independent directions. Run them serially so
-	// the script can check exact thresholds for each worker in isolation.
-	opts.Pool = NewWorkerPool(1)
-	s := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("", "Survey facts."), terminalEvents("", directionsJSON(2))}}
-	for i := range 2 * 45 {
-		s.responses = append(s.responses, wrapUpRead(fmt.Sprintf("read-%d", i), llm.Usage{Output: 2_000}))
+func TestReviewerPeriodicRemindersNeverForceAnAnswer(t *testing.T) {
+	opts := Options{Input: makeDiffInput(t, 1, 1300), Model: "home", Plan: "survey", Intensity: store.IntensityHeavy, ContextWindow: 256_000, Pool: NewWorkerPool(1)}
+	// Serial execution makes the two independent transcripts easy to compare.
+	steps := [][]llm.Event{terminalEvents("", "Survey facts."), terminalEvents("", directionsJSON(2))}
+	const turns = 52
+	for k := range 2 {
+		for i := range turns - 1 {
+			steps = append(steps, wrapUpRead(fmt.Sprintf("read-%d-%d", k, i), llm.Usage{Output: 1_000}))
+		}
+		steps = append(steps, terminalEvents("", `{"findings":[]}`))
 	}
-	opts.Client = s
-	res, err := Run(t.Context(), opts)
-	if err == nil || len(s.requests) != 2+2*45 {
-		t.Fatalf("hard limit: requests=%d err=%v", len(s.requests), err)
-	}
+	reqs, res := wrapUpAttempt(t, opts, steps...)
+	checkWrapUpPrefix(t, reqs[0], reqs...)
 	for _, name := range []string{"reviewer-d1", "reviewer-d2"} {
 		report := agentReportByName(t, res, name)
-		if report.Stats.Turns != 45 || report.Stats.StopReason != agent.StopReasonTurns || !report.Stats.LimitReminderFired {
-			t.Fatalf("hard limit for %s: stats=%+v", name, report.Stats)
+		if report.Stats.Turns != turns || report.Stats.LimitReminderFired || report.Stats.StopReason == agent.StopReasonTurns {
+			t.Fatalf("unexpected stop for %s: %+v", name, report.Stats)
 		}
 	}
-	checkWrapUpPrefix(t, s.requests[0], s.requests...)
-	for i, req := range s.requests[2:] {
-		turn := i%45 + 1
-		wantOutput, wantTurn := 0, 0
-		if turn > 24 {
-			wantOutput = 1
+	for i, req := range reqs[2:] {
+		done := i % turns
+		want := 0
+		if done >= 10 {
+			want = 1 + (done-10)/5
 		}
-		if turn > 33 {
-			wantTurn = 1
+		output := 0
+		if done >= 48 {
+			output = 1
 		}
-		if hintCount(req, directionOutputMessage) != wantOutput || hintCount(req, defaultSoftTurnWrapUpMessage) != wantTurn ||
-			hintCount(req, defaultSoftBudgetWrapUpMessage) != 0 || (req.ToolChoice == llm.ToolChoiceNone) != (turn > 43) {
-			t.Fatalf("unexpected hint or tool choice at turn %d: output=%d turn=%d tools=%q", turn, hintCount(req, directionOutputMessage), hintCount(req, defaultSoftTurnWrapUpMessage), req.ToolChoice)
+		if hintCount(req, reviewerTurnMessage) != want || hintCount(req, directionOutputMessage) != output || req.ToolChoice == llm.ToolChoiceNone {
+			t.Fatalf("after %d turns: reminders=%d output=%d tools=%q", done, hintCount(req, reviewerTurnMessage), hintCount(req, directionOutputMessage), req.ToolChoice)
 		}
 	}
+}
+
+func TestReviewerCustomIntervalAcrossResume(t *testing.T) {
+	opts := Options{Input: makeDiffInput(t, 1, 20), Model: "home", Plan: "survey", Checkpoints: NewCheckpointStore(t.TempDir()), ReviewerTurns: store.ReviewerTurns{FirstReminder: 3, Interval: 4}}
+	common := BuildCommon(opts.Input, "en")
+	other := opts
+	other.ReviewerTurns.Interval++
+	if ComputeInputFingerprint(common, opts) == ComputeInputFingerprint(common, other) {
+		t.Fatal("changed interval reused the old checkpoint")
+	}
+	steps := [][]llm.Event{terminalEvents("", "Survey facts."), terminalEvents("", directionsJSON(1))}
+	for i := range 46 {
+		steps = append(steps, wrapUpRead(fmt.Sprintf("read-%d", i), llm.Usage{Output: 1}))
+	}
+	first, _ := wrapUpAttempt(t, opts, append(steps, nil)...)
+	if got := hintCount(first[len(first)-1], reviewerTurnMessage); got != 11 {
+		t.Fatalf("expected 11 reminders up to turn 46, got %d", got)
+	}
+	next, res := wrapUpAttempt(t, opts, wrapUpRead("read-47", llm.Usage{}), terminalEvents("", `{"findings":[]}`))
+	if hintCount(next[0], reviewerTurnMessage) != 0 || hintCount(next[1], reviewerTurnMessage) != 1 || next[1].ToolChoice == llm.ToolChoiceNone {
+		t.Fatal("expected only the turn 47 reminder after resume")
+	}
+	if got := agentReportByName(t, res, "reviewer-d1").Stats.Turns; got != 48 {
+		t.Fatalf("resumed at wrong turn: %d", got)
+	}
+	checkWrapUpPrefix(t, first[0], next...)
 }
 
 func TestWrapUpResumeSeedsOnlyAcceptedCheckpoint(t *testing.T) {
@@ -256,7 +287,7 @@ func TestWrapUpResumeSeedsOnlyAcceptedCheckpoint(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := newPeerWrapUpCoordinator(t.Context(), peerWrapUpConfig{
-				Total: 2, SoftTurnBudget: 16, DirectionOutputBudget: 64_000, PollInterval: time.Hour,
+				Total: 2, DirectionOutputBudget: 64_000, PollInterval: time.Hour,
 				RemainingTime: func() (time.Duration, time.Duration, bool) { return time.Minute, 10 * time.Minute, true },
 			})
 			defer c.Close()
@@ -289,30 +320,34 @@ func TestWrapUpResumeSeedsOnlyAcceptedCheckpoint(t *testing.T) {
 
 func TestHeavySurveyHardCeilingPreservesWrapUpPrefix(t *testing.T) {
 	s := &sequenceStreamer{}
-	for i := range 60 {
+	for i := range 20 {
 		s.responses = append(s.responses, wrapUpRead(fmt.Sprintf("survey-%d", i), llm.Usage{Output: 5}))
 	}
 	res, err := Run(t.Context(), Options{
 		Client: s, Input: makeDiffInput(t, 1, 1_300), Model: "home", Plan: "survey", Intensity: store.IntensityHeavy, ContextWindow: 256_000,
 	})
 	report := agentReportByName(t, res, "survey")
-	if err == nil || len(s.requests) != 60 || report.Stats.Turns != 60 || report.Stats.StopReason != agent.StopReasonTurns || !report.Stats.LimitReminderFired {
+	if err == nil || len(s.requests) != 20 || report.Stats.Turns != 20 || report.Stats.StopReason != agent.StopReasonTurns || !report.Stats.LimitReminderFired {
 		t.Fatalf("hard limit: requests=%d stats=%+v err=%v", len(s.requests), report.Stats, err)
 	}
 	checkWrapUpPrefix(t, s.requests[0], s.requests...)
 	for i, req := range s.requests {
 		want := 0
-		if i >= 30 {
+		if i >= 10 {
 			want = 1
 		}
-		if hintCount(req, surveyTurnMessage) != want || (req.ToolChoice == llm.ToolChoiceNone) != (i >= 58) {
+		wantSecond := 0
+		if i >= 15 {
+			wantSecond = 1
+		}
+		if hintCount(req, surveyTurnMessage) != want || hintCount(req, surveySecondTurnMessage) != wantSecond || (req.ToolChoice == llm.ToolChoiceNone) != (i >= 18) {
 			t.Fatalf("unexpected survey hint or tool choice at turn %d", i+1)
 		}
 	}
 }
 
 func TestHeavySurveyCorrectionAtTurnCeiling(t *testing.T) {
-	for _, cutAt := range []int{59, 60} {
+	for _, cutAt := range []int{19, 20} {
 		t.Run(fmt.Sprintf("cut at turn %d", cutAt), func(t *testing.T) {
 			opts, key := planningCheckpoint(t, 1300)
 			opts.ContextWindow = 256_000
@@ -327,16 +362,16 @@ func TestHeavySurveyCorrectionAtTurnCeiling(t *testing.T) {
 			opts.Client = s
 			common := CommonPrompts{Repository: "repository", Change: "change"}
 			res, _, err := runSurvey(t.Context(), opts, common, []agent.Tool{staticReadTool{out: "contents"}}, nil, cp, func(string, llm.Usage) {})
-			if len(s.requests) != 60 || res.Stats.Turns != 60 || res.Stats.StopReason != agent.StopReasonTurns || !res.Stats.LimitReminderFired {
+			if len(s.requests) != 20 || res.Stats.Turns != 20 || res.Stats.StopReason != agent.StopReasonTurns || !res.Stats.LimitReminderFired {
 				t.Fatalf("survey ceiling: calls=%d stats=%+v err=%v", len(s.requests), res.Stats, err)
 			}
-			for _, req := range s.requests[58:] {
+			for _, req := range s.requests[18:] {
 				if req.ToolChoice != llm.ToolChoiceNone || hintCount(req, surveyTurnMessage) != 1 {
 					t.Fatal("hard wrap-up re-enabled tools or lost the soft reminder")
 				}
 			}
-			if cutAt == 59 {
-				last := s.requests[59]
+			if cutAt == 19 {
+				last := s.requests[19]
 				if err != nil || res.Text != completeSurvey || res.Stats.FormatRetries != 1 ||
 					hintCount(last, surveyCompletionTask) != 1 || last.MaxTokens <= 0 {
 					t.Fatalf("missing bounded correction: stats=%+v err=%v", res.Stats, err)
@@ -351,7 +386,7 @@ func TestHeavySurveyCorrectionAtTurnCeiling(t *testing.T) {
 			if _, exists := restored.cp.InProgressAgents["survey"]; exists {
 				t.Fatal("exhausted survey was not retired")
 			}
-			if prior, _ := restored.agentHooks("survey", agent.RunConfig{Model: opts.Model, MaxTurns: 60}); prior != nil {
+			if prior, _ := restored.agentHooks("survey", agent.RunConfig{Model: opts.Model, MaxTurns: 20}); prior != nil {
 				t.Fatal("resumed the exhausted survey")
 			}
 		})
@@ -422,7 +457,7 @@ func TestPlannerRestartsAfterLastTurnRefusal(t *testing.T) {
 	run := func(s agent.Streamer) (AgentReport, error) {
 		opts.Client = s
 		cp := newCheckpointCoordinator(store, key, opts.Model, false)
-		_, _, report, _, err := runPlanner(t.Context(), opts, CommonPrompts{}, survey, opts.Input.Diff.Reviewed(), nil, nil, cp, func(string, llm.Usage) {})
+		_, _, report, _, _, err := runPlanner(t.Context(), opts, CommonPrompts{}, survey, opts.Input.Diff.Reviewed(), nil, nil, cp, func(string, llm.Usage) {})
 		return report, err
 	}
 	// The first tool turn already sets StopReasonTurns. A provider

@@ -163,6 +163,8 @@ func run(args []string) int {
 		Effort:        effort,
 		Language:      cfg.Language,
 		Plan:          plan,
+		SurveyTurns:   cfg.SurveyTurns,
+		ReviewerTurns: cfg.ReviewerTurns,
 		Pool:          evalWorkerPool(cfg),
 		ContextWindow: resolved.ContextWindow,
 		IdleTimeout:   settings.IdleTimeout,

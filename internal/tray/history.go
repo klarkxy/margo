@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/state"
@@ -40,7 +41,6 @@ type historyPage struct {
 
 	query, selected string
 	filter, index   int
-	list            ui.ListState
 }
 
 func matchesPRQuery(it PRItem, q string) bool {
@@ -226,21 +226,40 @@ func (p *historyPage) setAttempts(entries []engine.AttemptView, done bool, scope
 	}
 }
 
-func (a *App) historyFooter(c *ui.Context) {
+func (a *App) historyFooter() {
 	p := &a.prs.history
-	disabled := !a.canLoadHistory()
-	if p.err != nil {
-		message := firstLine(errText(p.err))
-		if errors.Is(p.err, errAttemptCursor) {
-			message = a.T("history.badCursor")
-		}
-		muted(c, a.Tf("history.failedRead", message)).FillWidth().Padding(0, sp3).MaxLines(2)
-		if ui.Button(c, a.T("common.retry")).Disabled(disabled).FillWidth().Margin(sp2, sp3).Clicked() {
-			a.loadHistory(p.retryMore)
-		}
-	} else if !p.done {
-		if ui.Button(c, a.T("pr.history")).Disabled(disabled).FillWidth().Margin(sp2, sp3).Clicked() {
-			a.loadHistory(true)
-		}
+	disabled := func() bool {
+		a.watch()
+		return !a.canLoadHistory()
 	}
+	ui.Show(func() bool {
+		a.watch()
+		return p.err != nil
+	}, func() {
+		ui.Column().Style(fillW).Children(func() {
+			muted(func() string {
+				a.watch()
+				if p.err == nil {
+					return ""
+				}
+				message := firstLine(errText(p.err))
+				if errors.Is(p.err, errAttemptCursor) {
+					message = a.T("history.badCursor")
+				}
+				return a.Tf("history.failedRead", message)
+			}).Style(fillW, s.Padding(0, sp3), s.MaxLines(2))
+			actionButton(a.T("common.retry"), func() {
+				a.loadHistory(p.retryMore)
+			}).Disabled(disabled).Style(fillW, s.Margin(sp2, sp3))
+		})
+	}, func() {
+		ui.Show(func() bool {
+			a.watch()
+			return !p.done
+		}, func() {
+			actionButton(a.T("pr.history"), func() {
+				a.loadHistory(true)
+			}).Disabled(disabled).Style(fillW, s.Margin(sp2, sp3))
+		})
+	})
 }

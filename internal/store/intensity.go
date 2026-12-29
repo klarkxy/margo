@@ -23,14 +23,3 @@ func ResolveIntensity(configured, requested string) string {
 	}
 	return IntensityLight
 }
-
-func IntensityMaxGroups(intensity string) int {
-	switch intensity {
-	case IntensityMedium:
-		return 12
-	case IntensityHeavy:
-		return 0
-	default:
-		return 6
-	}
-}

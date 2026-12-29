@@ -481,6 +481,16 @@ func (a *AgentMetricsCollector) RecordTiming(start, end time.Time) {
 	a.mu.Unlock()
 }
 
+// AddTiming accumulates active wall-clock duration across in-pass worker retries.
+func (a *AgentMetricsCollector) AddTiming(start, end time.Time) {
+	if a == nil || start.IsZero() || end.IsZero() || !end.After(start) {
+		return
+	}
+	a.mu.Lock()
+	a.wallDuration += end.Sub(start)
+	a.mu.Unlock()
+}
+
 // OnTurn records telemetry from a single completed agent turn.
 func (a *AgentMetricsCollector) OnTurn(ev agent.TurnEvent) {
 	if a == nil {

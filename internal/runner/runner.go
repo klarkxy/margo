@@ -717,6 +717,11 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 
 		RecheckApprovalWithheld: result.RecheckApprovalWithheld,
 	}
+	for _, report := range result.Agents {
+		if report.Kind == "reviewer" && report.Direction != "" {
+			draft.ReviewDirections = append(draft.ReviewDirections, report.Direction)
+		}
+	}
 	out.Draft = draft
 	if d.Tracker != nil {
 		d.Tracker.Stage("save")

@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/klarkxy/margo/internal/codefs"
+	"github.com/klarkxy/margo/internal/filepeek"
 	"github.com/klarkxy/margo/internal/layerfs"
 )
 
@@ -386,7 +387,7 @@ var errSkippedBinary = errors.New("layerfs skipped binary files")
 func (b *layerfsBackend) FindFiles(ctx context.Context, glob string) ([]string, error) {
 	var files []string
 	err := b.pages(ctx, b.args("glob", glob, false), func(row layerRow) bool {
-		if row.Type == "file" && matchGlobSegments(glob, row.Path) {
+		if row.Type == "file" && codefs.MatchGlobSegments(glob, row.Path) {
 			files = append(files, row.Path)
 		}
 		return true
@@ -455,7 +456,7 @@ func (b *layerfsBackend) Grep(ctx context.Context, o GrepRequest) ([]GrepMatch, 
 	}
 	seen := map[key]int{}
 	err := b.pagesWithBinaryFallback(ctx, args, b.canBinaryGrepFallback(false), func(row layerRow) bool {
-		if row.Path == "" || o.Glob != "" && !matchGlobSegments(o.Glob, row.Path) {
+		if row.Path == "" || o.Glob != "" && !codefs.MatchGlobSegments(o.Glob, row.Path) {
 			return true
 		}
 		m := GrepMatch{Path: row.Path, Line: row.Line, Text: row.Text, IsHit: !row.Context, Binary: row.Binary, Count: row.Count}
@@ -512,7 +513,7 @@ func (b *layerfsBackend) PeekFirstNonBlankLine(ctx context.Context, rel string, 
 		branch = b.snap.Base
 	}
 	if branch != "" {
-		callCtx, cancel := context.WithTimeout(ctx, sniffTimeout)
+		callCtx, cancel := context.WithTimeout(ctx, filepeek.GitTimeout)
 		defer cancel()
 		args := append(b.args("read", "/"+clean, base), "--start-line", "1", "--max-lines", "32")
 		var page struct {
@@ -523,7 +524,7 @@ func (b *layerfsBackend) PeekFirstNonBlankLine(ctx context.Context, rel string, 
 			if page.Binary || page.Text == nil {
 				return "", false
 			}
-			return firstNonBlankLine(*page.Text), true
+			return filepeek.FirstNonBlankLine(*page.Text), true
 		} else if b.isStrict() && ctx.Err() == nil && !layerfs.IsCode(err, "NotFound") && !layerfs.IsCode(err, "InvalidInput") {
 			b.snap.Fail(err)
 		}
@@ -542,7 +543,7 @@ func (b *layerfsBackend) FindBaseFiles(ctx context.Context, glob string) ([]stri
 	}
 	var files []string
 	err := b.pages(ctx, b.args("glob", glob, true), func(row layerRow) bool {
-		if row.Type == "file" && matchGlobSegments(glob, row.Path) {
+		if row.Type == "file" && codefs.MatchGlobSegments(glob, row.Path) {
 			files = append(files, row.Path)
 		}
 		return true
@@ -580,7 +581,7 @@ func (b *layerfsBackend) GrepBase(ctx context.Context, o GrepRequest) ([]GrepMat
 	}
 	seen := map[key]int{}
 	err := b.pagesWithBinaryFallback(ctx, args, b.canBinaryGrepFallback(true), func(row layerRow) bool {
-		if row.Path == "" || (row.Type != "" && row.Type != "file") || o.Glob != "" && !matchGlobSegments(o.Glob, row.Path) {
+		if row.Path == "" || (row.Type != "" && row.Type != "file") || o.Glob != "" && !codefs.MatchGlobSegments(o.Glob, row.Path) {
 			return true
 		}
 		m := GrepMatch{Path: row.Path, Line: row.Line, Text: row.Text, IsHit: !row.Context, Binary: row.Binary, Count: row.Count}

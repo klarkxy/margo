@@ -1,8 +1,10 @@
 package api
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
@@ -102,11 +104,11 @@ func TestWorkbenchLocalHTTP(t *testing.T) {
 		t.Fatal(err)
 	}
 	st, err := client.Status(t.Context())
-	if !reflect.DeepEqual(st.DirectionLimits, directionLimits()) || len(st.DirectionLimits) != 3 {
-		t.Fatalf("workbench limits missing: %v", st.DirectionLimits)
-	}
 	if err != nil || !st.Workbench || !reflect.DeepEqual(st.Alerts, alerts) {
 		t.Fatal("different alert semantics", err)
+	}
+	if w := f.request(t, "GET", "/api/status", "Bearer "+f.token, f.addr, ""); w.Code != http.StatusOK || strings.Contains(w.Body.String(), "direction_limits") {
+		t.Fatalf("status should omit direction_limits: code=%d body=%s", w.Code, w.Body.String())
 	}
 	cfg := store.DefaultConfig()
 	cfg.Model = "test"
@@ -243,5 +245,97 @@ func TestTrendUsesAllAttemptsBeyondRecentLimit(t *testing.T) {
 	attempts[0].FinishedAt = base.AddDate(-3, 0, 0)
 	if n := len(metricTrend(attempts, time.Time{}, time.Time{})); n > 48 || n < 2 {
 		t.Fatal("unbounded trend", n)
+	}
+}
+
+func TestTimelineETagCaching(t *testing.T) {
+	f := newAPIFixtureOpts(t, enginetest.Options{NoAutoStart: true}, stubRepoInfo{})
+	at := time.Now().Add(-time.Hour)
+	for j := range 2 {
+		id := fmt.Sprintf("attempt-%04d", j)
+		for _, e := range []state.AttemptEvent{
+			{Ev: state.EvStarted, ID: id, At: at, PR: "o/r#4", Head: "rev", Trigger: "watch"},
+			{Ev: state.EvFinished, ID: id, At: at.Add(time.Second), Outcome: state.OutcomeSucceeded},
+		} {
+			if err := f.harness.Store.AppendAttempt(e); err != nil {
+				t.Fatal(err)
+			}
+		}
+		at = at.Add(time.Minute)
+	}
+	f.harness.Start()
+	f.harness.Barrier()
+
+	get := func(path, ifNoneMatch string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest("GET", "http://"+f.addr+path, nil)
+		req.Host = f.addr
+		req.Header.Set("Authorization", "Bearer "+f.token)
+		if ifNoneMatch != "" {
+			req.Header.Set("If-None-Match", ifNoneMatch)
+		}
+		w := httptest.NewRecorder()
+		f.handler().ServeHTTP(w, req)
+		return w
+	}
+
+	path := "/api/pulls/o/r/4/timeline"
+	w1 := get(path, "")
+	if w1.Code != http.StatusOK {
+		t.Fatalf("initial timeline status = %d, body = %s", w1.Code, w1.Body.String())
+	}
+	etag1 := w1.Header().Get("ETag")
+	if etag1 == "" {
+		t.Fatal("timeline response missing ETag header")
+	}
+	var tl1 Timeline
+	if err := json.Unmarshal(w1.Body.Bytes(), &tl1); err != nil {
+		t.Fatal(err)
+	}
+	if len(tl1.Events) != 2 {
+		t.Fatalf("initial timeline events = %d, want 2", len(tl1.Events))
+	}
+
+	// Matching If-None-Match returns 304 Not Modified with empty body.
+	w304 := get(path, etag1)
+	if w304.Code != http.StatusNotModified || w304.Body.Len() != 0 {
+		t.Fatalf("cached timeline = (%d, %q), want (304, empty)", w304.Code, w304.Body.String())
+	}
+
+	// Different before cursor yields a distinct ETag and caches independently.
+	beforePath := path + "?before=attempt-0001"
+	wBefore := get(beforePath, etag1)
+	if wBefore.Code != http.StatusOK {
+		t.Fatalf("before timeline status = %d", wBefore.Code)
+	}
+	etagBefore := wBefore.Header().Get("ETag")
+	if etagBefore == "" || etagBefore == etag1 {
+		t.Fatalf("before timeline ETag = %q, want distinct from %q", etagBefore, etag1)
+	}
+	if wBefore304 := get(beforePath, etagBefore); wBefore304.Code != http.StatusNotModified {
+		t.Fatalf("cached before timeline status = %d, want 304", wBefore304.Code)
+	}
+
+	// Advance snap.Version by requesting a review on o/r#4; old ETag now returns 200 with updated timeline.
+	key := state.NewPRKey("o", "r", 4)
+	if _, err := f.harness.Engine.Request(t.Context(), key, state.ReviewParams{}, "api"); err != nil {
+		t.Fatal(err)
+	}
+	f.harness.Barrier()
+
+	w2 := get(path, etag1)
+	if w2.Code != http.StatusOK {
+		t.Fatalf("updated timeline status = %d, want 200", w2.Code)
+	}
+	etag2 := w2.Header().Get("ETag")
+	if etag2 == "" || etag2 == etag1 {
+		t.Fatalf("updated timeline ETag = %q, want new ETag different from %q", etag2, etag1)
+	}
+	var tl2 Timeline
+	if err := json.Unmarshal(w2.Body.Bytes(), &tl2); err != nil {
+		t.Fatal(err)
+	}
+	if len(tl2.Events) <= len(tl1.Events) {
+		t.Fatalf("updated timeline events = %d, want > %d", len(tl2.Events), len(tl1.Events))
 	}
 }
