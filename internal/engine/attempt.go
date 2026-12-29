@@ -144,6 +144,7 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 		target:         target,
 		lane:           lane,
 		version:        e.pullVersion(pr.key),
+		pendingScope:   e.scopeRevision,
 		attempt:        attempt,
 		cancel:         cancel,
 		startedAt:      now,
