@@ -164,7 +164,7 @@ func (a *App) budgetField(key string, value *int64, inherited int64) {
 	fieldRow(a.T("field.tokens"), "", func() {
 		input := ui.TextInput(sig).Placeholder(a.Tf("common.defaultV", placeholder))
 		input.Key(key).Label(a.T("field.tokens")).Style(grow1, s.MaxWidth(260))
-		a.settingInput(input, func() {
+		a.settingInput(input, sig, format, func() {
 			txt := strings.TrimSpace(sig.Peek())
 			if txt == "" {
 				*value = 0

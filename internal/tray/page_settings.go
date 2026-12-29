@@ -460,7 +460,7 @@ func (a *App) retryField() {
 	fieldRow(a.T("set.retries"), a.T("set.zeroRetries"), func() {
 		input := ui.TextInput(sig).Placeholder(a.Tf("common.defaultV", strconv.Itoa(store.DefaultWatchMaxRetries)))
 		input.Key("set.retries").Label(a.T("set.retries")).Style(s.Width(144))
-		a.settingInput(input, func() {
+		a.settingInput(input, sig, format, func() {
 			v := strings.TrimSpace(sig.Peek())
 			if v == "" {
 				*m = nil
