@@ -17,16 +17,28 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
-type settingsPage struct {
-	section                                      int
-	jump, search                                 string
-	statusOpen, alertsExpanded, advanced, labels bool
-	github                                       accountForm
+type advancedState struct {
+	open       bool
+	customized bool
 }
 
+type settingsPage struct {
+	section                            int
+	jump, search                       string
+	statusOpen, alertsExpanded, labels bool
+	// advanced holds the disclosure state of each section once it was shown.
+	advanced map[string]*advancedState
+	github   accountForm
+}
+
+// settingsSection is one tab. Tuning knobs that most setups leave alone go in
+// advanced, which starts folded unless one of them is customized. Search looks
+// through both lists.
 type settingsSection struct {
-	id     string
-	fields []settingsField
+	id         string
+	fields     []settingsField
+	advanced   []settingsField
+	customized func() bool
 }
 type settingsField struct {
 	keys string
@@ -119,7 +131,8 @@ func (a *App) settingsLoadedView() {
 		a.watch()
 		return strings.TrimSpace(state.search) == ""
 	}, func() {
-		ui.Row().Style(fillW, s.Padding(0, sp5, sp3, sp5)).Children(func() {
+		// Tabs pad their labels by sp3; the inset lines them up with the title.
+		ui.Row().Style(fillW, s.Padding(0, sp5, sp3, sp5-sp3)).Children(func() {
 			navigation.UnderlineTabs(a.T("nav.settings"), labels, tabSig).OnChange(func() {
 				if idx := slices.Index(labels, tabSig.Peek()); idx >= 0 {
 					state.section = idx
@@ -155,9 +168,48 @@ func (a *App) settingsLoadedView() {
 						continue
 					}
 					all := query == "" || matches("set."+group.id)
+					show := func(list []settingsField) {
+						for _, field := range list {
+							ui.Column().Key(group.id + field.keys).Style(fillW).Children(field.view)
+						}
+					}
+					if query == "" {
+						found = true
+						g := group
+						a.settingsBody(g.id, "", func() {
+							show(g.fields)
+							if len(g.advanced) > 0 {
+								adv := a.advancedState(g)
+								if g.customized != nil {
+									ui.Watch(func() bool {
+										a.watch()
+										return g.customized()
+									}, func(customized, _ bool) {
+										if customized && !adv.customized && !adv.open {
+											adv.open = true
+											adv.customized = true
+											a.bump()
+											return
+										}
+										adv.customized = customized
+									})
+								}
+								a.collapsible("advanced-"+g.id, a.T("set.advanced"), &adv.open, func() {
+									show(g.advanced)
+								}).Style(s.Margin(sp2, 0, 0, 0))
+							}
+						})
+						continue
+					}
 					var fields []settingsField
 					for _, field := range group.fields {
 						if all || matches(field.keys) {
+							fields = append(fields, field)
+						}
+					}
+					advancedAll := all || matches("set.advanced")
+					for _, field := range group.advanced {
+						if advancedAll || matches(field.keys) {
 							fields = append(fields, field)
 						}
 					}
@@ -165,12 +217,7 @@ func (a *App) settingsLoadedView() {
 						continue
 					}
 					found = true
-					a.settingsCard(group.id, labels[index], a.T("set."+group.id+"Desc"), func() {
-						for _, field := range fields {
-							f := field
-							ui.Column().Key(group.id + f.keys).Style(fillW).Children(f.view)
-						}
-					})
+					a.settingsBody(group.id, labels[index], func() { show(fields) })
 				}
 				if !found {
 					emptyState(a.T("set.noResults"), a.T("set.searchHint"))
@@ -183,17 +230,35 @@ func (a *App) settingsLoadedView() {
 	a.modelDialogs()
 }
 
-func (a *App) settingsCard(id, title, desc string, body func()) {
-	cardBox().Key("section-"+id).Style(s.Padding(sp4, sp4), s.Gap(sp1)).Children(func() {
-		ui.Column().Style(
-			fillW, s.Gap(sp1), s.Padding(0, 0, sp2, 0),
-			s.BorderWidth(0, 0, 1, 0), s.BorderColor(colDivider),
-		).Children(func() {
-			ui.Text(title).Style(s.FontSize(fsSection), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text))
-			if desc != "" {
-				muted(desc).Style(fillW)
-			}
-		})
+// advancedState returns the disclosure state of a section's advanced fields,
+// reopening it when a previously uncustomized section gains a customized field.
+func (a *App) advancedState(group settingsSection) *advancedState {
+	st := &a.settings
+	if st.advanced == nil {
+		st.advanced = map[string]*advancedState{}
+	}
+	customized := group.customized != nil && group.customized()
+	cur := st.advanced[group.id]
+	if cur == nil {
+		cur = &advancedState{open: customized, customized: customized}
+		st.advanced[group.id] = cur
+		return cur
+	}
+	if customized && !cur.customized {
+		cur.open = true
+	}
+	cur.customized = customized
+	return cur
+}
+
+// settingsBody lays out one section. The selected tab already names it, so a
+// title only appears when search results mix several sections.
+func (a *App) settingsBody(id, title string, body func()) {
+	ui.Column().Key("section-"+id).Style(fillW, s.MaxWidth(960), s.Gap(sp1)).Children(func() {
+		if title != "" {
+			sectionTitle(title, nil)
+		}
+		muted(a.T("set."+id+"Desc")).Style(fillW, s.Padding(0, 0, sp2, 0))
 		body()
 	})
 }
@@ -210,55 +275,65 @@ func (a *App) sections() []settingsSection {
 	number := func(key string, v *int, def string) settingsField {
 		return settingsField{key, func() { optInt(a, key, a.T(key), "", "", v, def) }}
 	}
+	surveyFirst := settingsField{"set.surveyFirst", func() {
+		ui.DynamicOn(func() int {
+			a.watch()
+			return (store.TurnLimits{Max: cfg.SurveyTurns.Max, SecondReminder: cfg.SurveyTurns.SecondReminder}).Resolved().FirstReminder
+		}, func(n int) { number("set.surveyFirst", &cfg.SurveyTurns.FirstReminder, strconv.Itoa(n)).view() })
+	}}
+	surveySecond := settingsField{"set.surveySecond", func() {
+		ui.DynamicOn(func() int {
+			a.watch()
+			return (store.TurnLimits{Max: cfg.SurveyTurns.Max}).Resolved().SecondReminder
+		}, func(n int) { number("set.surveySecond", &cfg.SurveyTurns.SecondReminder, strconv.Itoa(n)).view() })
+	}}
 	return []settingsSection{
-		{"models", []settingsField{
+		{id: "models", fields: []settingsField{
 			{"set.defaultModel", func() { a.modelField("settings.model", a.T("set.defaultModel"), &cfg.Model, "") }},
 			{"model.providers model.key model.url model.protocol model.test model.magpie", func() { a.providersView() }},
 			{"model.pools model.strategy model.overflow", func() { a.poolsView() }},
 			{"model.individual model.concurrency", func() { a.individualView() }},
 		}},
-		{"review", []settingsField{
+		{id: "review", fields: []settingsField{
 			{"field.effort", func() { effortField(a, &cfg.Effort, "") }},
 			{"field.intensity", func() { intensityField(a, &cfg.Intensity, "light") }},
 			{"field.plan", func() { planField(a, &cfg.Plan, "survey") }},
-			number("set.surveyMax", &cfg.SurveyTurns.Max, strconv.Itoa(turns.Max)),
-			{"set.surveyFirst", func() {
-				ui.DynamicOn(func() int {
-					a.watch()
-					return (store.TurnLimits{Max: cfg.SurveyTurns.Max, SecondReminder: cfg.SurveyTurns.SecondReminder}).Resolved().FirstReminder
-				}, func(n int) { number("set.surveyFirst", &cfg.SurveyTurns.FirstReminder, strconv.Itoa(n)).view() })
-			}},
-			{"set.surveySecond", func() {
-				ui.DynamicOn(func() int {
-					a.watch()
-					return (store.TurnLimits{Max: cfg.SurveyTurns.Max}).Resolved().SecondReminder
-				}, func(n int) { number("set.surveySecond", &cfg.SurveyTurns.SecondReminder, strconv.Itoa(n)).view() })
-			}},
-			number("set.reviewerFirst", &cfg.ReviewerTurns.FirstReminder, strconv.Itoa(reviewer.FirstReminder)),
-			number("set.reviewerInterval", &cfg.ReviewerTurns.Interval, strconv.Itoa(reviewer.Interval)),
 			{"field.lang", func() { languageField(a, &cfg.Language, "zh") }},
 			number("field.lines", &cfg.MaxLines, a.T("service.unlimited")),
-			{"field.globs", func() { a.tokensField("field.globs", &cfg.GeneratedGlobs, nil) }},
 			duration("field.timeout", &cfg.Timeout, a.T("service.unlimited")),
+		}, advanced: []settingsField{
+			{"set.surveyMax set.surveyFirst set.surveySecond set.reviewerFirst set.reviewerInterval", func() { muted(a.T("set.turnsHint")).Style(fillW, s.Padding(0, 0, sp1, 0)) }},
+			number("set.surveyMax", &cfg.SurveyTurns.Max, strconv.Itoa(turns.Max)),
+			surveyFirst,
+			surveySecond,
+			number("set.reviewerFirst", &cfg.ReviewerTurns.FirstReminder, strconv.Itoa(reviewer.FirstReminder)),
+			number("set.reviewerInterval", &cfg.ReviewerTurns.Interval, strconv.Itoa(reviewer.Interval)),
 			duration("field.idle", &cfg.IdleTimeout, "2m"),
+			{"field.globs", func() { a.tokensField("field.globs", &cfg.GeneratedGlobs, nil) }},
 			{"set.filter", func() { optBool(a, a.T("set.filter"), "", &cfg.ConservativeFilter, true) }},
+		}, customized: func() bool {
+			return cfg.SurveyTurns != (store.TurnLimits{}) || cfg.ReviewerTurns != (store.ReviewerTurns{}) ||
+				cfg.IdleTimeout != "" || len(cfg.GeneratedGlobs) > 0 || cfg.ConservativeFilter != nil
 		}},
-		{"schedule", []settingsField{
+		{id: "schedule", fields: []settingsField{
 			duration("set.interval", &w.Interval, "2m"),
 			duration("set.debounce", &w.Debounce, "5m"),
 			number("set.concurrent", &cfg.Concurrency, "2"),
-			number("set.workers", &cfg.WorkerConcurrency, a.T("set.automatic")),
-			{"set.retries", func() { a.retryField() }},
 			{"set.ci", func() { optBool(a, a.T("set.ci"), "", &w.WaitForChecks, true) }},
-			duration("set.jobTimeout", &w.JobTimeout, "45m"),
 			{"set.follow", func() {
 				ui.Column().Style(fillW).Disabled(func() bool { a.watch(); return !a.snap.Status.Workbench }).Children(func() {
 					optBool(a, a.T("set.follow"), "", &w.FollowUp, true)
 				})
 			}},
+		}, advanced: []settingsField{
+			number("set.workers", &cfg.WorkerConcurrency, a.T("set.automatic")),
+			{"set.retries", func() { a.retryField() }},
+			duration("set.jobTimeout", &w.JobTimeout, "45m"),
 			{"set.priority", func() { optChoice(a, a.T("set.priority"), "", &cfg.ProcessPriority, a.choices("low", "normal"), "") }},
+		}, customized: func() bool {
+			return cfg.WorkerConcurrency != 0 || w.MaxRetries != nil || w.JobTimeout != "" || cfg.ProcessPriority != ""
 		}},
-		{"limits", []settingsField{
+		{id: "limits", fields: []settingsField{
 			{"service.hourStarts", func() {
 				number("service.hourStarts", &w.Limits.PerHour, "3").view()
 				a.limitBar(func() (int64, int64) {
@@ -284,7 +359,7 @@ func (a *App) sections() []settingsSection {
 				}, true)
 			}},
 		}},
-		{"github", []settingsField{
+		{id: "github", fields: []settingsField{
 			{"gh.accounts gh.browser gh.import gh.token gh.verify", func() { a.githubAccounts(); a.githubConnect() }},
 			{"field.auto", func() { a.autoPostField() }},
 			{"field.threshold", func() { severityField(a, &cfg.InlineMinSeverity, store.DefaultInlineMinSeverity) }},
@@ -315,7 +390,7 @@ func (a *App) sections() []settingsSection {
 				}
 			}},
 		}},
-		{"general", []settingsField{
+		{id: "general", fields: []settingsField{
 			{"set.uiLang", func() { a.uiLanguage() }},
 			{"set.theme", func() {
 				themeLabels := []string{a.T("set.system"), a.T("set.light"), a.T("set.dark")}
@@ -343,31 +418,25 @@ func (a *App) sections() []settingsSection {
 					})
 				})
 			}},
-			{"set.advanced set.keep set.debug set.backend set.debugRuns", func() {
-				advanced := func() {
-					number("set.keep", &cfg.Logs.KeepDays, strconv.Itoa(store.DefaultLogKeepDays)).view()
-					debugSig := bindSignal(a, &cfg.Logs.Debug)
-					ui.Row().Style(fillW, s.Gap(sp2), s.Padding(sp2, 0), s.Align(s.Center)).Children(func() {
-						cuiChoice.Toggle(a.T("set.debug"), debugSig).OnChange(func() {
-							cfg.Logs.Debug = debugSig.Peek()
-							a.bump()
-						})
-					})
-					number("set.debugRuns", &cfg.Logs.MaxDebugRuns, strconv.Itoa(store.DefaultMaxDebugLogRuns)).view()
-					optChoice(a, a.T("set.backend"), "", &cfg.FS.Backend, a.choices("local", "git-tree", "layerfs"), "")
-				}
-				if strings.TrimSpace(st.search) != "" {
-					advanced()
-				} else {
-					advOpen := bindSignal(a, &st.advanced)
-					ui.Collapsible(a.T("set.advanced"), advOpen, advanced).Style(fillW).OnChange(func() {
-						st.advanced = advOpen.Peek()
+		}, advanced: []settingsField{
+			number("set.keep", &cfg.Logs.KeepDays, strconv.Itoa(store.DefaultLogKeepDays)),
+			{"set.debug", func() {
+				debugSig := bindSignal(a, &cfg.Logs.Debug)
+				ui.Row().Style(fillW, s.Gap(sp2), s.Padding(sp2, 0), s.Align(s.Center)).Children(func() {
+					cuiChoice.Toggle(a.T("set.debug"), debugSig).OnChange(func() {
+						cfg.Logs.Debug = debugSig.Peek()
 						a.bump()
 					})
-				}
+				})
 			}},
+			number("set.debugRuns", &cfg.Logs.MaxDebugRuns, strconv.Itoa(store.DefaultMaxDebugLogRuns)),
+			{"set.backend", func() {
+				optChoice(a, a.T("set.backend"), "", &cfg.FS.Backend, a.choices("local", "git-tree", "layerfs"), "")
+			}},
+		}, customized: func() bool {
+			return cfg.Logs.KeepDays != 0 || cfg.Logs.Debug || cfg.Logs.MaxDebugRuns != 0 || cfg.FS.Backend != ""
 		}},
-		{"about", []settingsField{
+		{id: "about", fields: []settingsField{
 			{"service.version set.configPath set.logs set.copy set.setup", func() { a.about() }},
 		}},
 	}
@@ -502,10 +571,11 @@ func init() {
 		"set.reviewerFirst":    {"方向审查首次提醒轮次", "First reviewer reminder (turn)", "方向別の初回通知ターン"},
 		"set.reviewerInterval": {"方向审查提醒间隔（轮）", "Reviewer interval (turns)", "方向別の通知間隔（ターン）"},
 		"set.reviewerInvalid":  {"首次提醒轮次和提醒间隔不能为负数。", "The first turn and interval must be nonnegative.", "初回通知と間隔には0以上の値を指定してください。"},
-		"set.reviewDesc":       {"各审查方向独立计数，提醒后仍可使用工具，轮数不限。留空使用默认值。", "Each reviewer gets recurring reminders with no turn limit. Leave fields blank for defaults.", "方向別レビューでは定期的に通知し、ターン数を制限しません。空欄では既定値を使います。"},
+		"set.reviewDesc":       {"设置审查的深度、强度、输出语言和时限。留空使用默认值。", "Set review depth, intensity, language and time limit. Leave fields blank for defaults.", "レビューの深さ、強度、言語、制限時間を設定します。空欄では既定値を使います。"},
+		"set.turnsHint":        {"调查受轮数上限约束；各审查方向独立计数，提醒后仍可使用工具且轮数不限。留空使用默认值。", "Survey stops at its turn limit; each reviewer gets recurring reminders with no turn limit. Leave fields blank for defaults.", "調査は最大ターン数で終了します。方向別レビューは定期的に通知し、ターン数を制限しません。空欄では既定値を使います。"},
 		"set.scheduleDesc":     {"控制何时开始审查、同时运行多少任务，以及失败后如何重试。", "Choose when reviews start, how many run at once and when to retry.", "レビューの開始条件、同時実行数、再試行を設定します。"},
 		"set.limitsDesc":       {"进度条显示服务当前用量。修改上限后，保存才会生效。", "Bars show current usage against saved limits. Save to apply new limits.", "バーには保存済み上限に対する使用量を表示します。新しい上限は保存後に反映されます。"},
-		"set.generalDesc":      {"语言、主题和通知只影响本机，修改后立即生效。", "Language, theme and notifications apply immediately on this device.", "言語、テーマ、通知はこの端末にすぐ反映されます。"},
+		"set.generalDesc":      {"语言、主题和通知只影响本机，修改后立即生效；高级中的日志与文件系统设置保存后生效。", "Language, theme and notifications apply immediately on this device. Advanced log and file system settings apply after saving.", "言語、テーマ、通知はこの端末にすぐ反映されます。詳細設定のログとファイルシステムは保存後に反映されます。"},
 		"set.aboutDesc":        {"检查服务版本、查看日志或重新打开初始设置。", "Check the service version, open logs or run setup again.", "サービスのバージョン確認、ログの表示、初期設定の再開ができます。"},
 		"set.search":           {"搜索设置", "Search settings", "設定を検索"},
 		"set.noResults":        {"没有匹配的设置", "No matching settings", "該当する設定なし"},
@@ -514,7 +584,7 @@ func init() {
 		"set.limits":           {"额度", "Limits", "上限"},
 		"set.models":           {"模型", "Models", "モデル"},
 		"set.github":           {"GitHub 与发布", "GitHub", "GitHub"},
-		"set.general":          {"外观", "General", "一般"},
+		"set.general":          {"通用", "General", "一般"},
 		"set.about":            {"关于", "About", "情報"},
 		"set.defaultModel":     {"默认模型", "Default model", "既定のモデル"},
 		"set.filter":           {"保守过滤", "Conservative filtering", "保守的なフィルター"},
