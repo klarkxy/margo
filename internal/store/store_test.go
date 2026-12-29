@@ -740,6 +740,55 @@ func TestRevisionSaveMigratesLegacyRolesAndPreservesOwners(t *testing.T) {
 	}
 }
 
+func TestEmergencyStopRequiresExactRevisionAndUnchangedSettings(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(SetConfigDirForTest(dir))
+	path := filepath.Join(dir, "config.json")
+	const raw = `{"watch":{"owners":["@acme"]},"routes":[{"action":"review","auto_post":true}]}`
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stop, rev, err := LoadConfigRevision()
+	if err != nil || !stop.DisableAllAutoPost() {
+		t.Fatalf("load posting grant: %v", err)
+	}
+	if err := SaveConfig(stop); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("unconditional save = %v", err)
+	}
+	mixed := stop
+	mixed.GitHub.User = "reviewer"
+	if _, err := SaveConfigAtRevision(mixed, rev); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("mixed edit = %v", err)
+	}
+	if _, err := SaveConfigAtRevision(stop, rev); err != nil {
+		t.Fatalf("rule-only stop: %v", err)
+	}
+	if _, err := SaveConfigAtRevision(stop, rev); !errors.Is(err, ErrConfigConflict) {
+		t.Fatalf("stale stop = %v", err)
+	}
+
+	future := strings.Replace(raw, `"auto_post":true`, `"auto_post":true,"future_field":1`, 1)
+	if err := os.WriteFile(path, []byte(future), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SaveConfigAtRevision(stop, configRevision([]byte(future))); !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), "future_field") {
+		t.Fatalf("unknown field = %v", err)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != future {
+		t.Fatalf("rejected stop changed file: %q, %v", got, err)
+	}
+
+	// A failed decode can still populate the posting flags and owners.
+	broken := []byte(`{"watch":{"owners":["@acme"],"auto_post":true},"language":123}`)
+	if err := os.WriteFile(path, broken, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	partial := Config{Watch: WatchConfig{Owners: []string{"@acme"}}}
+	if _, err := SaveConfigAtRevision(partial, configRevision(broken)); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("stop based on a partial decode = %v", err)
+	}
+}
+
 func TestRevisionSaveRequiresLegacyRoleRepair(t *testing.T) {
 	dir := t.TempDir()
 	t.Cleanup(SetConfigDirForTest(dir))

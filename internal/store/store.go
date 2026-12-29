@@ -955,8 +955,23 @@ func migrateLegacyModelSelections(data []byte, providers []ProviderConfig) ([]by
 	return encodeConfigData(file)
 }
 
+// IsAutoPostStop matches only the result of stopping all posting on a loaded
+// config. Compare the API representation so omitted empty collections survive
+// a client round trip, while explicit denials and watch.authors stay distinct.
+func IsAutoPostStop(previous, next Config) bool {
+	if next.AnyAutoPostEnabled() || !previous.DisableAllAutoPost() {
+		return false
+	}
+	want, err := json.Marshal(previous)
+	if err != nil {
+		return false
+	}
+	got, err := json.Marshal(next)
+	return err == nil && bytes.Equal(got, want)
+}
+
 func SaveConfig(cfg Config) error {
-	_, err := saveConfig(cfg, "", nil, nil)
+	_, err := saveConfig(cfg, "", nil, nil, false)
 	return err
 }
 
@@ -1006,7 +1021,9 @@ func saveConfigAtRevision(cfg Config, revision string, cleanup *ProviderKeyClean
 		cleanup.names = RemovedProviderNames(previous, cfg)
 		cleanup.check = ProviderNamesToCheck(previous, cfg)
 	}
-	return saveConfig(cfg, revision, previous.Watch.Authors, cleanup)
+	// A partial decode during repair is never a trusted baseline for a stop.
+	stopOnly := err == nil && IsAutoPostStop(previous, cfg)
+	return saveConfig(cfg, revision, previous.Watch.Authors, cleanup, stopOnly)
 }
 
 func readConfigData(path string) ([]byte, string, error) {
@@ -1031,8 +1048,8 @@ func configRevision(data []byte) string {
 	return hex.EncodeToString(hash[:])
 }
 
-func saveConfig(cfg Config, revision string, previousAuthors []string, keys *ProviderKeyCleanup) (string, error) {
-	if issues := ConfigIssues(cfg); len(issues) > 0 {
+func saveConfig(cfg Config, revision string, previousAuthors []string, keys *ProviderKeyCleanup, stopOnly bool) (string, error) {
+	if issues := ConfigIssues(cfg); len(issues) > 0 && !stopOnly {
 		details := make([]string, 0, len(issues))
 		for _, issue := range issues {
 			details = append(details, issue.Field+": "+issue.Message)
