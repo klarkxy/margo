@@ -296,6 +296,7 @@ func ruleScope(in RuleTest, snap *engine.Snapshot) (store.ExplainScope, error) {
 	return scope, nil
 }
 func (h *Handler) registerWorkbench() {
+	h.mux.HandleFunc("GET /api/pulls/{owner}/{repo}/{number}/cache", h.prCache)
 	h.mux.HandleFunc("POST /api/rules/compare", h.compareRules)
 	h.mux.HandleFunc("POST /api/rules/test", func(w http.ResponseWriter, r *http.Request) {
 		in := decodeWatch[RuleTest](w, r)

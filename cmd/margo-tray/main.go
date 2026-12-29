@@ -385,6 +385,13 @@ func (h *clientHolder) Timeline(ctx context.Context, key state.PRKey, before str
 	}
 	return c.Timeline(ctx, key, before)
 }
+func (h *clientHolder) PRCache(ctx context.Context, key state.PRKey, attemptID string) (api.PRCacheDetail, error) {
+	c, err := h.get()
+	if err != nil {
+		return api.PRCacheDetail{}, err
+	}
+	return c.PRCache(ctx, key, attemptID)
+}
 func (h *clientHolder) TestRules(ctx context.Context, in api.RuleTest) ([]store.EffectiveSetting, error) {
 	c, e := h.get()
 	if e != nil {
