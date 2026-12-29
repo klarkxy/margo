@@ -303,40 +303,116 @@ func (c *Client) PRAttempts(ctx context.Context, key state.PRKey, limit int) ([]
 // Separate paths prevent old servers from silently ignoring new conditions
 // on the legacy endpoints, even if the service restarts after discovery.
 const (
-	retryReviewPath  = "/api/reviews/retry"
-	cancelTargetPath = "/api/reviews/cancel-target"
+	retryAttemptPath    = "/api/reviews/retry-attempt"
+	requestProgressPath = "/api/reviews/requests/"
+	retryReviewPath     = "/api/reviews/retry"
+	cancelTargetPath    = "/api/reviews/cancel-target"
 )
 
 func (c *Client) RequestReview(ctx context.Context, pr string, params state.ReviewParams, via string) (state.PRKey, string, error) {
+	r, err := c.RequestReviewReceipt(ctx, pr, params, via)
+	return r.PR, r.AttemptID, err
+}
+
+func (c *Client) RequestReviewReceipt(ctx context.Context, pr string, params state.ReviewParams, via string) (engine.ReviewReceipt, error) {
 	return c.requestReview(ctx, pr, params, via, nil)
 }
 
 func (c *Client) RetryReview(ctx context.Context, pr string, params state.ReviewParams, target engine.ReviewTarget) (state.PRKey, string, error) {
-	return c.requestReview(ctx, pr, params, "tray", &target)
+	r, err := c.requestReview(ctx, pr, params, "tray", &target)
+	return r.PR, r.AttemptID, err
 }
 
-func (c *Client) requestReview(ctx context.Context, pr string, params state.ReviewParams, via string, target *engine.ReviewTarget) (state.PRKey, string, error) {
-	var out struct {
-		PR        string `json:"pr"`
-		AttemptID string `json:"attempt_id"`
+// RetryAttempt submits the exact source observed by the CLI. Older servers
+// must reject the conditional path rather than accept a blind replacement.
+func (c *Client) RetryAttempt(ctx context.Context, source engine.AttemptView, params state.ReviewParams) (engine.ReviewReceipt, error) {
+	target := engine.ReviewTarget{AttemptID: source.ID, Head: source.Head, RequestID: source.RequestID}
+	r, err := c.requestReview(ctx, source.PR, params, engine.ViaCLIRetry, &target)
+	if err != nil {
+		return engine.ReviewReceipt{}, receiptEndpointError(err)
 	}
+	if r.RequestID == "" || r.RequestID == source.RequestID || r.AttemptID == source.ID {
+		return engine.ReviewReceipt{}, engine.ErrReviewChanged
+	}
+	return r, nil
+}
+
+func (c *Client) requestReview(ctx context.Context, pr string, params state.ReviewParams, via string, target *engine.ReviewTarget) (engine.ReviewReceipt, error) {
+	var out engine.ReviewReceipt
 	body := map[string]any{
 		"pr": pr, "model": params.Model, "effort": params.Effort, "plan": params.Plan,
 		"timeout": params.Timeout, "full": params.Full, "fresh": params.Fresh, "intensity": params.Intensity, "fs_backend": params.FSBackend, "via": via,
 	}
+	if params.FollowAutoPost {
+		body["follow_auto_post"] = true
+	}
 	path := "/api/reviews"
 	if target != nil {
 		path = retryReviewPath
+		if via == engine.ViaCLIRetry {
+			path = retryAttemptPath
+		}
 		body["target"] = target
 	}
 	if err := c.do(ctx, "POST", path, body, &out); err != nil {
-		return state.PRKey{}, "", err
+		return engine.ReviewReceipt{}, err
 	}
-	key, err := state.ParsePRKey(out.PR)
-	if err != nil {
-		return state.PRKey{}, "", err
+	owner, repo, number, err := gh.ParseRef(pr)
+	if err != nil || out.PR != state.NewPRKey(owner, repo, number) ||
+		out.AttemptID != "" && !state.ValidAttemptID(out.AttemptID) ||
+		out.RequestID != "" && !state.ValidRequestID(out.RequestID) {
+		return engine.ReviewReceipt{}, fmt.Errorf("service returned an invalid review receipt for %s", pr)
 	}
-	return key, out.AttemptID, nil
+	return out, nil
+}
+
+func receiptEndpointError(err error) error {
+	var failure *Error
+	if errors.As(err, &failure) && failure.Status == http.StatusNotFound {
+		return fmt.Errorf("service does not support review receipts, upgrade margo serve: %w", err)
+	}
+	return err
+}
+
+func (c *Client) ReviewRequest(ctx context.Context, id string) (engine.ReviewProgress, error) {
+	var out engine.ReviewProgress
+	if !state.ValidRequestID(id) {
+		return out, fmt.Errorf("%w: invalid request ID %q", runner.ErrUsage, id)
+	}
+	if err := c.do(ctx, "GET", requestProgressPath+id, nil, &out); err != nil {
+		return engine.ReviewProgress{}, receiptEndpointError(err)
+	}
+	if out.RequestID != id || state.ValidatePRKey(out.PR) != nil {
+		return engine.ReviewProgress{}, engine.ErrRequestGone
+	}
+	a := out.Attempt
+	if a != nil && (!state.ValidAttemptID(a.ID) || a.RequestID != id || a.PR != out.PR.String() || a.Trigger != "manual") {
+		return engine.ReviewProgress{}, engine.ErrRequestGone
+	}
+	runningID := ""
+	switch out.State {
+	case "queued":
+		if a != nil {
+			return engine.ReviewProgress{}, engine.ErrRequestGone
+		}
+	case "running":
+		if a == nil || a.Outcome != "" || !a.FinishedAt.IsZero() {
+			return engine.ReviewProgress{}, engine.ErrRequestGone
+		}
+		runningID = a.ID
+	case "retry", "finished":
+		if a == nil || a.Outcome == "" || a.FinishedAt.IsZero() || out.State == "finished" && out.Target != nil {
+			return engine.ReviewProgress{}, engine.ErrRequestGone
+		}
+	default:
+		return engine.ReviewProgress{}, engine.ErrRequestGone
+	}
+	if target := out.Target; target != nil {
+		if target.RequestID != id || target.AttemptID != runningID || !strings.EqualFold(target.Account, out.Account) {
+			return engine.ReviewProgress{}, engine.ErrRequestGone
+		}
+	}
+	return out, nil
 }
 
 func (c *Client) CancelReviewTarget(ctx context.Context, pr string, target engine.ReviewTarget) error {

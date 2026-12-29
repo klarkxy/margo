@@ -392,6 +392,15 @@ func (e *Engine) markObsoleteDraftStale(draftID, reason string) {
 	}
 }
 
+// Queue priority, quota and retry accounting remain manual. Only delivery
+// uses watch eligibility, and only for requests with a persisted opt-in.
+func publicationTrigger(trigger policy.Trigger, params *state.ReviewParams) policy.Trigger {
+	if trigger == policy.TriggerManual && params != nil && params.FollowAutoPost {
+		return policy.TriggerWatch
+	}
+	return trigger
+}
+
 // restoreDeferredPublications rebuilds the pending set from the attempt event
 // stream so a restart resumes deferred auto-posts.
 func (e *Engine) restoreDeferredPublications() {
@@ -399,7 +408,11 @@ func (e *Engine) restoreDeferredPublications() {
 	for _, id := range e.order {
 		view := e.attempts[id]
 		if view == nil || view.Publish == nil || view.Publish.Status != PublicationDeferred ||
-			view.DraftID == "" || (view.Trigger != policy.TriggerWatch && view.Trigger != policy.TriggerBatchRetry && view.Trigger != triggerRecheck) {
+			view.DraftID == "" {
+			continue
+		}
+		delivery := publicationTrigger(view.Trigger, view.Params)
+		if delivery != policy.TriggerWatch && delivery != policy.TriggerBatchRetry && delivery != triggerRecheck {
 			continue
 		}
 		key, err := state.ParsePRKey(view.PR)
@@ -415,7 +428,7 @@ func (e *Engine) restoreDeferredPublications() {
 			account = e.publishAccount()
 		}
 		e.deferredDrafts()[id] = deferredPublication{
-			key: key, draftID: view.DraftID, head: view.Head, trigger: view.Trigger, account: account,
+			key: key, draftID: view.DraftID, head: view.Head, trigger: delivery, account: account,
 		}
 	}
 }

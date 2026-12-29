@@ -296,6 +296,12 @@ func (e *Engine) indexStartedAttempt(view *AttemptView) {
 	pos := len(e.order)
 	e.attemptPositions[view.ID] = pos
 	e.attempts[view.ID] = view
+	if view.Trigger == policy.TriggerManual && view.RequestID != "" {
+		if e.lastByRequest == nil {
+			e.lastByRequest = make(map[string]string)
+		}
+		e.lastByRequest[view.RequestID] = view.ID
+	}
 	e.order = append(e.order, view.ID)
 	if view.PR != "" {
 		e.attemptsByPR[view.PR] = append(e.attemptsByPR[view.PR], pos)

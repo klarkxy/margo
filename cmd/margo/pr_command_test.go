@@ -65,6 +65,15 @@ func TestInterspersedFlagArgs(t *testing.T) {
 	}
 }
 
+func TestPRDraftOnlyRequiresQueue(t *testing.T) {
+	svc := newPRStubService(t)
+	var code int
+	_, stderr := captureOutput(t, func() { code = runPR([]string{"owner/repo#1", "--draft-only"}) })
+	if code != 2 || !strings.Contains(stderr, "--draft-only requires --queue") || svc.reviewCalls.Load() != 0 {
+		t.Fatalf("exit=%d stderr=%q reviews=%d", code, stderr, svc.reviewCalls.Load())
+	}
+}
+
 func TestPRQueueWithoutService(t *testing.T) {
 	cleanup := store.SetCacheDirForTest(t.TempDir())
 	defer cleanup()

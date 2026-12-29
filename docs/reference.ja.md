@@ -218,8 +218,17 @@ margo discard <draft-id>
 margo serve
 margo serve status
 margo jobs
+margo pr 'owner/repo#123' --queue --json
+margo jobs <request-id> --json
+margo jobs wait <request-id> --timeout 2h --json
 margo jobs retry <attempt-id>
 ```
+
+新たな `margo pr --queue` は手動実行の優先度を維持し、監視対象の PR に現在の自動投稿ルールを適用します。下書きだけを残すには `--queue --draft-only` を指定します。フォアグラウンドの実行、手動再試行、既存の依頼や下書きは対象外です。CLI とサービスの両方を更新してください。
+
+キュー待ちで `attempt_id` が空でも、`pr --queue --json` と `jobs retry --json` は `request_id` を返します。`jobs` で状態を確認し、`jobs wait` で同じリクエストの自動再試行を追跡できます。同じオプションで再送して既存のリクエストを再利用した場合、Ctrl-C で待機だけを終了します。旧サービスでは、明示的に返された試行 ID のみ追跡できます。
+
+サービスの再起動時、`margo pr` と `margo jobs wait <request-id>` は最長 1 分間再接続を試み、同じリクエストの PR とアカウントを確認します。レビューを再送することはありません。キューに残っていることを確認できたら通常の待機に戻ります。`jobs wait` の `--timeout` の期限は変わりません。試行 ID での照会は、引き継ぎ時の中断を含め、指定した試行の結果だけを返します。
 
 コマンド一覧は `margo --help`、個別のフラグや例は `margo help <command> [<subcommand>]`、実際に適用される既定値と優先順位は `margo config explain` で確認できます。
 

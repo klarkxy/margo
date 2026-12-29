@@ -622,22 +622,23 @@ func NewServer(b Backend) *Handler {
 
 	requestReview := func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			Target    *engine.ReviewTarget `json:"target"`
-			PR        string               `json:"pr"`
-			Model     string               `json:"model"`
-			Effort    string               `json:"effort"`
-			Plan      string               `json:"plan"`
-			Timeout   string               `json:"timeout"`
-			Full      bool                 `json:"full"`
-			Fresh     bool                 `json:"fresh"`
-			Intensity string               `json:"intensity"`
-			FSBackend string               `json:"fs_backend"`
-			Via       string               `json:"via"`
+			Target         *engine.ReviewTarget `json:"target"`
+			PR             string               `json:"pr"`
+			Model          string               `json:"model"`
+			Effort         string               `json:"effort"`
+			Plan           string               `json:"plan"`
+			Timeout        string               `json:"timeout"`
+			Full           bool                 `json:"full"`
+			Fresh          bool                 `json:"fresh"`
+			Intensity      string               `json:"intensity"`
+			FSBackend      string               `json:"fs_backend"`
+			Via            string               `json:"via"`
+			FollowAutoPost bool                 `json:"follow_auto_post"`
 		}
 		if !decode(w, r, &body) {
 			return
 		}
-		if (r.URL.Path == retryReviewPath) != (body.Target != nil) {
+		if (r.URL.Path == retryReviewPath || r.URL.Path == retryAttemptPath) != (body.Target != nil) {
 			writeError(w, fmt.Errorf("%w: retry requires a review target", runner.ErrUsage))
 			return
 		}
@@ -699,21 +700,40 @@ func NewServer(b Backend) *Handler {
 				}
 			}
 		}
-		params := state.ReviewParams{Model: body.Model, Effort: body.Effort, Plan: body.Plan, Timeout: body.Timeout, Full: body.Full, Fresh: body.Fresh, Intensity: body.Intensity, FSBackend: body.FSBackend}
-		var id string
-		if body.Target != nil {
-			id, err = eng.RetryFailed(r.Context(), key, params, *body.Target)
-		} else {
-			id, err = eng.Request(r.Context(), key, params, via)
+		params := state.ReviewParams{FollowAutoPost: body.FollowAutoPost, Model: body.Model, Effort: body.Effort, Plan: body.Plan, Timeout: body.Timeout, Full: body.Full, Fresh: body.Fresh, Intensity: body.Intensity, FSBackend: body.FSBackend}
+		switch r.URL.Path {
+		case retryReviewPath:
+			via = "tray"
+		case retryAttemptPath:
+			via = engine.ViaCLIRetry
+		}
+		receipt, err := eng.RequestReceipt(r.Context(), key, params, via, body.Target)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, 200, receipt)
+	}
+	h.mux.HandleFunc("POST /api/reviews", requestReview)
+	h.mux.HandleFunc("POST "+retryReviewPath, requestReview)
+	h.mux.HandleFunc("POST "+retryAttemptPath, requestReview)
+	h.mux.HandleFunc("GET "+requestProgressPath+"{id}", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		if !state.ValidRequestID(id) {
+			writeError(w, fmt.Errorf("%w: invalid request ID", runner.ErrUsage))
+			return
+		}
+		progress, err := eng.ReviewRequest(r.Context(), id)
+		if errors.Is(err, engine.ErrReviewIdentityPending) {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": "identity_pending", "error": err.Error()})
+			return
 		}
 		if err != nil {
 			writeError(w, err)
 			return
 		}
-		writeJSON(w, 200, map[string]any{"pr": key.String(), "attempt_id": id})
-	}
-	h.mux.HandleFunc("POST /api/reviews", requestReview)
-	h.mux.HandleFunc("POST "+retryReviewPath, requestReview)
+		writeJSON(w, 200, progress)
+	})
 
 	cancelReview := func(w http.ResponseWriter, r *http.Request) {
 		var body struct {

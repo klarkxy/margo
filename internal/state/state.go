@@ -112,25 +112,36 @@ func (k PRKey) fileName() string {
 }
 
 type ReviewParams struct {
-	Model     string `json:"model,omitempty"`
-	Effort    string `json:"effort,omitempty"`
-	Plan      string `json:"plan,omitempty"`
-	Timeout   string `json:"timeout,omitempty"`
-	Full      bool   `json:"full,omitempty"`
-	Fresh     bool   `json:"fresh,omitempty"`
-	Intensity string `json:"intensity,omitempty"`
-	FSBackend string `json:"fs_backend,omitempty"`
+	FollowAutoPost bool   `json:"follow_auto_post,omitempty"` // A queued CLI review may follow the normal watch publication policy.
+	Model          string `json:"model,omitempty"`
+	Effort         string `json:"effort,omitempty"`
+	Plan           string `json:"plan,omitempty"`
+	Timeout        string `json:"timeout,omitempty"`
+	Full           bool   `json:"full,omitempty"`
+	Fresh          bool   `json:"fresh,omitempty"`
+	Intensity      string `json:"intensity,omitempty"`
+	FSBackend      string `json:"fs_backend,omitempty"`
 }
 
 type Request struct {
-	RetryAccount   string       `json:"retry_account,omitempty"`
-	BatchAccount   string       `json:"batch_account,omitempty"`
-	BatchAttemptID string       `json:"batch_attempt_id,omitempty"`
-	Head           string       `json:"head,omitempty"`
-	ID             string       `json:"id,omitempty"`
-	Params         ReviewParams `json:"params"`
-	RequestedAt    time.Time    `json:"requested_at"`
-	Via            string       `json:"via"`
+	Account         string       `json:"account,omitempty"` // CLI identity at admission or first discovery.
+	AwaitingAccount bool         `json:"awaiting_account,omitempty"`
+	RetryAttemptID  string       `json:"retry_attempt_id,omitempty"`
+	RetryAccount    string       `json:"retry_account,omitempty"`
+	BatchAccount    string       `json:"batch_account,omitempty"`
+	BatchAttemptID  string       `json:"batch_attempt_id,omitempty"`
+	Head            string       `json:"head,omitempty"`
+	ID              string       `json:"id,omitempty"`
+	Params          ReviewParams `json:"params"`
+	RequestedAt     time.Time    `json:"requested_at"`
+	Via             string       `json:"via"`
+}
+
+func (r *Request) ReviewAccount() string {
+	if r.RetryAccount != "" {
+		return r.RetryAccount
+	}
+	return r.Account
 }
 
 type FindingEntry struct {

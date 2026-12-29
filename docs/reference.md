@@ -212,8 +212,17 @@ margo discard <draft-id>
 margo serve
 margo serve status
 margo jobs
+margo pr 'owner/repo#123' --queue --json
+margo jobs <request-id> --json
+margo jobs wait <request-id> --timeout 2h --json
 margo jobs retry <attempt-id>
 ```
+
+A new `margo pr --queue` request keeps manual priority and follows the current auto-post rules for watched PRs. To keep the result local, use `--queue --draft-only`. Foreground reviews, manual retries, existing requests and previously saved drafts do not opt in. A newer CLI and service are both required.
+
+`pr --queue --json` and `jobs retry --json` return a `request_id` even when `attempt_id` is still empty. Pass it to `jobs` to check the queue or to `jobs wait` to follow automatic retries. A repeated submission with the same options can reuse a pending request. Ctrl-C stops waiting for a reused request without canceling it. With an older service, the CLI can only follow an explicitly returned attempt ID.
+
+When the service restarts, `margo pr` and `margo jobs wait <request-id>` spend up to one minute reconnecting to the same request. They check its PR and account without submitting another review. Once the service confirms the request is queued, normal waiting resumes. The original `--timeout` for `jobs wait` still applies. An attempt ID always refers to one attempt, including an interruption recorded during handoff.
 
 Run `margo --help` for the command list, or `margo help <command> [<subcommand>]` for flags and examples, and `margo config explain` for effective defaults and precedence.
 

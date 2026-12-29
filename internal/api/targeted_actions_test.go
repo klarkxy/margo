@@ -43,9 +43,12 @@ func TestTargetedReviewActionsHTTP(t *testing.T) {
 	if err != nil || !status.TargetedActions {
 		t.Fatalf("no capability: %v", err)
 	}
-	for _, path := range []string{retryReviewPath, cancelTargetPath} {
+	for _, path := range []string{retryReviewPath, retryAttemptPath, cancelTargetPath} {
 		requireTargetStatus(t, c.do(ctx, http.MethodPost, path, map[string]string{"pr": "o/r#1"}, nil), 400)
 	}
+	requireTargetStatus(t, c.do(ctx, http.MethodGet, requestProgressPath+first.ID, nil, nil), 400)
+	_, err = c.ReviewRequest(ctx, "0000000000001aaaaaaaaaaaaaaaa")
+	requireTargetStatus(t, err, 409)
 	ref := first.PR.String()
 	target := engine.ReviewTarget{Head: first.Head, AttemptID: first.ID, Account: "me"}
 	h.FinishAndWait(first.ID, engine.ExecResult{Err: errors.New("terminal failure")})
@@ -69,6 +72,10 @@ func TestTargetedReviewActionsHTTP(t *testing.T) {
 	requireTargetStatus(t, c.CancelReviewTarget(ctx, ref, target), 409)
 	if r := h.Book.Request(key); r == nil || r.ID != active.RequestID || r.Head != "abc" {
 		t.Fatalf("active request lost: %+v", r)
+	}
+	p, err := c.ReviewRequest(ctx, active.RequestID)
+	if err != nil || p.Attempt == nil || p.Attempt.RequestID != active.RequestID || p.Target == nil || p.Target.AttemptID != active.ID {
+		t.Fatalf("targeted review receipt: %+v %v", p, err)
 	}
 	target.RequestID, target.AttemptID = active.RequestID, active.ID
 	if err := c.CancelReviewTarget(ctx, ref, target); err != nil {

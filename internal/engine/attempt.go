@@ -61,12 +61,17 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 	if req := e.book.Request(pr.key); req != nil && req.ID == d.RequestID {
 		attempt.ExpectedHead = req.Head
 		attempt.cliRetry = req.Via == ViaCLIRetry
-		if req.RetryAccount != "" {
-			// Capture before rechecking the watcher. A client swap can occur
-			// independently of the actor, even before the executor starts.
-			attempt.retryBinding = e.readClient().PinReads(req.RetryAccount)
-			if !strings.EqualFold(req.RetryAccount, e.retryLogin()) {
+		if owner := req.ReviewAccount(); owner != "" || req.AwaitingAccount {
+			// CLI receipts and tray retries use different persisted fields.
+			// Pin the client before rechecking the owner, including the
+			// in-process identity for requests admitted before discovery.
+			attempt.retryBinding = e.readClient().PinReads(owner)
+			if owner != "" && !strings.EqualFold(owner, e.requestLogin(req)) ||
+				req.AwaitingAccount && !e.matchesRequestOwner(pr, req) {
 				return false
+			}
+			if owner != "" && attempt.Me == "" {
+				attempt.Me = owner
 			}
 		}
 	}
@@ -144,7 +149,7 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 	client, token := e.liveClient()
 	view := &AttemptView{
 		login: ev.Login, client: client, token: token,
-		ID: attempt.ID, PR: pr.key.String(), Head: head, Trigger: attempt.Trigger,
+		ID: attempt.ID, RequestID: attempt.RequestID, PR: pr.key.String(), Head: head, Trigger: attempt.Trigger,
 		Retry: attempt.Retry, Params: paramsCopy, StartedAt: now,
 	}
 	e.indexStartedAttempt(view)
@@ -309,10 +314,15 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	}
 	userCanceled := ra.cause == causeUserCanceled
 	stale := ra.awaitingHandoff && result.Draft != nil && pr.obs != nil && (pr.obs.State == "closed" || (pr.obs.HeadSHA != "" && !strings.EqualFold(pr.obs.HeadSHA, result.Draft.HeadSHA)))
+	delivery := publicationTrigger(ra.attempt.Trigger, &ra.attempt.Params)
 	suppressPost := ra.awaitingHandoff && (stale || ra.cause == causeUserCanceled || ra.cause == causeSuperseded || ra.cause == causeStopped)
 	var finishLogin string
 	if view.login == "" && e.me != "" && e.currentOwner(pr, view) {
 		finishLogin = e.me
+	}
+	// An unbound manual draft must never inherit a later viewer's authority.
+	if ra.attempt.Trigger == policy.TriggerManual && view.login == "" && finishLogin == "" {
+		delivery = policy.TriggerManual
 	}
 	ev := state.AttemptEvent{
 		Ev: state.EvFinished, ID: id, At: now, Login: finishLogin, PR: key.String(),
@@ -354,7 +364,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		}
 		// The book retains this hold atomically with the draft only if the
 		// bound requests can complete it. Mirror that decision after saving.
-		if result.retryIfTime == nil && !suppressPost && (ra.attempt.Trigger == policy.TriggerWatch || ra.attempt.Trigger == policy.TriggerBatchRetry) && e.effectiveAutoPostForPR(pr) {
+		if result.retryIfTime == nil && !suppressPost && (delivery == policy.TriggerWatch || delivery == policy.TriggerBatchRetry) && e.effectiveAutoPostForPR(pr) {
 			ev.Publish = &state.Publication{Status: PublicationDeferred, Reason: ReasonRecheckPending}
 		}
 		checked.closedRequests = result.closedRequests
@@ -570,7 +580,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 			Warnings: []string{"Skipped no-op incremental review: 0 PR files changed since the last published review."},
 		})
 	} else if outcome == state.OutcomeSucceeded && draftID != "" {
-		ok, reason := policy.ShouldAutoPost(e.input(pr, now), ra.attempt.Trigger)
+		ok, reason := policy.ShouldAutoPost(e.input(pr, now), delivery)
 		switch {
 		case suppressPost:
 			why := string(policy.ReasonCanceled)
@@ -581,7 +591,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		case result.retryIfTime != nil:
 			e.recordPublication(pr, id, draftID, state.Publication{Status: "skipped", Reason: ReasonDraftIncomplete, Warnings: []string{"The job deadline expired. Completed directions are saved locally for manual review."}})
 		case ev.Publish != nil:
-			e.queueDeferred(pr, id, draftID, head, ra.attempt.Trigger, *ev.Publish)
+			e.queueDeferred(pr, id, draftID, head, delivery, *ev.Publish)
 		case result.Draft != nil && result.Draft.BlocksAutoPost():
 			if ok || deferrableAutoPostReason(reason) {
 				e.recordPublication(pr, id, draftID, incompletePublication(draftID, len(result.Draft.PendingRechecks) > 0))
@@ -589,14 +599,18 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		case !ok:
 			// A hold that can clear later keeps the draft queued for a retry.
 			if deferrableAutoPostReason(reason) {
-				e.deferAutoPost(pr, id, draftID, head, ra.attempt.Trigger, string(reason))
+				e.deferAutoPost(pr, id, draftID, head, delivery, string(reason))
 			}
 		case e.shutdown:
 			// A review that only finishes during graceful shutdown is queued
 			// for the next start, which confirms the scope before publishing.
-			e.deferAutoPost(pr, id, draftID, head, ra.attempt.Trigger, ReasonShutdown)
+			e.deferAutoPost(pr, id, draftID, head, delivery, ReasonShutdown)
 		default:
-			e.startAutoPost(pr, id, draftID, head, ra.attempt.Trigger, "")
+			account := ""
+			if ra.attempt.Trigger == policy.TriggerManual {
+				account = e.publishingAccount(id)
+			}
+			e.startAutoPost(pr, id, draftID, head, delivery, account)
 		}
 	}
 	if breakerChanged || (ev.Usage != nil && ev.Usage.Total() > 0 && e.hasAnyTokenBudget()) {

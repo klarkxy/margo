@@ -47,7 +47,8 @@ OpenRouter 等其他供应商或网关可通过自定义基础 URL 和协议接�
 
 | 如何发起 | 完成后会怎样 |
 | --- | --- |
-| 通过托盘或 `margo pr` 手动发起 | 即使打开了自动发布，生成的草稿也会留在本地，直到你明确发布。 |
+| `margo pr --queue` | 监控范围内的 PR 沿用自动发布设置。只要本地草稿时加 `--draft-only`。 |
+| 托盘手动审查或前台 `margo pr` | 草稿留在本地，直到明确发布。 |
 | 后台监控，且该 PR 关闭自动发布 | 服务可以审查并保存本地草稿。 |
 | 后台监控，且该 PR 开启自动发布 | PR 仍符合规则且账号有权限时自动发布。上游故障（包括模型流空闲超时 `StreamIdle`）会使本次尝试失败，不生成草稿。若部分方向完成后用尽活动审查时间，可能保留不完整的本地草稿。 |
 
@@ -109,11 +110,11 @@ margo review --base main --json
 margo review --base main --head HEAD --json
 ```
 
-手动审查 PR 时，`margo pr 'owner/repo#123' --json` 会等待这次审查结束。如需先入队，请使用下列命令。把返回的 `attempt_id` 填入 `ATTEMPT_ID`，将完成记录中的 `draft_id` 填入 `DRAFT_ID`。成功也可能没有草稿，例如增量审查没有新改动时。`jobs wait` 返回退出码 `4` 表示等待超时，任务可能还在运行；请查看或继续等待同一个 ID，无需重新入队。
+手动审查 PR 时，`margo pr 'owner/repo#123' --json` 会等待这次审查结束。如需先入队，请使用下列命令。把返回的 `request_id` 填入 `REQUEST_ID`，将完成记录中的 `draft_id` 填入 `DRAFT_ID`。成功也可能没有草稿，例如增量审查没有新改动时。`jobs wait` 返回退出码 `4` 表示等待超时，任务可能还在运行；请查看或继续等待同一个 ID，无需重新入队。
 
 ```sh
-margo pr 'owner/repo#123' --queue --json
-margo jobs wait ATTEMPT_ID --timeout 20m --json
+margo pr 'owner/repo#123' --queue --draft-only --json
+margo jobs wait REQUEST_ID --timeout 20m --json
 margo drafts preview DRAFT_ID --json
 ```
 
@@ -127,7 +128,7 @@ margo drafts preview DRAFT_ID --json
 
 - **托盘窗口隐藏或显示离线。** 从托盘菜单打开 Margo。若服务无法启动，用 `margo serve status` 核对运行版本并定位日志。托盘和 CLI 应从同一版本构建。升级前先停止托盘与服务、备份状态，再替换程序。
 - **供应商检查失败。** 核对基础 URL、协议及模型 ID。确认服务能读取密钥、模型支持工具调用。用 `margo doctor --quick` 检查连通性，或用 `margo doctor` 做完整检查。`margo config path` 显示配置位置，`margo config validate` 检查配置。
-- **PR 没有结果。** 在**运行**中查看该次审查，或运行 `margo jobs ATTEMPT_ID --json`。检查 GitHub 访问权限；若由后台触发，还要检查监控范围、规则、CI 门槛和预算。结果不完整时，先看覆盖范围与失败详情，再决定重试还是发布。
+- **PR 没有结果。** 在**运行**中查看该次审查，或运行 `margo jobs REQUEST_ID --json`。检查 GitHub 访问权限；若由后台触发，还要检查监控范围、规则、CI 门槛和预算。结果不完整时，先看覆盖范围与失败详情，再决定重试还是发布。
 - **可能已经发布。** 先在草稿中核对原发布结果，避免重复发布。
 
 模型池、路由、限额、检查点和文件系统后端详见[高级参考](reference.zh-CN.md)。

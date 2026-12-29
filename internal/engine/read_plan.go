@@ -105,6 +105,9 @@ func (e *Engine) nextAction(pr *prState, d policy.Decision, now time.Time) polic
 	if e.shutdown || e.recoveryFailed || d.Reason == policy.ReasonClosed {
 		return d
 	}
+	if pr.requestOrigin != nil && e.me != "" {
+		e.bindRequestAccount(pr)
+	}
 	if pr.obs != nil && pr.obs.HeadSHA != "" && strings.EqualFold(e.book.CanceledHead(pr.key), pr.obs.HeadSHA) {
 		d.Action, d.Reason, d.At, d.NeedChecks = policy.ActionIdle, policy.ReasonCanceled, time.Time{}, false
 		return d
@@ -113,12 +116,17 @@ func (e *Engine) nextAction(pr *prState, d policy.Decision, now time.Time) polic
 		return d
 	}
 	if d.Trigger == policy.TriggerManual && d.Action == policy.ActionRun {
-		// A confirmed retry can outlive a queue wait or a daemon restart.
-		if req := e.book.Request(pr.key); req != nil && req.ID == d.RequestID && req.RetryAccount != "" {
-			if login := e.retryLogin(); login == "" {
+		// An account-bound request can outlive a queue wait or daemon restart.
+		req := e.book.Request(pr.key)
+		if req != nil && req.ID == d.RequestID && req.AwaitingAccount && !e.matchesRequestOwner(pr, req) {
+			d.Action, d.Reason, d.ClearRequest = policy.ActionIdle, policy.ReasonCanceled, true
+			return d
+		}
+		if req != nil && req.ID == d.RequestID && req.ReviewAccount() != "" {
+			if login := e.requestLogin(req); login == "" {
 				d.Action, d.Reason, d.At = policy.ActionWait, policy.ReasonIdentityUnknown, time.Time{}
 				return d
-			} else if !strings.EqualFold(req.RetryAccount, login) {
+			} else if !strings.EqualFold(req.ReviewAccount(), login) {
 				d.Action, d.Reason, d.ClearRequest = policy.ActionIdle, policy.ReasonCanceled, true
 				return d
 			}

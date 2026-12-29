@@ -288,6 +288,7 @@ func reviewHelpFlags(path string) *flag.FlagSet {
 	} else {
 		fs.Bool("full", false, "")
 		fs.Bool("queue", false, "")
+		fs.Bool("draft-only", false, "")
 	}
 	return fs
 }
@@ -319,12 +320,13 @@ var helpFlagText = map[string]helpText{
 	"intensity":                {"Review intensity: light, medium, or heavy.", "审查强度：light、medium 或 heavy。", "レビューの強度: light、medium、heavy。"},
 	"timeout":                  {"Active review time limit (e.g. 20m).", "审查运行的时间上限（如 20m）。", "レビューの実行時間の上限（例: 20m）。"},
 	"review/timeout":           {"Active review time limit, excluding time waiting for a worker slot (e.g. 20m).", "审查运行的时间上限，不计等待执行槽位的时间（如 20m）。", "レビューの実行時間の上限。ワーカースロットの待機時間は含みません（例: 20m）。"},
-	"queue":                    {"Queue the review in margo serve and exit.", "将审查加入 margo serve 队列后退出。", "レビューを margo serve のキューに追加して終了します。"},
+	"queue":                    {"Queue the review and exit. Watched PRs follow the automatic posting rules.", "插队后退出。监控范围内的 PR 沿用自动发布规则。", "キューに登録して終了します。監視中の PR には自動投稿ルールが適用されます。"},
+	"draft-only":               {"Keep the queued review local even when automatic posting is enabled.", "此次插队只保留本地草稿，即使已开启自动发布。", "自動投稿が有効でも今回のキュー実行はローカルの下書きに留めます。"},
 	"full":                     {"Force a full review.", "强制执行完整审查。", "完全レビューを強制します。"},
 	"drop":                     {"", "排除指定的问题 ID，以逗号分隔。", "除外する指摘の ID をカンマ区切りで指定します。"},
 	"yes":                      {"", "跳过交互确认，直接发布。", "対話による確認を省略して公開します。"},
 	"reconcile":                {"", "仅核对已有发布意图，不再次发布。", "既存の公開処理を照合し、再投稿は行いません。"},
-	"jobs wait/timeout":        {"", "轮询审查任务的最长时间（如 10m）。", "レビュー試行のポーリング時間の上限（例: 10m）。"},
+	"jobs wait/timeout":        {"", "等待请求或单次执行的最长时间（如 10m）。", "リクエストまたは試行の待機時間の上限（例: 10m）。"},
 	"web":                      {"", "在浏览器中通过隔离的临时 gh 流程登录。", "分離された一時的な gh フローでブラウザーから認証します。"},
 	"token-stdin":              {"", "从标准输入读取个人访问令牌。", "標準入力から個人アクセストークンを読み取ります。"},
 	"default":                  {"", "恢复使用默认 GitHub 凭据。", "既定の GitHub 認証情報に戻します。"},
@@ -403,6 +405,7 @@ type helpPage struct {
 	note     helpText
 }
 
+const requestExample = "0123456789abcdef0123456789abc"
 const attemptExample = "0123456789abcdef01234"
 const draftExample = "0123456789abcdef01234567"
 
@@ -424,8 +427,8 @@ var helpPages = map[string]helpPage{
 	"pr": {
 		args:     "<owner/repo#N | PR URL> [options]",
 		summary:  helpText{"Review a GitHub pull request or queue it for the service.", "审查 GitHub 拉取请求，或将其加入服务队列。", "GitHub のプルリクエストをレビューするか、サービスのキューに追加します。"},
-		examples: []string{`margo pr "owner/repo#42" --queue --json`, `margo pr "owner/repo#42" --json`},
-		note:     helpText{"Replace owner/repo#42 with your PR. --fs=layerfs-strict runs in the foreground and cannot be combined with --queue.", "请把 owner/repo#42 换成目标 PR。--fs=layerfs-strict 在前台运行，不能与 --queue 合用。", "owner/repo#42 を対象の PR に置き換えてください。--fs=layerfs-strict はフォアグラウンドで実行され、--queue とは併用できません。"},
+		examples: []string{`margo pr "owner/repo#42" --queue --draft-only --json`, `margo pr "owner/repo#42" --json`},
+		note:     helpText{"Use the request_id from --queue --json with margo jobs wait. Watched PRs follow automatic posting rules. Add --draft-only to keep this queued result local. Foreground reviews and manual retries remain drafts. --fs=layerfs-strict cannot be combined with --queue.", "用 margo jobs wait 跟踪 --queue --json 返回的 request_id。监控范围内的 PR 沿用自动发布规则。加 --draft-only 只保留本地草稿。前台审查与手动重试仍保留为草稿。--fs=layerfs-strict 不能与 --queue 合用。", "--queue --json の request_id は margo jobs wait で追跡できます。監視中の PR には自動投稿ルールが適用されます。今回をローカルの下書きにするには --draft-only を指定します。フォアグラウンド実行と手動再試行は引き続き下書きです。--fs=layerfs-strict は --queue と併用できません。"},
 	},
 	"drafts": {
 		args:     "[draft-id] [options]",
@@ -449,15 +452,15 @@ var helpPages = map[string]helpPage{
 		examples: []string{"margo discard " + draftExample},
 	},
 	"jobs": {
-		args:     "[attempt-id] [options]",
-		summary:  helpText{"Inspect, wait for, or retry review attempts.", "查看、等待或重试审查任务。", "レビュー試行の確認・待機・再試行を行います。"},
-		examples: []string{"margo jobs --json", "margo jobs wait " + attemptExample + " --timeout 10m --json"},
+		args:     "[attempt-id | request-id] [options]",
+		summary:  helpText{"Inspect requests and attempts, wait for results or retry an attempt.", "查询请求与执行记录，等待结果或重试。", "リクエストと試行を確認し、結果を待つか再試行します。"},
+		examples: []string{"margo jobs --json", "margo jobs " + requestExample + " --json", "margo jobs wait " + attemptExample + " --timeout 10m --json"},
 	},
 	"jobs wait": {
-		args:     "<attempt-id> [options]",
-		summary:  helpText{"Wait for an attempt to finish.", "等待审查任务完成。", "レビュー試行の完了を待ちます。"},
-		examples: []string{"margo jobs wait " + attemptExample + " --timeout 10m --json"},
-		note:     helpText{"A timeout (exit 4) or Ctrl-C stops waiting; the attempt keeps running.", "超时（退出码 4）或按 Ctrl-C 会停止等待，任务会继续运行。", "タイムアウト（終了コード 4）または Ctrl-C で待機を終了しても、試行は継続します。"},
+		args:     "<attempt-id | request-id> [options]",
+		summary:  helpText{"Wait for one attempt or follow a request through retries.", "等待单次执行，或按请求 ID 跟踪后续重试。", "1 回の試行の完了を待つか、リクエスト ID で再試行も追跡します。"},
+		examples: []string{"margo jobs wait " + requestExample + " --timeout 2h --json", "margo jobs wait " + attemptExample + " --timeout 10m --json"},
+		note:     helpText{"A timeout (exit 4) or Ctrl-C stops waiting without canceling the review. A request ID follows service restarts. An attempt ID always selects that one attempt.", "超时（退出码 4）或按 Ctrl-C 会停止等待，任务会继续运行。按请求 ID 等待可跨服务重启，按执行 ID 仅查询该次执行。", "タイムアウト（終了コード 4）または Ctrl-C で待機を終了しても、試行は継続します。リクエスト ID ならサービス再起動後も追跡し、試行 ID なら指定した試行だけを確認します。"},
 	},
 	"jobs retry": {
 		args:     "<attempt-id> [options]",

@@ -212,8 +212,17 @@ margo discard <draft-id>
 margo serve
 margo serve status
 margo jobs
+margo pr 'owner/repo#123' --queue --json
+margo jobs <request-id> --json
+margo jobs wait <request-id> --timeout 2h --json
 margo jobs retry <attempt-id>
 ```
+
+新提交的 `margo pr --queue` 保留手动插队优先级，在监控范围内按当前自动发布规则处理。只要本地草稿时使用 `--queue --draft-only`。前台审查、手动重试、旧请求和已有草稿不会因此自动发布。CLI 和服务均需更新。
+
+即使排队时 `attempt_id` 为空，`pr --queue --json` 和 `jobs retry --json` 也会返回 `request_id`。用 `jobs` 查询排队状态，或用 `jobs wait` 跟踪同一请求的自动重试。同参数重复提交可能复用待处理请求，此时按 Ctrl-C 只会停止等待。连接旧服务时，CLI 只能跟踪服务明确返回的执行 ID。
+
+服务重启时，`margo pr` 和 `margo jobs wait <request-id>` 最多用一分钟重新连接，核对原请求的 PR 和账号，不会重新提交审查。服务确认请求仍在排队后，客户端继续正常等待。`jobs wait` 的 `--timeout` 仍按原截止时间计算。按执行 ID 查询只返回该次执行，包括交接时记录的中断。
 
 命令列表见 `margo --help`，具体参数及示例可用 `margo help <command> [<subcommand>]` 查看，当前生效默认值与覆盖来源见 `margo config explain`。
 

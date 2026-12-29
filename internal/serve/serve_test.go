@@ -898,6 +898,9 @@ func TestDaemonSeedsVerifiedStartupLoginIntoEngine(t *testing.T) {
 	select {
 	case a := <-executor.Started:
 		startedID = a.ID
+		if a.Me != "smoke-bot" {
+			t.Fatalf("request binding used %q instead of the verified startup login", a.Me)
+		}
 	case <-ctx.Done():
 		t.Fatal("manual review did not start while initial poll was blocked")
 	}

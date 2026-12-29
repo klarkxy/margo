@@ -358,14 +358,18 @@ func testRunnerCheckpointResume(t *testing.T, mode checkpointResumeMode) {
 		}
 		clock := newFakeClock()
 		watcher := newFakeWatcher()
+		// Both service instances must verify the same owner. An unbound
+		// CLI request cannot be recovered from another process's client.
+		watcher.results = []watch.Result{{Me: "me"}}
 		watcher.release <- struct{}{}
 		eng, err := New(Options{
-			LoadConfig: func() (store.Config, error) { return cfg, nil },
-			Store:      st,
-			Book:       book,
-			Watcher:    watcher,
+			InitialLogin: "me",
+			LoadConfig:   func() (store.Config, error) { return cfg, nil },
+			Store:        st,
+			Book:         book,
+			Watcher:      watcher,
 			Executor: RunnerExecutor{
-				GitHub:      &gh.Client{BaseURL: ghSrv.URL, Token: "gh-token", HTTP: ghSrv.Client()},
+				GitHub:      &gh.Client{BaseURL: ghSrv.URL, User: "me", Token: "gh-token", HTTP: ghSrv.Client()},
 				Book:        book,
 				Checkpoints: review.NewCheckpointStore(checkpointDir),
 			},
@@ -420,7 +424,7 @@ func testRunnerCheckpointResume(t *testing.T, mode checkpointResumeMode) {
 		default:
 		}
 		request = eng.Book().Request(key)
-		if request == nil || request.ID == "" || !request.Params.Fresh {
+		if request == nil || request.ID == "" || !request.Params.Fresh || request.Account != "me" || request.AwaitingAccount {
 			t.Fatalf("missing original fresh request: %+v", request)
 		}
 		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
@@ -465,7 +469,8 @@ func testRunnerCheckpointResume(t *testing.T, mode checkpointResumeMode) {
 	if handoff {
 		// Reopen every store. Do not submit a second request or advance a retry timer.
 		eng, clock = openEngine()
-		if got := eng.Book().Request(key); got == nil || got.ID != request.ID || got.Params != request.Params || got.Via != request.Via {
+		if got := eng.Book().Request(key); got == nil || got.ID != request.ID || got.Params != request.Params || got.Via != request.Via ||
+			got.Account != request.Account || got.AwaitingAccount {
 			t.Fatalf("reopened request = %+v, want %+v", got, request)
 		}
 		start(eng)
@@ -486,8 +491,12 @@ func testRunnerCheckpointResume(t *testing.T, mode checkpointResumeMode) {
 		t.Fatalf("attempt 1 delta usage = %+v, want %+v", att1.Usage, nextUsage)
 	}
 	if handoff {
-		// AttemptView omits the request ID. Check both durable starts to
-		// exclude a replacement request that happens to have the same HEAD.
+		// The public receipt and both durable starts must identify the same request.
+		p, err := eng.ReviewRequest(t.Context(), request.ID)
+		if err != nil || p.State != "finished" || p.Account != request.Account || p.Attempt == nil ||
+			p.Attempt.ID != att1.ID || att0.RequestID != request.ID || att1.RequestID != request.ID {
+			t.Fatalf("handoff lost receipt: %+v, err=%v", p, err)
+		}
 		var starts []state.AttemptEvent
 		report, err := eng.store.ScanAttempts(func(ev state.AttemptEvent) error {
 			if ev.Ev == state.EvStarted {

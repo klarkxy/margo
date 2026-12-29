@@ -33,17 +33,18 @@ func (e *Engine) CancelTarget(ctx context.Context, k state.PRKey, target ReviewT
 }
 
 func (e *Engine) RetryFailed(ctx context.Context, k state.PRKey, p state.ReviewParams, target ReviewTarget) (string, error) {
-	return e.requestReview(ctx, k, p, "tray", &target)
+	receipt, err := e.RequestReceipt(ctx, k, p, "tray", &target)
+	return receipt.AttemptID, err
 }
 
 func (e *Engine) matchesCancel(k state.PRKey, t ReviewTarget, head string) bool {
 	pr := e.prs[k]
 	if pr == nil || pr.publishing || e.recoveryFailed || !strings.EqualFold(t.Head, head) ||
-		(t.RequestID == "" && t.AttemptID == "") || (t.Account != "" && !strings.EqualFold(t.Account, e.displayLogin())) {
+		(t.RequestID == "" && t.AttemptID == "") || !e.receiptAccountMatches(t.Account) {
 		return false
 	}
 	req := e.book.Request(k)
-	if req == nil && t.RequestID != "" || req != nil && (req.ID == "" || req.ID != t.RequestID) {
+	if req == nil && t.RequestID != "" || req != nil && (req.ID == "" || req.ID != t.RequestID || !e.matchesRequestOwner(pr, req)) {
 		return false
 	}
 	if t.Account != "" && e.me != "" && e.retryLogin() == "" {
