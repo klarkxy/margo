@@ -101,6 +101,7 @@ type Handler struct {
 	pool            *review.WorkerPool
 	live            *review.LiveTracker
 	assistant       *assistant.Service
+	providerCleanup keyCleanupState
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {
@@ -254,10 +255,11 @@ type ConfigFile struct {
 	// LoadActive reads the runtime config and its matching last-good revision.
 	LoadActive func() (store.Config, string, error)
 	// LoadSnapshot pins both revisions to the same read even on a failed reload.
-	LoadSnapshot func() (store.Config, string, string, error)
-	Load         func() (store.Config, string, error)
-	Save         func(store.Config, string) (string, error)
-	Raw          func() ([]byte, error)
+	LoadSnapshot            func() (store.Config, string, string, error)
+	Load                    func() (store.Config, string, error)
+	Save                    func(store.Config, string) (string, error)
+	SaveWithProviderCleanup func(store.Config, string, func(string) error) (string, *store.ProviderKeyCleanup, error)
+	Raw                     func() ([]byte, error)
 }
 
 type ProviderStatus struct {
@@ -361,22 +363,11 @@ func resolveAPIProvider(ctx context.Context, cfg store.Config, name string) (llm
 	return llm.Provider{}, fmt.Errorf("%w: provider %s", errNotFound, name)
 }
 
-func deleteRemovedProviderKeys(previous, next store.Config) {
-	kept := make(map[string]bool, len(next.Providers))
-	for _, provider := range next.Providers {
-		kept[provider.Name] = true
-	}
-	for _, provider := range previous.Providers {
-		if !kept[provider.Name] {
-			_ = secret.Delete(provider.Name)
-		}
-	}
-}
-
 func NewServer(b Backend) *Handler {
 	configFile := b.ConfigFile
 	if configFile == nil {
-		configFile = &ConfigFile{Load: store.LoadConfigRevision, Save: store.SaveConfigAtRevision, Raw: store.ReadConfigFile}
+		configFile = &ConfigFile{Load: store.LoadConfigRevision, Save: store.SaveConfigAtRevision, Raw: store.ReadConfigFile,
+			SaveWithProviderCleanup: store.SaveConfigWithProviderCleanup}
 	}
 	eng := b.Engine
 	cfg := b.Config
@@ -1271,6 +1262,7 @@ func NewServer(b Backend) *Handler {
 		}
 		writeJSON(w, 200, snapshot)
 	})
+	h.mux.HandleFunc("POST "+keyCleanupPath, h.providerCleanup.retry)
 	h.mux.HandleFunc("PUT "+configSavePath, func(w http.ResponseWriter, r *http.Request) {
 		var update configUpdate
 		if !decode(w, r, &update) {
@@ -1312,16 +1304,21 @@ func NewServer(b Backend) *Handler {
 				next.DisableAllAutoPost()
 			}
 		}
-		revision, err := configFile.Save(next, update.Revision)
+		revision, cleanup, err := h.providerCleanup.save(configFile, next, update.Revision)
 		if err != nil {
 			writeError(w, err)
 			return
 		}
-		deleteRemovedProviderKeys(previous, next)
 		llm.ResetMagpieCache()
 		h.tryApplyConfiguredGitHub(r.Context(), next.GitHub)
 		eng.ConfigChanged()
-		writeJSON(w, 200, snapshotCfg(next, revision))
+		saved := snapshotCfg(next, revision)
+		// During repair the prior file may not describe all providers from
+		// the last good snapshot. Never attest to cleanup we cannot verify.
+		if loadErr == nil || cleanup != nil && (len(cleanup.Failed) != 0 || len(cleanup.Check) != 0) {
+			saved.KeyCleanup = cleanup
+		}
+		writeJSON(w, 200, saved)
 	})
 
 	h.mux.HandleFunc("GET /api/perf", func(w http.ResponseWriter, r *http.Request) {

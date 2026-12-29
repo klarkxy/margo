@@ -829,7 +829,7 @@ func readConfigRevision(lastGood *Config, persistMigration bool) (Config, string
 		return invalid(fmt.Errorf("%w: validate %s: %w", ErrInvalidConfig, path, err))
 	}
 	if migrated != nil && persistMigration && len(ConfigIssues(cfg)) == 0 {
-		newRevision, err := writeConfigData(path, migrated, revision, false)
+		newRevision, err := writeConfigData(path, migrated, revision, false, nil)
 		if errors.Is(err, ErrConfigConflict) {
 			return invalid(err)
 		}
@@ -961,7 +961,7 @@ func migrateLegacyModelSelections(data []byte, providers []ProviderConfig) ([]by
 }
 
 func SaveConfig(cfg Config) error {
-	_, err := saveConfig(cfg, "", nil)
+	_, err := saveConfig(cfg, "", nil, nil)
 	return err
 }
 
@@ -971,6 +971,10 @@ var (
 )
 
 func SaveConfigAtRevision(cfg Config, revision string) (string, error) {
+	return saveConfigAtRevision(cfg, revision, nil)
+}
+
+func saveConfigAtRevision(cfg Config, revision string, cleanup *ProviderKeyCleanup) (string, error) {
 	if revision == "" {
 		return "", ErrConfigConflict
 	}
@@ -995,12 +999,19 @@ func SaveConfigAtRevision(cfg Config, revision string) (string, error) {
 			return "", ErrConfigConflict
 		}
 		previous = Config{}
-		_ = json.Unmarshal(raw, &previous)
+		if err := json.Unmarshal(raw, &previous); err != nil {
+			// Partial decoding must not invent a provider to delete during repair.
+			cleanup = nil
+		}
 	}
 	if err := ValidateModelTransition(previous, cfg); err != nil {
 		return "", err
 	}
-	return saveConfig(cfg, revision, previous.Watch.Authors)
+	if cleanup != nil {
+		cleanup.names = RemovedProviderNames(previous, cfg)
+		cleanup.check = ProviderNamesToCheck(previous, cfg)
+	}
+	return saveConfig(cfg, revision, previous.Watch.Authors, cleanup)
 }
 
 func readConfigData(path string) ([]byte, string, error) {
@@ -1025,7 +1036,7 @@ func configRevision(data []byte) string {
 	return hex.EncodeToString(hash[:])
 }
 
-func saveConfig(cfg Config, revision string, previousAuthors []string) (string, error) {
+func saveConfig(cfg Config, revision string, previousAuthors []string, keys *ProviderKeyCleanup) (string, error) {
 	if issues := ConfigIssues(cfg); len(issues) > 0 {
 		details := make([]string, 0, len(issues))
 		for _, issue := range issues {
@@ -1056,7 +1067,7 @@ func saveConfig(cfg Config, revision string, previousAuthors []string) (string, 
 	if err != nil {
 		return "", err
 	}
-	return writeConfigData(path, data, revision, true)
+	return writeConfigData(path, data, revision, true, keys)
 }
 
 func encodeConfigData(cfg any) ([]byte, error) {
@@ -1067,7 +1078,7 @@ func encodeConfigData(cfg any) ([]byte, error) {
 	return append(data, '\n'), nil
 }
 
-func writeConfigData(path string, data []byte, revision string, typedOverwrite bool) (string, error) {
+func writeConfigData(path string, data []byte, revision string, typedOverwrite bool, keys *ProviderKeyCleanup) (string, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return "", err
 	}
@@ -1140,7 +1151,13 @@ func writeConfigData(path string, data []byte, revision string, typedOverwrite b
 		return "", err
 	}
 	cleanup = false
-	return configRevision(data), nil
+	saved := configRevision(data)
+	// Keep the config writer lock across cleanup so a concurrent re-add
+	// cannot install a new key between the rename and the deletion.
+	if keys != nil && len(keys.names) > 0 {
+		keys.afterSave(path, saved)
+	}
+	return saved, nil
 }
 
 // The destination can change during preparation or retry backoff, even to

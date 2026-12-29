@@ -535,6 +535,22 @@ func configLoadersWithGitHub(startup store.Config, startupRevision string, logw 
 		}
 		return cfg, revision, lastGoodRevision, err
 	}
+	save := func(cfg store.Config, revision string, remove func(string) error) (string, *store.ProviderKeyCleanup, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if hadConfigFile {
+			if err := store.ValidateModelTransition(lastGood, cfg); err != nil {
+				return "", nil, err
+			}
+		}
+		next, pending, err := store.SaveConfigWithProviderCleanup(cfg, revision, remove)
+		if err == nil {
+			lastGood = cfg
+			lastGoodRevision = next
+			hadConfigFile = true
+		}
+		return next, pending, err
+	}
 	file := &api.ConfigFile{
 		LoadActive:   func() (store.Config, string, error) { return load(false) },
 		LoadSnapshot: snapshot,
@@ -542,20 +558,9 @@ func configLoadersWithGitHub(startup store.Config, startupRevision string, logw 
 			cfg, rev, _, err := snapshot()
 			return cfg, rev, err
 		},
+		SaveWithProviderCleanup: save,
 		Save: func(cfg store.Config, revision string) (string, error) {
-			mu.Lock()
-			defer mu.Unlock()
-			if hadConfigFile {
-				if err := store.ValidateModelTransition(lastGood, cfg); err != nil {
-					return "", err
-				}
-			}
-			next, err := store.SaveConfigAtRevision(cfg, revision)
-			if err == nil {
-				lastGood = cfg
-				lastGoodRevision = next
-				hadConfigFile = true
-			}
+			next, _, err := save(cfg, revision, nil)
 			return next, err
 		},
 		Raw: func() ([]byte, error) {

@@ -48,7 +48,7 @@ func (a *App) configReady() bool {
 	s := a.snap
 	return a.cfg.loaded && a.cfg.pendingSave == nil && a.cfg.remoteRev == "" &&
 		s.Online && s.ConfigLoaded && s.ConfigErr == nil && s.Config.Revision == a.cfg.revision &&
-		!a.isBusy("config.save") && !a.isBusy("github.action") && a.currentAccount(s.accountEpoch) && a.schemaCompatible()
+		!a.isBusy("provider.cleanup") && !a.isBusy("config.save") && !a.isBusy("github.action") && a.currentAccount(s.accountEpoch) && a.schemaCompatible()
 }
 
 func (d *configDraft) changes() int {
@@ -250,16 +250,28 @@ func (a *App) commitConfig(p saveProposal, stop bool) {
 			return
 		}
 		if !current || d.remoteRev != "" && d.remoteRev != saved.Revision {
+			// Never adopt another session's retry authorization. Keep just
+			// the provider names that may need checking after a late save.
+			saved.KeyCleanup = nil
+			d.keyCleanup.record(d.base, saved)
 			d.pendingSave = receipt
 			if a.snap.Online && a.currentAccount(a.snap.accountEpoch) {
 				d.sync(a.snap)
 			}
 		} else {
+			d.keyCleanup.record(d.base, saved)
 			d.acceptSave(saved, receipt)
 			next := *a.snap
 			next.Config = saved
 			a.snap = &next
-			a.toast(a.T("common.saved"))
+			switch {
+			case len(d.keyCleanup.failed) > 0:
+				a.toast(a.T("cleanup.savedWarning"))
+			case len(d.keyCleanup.check) > 0:
+				a.toast(a.T("cleanup.savedUnknown"))
+			default:
+				a.toast(a.T("common.saved"))
+			}
 		}
 		a.requestReload(func(r *reloadFlags) {
 			r.config, r.inventory, r.metrics, r.providers, r.auth = true, true, true, true, true

@@ -71,11 +71,10 @@ func (b *apiAssistantBackend) SaveConfig(ctx context.Context, next store.Config,
 	if err := ctx.Err(); err != nil {
 		return store.Config{}, "", err
 	}
-	newRev, err := b.configFile.Save(next, revision)
+	newRev, _, err := b.h.providerCleanup.save(b.configFile, next, revision)
 	if err != nil {
 		return store.Config{}, "", err
 	}
-	deleteRemovedProviderKeys(previous, next)
 	llm.ResetMagpieCache()
 	b.h.tryApplyConfiguredGitHub(ctx, next.GitHub)
 	if b.h.engine != nil {

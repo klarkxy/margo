@@ -357,14 +357,33 @@ func runProvidersRemove(args []string, stdout, stderr io.Writer) int {
 	}
 	exactName := cfg.Providers[idx].Name
 	cfg.Providers = slices.Delete(cfg.Providers, idx, idx+1)
-	if _, err := store.SaveConfigAtRevision(cfg, revision); err != nil {
+	remove := secret.Delete
+	if *keepKey {
+		remove = nil
+	}
+	_, pending, err := store.SaveConfigWithProviderCleanup(cfg, revision, remove)
+	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	if !*keepKey {
-		_ = secret.Delete(exactName)
-	}
 	llm.ResetMagpieCache()
+	if pending != nil && len(pending.Check()) != 0 {
+		msg := helpText{
+			"Provider %q was removed. Its stored API key was kept because a provider with the same name in a different case remains. Check the OS credential store before reusing the old name.\n",
+			"已移除供应商 %q。由于仍有仅大小写不同的同名供应商，保留了系统密钥。重新使用旧名称前请检查系统凭据库。\n",
+			"プロバイダー %q を削除しました。大文字と小文字だけが異なるプロバイダーが残っているため、保存済みキーは保持しました。以前の名前を再利用する前に OS の資格情報を確認してください。\n",
+		}
+		fmt.Fprintf(stderr, msg[cliHelpLanguage()], exactName)
+	}
+	if pending != nil && len(pending.Failed()) != 0 {
+		msg := helpText{
+			"Provider %q was removed and the configuration was saved, but its stored API key could not be deleted. Check the OS credential store before reusing this name.\n",
+			"已移除供应商 %q 并保存配置，但未能删除系统凭据库中的密钥。重新使用该名称前请检查系统凭据库。\n",
+			"プロバイダー %q を削除して設定を保存しましたが、保存済みキーを削除できませんでした。同じ名前を再利用する前に OS の資格情報を確認してください。\n",
+		}
+		fmt.Fprintf(stderr, msg[cliHelpLanguage()], exactName)
+		return 1
+	}
 	fmt.Fprintf(stdout, "provider removed: %s\n", exactName)
 	return 0
 }

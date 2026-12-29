@@ -316,6 +316,14 @@ func (h *clientHolder) DeleteGitHubAccount(ctx context.Context, login string) (a
 	}
 	return c.DeleteGitHubAccount(ctx, login)
 }
+func (h *clientHolder) RetryProviderKeyCleanup(ctx context.Context, id string) (api.KeyCleanupResult, error) {
+	c, err := h.get()
+	if err != nil {
+		return api.KeyCleanupResult{}, err
+	}
+	return c.RetryProviderKeyCleanup(ctx, id)
+}
+
 func (h *clientHolder) SaveConfig(ctx context.Context, cfg store.Config, revision string) (api.ConfigSnapshot, error) {
 	c, e := h.get()
 	if e != nil {

@@ -529,6 +529,45 @@ func TestConfigLoadersRaw(t *testing.T) {
 	}
 }
 
+func TestConfigLoadersRetainCommittedRemovalAfterCleanupFailure(t *testing.T) {
+	store.IsolateUserDirsForTest(t)
+	cfg := store.DefaultConfig()
+	cfg.Providers = []store.ProviderConfig{{Name: "removed", BaseURL: "https://test.invalid/v1"}}
+	rev, err := store.SaveConfigAtRevision(cfg, store.MissingConfigRevision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	load, file, _ := configLoaders(cfg, rev, io.Discard)
+	next := cfg
+	next.Providers = nil
+	calls := 0
+	saved, pending, err := file.SaveWithProviderCleanup(next, rev, func(name string) error {
+		calls++
+		if name != "removed" {
+			t.Fatal("wrong provider")
+		}
+		return errors.New("mock credential store locked")
+	})
+	if err != nil || pending == nil || calls != 1 || saved == rev {
+		t.Fatalf("save outcome: %v %v %d", err, pending, calls)
+	}
+	path, _ := store.ConfigPath()
+	if err := os.WriteFile(path, []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	active, err := load()
+	if err != nil || len(active.Providers) != 0 {
+		t.Fatal("runtime rolled back a committed removal", err)
+	}
+	_, _, activeRev, err := file.LoadSnapshot()
+	if !errors.Is(err, store.ErrInvalidConfig) || activeRev != saved {
+		t.Fatalf("last good revision %q %v", activeRev, err)
+	}
+	if err := pending.Retry(); !errors.Is(err, store.ErrConfigConflict) || calls != 1 {
+		t.Fatal("retried a superseded removal", err)
+	}
+}
+
 func TestConfigLoadersDuringAtomicReplacement(t *testing.T) {
 	t.Cleanup(store.SetConfigDirForTest(t.TempDir()))
 	configs := [2]store.Config{store.DefaultConfig(), store.DefaultConfig()}

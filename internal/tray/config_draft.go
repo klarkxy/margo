@@ -31,6 +31,7 @@ type configDraft struct {
 	savedAt     time.Time
 	confirm     *saveProposal
 	pendingSave *configReceipt
+	keyCleanup  keyCleanupNotice
 }
 
 func cloneConfig(cfg store.Config) store.Config {
@@ -110,6 +111,7 @@ func (a *App) configErrorText(err error) string {
 
 // saveBar shows pending configuration edits at the bottom of the window.
 func (a *App) saveBar() {
+	a.keyCleanupBar()
 	ui.Show(func() bool {
 		a.watch()
 		return a.cfg.dirty()
