@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/klarkxy/margo/internal/followup"
@@ -15,8 +16,14 @@ import (
 const replyInterval = 5 * time.Minute
 
 type replySchedule struct {
+	mu         sync.Mutex
+	cond       *sync.Cond
 	writing    map[string]bool
-	afterWrite []func()
+	writeSeq   map[string]uint64
+	actorBusy  map[string]int
+	afterWrite map[string][]func()
+	onPassDone []func()
+	onCommit   func(repo string) // test hook invoked inside per-repo local commit
 	timer      func() bool
 	cancel     context.CancelFunc
 	epoch      uint64
@@ -24,9 +31,198 @@ type replySchedule struct {
 	enabled    time.Time
 }
 
+type quarantinedLog struct {
+	repo    string
+	prNum   int
+	failure followup.PRFailure
+}
+
+func (r *replySchedule) isWriting(repo string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.writing[repo]
+}
+
+func (r *replySchedule) hasWriters() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.writing) != 0
+}
+
+func (r *replySchedule) currentEpoch() uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.epoch
+}
+
+func (e *Engine) tryEnterActorRepo(repo string) bool {
+	r := &e.replies
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.writing[repo] {
+		return false
+	}
+	if r.actorBusy == nil {
+		r.actorBusy = make(map[string]int)
+	}
+	r.actorBusy[repo]++
+	return true
+}
+
+func (e *Engine) enterActorOrAfterWrite(repo string, fn func()) bool {
+	r := &e.replies
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.writing[repo] {
+		if r.afterWrite == nil {
+			r.afterWrite = make(map[string][]func())
+		}
+		r.afterWrite[repo] = append(r.afterWrite[repo], fn)
+		return false
+	}
+	if r.actorBusy == nil {
+		r.actorBusy = make(map[string]int)
+	}
+	r.actorBusy[repo]++
+	return true
+}
+
+func (e *Engine) enterActorOrWait(repo string) chan struct{} {
+	r := &e.replies
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.writing[repo] {
+		wait := make(chan struct{})
+		if r.afterWrite == nil {
+			r.afterWrite = make(map[string][]func())
+		}
+		r.afterWrite[repo] = append(r.afterWrite[repo], func() { close(wait) })
+		return wait
+	}
+	if r.actorBusy == nil {
+		r.actorBusy = make(map[string]int)
+	}
+	r.actorBusy[repo]++
+	return nil
+}
+
+func (e *Engine) leaveActorRepo(repo string) {
+	r := &e.replies
+	r.mu.Lock()
+	r.actorBusy[repo]--
+	if r.actorBusy[repo] <= 0 {
+		delete(r.actorBusy, repo)
+		if r.cond != nil {
+			r.cond.Broadcast()
+		}
+	}
+	r.mu.Unlock()
+}
+
+// beginReplyWrite reserves local commit exclusivity for a single repository
+// without waiting for an actor turn, so background work can drain cleanly even
+// while the actor is shutting down or stopped.
+func (e *Engine) beginReplyWrite(ctx context.Context, epoch uint64, repo string) (uint64, bool) {
+	r := &e.replies
+	r.mu.Lock()
+	if ctx.Err() != nil || epoch != r.epoch {
+		r.mu.Unlock()
+		return 0, false
+	}
+	if r.writing == nil {
+		r.writing = make(map[string]bool)
+	}
+	if r.writeSeq == nil {
+		r.writeSeq = make(map[string]uint64)
+	}
+	if r.cond == nil {
+		r.cond = sync.NewCond(&r.mu)
+	}
+	r.writing[repo] = true
+	r.writeSeq[repo]++
+	seq := r.writeSeq[repo]
+	for r.actorBusy[repo] > 0 {
+		r.cond.Wait()
+	}
+	if ctx.Err() != nil || epoch != r.epoch {
+		var flush []func()
+		if r.writeSeq[repo] == seq {
+			delete(r.writing, repo)
+			flush = r.afterWrite[repo]
+			delete(r.afterWrite, repo)
+		}
+		r.mu.Unlock()
+		if len(flush) > 0 {
+			e.send(func() {
+				for _, fn := range flush {
+					fn()
+				}
+				e.dispatch(e.clock.Now())
+				e.publishSnapshot("")
+			})
+		}
+		return 0, false
+	}
+	r.mu.Unlock()
+	return seq, true
+}
+
+func (e *Engine) finishReplyWrite(repo string, seq, epoch uint64, c *gh.Client, login string, viewer int64, queued map[state.PRKey][]followup.Recheck, quarantined []quarantinedLog) {
+	e.send(func() {
+		r := &e.replies
+		for _, q := range quarantined {
+			key := fmt.Sprintf("reply-quarantine:%s#%d", q.repo, q.prNum)
+			e.logOnce(key, "reply discovery %s#%d quarantined (%s, failures=%d, next_try=%s)", q.repo, q.prNum, q.failure.Code, q.failure.Count, q.failure.NextTryAt.Format(time.RFC3339))
+		}
+		r.mu.Lock()
+		var flush []func()
+		if r.writeSeq[repo] == seq {
+			delete(r.writing, repo)
+			flush = r.afterWrite[repo]
+			delete(r.afterWrite, repo)
+		}
+		currentEpoch := r.epoch
+		r.mu.Unlock()
+		if epoch == currentEpoch && c.ViewerID(login) == viewer {
+			for k, requests := range queued {
+				if pr := e.prs[k]; pr != nil {
+					pr.rechecks = requests
+				}
+			}
+		}
+		for _, finish := range flush {
+			finish()
+		}
+		// Resume due full reviews first, including those whose poll produced no commands.
+		e.dispatch(e.clock.Now())
+		e.publishSnapshot("")
+	})
+}
+
+func (e *Engine) deliverReplyInbox(epoch uint64, c *gh.Client, login string, viewer int64, queued map[state.PRKey][]followup.Recheck, quarantined []quarantinedLog) {
+	e.send(func() {
+		r := &e.replies
+		for _, q := range quarantined {
+			key := fmt.Sprintf("reply-quarantine:%s#%d", q.repo, q.prNum)
+			e.logOnce(key, "reply discovery %s#%d quarantined (%s, failures=%d, next_try=%s)", q.repo, q.prNum, q.failure.Code, q.failure.Count, q.failure.NextTryAt.Format(time.RFC3339))
+		}
+		if epoch == r.currentEpoch() && c.ViewerID(login) == viewer {
+			for k, requests := range queued {
+				if pr := e.prs[k]; pr != nil {
+					pr.rechecks = requests
+				}
+			}
+		}
+		e.dispatch(e.clock.Now())
+		e.publishSnapshot("")
+	})
+}
+
 func (e *Engine) stopReplies() {
 	r := &e.replies
+	r.mu.Lock()
 	r.epoch++
+	r.mu.Unlock()
 	for _, pr := range e.prs {
 		pr.rechecks = nil
 	}
@@ -66,10 +262,11 @@ func (e *Engine) startReplies() {
 		r.viewer, r.enabled = viewer, enabled
 	}
 	enabled := r.enabled
-	epoch := r.epoch
+	epoch := r.currentEpoch()
+	onCommit := r.onCommit
 	r.timer = e.clock.AfterFunc(replyInterval, func() {
 		e.send(func() {
-			if epoch == r.epoch {
+			if epoch == r.currentEpoch() {
 				r.timer = nil
 				e.startReplies()
 			}
@@ -94,40 +291,61 @@ func (e *Engine) startReplies() {
 	}
 	ctx, cancel := context.WithCancel(gh.WithReadLimits(e.readContext(e.bgCtx), 30*time.Second, e.clock.Now))
 	r.cancel = cancel
-	// Reserve before launching the writer. It must be able to finish without
-	// waiting for an actor turn, even while background work is draining.
-	r.writing = monitored
 	e.bgWG.Add(1)
 	go func() {
 		defer e.bgWG.Done()
 		defer cancel()
 		repos := followup.Registered(e.book, viewer, func(k state.PRKey) bool { return monitored[k.FullName()] && !closed[k] })
-		queued := make(map[state.PRKey][]followup.Recheck)
 		failures := make(map[string]string)
-		type quarantinedLog struct {
-			repo    string
-			prNum   int
-			failure followup.PRFailure
-		}
-		var quarantined []quarantinedLog
 		for repo, idx := range repos {
 			if ctx.Err() != nil || c.ViewerID(login) != viewer {
 				break
 			}
-			err := followup.Poll(ctx, e.store, c, login, repo, idx, enabled)
-			if err == nil {
-				err = followup.QueueRechecksAt(ctx, e.store, e.book, c, login, repo, idx, e.clock.Now())
-			}
-			if b, loadErr := followup.LoadInbox(e.store, c.BaseURL, viewer, repo); loadErr == nil {
+			var repoQueued map[state.PRKey][]followup.Recheck
+			var repoQuarantined []quarantinedLog
+			loadRepoInbox := func() {
+				b, loadErr := followup.LoadInbox(e.store, c.BaseURL, viewer, repo)
+				if loadErr != nil {
+					return
+				}
 				for _, q := range b.Rechecks {
 					if !closed[q.PR] && q.PR.FullName() == repo && len(q.Triggers) > 0 {
-						queued[q.PR] = append(queued[q.PR], q)
+						if repoQueued == nil {
+							repoQueued = make(map[state.PRKey][]followup.Recheck)
+						}
+						repoQueued[q.PR] = append(repoQueued[q.PR], q)
 					}
 				}
 				for prNum, fail := range b.PRFailures {
 					if fail.Quarantined() {
-						quarantined = append(quarantined, quarantinedLog{repo: repo, prNum: prNum, failure: fail})
+						repoQuarantined = append(repoQuarantined, quarantinedLog{repo: repo, prNum: prNum, failure: fail})
 					}
+				}
+			}
+			committed := false
+			commitRepo := func(write func() error) error {
+				seq, ok := e.beginReplyWrite(ctx, epoch, repo)
+				if !ok {
+					return context.Canceled
+				}
+				committed = true
+				defer func() {
+					loadRepoInbox()
+					e.finishReplyWrite(repo, seq, epoch, c, login, viewer, repoQueued, repoQuarantined)
+				}()
+				if onCommit != nil {
+					onCommit(repo)
+				}
+				return write()
+			}
+			err := followup.Poll(ctx, e.store, c, login, repo, idx, enabled)
+			if err == nil {
+				err = followup.QueueRechecksAtWithCommit(ctx, e.store, e.book, c, login, repo, idx, e.clock.Now(), commitRepo)
+			}
+			if !committed {
+				loadRepoInbox()
+				if len(repoQueued) > 0 || len(repoQuarantined) > 0 {
+					e.deliverReplyInbox(epoch, c, login, viewer, repoQueued, repoQuarantined)
 				}
 			}
 			if err != nil && ctx.Err() == nil {
@@ -145,26 +363,14 @@ func (e *Engine) startReplies() {
 			for repo, code := range failures {
 				e.logf("reply discovery %s: %s", repo, code)
 			}
-			for _, q := range quarantined {
-				key := fmt.Sprintf("reply-quarantine:%s#%d", q.repo, q.prNum)
-				e.logOnce(key, "reply discovery %s#%d quarantined (%s, failures=%d, next_try=%s)", q.repo, q.prNum, q.failure.Code, q.failure.Count, q.failure.NextTryAt.Format(time.RFC3339))
+			r.cancel = nil
+			passDone := r.onPassDone
+			r.onPassDone = nil
+			for _, fn := range passDone {
+				fn()
 			}
-			flush := r.afterWrite
-			r.writing, r.afterWrite = nil, nil
-			if epoch == r.epoch && c.ViewerID(login) == viewer {
-				for k, requests := range queued {
-					if pr := e.prs[k]; pr != nil {
-						pr.rechecks = requests
-					}
-				}
-			}
-			for _, finish := range flush {
-				finish()
-			}
-			// Resume due full reviews first, including those whose poll produced no commands.
 			e.dispatch(e.clock.Now())
 			e.publishSnapshot("")
-			r.cancel = nil
 			if r.timer == nil && !e.discovery.awaitingCoverage {
 				e.startReplies()
 			}

@@ -227,12 +227,23 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 			result.Draft = nil
 		}
 	}
-	if result.Err == nil && ra.cause == "" && e.replies.writing[key.FullName()] {
-		// Whole-review execution is complete. A later cancellation can stop
-		// publication but cannot revoke the draft while the inbox drains.
-		ra.awaitingHandoff = ra.target == nil && result.Draft != nil
-		e.replies.afterWrite = append(e.replies.afterWrite, func() { e.finishAttempt(key, id, result) })
-		return
+	repo := key.FullName()
+	var leaveRepo func()
+	if result.Err == nil && (ra.cause == "" || ra.awaitingHandoff) {
+		if !e.enterActorOrAfterWrite(repo, func() { e.finishAttempt(key, id, result) }) {
+			// Whole-review execution is complete. A later cancellation can stop
+			// publication but cannot revoke the draft while the inbox drains.
+			ra.awaitingHandoff = ra.target == nil && result.Draft != nil
+			return
+		}
+		left := false
+		leaveRepo = func() {
+			if !left {
+				left = true
+				e.leaveActorRepo(repo)
+			}
+		}
+		defer leaveRepo()
 	}
 	pr.running = nil
 	e.pool.ReleaseLane(ra.lane)
@@ -415,6 +426,9 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		} else if err := e.book.AcknowledgeAttemptFinish(key, id); err != nil {
 			e.logf("acknowledge finish %s: %v", id, err)
 		}
+	}
+	if leaveRepo != nil {
+		leaveRepo()
 	}
 
 	selection := strings.TrimSpace(result.Model)

@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -328,5 +329,611 @@ func TestReplyRateStopsRound(t *testing.T) {
 	}
 	if reads.Load() != 1 || logs != 1 {
 		t.Fatal(reads.Load(), logs)
+	}
+}
+
+func TestReplySyncNetworkReadDoesNotBlockReviews(t *testing.T) {
+	for _, phase := range []string{"poll", "queue_rechecks"} {
+		t.Run(phase, func(t *testing.T) {
+			h := newHarness(t)
+			e := h.engine
+			h.cfg.Concurrency = 4
+			h.cfg.Watch.Debounce = "0s"
+			h.cfg.Watch.Authors = []string{"OWNER"}
+			h.cfg.Watch.Who = "all"
+			h.watcher.scopes["o/r0"] = policy.RepoScope{Watched: true, WriteReview: true}
+			h.watcher.scopes["o/r1"] = policy.RepoScope{Watched: true, WriteReview: true}
+
+			seedReplyPR(t, h, 0, 1)
+			seedReplyPR(t, h, 1, 1)
+			book, err := state.OpenBook(h.store, h.clock.Now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			e.book = book
+
+			now := h.clock.Now()
+			replyAt := now.Add(time.Minute)
+			entered, release := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			var stage atomic.Int32
+
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if stage.Load() == 0 {
+					w.Header().Set("Date", now.Format(http.TimeFormat))
+				} else {
+					w.Header().Set("Date", replyAt.Add(time.Minute).Format(http.TimeFormat))
+				}
+				reply := fmt.Sprintf(`{"id":5001,"in_reply_to_id":2,"pull_request_review_id":1,"user":{"id":43,"login":"bob","type":"User"},"body":"/margo recheck\nverify","created_at":%q,"updated_at":%q,"pull_request_url":"http://%s/repos/o/r0/pulls/1"}`, replyAt.Format(time.RFC3339), replyAt.Format(time.RFC3339), r.Host)
+				switch r.URL.Path {
+				case "/user":
+					fmt.Fprint(w, `{"id":9,"login":"me"}`)
+				case "/repos/o/r0/pulls/comments":
+					if stage.Load() == 0 {
+						fmt.Fprint(w, "[]")
+						return
+					}
+					if phase == "poll" {
+						close(entered)
+						select {
+						case <-release:
+						case <-r.Context().Done():
+							return
+						}
+					}
+					fmt.Fprintf(w, "[%s]", reply)
+				case "/repos/o/r1/pulls/comments":
+					fmt.Fprint(w, "[]")
+				case "/repos/o/r0/pulls/1":
+					fmt.Fprint(w, `{"number":1,"state":"open","user":{"id":42,"login":"alice"},"base":{"repo":{"full_name":"o/r0"}},"head":{"sha":"head0"}}`)
+				case "/repos/o/r0/pulls/1/comments":
+					fmt.Fprintf(w, `[{"id":2,"pull_request_review_id":1,"user":{"id":9}},%s]`, reply)
+				case "/repos/o/r0/collaborators/bob/permission":
+					if phase == "queue_rechecks" {
+						close(entered)
+						select {
+						case <-release:
+						case <-r.Context().Done():
+							return
+						}
+					}
+					fmt.Fprint(w, `{"role_name":"maintain","user":{"id":43,"login":"bob"}}`)
+				default:
+					t.Errorf("unexpected path %s", r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer s.Close()
+
+			c := &gh.Client{BaseURL: s.URL, HTTP: s.Client()}
+			if _, err := c.CurrentUser(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			e.watcher = localReads{h.watcher, c}
+			e.me = "me"
+			e.cfg = h.cfg
+			e.settings.Who = "all"
+			e.settings.Authors = []string{"OWNER"}
+			e.discovery.inventory.Repos = []WatchRepo{
+				{Name: "o/r0", InScope: true, ReadPulls: string(gh.AccessAvailable)},
+				{Name: "o/r1", InScope: true, ReadPulls: string(gh.AccessAvailable)},
+			}
+			kSlow := state.NewPRKey("o", "r0", 1)
+			kSlow2 := state.NewPRKey("o", "r0", 2)
+			kOther := state.NewPRKey("o", "r1", 1)
+			kOther2 := state.NewPRKey("o", "r1", 2)
+			e.pr(kSlow).obs = &policy.Observation{State: "open", HeadSHA: "head0", AuthorAssociation: "OWNER", HeadSeenAt: now.Add(-time.Hour)}
+			e.pr(kSlow2).obs = &policy.Observation{State: "open", HeadSHA: "h0-2", AuthorAssociation: "OWNER", HeadSeenAt: now.Add(-time.Hour)}
+			e.pr(kOther).obs = &policy.Observation{State: "open", HeadSHA: "head1", AuthorAssociation: "OWNER", HeadSeenAt: now.Add(-time.Hour)}
+			e.pr(kOther2).obs = &policy.Observation{State: "open", HeadSHA: "h1-2", AuthorAssociation: "OWNER", HeadSeenAt: now.Add(-time.Hour)}
+
+			go e.loop(h.ctx)
+			defer func() { unblock(); h.cancel(); <-e.loopDone; e.bgWG.Wait(); e.pubCancel() }()
+
+			actor := func(fn func()) {
+				t.Helper()
+				if err := e.call(t.Context(), func() error { fn(); return nil }); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Bootstrap inboxes at stage 0.
+			pass0 := make(chan struct{})
+			actor(func() {
+				e.startReplies()
+				e.replies.onPassDone = append(e.replies.onPassDone, func() { close(pass0) })
+			})
+			<-pass0
+
+			// Start running reviews on both o/r0#1 and o/r1#1 before reply sync blocks on network I/O.
+			actor(func() {
+				e.startAttempt(e.pr(kSlow), h.clock.Now(), nil)
+				e.startAttempt(e.pr(kOther), h.clock.Now(), nil)
+			})
+			aSlow := h.awaitStarted()
+			aOther := h.awaitStarted()
+			if aSlow.PR == kOther {
+				aSlow, aOther = aOther, aSlow
+			}
+
+			// Start stage 1 reply sync which blocks inside the target GitHub HTTP request.
+			stage.Store(1)
+			pass1 := make(chan struct{})
+			actor(func() {
+				e.stopReplies()
+				e.startReplies()
+				e.replies.onPassDone = append(e.replies.onPassDone, func() { close(pass1) })
+			})
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s: never reached blocked GitHub read", phase)
+			}
+
+			// Verify neither repo holds the write lock during GitHub network I/O.
+			actor(func() {
+				if e.replies.isWriting("o/r0") || e.replies.isWriting("o/r1") {
+					t.Fatalf("writing lock held during %s network read", phase)
+				}
+				// Both unrelated repo o/r1#2 AND same repo o/r0#2 must dispatch immediately!
+				e.decideAndDispatch([]state.PRKey{kOther2, kSlow2})
+			})
+			started := map[state.PRKey]Attempt{}
+			for range 2 {
+				a := h.awaitStarted()
+				started[a.PR] = a
+			}
+			if _, ok := started[kOther2]; !ok {
+				t.Fatalf("unrelated repo PR %s did not dispatch during %s network read", kOther2, phase)
+			}
+			if _, ok := started[kSlow2]; !ok {
+				t.Fatalf("same repo PR %s did not dispatch during %s network read", kSlow2, phase)
+			}
+
+			// Completing reviews on BOTH unrelated repo and same repo must save drafts immediately
+			// without deferring into awaitingHandoff while reply sync is blocked on network I/O.
+			vOther := h.finishAndWait(aOther.ID, ExecResult{Draft: draftFor("o", "r1", 1, "head1")})
+			if vOther.Outcome != state.OutcomeSucceeded || vOther.DraftID == "" {
+				t.Fatalf("unrelated repo finish blocked or failed: %+v", vOther)
+			}
+			vSlow := h.finishAndWait(aSlow.ID, ExecResult{Draft: draftFor("o", "r0", 1, "head0")})
+			if vSlow.Outcome != state.OutcomeSucceeded || vSlow.DraftID == "" {
+				t.Fatalf("same repo finish blocked or failed: %+v", vSlow)
+			}
+			h.finishAndWait(started[kOther2].ID, ExecResult{Draft: draftFor("o", "r1", 2, "h1-2")})
+			h.finishAndWait(started[kSlow2].ID, ExecResult{Draft: draftFor("o", "r0", 2, "h0-2")})
+
+			// Unblock network I/O and verify reply sync completes and queues comment 5001.
+			unblock()
+			select {
+			case <-pass1:
+			case <-time.After(5 * time.Second):
+				t.Fatal("reply sync did not finish after unblocking network read")
+			}
+			h.barrier()
+			b, err := followup.LoadInbox(h.store, c.BaseURL, 9, "o/r0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := b.Request(5001); !ok {
+				t.Fatalf("reply 5001 lost after network-phase concurrency: %+v", b.Rechecks)
+			}
+		})
+	}
+}
+
+func TestReplySyncPerRepoCommitExclusivity(t *testing.T) {
+	h := newHarness(t)
+	e := h.engine
+	h.cfg.Concurrency = 4
+	h.cfg.Watch.Debounce = "0s"
+	h.cfg.Watch.Authors = []string{"OWNER"}
+	h.cfg.Watch.Who = "all"
+	h.watcher.scopes["o/r0"] = policy.RepoScope{Watched: true, WriteReview: true}
+	h.watcher.scopes["o/r1"] = policy.RepoScope{Watched: true, WriteReview: true}
+
+	seedReplyPR(t, h, 0, 1)
+	seedReplyPR(t, h, 1, 1)
+	book, err := state.OpenBook(h.store, h.clock.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.book = book
+
+	now := h.clock.Now()
+	replyAt := now.Add(time.Minute)
+	var stage atomic.Int32
+	var blockRepo atomic.Value // string repo name to block in Poll after firstRepo commits
+	blockRepo.Store("")
+	secondNetEntered, releaseSecondNet := make(chan struct{}), make(chan struct{})
+	unblockSecondNet := sync.OnceFunc(func() { close(releaseSecondNet) })
+	defer unblockSecondNet()
+
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if stage.Load() == 0 {
+			w.Header().Set("Date", now.Format(http.TimeFormat))
+		} else {
+			w.Header().Set("Date", replyAt.Add(time.Minute).Format(http.TimeFormat))
+		}
+		for _, idx := range []int{0, 1} {
+			name := fmt.Sprintf("r%d", idx)
+			repo := "o/" + name
+			replyID := 5001 + idx
+			reply := fmt.Sprintf(`{"id":%d,"in_reply_to_id":2,"pull_request_review_id":1,"user":{"id":42,"login":"alice","type":"User"},"body":"/margo recheck\ncheck","created_at":%q,"updated_at":%q,"pull_request_url":"http://%s/repos/%s/pulls/1"}`, replyID, replyAt.Format(time.RFC3339), replyAt.Format(time.RFC3339), r.Host, repo)
+			switch r.URL.Path {
+			case "/repos/" + repo + "/pulls/comments":
+				if stage.Load() == 0 {
+					fmt.Fprint(w, "[]")
+					return
+				}
+				if blockRepo.Load().(string) == repo {
+					close(secondNetEntered)
+					select {
+					case <-releaseSecondNet:
+					case <-r.Context().Done():
+						return
+					}
+				}
+				fmt.Fprintf(w, "[%s]", reply)
+				return
+			case "/repos/" + repo + "/pulls/1":
+				fmt.Fprintf(w, `{"number":1,"state":"open","user":{"id":42,"login":"alice"},"base":{"repo":{"full_name":%q}},"head":{"sha":"head%d"}}`, repo, idx)
+				return
+			case "/repos/" + repo + "/pulls/1/comments":
+				fmt.Fprintf(w, `[{"id":2,"pull_request_review_id":1,"user":{"id":9}},%s]`, reply)
+				return
+			}
+		}
+		if r.URL.Path == "/user" {
+			fmt.Fprint(w, `{"id":9,"login":"me"}`)
+			return
+		}
+		t.Errorf("unexpected path %s", r.URL.Path)
+		http.NotFound(w, r)
+	}))
+	defer s.Close()
+
+	c := &gh.Client{BaseURL: s.URL, HTTP: s.Client()}
+	if _, err := c.CurrentUser(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	e.watcher = localReads{h.watcher, c}
+	e.me = "me"
+	e.cfg = h.cfg
+	e.settings.Who = "all"
+	e.settings.Authors = []string{"OWNER"}
+	e.discovery.inventory.Repos = []WatchRepo{
+		{Name: "o/r0", InScope: true, ReadPulls: string(gh.AccessAvailable)},
+		{Name: "o/r1", InScope: true, ReadPulls: string(gh.AccessAvailable)},
+	}
+	for _, repo := range []string{"r0", "r1"} {
+		for _, num := range []int{1, 2} {
+			e.pr(state.NewPRKey("o", repo, num)).obs = &policy.Observation{
+				State: "open", HeadSHA: fmt.Sprintf("head-%s-%d", repo, num),
+				AuthorAssociation: "OWNER", HeadSeenAt: now.Add(-time.Hour),
+			}
+		}
+	}
+
+	go e.loop(h.ctx)
+	defer func() { h.cancel(); <-e.loopDone; e.bgWG.Wait(); e.pubCancel() }()
+
+	actor := func(fn func()) {
+		t.Helper()
+		if err := e.call(t.Context(), func() error { fn(); return nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Bootstrap inboxes at stage 0.
+	pass0 := make(chan struct{})
+	actor(func() {
+		e.startReplies()
+		e.replies.onPassDone = append(e.replies.onPassDone, func() { close(pass0) })
+	})
+	<-pass0
+
+	// Start one running review per repo (PR #1).
+	k0 := state.NewPRKey("o", "r0", 1)
+	k1 := state.NewPRKey("o", "r1", 1)
+	actor(func() {
+		e.startAttempt(e.pr(k0), h.clock.Now(), nil)
+		e.startAttempt(e.pr(k1), h.clock.Now(), nil)
+	})
+	running := map[string]Attempt{}
+	for range 2 {
+		a := h.awaitStarted()
+		running[a.PR.FullName()] = a
+	}
+
+	// Pause the first repo that enters local commit.
+	commitEntered := make(chan string, 1)
+	releaseCommit := make(chan struct{})
+	unblockCommit := sync.OnceFunc(func() { close(releaseCommit) })
+	defer unblockCommit()
+	var pausedOnce sync.Once
+
+	stage.Store(1)
+	pass1 := make(chan struct{})
+	actor(func() {
+		e.replies.onCommit = func(repo string) {
+			pausedOnce.Do(func() {
+				commitEntered <- repo
+				<-releaseCommit
+			})
+		}
+		e.stopReplies()
+		e.startReplies()
+		e.replies.onPassDone = append(e.replies.onPassDone, func() { close(pass1) })
+	})
+
+	var firstRepo string
+	select {
+	case firstRepo = <-commitEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no repo entered local commit")
+	}
+	otherRepo := "o/r1"
+	if firstRepo == "o/r1" {
+		otherRepo = "o/r0"
+	}
+	firstOwner, firstName, _ := strings.Cut(firstRepo, "/")
+	otherOwner, otherName, _ := strings.Cut(otherRepo, "/")
+	kFirstReady := state.NewPRKey(firstOwner, firstName, 2)
+	kOtherReady := state.NewPRKey(otherOwner, otherName, 2)
+	kFirstRunning := state.NewPRKey(firstOwner, firstName, 1)
+
+	// Block the second repo's network Poll once firstRepo finishes its commit,
+	// so we prove firstRepo's afterWrite + dispatch fire immediately without waiting for otherRepo.
+	blockRepo.Store(otherRepo)
+
+	actor(func() {
+		if !e.replies.isWriting(firstRepo) {
+			t.Fatalf("expected %s to hold writing lock during local commit", firstRepo)
+		}
+		if e.replies.isWriting(otherRepo) {
+			t.Fatalf("unrelated repo %s should not hold writing lock while %s commits", otherRepo, firstRepo)
+		}
+		// Trigger dispatch for both ready PRs: otherRepo must start, firstRepo must wait.
+		e.decideAndDispatch([]state.PRKey{kFirstReady, kOtherReady})
+		if e.pr(kFirstReady).running != nil || !e.pr(kFirstReady).ready {
+			t.Fatalf("committing repo %s dispatched while local commit lock was held", firstRepo)
+		}
+	})
+	aOtherReady := h.awaitStarted()
+	if aOtherReady.PR != kOtherReady {
+		t.Fatalf("started %s, want unrelated repo %s", aOtherReady.PR, kOtherReady)
+	}
+
+	// Unrelated repo's finishAttempt must save immediately; committing repo's must defer into awaitingHandoff.
+	aOtherRun := running[otherRepo]
+	vOther := h.finishAndWait(aOtherRun.ID, ExecResult{Draft: draftFor(otherOwner, otherName, 1, aOtherRun.Head)})
+	if vOther.Outcome != state.OutcomeSucceeded || vOther.DraftID == "" {
+		t.Fatalf("unrelated repo finish blocked: %+v", vOther)
+	}
+	h.finishAndWait(aOtherReady.ID, ExecResult{Draft: draftFor(otherOwner, otherName, 2, aOtherReady.Head)})
+
+	aFirstRun := running[firstRepo]
+	h.exec.finish(aFirstRun.ID, ExecResult{Draft: draftFor(firstOwner, firstName, 1, aFirstRun.Head)})
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		waiting := false
+		actor(func() { waiting = e.prs[kFirstRunning].running != nil && e.prs[kFirstRunning].running.awaitingHandoff })
+		if waiting {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("committing repo %s finishAttempt did not defer into awaitingHandoff", firstRepo)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Release firstRepo's commit. Its deferred finishAttempt AND ready PR dispatch must
+	// complete immediately even while otherRepo is blocked in GitHub network I/O!
+	unblockCommit()
+	select {
+	case <-secondNetEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("second repo %s did not reach blocked network poll", otherRepo)
+	}
+
+	vFirst := h.waitFinish(aFirstRun.ID)
+	if vFirst.Outcome != state.OutcomeSucceeded || vFirst.DraftID == "" {
+		t.Fatalf("first repo deferred finish did not flush immediately: %+v", vFirst)
+	}
+	aFirstReady := h.awaitStarted()
+	if aFirstReady.PR != kFirstReady {
+		t.Fatalf("first repo ready PR did not dispatch immediately: got %s want %s", aFirstReady.PR, kFirstReady)
+	}
+	h.finishAndWait(aFirstReady.ID, ExecResult{Draft: draftFor(firstOwner, firstName, 2, aFirstReady.Head)})
+
+	unblockSecondNet()
+	select {
+	case <-pass1:
+	case <-time.After(5 * time.Second):
+		t.Fatal("reply sync pass did not complete after unblocking second repo")
+	}
+}
+
+func TestReplySyncShutdownAndPauseDeadlockFree(t *testing.T) {
+	for _, mode := range []string{"shutdown_poll", "shutdown_queue", "shutdown_commit", "pause_commit"} {
+		t.Run(mode, func(t *testing.T) {
+			h := newHarness(t)
+			e := h.engine
+			h.cfg.Watch.Debounce = "0s"
+			h.cfg.Watch.Authors = []string{"OWNER"}
+			h.cfg.Watch.Who = "all"
+			h.watcher.scopes["o/r0"] = policy.RepoScope{Watched: true, WriteReview: true}
+			seedReplyPR(t, h, 0, 1)
+			book, err := state.OpenBook(h.store, h.clock.Now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			e.book = book
+
+			now := h.clock.Now()
+			replyAt := now.Add(time.Minute)
+			var stage atomic.Int32
+			entered, release := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if stage.Load() == 0 {
+					w.Header().Set("Date", now.Format(http.TimeFormat))
+				} else {
+					w.Header().Set("Date", replyAt.Add(time.Minute).Format(http.TimeFormat))
+				}
+				reply := fmt.Sprintf(`{"id":5001,"in_reply_to_id":2,"pull_request_review_id":1,"user":{"id":43,"login":"bob","type":"User"},"body":"/margo recheck\nverify","created_at":%q,"updated_at":%q,"pull_request_url":"http://%s/repos/o/r0/pulls/1"}`, replyAt.Format(time.RFC3339), replyAt.Format(time.RFC3339), r.Host)
+				switch r.URL.Path {
+				case "/user":
+					fmt.Fprint(w, `{"id":9,"login":"me"}`)
+				case "/repos/o/r0/pulls/comments":
+					if stage.Load() == 0 {
+						fmt.Fprint(w, "[]")
+						return
+					}
+					if mode == "shutdown_poll" {
+						close(entered)
+						<-r.Context().Done()
+						return
+					}
+					fmt.Fprintf(w, "[%s]", reply)
+				case "/repos/o/r0/pulls/1":
+					fmt.Fprint(w, `{"number":1,"state":"open","user":{"id":42,"login":"alice"},"base":{"repo":{"full_name":"o/r0"}},"head":{"sha":"head0"}}`)
+				case "/repos/o/r0/pulls/1/comments":
+					fmt.Fprintf(w, `[{"id":2,"pull_request_review_id":1,"user":{"id":9}},%s]`, reply)
+				case "/repos/o/r0/collaborators/bob/permission":
+					if mode == "shutdown_queue" {
+						close(entered)
+						<-r.Context().Done()
+						return
+					}
+					fmt.Fprint(w, `{"role_name":"maintain","user":{"id":43,"login":"bob"}}`)
+				default:
+					t.Errorf("unexpected path %s", r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer s.Close()
+
+			c := &gh.Client{BaseURL: s.URL, HTTP: s.Client()}
+			if _, err := c.CurrentUser(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			e.watcher = localReads{h.watcher, c}
+			e.me = "me"
+			e.cfg = h.cfg
+			e.settings.Who = "all"
+			e.settings.Authors = []string{"OWNER"}
+			e.discovery.inventory.Repos = []WatchRepo{
+				{Name: "o/r0", InScope: true, ReadPulls: string(gh.AccessAvailable)},
+			}
+			k := state.NewPRKey("o", "r0", 1)
+			e.pr(k).obs = &policy.Observation{State: "open", HeadSHA: "head0", AuthorAssociation: "OWNER", HeadSeenAt: now.Add(-time.Hour)}
+
+			go e.loop(h.ctx)
+			defer func() { unblock(); h.cancel(); <-e.loopDone; e.bgWG.Wait(); e.pubCancel() }()
+
+			actor := func(fn func()) {
+				t.Helper()
+				if err := e.call(t.Context(), func() error { fn(); return nil }); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Bootstrap stage 0.
+			pass0 := make(chan struct{})
+			actor(func() {
+				e.startReplies()
+				e.replies.onPassDone = append(e.replies.onPassDone, func() { close(pass0) })
+			})
+			<-pass0
+
+			var runningAttemptID string
+			if mode == "shutdown_commit" || mode == "pause_commit" {
+				actor(func() {
+					e.cfg.Watch.AutoPost = true
+					pause := sync.OnceFunc(func() { close(entered); <-release })
+					e.replies.onCommit = func(string) { pause() }
+					e.startAttempt(e.pr(k), h.clock.Now(), nil)
+				})
+				a := h.awaitStarted()
+				runningAttemptID = a.ID
+			}
+
+			stage.Store(1)
+			pass1 := make(chan struct{})
+			actor(func() {
+				e.stopReplies()
+				e.startReplies()
+				e.replies.onPassDone = append(e.replies.onPassDone, func() { close(pass1) })
+			})
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s: never entered barrier", mode)
+			}
+
+			if runningAttemptID != "" {
+				h.exec.finish(runningAttemptID, ExecResult{Draft: draftFor("o", "r0", 1, "head0")})
+				deadline := time.Now().Add(4 * time.Second)
+				for {
+					waiting := false
+					actor(func() { waiting = e.prs[k].running != nil && e.prs[k].running.awaitingHandoff })
+					if waiting {
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Fatalf("%s: finishAttempt did not defer into awaitingHandoff", mode)
+					}
+					time.Sleep(time.Millisecond)
+				}
+			}
+
+			if mode == "pause_commit" {
+				if err := e.SetPaused(t.Context(), true); err != nil {
+					t.Fatal(err)
+				}
+				unblock()
+				select {
+				case <-pass1:
+				case <-time.After(5 * time.Second):
+					t.Fatal("pause_commit: reply sync did not drain")
+				}
+				v := h.waitFinish(runningAttemptID)
+				if v.Outcome != state.OutcomeSucceeded || v.DraftID == "" {
+					t.Fatalf("pause_commit: deferred draft lost: %+v", v)
+				}
+				actor(func() {
+					if e.replies.hasWriters() || e.replies.cancel != nil || len(e.prs[k].rechecks) != 0 {
+						t.Fatalf("pause_commit leaked state: writers=%v cancel=%v rechecks=%d", e.replies.hasWriters(), e.replies.cancel != nil, len(e.prs[k].rechecks))
+					}
+				})
+				return
+			}
+
+			// Shutdown modes: beginShutdown must not deadlock, and any deferred draft must still save.
+			actor(func() { e.beginShutdown() })
+			unblock()
+			select {
+			case <-e.loopDone:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s: actor loop deadlocked on shutdown", mode)
+			}
+			bgDone := make(chan struct{})
+			go func() { e.bgWG.Wait(); close(bgDone) }()
+			select {
+			case <-bgDone:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s: background reply sync deadlocked on shutdown", mode)
+			}
+			if runningAttemptID != "" {
+				v, ok := e.Attempt(runningAttemptID)
+				if !ok || v.Outcome != state.OutcomeSucceeded || v.DraftID == "" {
+					t.Fatalf("shutdown_commit: deferred draft lost: ok=%v %+v", ok, v)
+				}
+			}
+		})
 	}
 }

@@ -216,7 +216,7 @@ func TestTargetInboxInterleaving(t *testing.T) {
 		t.Run(status, func(t *testing.T) {
 			entered, release := make(chan struct{}), make(chan struct{})
 			unblock := sync.OnceFunc(func() { close(release) })
-			h, _, actor, scan := setupRecheckInbox(t, sync.OnceFunc(func() { close(entered); <-release }))
+			h, _, actor, scan := setupRecheckInbox(t, func() {})
 			defer unblock()
 			e := h.engine
 			k := state.NewPRKey("o", "r", 7)
@@ -225,12 +225,16 @@ func TestTargetInboxInterleaving(t *testing.T) {
 			scan(1)
 			a := h.awaitStarted()
 			before := e.book.PublishedPR(k)
+			actor(func() {
+				pause := sync.OnceFunc(func() { close(entered); <-release })
+				e.replies.onCommit = func(string) { pause() }
+			})
 			done := make(chan struct{})
 			go func() { defer close(done); scan(3) }()
 			select {
 			case <-entered:
 			case <-time.After(5 * time.Second):
-				t.Fatal("new command never reached authorization")
+				t.Fatal("new command never reached local commit")
 			}
 			// Deliver the old completion synchronously while QueueRechecks owns a live
 			// snapshot but has not yet checkpointed comment 22.
@@ -417,18 +421,22 @@ func TestTargetMergedVersion(t *testing.T) {
 func TestReplyWriterPushHandoff(t *testing.T) {
 	entered, release := make(chan struct{}), make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(release) })
-	h, _, actor, scan := setupRecheckInbox(t, sync.OnceFunc(func() { close(entered); <-release }))
+	h, _, actor, scan := setupRecheckInbox(t, func() {})
 	defer unblock()
 	e := h.engine
 	k := state.NewPRKey("o", "r", 7)
 	scan(0)
-	actor(func() { e.executor = targetExecutor{h.exec} })
+	actor(func() {
+		e.executor = targetExecutor{h.exec}
+		pause := sync.OnceFunc(func() { close(entered); <-release })
+		e.replies.onCommit = func(string) { pause() }
+	})
 	done := make(chan struct{})
 	go func() { defer close(done); scan(7) }()
 	select {
 	case <-entered:
 	case <-time.After(5 * time.Second):
-		t.Fatal("authorization never started")
+		t.Fatal("local commit never started")
 	}
 	actor(func() {
 		pr := e.prs[k]
@@ -1252,7 +1260,7 @@ func TestFullReviewWriterDrain(t *testing.T) {
 			mode, partial := strings.CutPrefix(scenario, "partial-")
 			entered, release := make(chan struct{}), make(chan struct{})
 			unblock := sync.OnceFunc(func() { close(release) })
-			h, _, actor, scan := setupRecheckInbox(t, sync.OnceFunc(func() { close(entered); <-release }))
+			h, _, actor, scan := setupRecheckInbox(t, func() {})
 			defer unblock()
 			e := h.engine
 			k := state.NewPRKey("o", "r", 7)
@@ -1262,6 +1270,8 @@ func TestFullReviewWriterDrain(t *testing.T) {
 				if partial {
 					e.settings.JobTimeout = time.Minute
 				}
+				pause := sync.OnceFunc(func() { close(entered); <-release })
+				e.replies.onCommit = func(string) { pause() }
 				pr := e.prs[k]
 				pr.decision = policy.Decision{Action: policy.ActionRun, Trigger: policy.TriggerWatch, Head: "same"}
 				e.startAttempt(pr, h.clock.Now(), nil)

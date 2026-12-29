@@ -567,7 +567,7 @@ func (e *Engine) beginDrain(ctx context.Context, restart bool, accept func() err
 		if restart && e.recoveryFailed {
 			return errors.New("cannot hand off after engine recovery failed")
 		}
-		if e.inFlightPubs != 0 || e.reconciling || len(e.replies.writing) != 0 || e.replies.cancel != nil {
+		if e.inFlightPubs != 0 || e.reconciling || e.replies.hasWriters() || e.replies.cancel != nil {
 			return ErrHandoffBusy
 		}
 		if accept != nil {

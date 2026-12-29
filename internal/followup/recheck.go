@@ -129,6 +129,55 @@ func QueueRechecks(ctx context.Context, st *state.Store, book *state.Book, c *gh
 
 // QueueRechecksAt runs QueueRechecks with an explicit clock timestamp.
 func QueueRechecksAt(ctx context.Context, st *state.Store, book *state.Book, c *gh.Client, login, repo string, idx Index, now time.Time) error {
+	return QueueRechecksAtWithCommit(ctx, st, book, c, login, repo, idx, now, nil)
+}
+
+func cloneRechecks(src []Recheck) []Recheck {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]Recheck, len(src))
+	for i, q := range src {
+		q.Triggers = slices.Clone(q.Triggers)
+		out[i] = q
+	}
+	return out
+}
+
+func findRetryTarget(b *Inbox, book *state.Book, k state.PRKey, thread Thread, t Trigger) (*Recheck, Recheck, bool) {
+	var group *Recheck
+	for i := range b.Rechecks {
+		q := &b.Rechecks[i]
+		if q.ID == thread.closedGroup && q.Head == thread.closedHead && q.PR == k && q.RootID == thread.RootID && q.DraftID == thread.DraftID && q.FindingID == thread.Finding.ID {
+			group = q
+			break
+		}
+	}
+	if group == nil {
+		return nil, Recheck{}, false
+	}
+	candidate := group.withTrigger(t)
+	if _, ok := book.RecheckTarget(k, candidate.Key()); ok {
+		return group, candidate, true
+	}
+	// Outside the closing group, batch only siblings from that same closure.
+	group = b.mergeGroup(thread, thread.closedHead, t)
+	if group != nil {
+		candidate = group.withTrigger(t)
+	} else {
+		candidate = Recheck{ID: t.CommentID, PendingFrom: thread.closedGroup, PR: k, RootID: thread.RootID,
+			DraftID: thread.DraftID, FindingID: thread.Finding.ID, Head: thread.closedHead, Triggers: []Trigger{t}}
+	}
+	if _, eligible := book.RecheckTarget(k, candidate.Key()); !eligible {
+		return nil, Recheck{}, false
+	}
+	return group, candidate, true
+}
+
+// QueueRechecksAtWithCommit runs all GitHub network reads outside commit, then
+// executes local book reconciliation and atomic inbox persistence inside commit.
+// When commit is nil, the local commit runs directly.
+func QueueRechecksAtWithCommit(ctx context.Context, st *state.Store, book *state.Book, c *gh.Client, login, repo string, idx Index, now time.Time, commit func(func() error) error) error {
 	viewer := c.ViewerID(login)
 	if viewer <= 0 {
 		return context.Canceled
@@ -138,7 +187,7 @@ func QueueRechecksAt(ctx context.Context, st *state.Store, book *state.Book, c *
 		return err
 	}
 	pending := map[state.PRKey][]gh.ReplyComment{}
-	dirty := false
+	var seenIDs []int64
 	for id, versions := range b.Pending {
 		if len(versions) == 0 {
 			continue
@@ -153,8 +202,7 @@ func QueueRechecksAt(ctx context.Context, st *state.Store, book *state.Book, c *
 			continue
 		}
 		if seen {
-			delete(b.Pending, id)
-			dirty = true
+			seenIDs = append(seenIDs, id)
 			continue
 		}
 		pending[thread.PR] = append(pending[thread.PR], r)
@@ -169,12 +217,33 @@ func QueueRechecksAt(ctx context.Context, st *state.Store, book *state.Book, c *
 		activePRs[k.Number] = true
 	}
 	slices.SortFunc(prKeys, func(a, b state.PRKey) int { return cmp.Compare(a.Number, b.Number) })
+	var pruneFailures []int
 	for prNum := range b.PRFailures {
 		if !activePRs[prNum] {
-			delete(b.PRFailures, prNum)
-			dirty = true
+			pruneFailures = append(pruneFailures, prNum)
 		}
 	}
+
+	type rowAuth struct {
+		checked bool
+		allowed bool
+		err     bool
+	}
+	type fetchedPR struct {
+		key              state.PRKey
+		clearFailure     bool
+		failure          *PRFailure
+		pr               gh.PR
+		comments         []gh.PullComment
+		current          map[int64]gh.PullComment
+		rows             []gh.ReplyComment
+		incomplete       map[int64]bool
+		deleteIncomplete map[int64]bool
+		auths            map[int64]rowAuth
+	}
+
+	sim := Inbox{Rechecks: cloneRechecks(b.Rechecks)}
+	var fetched []fetchedPR
 	for _, k := range prKeys {
 		rows := pending[k]
 		if ctx.Err() != nil || c.ViewerID(login) != viewer {
@@ -190,24 +259,19 @@ func QueueRechecksAt(ctx context.Context, st *state.Store, book *state.Book, c *
 		}
 		if pr.State != "open" || !pr.Matches(k.Owner, k.Repo, k.Number) || pr.HeadSHA == "" {
 			if _, ok := b.PRFailures[k.Number]; ok {
-				delete(b.PRFailures, k.Number)
-				dirty = true
+				fetched = append(fetched, fetchedPR{key: k, clearFailure: true})
 			}
 			continue
 		}
 		comments, err := c.ListPullComments(ctx, k.Owner, k.Repo, k.Number)
 		if err != nil {
 			if isPRLocalFailure(err) {
-				if b.PRFailures == nil {
-					b.PRFailures = make(map[int]PRFailure)
-				}
 				fail := b.PRFailures[k.Number]
 				fail.Count++
 				fail.Code = gh.ReadErrorCode(err)
 				fail.LastAt = now
 				fail.NextTryAt = now.Add(prFailureBackoff(fail.Count))
-				b.PRFailures[k.Number] = fail
-				dirty = true
+				fetched = append(fetched, fetchedPR{key: k, failure: &fail})
 				if fail.Count < prQuarantineThreshold {
 					readErr = errors.Join(readErr, err)
 				}
@@ -215,10 +279,6 @@ func QueueRechecksAt(ctx context.Context, st *state.Store, book *state.Book, c *
 				readErr = errors.Join(readErr, err)
 			}
 			continue
-		}
-		if _, ok := b.PRFailures[k.Number]; ok {
-			delete(b.PRFailures, k.Number)
-			dirty = true
 		}
 		live := Build(book.PublishedPR(k), Snapshot{PR: pr, Monitored: true, ViewerID: viewer, Comments: comments})
 		current := make(map[int64]gh.PullComment, len(comments))
@@ -228,6 +288,17 @@ func QueueRechecksAt(ctx context.Context, st *state.Store, book *state.Book, c *
 		slices.SortFunc(rows, func(a, b gh.ReplyComment) int {
 			return (state.RecheckKey{UpdatedAt: a.UpdatedAt, CommentID: a.ID}).CompareVersion(state.RecheckKey{UpdatedAt: b.UpdatedAt, CommentID: b.ID})
 		})
+		f := fetchedPR{
+			key:              k,
+			clearFailure:     true,
+			pr:               pr,
+			comments:         comments,
+			current:          current,
+			rows:             rows,
+			incomplete:       make(map[int64]bool),
+			deleteIncomplete: make(map[int64]bool),
+			auths:            make(map[int64]rowAuth),
+		}
 		// Offset pagination can skip a live row after an earlier deletion. Share
 		// one probe per missing ID and retry from a fresh PR snapshot next poll.
 		deleted := make(map[int64]bool)
@@ -246,18 +317,16 @@ func QueueRechecksAt(ctx context.Context, st *state.Store, book *state.Book, c *
 					}
 				}
 				if deleted[id] {
-					delete(b.Pending, row.ID)
-					dirty = true
+					f.deleteIncomplete[row.ID] = true
 					break
 				}
 			}
 			if incomplete {
+				f.incomplete[row.ID] = true
 				continue
 			}
 			r := current[row.ID]
 			thread, ok := live.lookupPending(r)
-			delete(b.Pending, row.ID)
-			dirty = true
 			if !ok || r.InReplyToID != row.InReplyToID || r.Body != row.Body || r.AuthorID != row.AuthorID || row.CreatedAt.Before(b.Enabled) {
 				continue
 			}
@@ -269,59 +338,129 @@ func QueueRechecksAt(ctx context.Context, st *state.Store, book *state.Book, c *
 			var group *Recheck
 			var candidate Recheck
 			if thread.retryOnly() {
-				// The live PR determines authorization, but the pending reply belongs
-				// to the exact group that closed this thread, even after a push.
-				for i := range b.Rechecks {
-					q := &b.Rechecks[i]
-					if q.ID == thread.closedGroup && q.Head == thread.closedHead && q.PR == k && q.RootID == thread.RootID && q.DraftID == thread.DraftID && q.FindingID == thread.Finding.ID {
-						group = q
-						break
-					}
-				}
-				if group == nil {
+				var eligible bool
+				group, candidate, eligible = findRetryTarget(&sim, book, k, thread, t)
+				if !eligible {
 					continue
-				}
-				candidate = group.withTrigger(t)
-				if _, ok := book.RecheckTarget(k, candidate.Key()); !ok {
-					// Outside the closing group, batch only siblings from that same closure.
-					group = b.mergeGroup(thread, thread.closedHead, t)
-					if group != nil {
-						candidate = group.withTrigger(t)
-					} else {
-						candidate = Recheck{ID: t.CommentID, PendingFrom: thread.closedGroup, PR: k, RootID: thread.RootID,
-							DraftID: thread.DraftID, FindingID: thread.Finding.ID, Head: thread.closedHead, Triggers: []Trigger{t}}
-					}
-					if _, eligible := book.RecheckTarget(k, candidate.Key()); !eligible {
-						continue
-					}
 				}
 			}
 			allowed, err := c.CanRecheck(ctx, pr, r)
 			if err != nil {
-				b.Pending[row.ID] = []gh.ReplyComment{row}
+				f.auths[row.ID] = rowAuth{err: true}
 				readErr = errors.Join(readErr, err)
 				continue
 			}
+			f.auths[row.ID] = rowAuth{checked: true, allowed: allowed}
 			if allowed {
 				if thread.retryOnly() && group == nil {
-					b.Rechecks = append(b.Rechecks, candidate)
+					sim.Rechecks = append(sim.Rechecks, candidate)
 				} else if group != nil {
 					group.Triggers = append(group.Triggers, t)
 				} else {
-					b.enqueue(thread, pr.HeadSHA, t)
+					sim.enqueue(thread, pr.HeadSHA, t)
 				}
 			}
 		}
+		fetched = append(fetched, f)
 	}
-	if !dirty {
+	if len(seenIDs) == 0 && len(pruneFailures) == 0 && len(fetched) == 0 {
 		return readErr
 	}
-	data, err := json.Marshal(b)
-	if err != nil {
-		return err
+	apply := func() error {
+		if ctx.Err() != nil || c.ViewerID(login) != viewer {
+			return context.Canceled
+		}
+		dirty := false
+		for _, id := range seenIDs {
+			delete(b.Pending, id)
+			dirty = true
+		}
+		for _, prNum := range pruneFailures {
+			delete(b.PRFailures, prNum)
+			dirty = true
+		}
+		for _, f := range fetched {
+			if f.failure != nil {
+				if b.PRFailures == nil {
+					b.PRFailures = make(map[int]PRFailure)
+				}
+				b.PRFailures[f.key.Number] = *f.failure
+				dirty = true
+				continue
+			}
+			if f.clearFailure {
+				if _, ok := b.PRFailures[f.key.Number]; ok {
+					delete(b.PRFailures, f.key.Number)
+					dirty = true
+				}
+			}
+			if len(f.rows) == 0 {
+				continue
+			}
+			// Re-evaluate against fresh local book state inside the commit phase.
+			live := Build(book.PublishedPR(f.key), Snapshot{PR: f.pr, Monitored: true, ViewerID: viewer, Comments: f.comments})
+			for _, row := range f.rows {
+				if f.incomplete[row.ID] {
+					if f.deleteIncomplete[row.ID] {
+						delete(b.Pending, row.ID)
+						dirty = true
+					}
+					continue
+				}
+				r := f.current[row.ID]
+				thread, ok := live.lookupPending(r)
+				delete(b.Pending, row.ID)
+				dirty = true
+				if !ok || r.InReplyToID != row.InReplyToID || r.Body != row.Body || r.AuthorID != row.AuthorID || row.CreatedAt.Before(b.Enabled) {
+					continue
+				}
+				reason, command := ParseRecheck(r.Body)
+				if !command {
+					continue
+				}
+				t := Trigger{CommentID: r.ID, AuthorID: r.AuthorID, UpdatedAt: row.UpdatedAt, Body: r.Body, Reason: reason}
+				var group *Recheck
+				var candidate Recheck
+				if thread.retryOnly() {
+					var eligible bool
+					group, candidate, eligible = findRetryTarget(&b, book, f.key, thread, t)
+					if !eligible {
+						continue
+					}
+				}
+				auth := f.auths[row.ID]
+				if auth.err || !auth.checked {
+					b.Pending[row.ID] = []gh.ReplyComment{row}
+					continue
+				}
+				if auth.allowed {
+					if thread.retryOnly() && group == nil {
+						b.Rechecks = append(b.Rechecks, candidate)
+					} else if group != nil {
+						group.Triggers = append(group.Triggers, t)
+					} else {
+						b.enqueue(thread, f.pr.HeadSHA, t)
+					}
+				}
+			}
+		}
+		if !dirty {
+			return nil
+		}
+		data, err := json.Marshal(b)
+		if err != nil {
+			return err
+		}
+		if ctx.Err() != nil || c.ViewerID(login) != viewer {
+			return context.Canceled
+		}
+		return st.WriteFileAtomic(inboxName(c.BaseURL, viewer, repo), data)
 	}
-	if ctx.Err() != nil || c.ViewerID(login) != viewer {
-		return context.Canceled
+	var commitErr error
+	if commit != nil {
+		commitErr = commit(apply)
+	} else {
+		commitErr = apply()
 	}
-	return errors.Join(readErr, st.WriteFileAtomic(inboxName(c.BaseURL, viewer, repo), data))
+	return errors.Join(readErr, commitErr)
 }

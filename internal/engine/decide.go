@@ -493,7 +493,7 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 		var pick *prState
 		for _, k := range keys {
 			pr := e.prs[k]
-			if !pr.ready || pr.running != nil || pr.publishing || e.replies.writing[k.FullName()] {
+			if !pr.ready || pr.running != nil || pr.publishing || e.replies.isWriting(k.FullName()) {
 				continue
 			}
 			prio := e.isPriorityPR(pr)
@@ -555,7 +555,14 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 				}
 				continue
 			}
-			if !e.startAttemptWithLane(pr, now, nil, lane) {
+			repo := pr.key.FullName()
+			if !e.tryEnterActorRepo(repo) {
+				e.pool.RollbackPriority(lane)
+				continue
+			}
+			started := e.startAttemptWithLane(pr, now, nil, lane)
+			e.leaveActorRepo(repo)
+			if !started {
 				e.pool.RollbackPriority(lane)
 				pr.ready = false
 			}
@@ -671,7 +678,13 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 			// refresh completion or timeout can make progress.
 			break
 		}
-		if !e.startAttemptWithLane(pick, now, nil, lane) {
+		if !e.tryEnterActorRepo(repo) {
+			e.pool.ReleaseLane(lane)
+			continue
+		}
+		started := e.startAttemptWithLane(pick, now, nil, lane)
+		e.leaveActorRepo(repo)
+		if !started {
 			e.pool.ReleaseLane(lane)
 			pick.ready = false
 			continue
