@@ -32,7 +32,7 @@ func TestSettingsIndependentDisclosures(t *testing.T) {
 		t.Fatalf("unexpected settings header or missing tools: %q", tt.Texts())
 	}
 	for _, tc := range []struct{ title, field string }{
-		{"overview.model", "model.providers"},
+		{"overview.watch", "repo.owners"}, {"overview.model", "model.providers"},
 		{"overview.review", "field.intensity"}, {"overview.when", "set.concurrent"}, {"overview.post", "field.auto"},
 		{"overview.limits", "field.tokens"}, {"set.github", "gh.verify"}, {"set.general", "set.theme"},
 		{"set.advanced", "set.surveyMax"}, {"set.about", "set.configPath"},
@@ -92,15 +92,15 @@ func TestSettingsKeyboardAndDeepLinks(t *testing.T) {
 	}
 	tt.Key(0, ui.KeyHome)
 	tt.Frame()
-	if !tt.Focused(a.T("overview.model")) {
-		t.Fatal("Home did not reach the first setting")
+	if !tt.Focused(a.T("overview.watch")) {
+		t.Fatal("Home did not reach Watch scope")
 	}
 	for _, tc := range []struct{ id, title, field string }{
 		{"review", "overview.review", "field.intensity"},
 		{"schedule", "overview.when", "set.debounce"}, {"post", "overview.post", "field.auto"},
 		{"limits", "overview.limits", "service.hourStarts"}, {"github", "set.github", "gh.verify"},
 		{"general", "set.general", "set.uiLang"}, {"advanced", "set.advanced", "set.surveyFirst"},
-		{"about", "set.about", "set.configPath"},
+		{"about", "set.about", "set.configPath"}, {"watch", "overview.watch", "repo.owners"},
 		{"limits", "overview.limits", "service.hourStarts"},
 	} {
 		a.jumpSettings(tc.id)
@@ -180,6 +180,7 @@ func TestSettingsSearchPathsAndUniqueEditors(t *testing.T) {
 	for _, tc := range []struct{ query, title, field string }{
 		{"context_window", "overview.model", "model.individual"},
 		{"max_output", "overview.model", "model.individual"},
+		{"watch.include_forks", "overview.watch", "repo.forks"},
 		{"watch.limits.per_day", "overview.limits", "service.dayStarts"},
 		{"watch.max_retries", "set.advanced", "set.retries"},
 		{a.T("set.labels"), "overview.post", "set.reviewer"},

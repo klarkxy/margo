@@ -175,6 +175,10 @@ func (a *App) sections() []settingsSection {
 	}}
 	return []settingsSection{
 		{id: "overview"}, // Root for setup and assistant deep links.
+		{id: "watch", title: "overview.watch", fields: []settingsField{
+			{"repo.scope repo.owners repo.forks repo.auto watch.owners watch.include_forks", func() { a.discoveryFields(&w.Owners, &w.IncludeForks) }},
+			{"repo.add repo.mode repo.follow repo.always repo.excluded overview.repoName repos[].name repos[].watch_mode", a.settingsWatchRepos},
+		}},
 		{id: "models", title: "overview.model", fields: []settingsField{
 			{"set.defaultModel field.model overview.modelOrPool", func() { a.modelField("settings.model", a.T("overview.modelOrPool"), &cfg.Model, "") }},
 			{"model.providers model.new model.name model.key model.url model.env model.protocol model.test model.fetch providers base_url api_key_env", func() { a.providersView() }},
