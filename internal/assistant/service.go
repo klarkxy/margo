@@ -667,9 +667,15 @@ func (s *Service) runLoop(ctx context.Context, seq uint64, msgID string, plan *d
 				return
 			}
 			status := ToolStatusDone
-			// Preparation may finish successfully after Stop. Never install its
-			// payload, but keep real results for writes that already happened.
-			if ctx.Err() != nil && !outcome.Mutated {
+			// Stop can interrupt the wait for an engine reply after a queue
+			// write has started. Desktop queue calls only prepare suggestions.
+			if ctx.Err() != nil && plan == nil && tc.Name == "manage_queue" && outcome.IsError {
+				status = ToolStatusError
+				cause := outcome.Summary
+				outcome.Summary = "Queue operation outcome unknown. Check service status before retrying."
+				outcome.Output = marshalToolJSON(map[string]any{"status": "unknown", "error": outcome.Summary, "cause": cause})
+			} else if ctx.Err() != nil && !outcome.Mutated {
+				// Never install a confirmation or suggestion prepared after Stop.
 				status = ToolStatusRejected
 				outcome = toolOutcome{Summary: "Canceled by user", Output: `{"status":"canceled_by_user"}`}
 			} else if outcome.IsError {

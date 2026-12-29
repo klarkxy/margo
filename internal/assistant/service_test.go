@@ -513,6 +513,60 @@ func TestStopCancelsActiveStream(t *testing.T) {
 	}
 }
 
+type stoppedQueueBackend struct {
+	*fakeBackend
+	applied chan struct{}
+	reply   error
+}
+
+func (b *stoppedQueueBackend) SetPaused(ctx context.Context, paused bool) error {
+	if err := b.fakeBackend.SetPaused(ctx, paused); err != nil {
+		return err
+	}
+	close(b.applied)
+	<-ctx.Done()
+	return b.reply
+}
+
+func TestStopDuringQueueWrite(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		reply  error
+		status string
+		result string
+	}{
+		{"lost reply", context.Canceled, ToolStatusError, "unknown"},
+		{"success", nil, ToolStatusDone, "paused"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			b := &stoppedQueueBackend{newFakeBackend(), make(chan struct{}), tt.reply}
+			dir := t.TempDir()
+			s := NewService(Options{Backend: b, StateDir: dir, Stream: scriptedStream(
+				desktopCall("manage_queue", `{"action":"pause_watch"}`),
+			)})
+			if _, err := s.SendMessage("pause", ""); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-b.applied:
+			case <-time.After(5 * time.Second):
+				s.Stop()
+				t.Fatal("queue write never started")
+			}
+			s.Stop()
+			waitIdle(t, s)
+			for _, svc := range []*Service{s, NewService(Options{Backend: b, StateDir: dir})} {
+				tb := svc.Snapshot().Messages[1].Blocks[0].Tool
+				var out struct{ Status string }
+				if !b.paused || svc.NeedsDecision() || tb.Status != tt.status || tb.IsError != (tt.reply != nil) ||
+					json.Unmarshal([]byte(tb.Output), &out) != nil || out.Status != tt.result {
+					t.Fatalf("incorrect queue result after stop: %+v", tb)
+				}
+			}
+		})
+	}
+}
+
 func TestClearKeepsDrainingRunActiveUntilItExits(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})

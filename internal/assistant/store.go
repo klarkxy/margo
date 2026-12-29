@@ -38,6 +38,16 @@ type desktopApproval struct {
 	Index  int            `json:"index"`
 }
 
+func (d *desktopApproval) valid() bool {
+	if d == nil || d.Action == nil || d.Tool == nil || d.Tool.Confirm == nil {
+		return false
+	}
+	a, t := d.Action, d.Tool
+	return a.MessageID != "" && a.ToolID != "" && a.ToolID == t.ID &&
+		a.ID != "" && a.ID == t.Confirm.ID && a.Action != "" && a.Action == t.Confirm.Action &&
+		t.Status == ToolStatusPendingConfirm && t.Confirm.Resolved == ""
+}
+
 func loadConversation(dir string) persistedConversation {
 	if dir == "" {
 		return freshConversation()
@@ -51,7 +61,7 @@ func loadConversation(dir string) persistedConversation {
 		return freshConversation()
 	}
 	conv := file.persistedConversation
-	if d := file.DesktopPending; d != nil && d.Action != nil && d.Tool != nil && d.Tool.Confirm != nil && d.Tool.Confirm.ID == d.Action.ID {
+	if d := file.DesktopPending; d.valid() {
 		for i := range conv.Messages {
 			m := &conv.Messages[i]
 			if m.ID == d.Action.MessageID && d.Index >= 0 && d.Index < len(m.Blocks) {
