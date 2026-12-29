@@ -121,9 +121,14 @@ func (e *layerFSProgramEdit) fields(a *App) {
 	input := func(key, label, placeholder string, value *string) {
 		sig := bindSignal(a, value)
 		ui.TextInput(sig).Password(func() bool { return !reveal.Get() }).Placeholder(placeholder).
-			Key(key).Label(label).Style(grow1).OnChange(func() {
-			*value = sig.Peek()
-			changed()
+			Key(key).Label(label).Style(grow1)
+		// Undo and redo update the signal without firing OnChange. A reset or
+		// reorder already updated the draft before bindSignal mirrors it here.
+		ui.Watch(sig.Get, func(v, _ string) {
+			if v != *value {
+				*value = v
+				changed()
+			}
 		})
 	}
 	fieldRow(a.T("set.layerfs.command"), "", func() {

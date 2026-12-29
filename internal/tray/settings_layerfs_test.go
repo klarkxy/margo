@@ -246,6 +246,73 @@ func TestLayerFSProgramConsentAndAtomicSave(t *testing.T) {
 	}
 }
 
+func TestLayerFSProgramSavesVisibleUndo(t *testing.T) {
+	original := layerfs.Config{Command: "initial-program", Args: []string{"initial-argument"}}
+	f, a, tt := layerFSWindow(t, store.FSConfig{Backend: "layerfs", LayerFS: original}, "en", 1180, 760, false)
+	click(t, tt, a.T("set.layerfs.edit"))
+	click(t, tt, a.T("set.layerfs.reveal"))
+	focusSetting(t, tt, a.T("set.layerfs.command"))
+	tt.Key(ui.Ctrl, ui.KeyA)
+	tt.Type("updated-program")
+	focusSetting(t, tt, a.Tf("set.layerfs.arg", 1))
+	tt.Key(ui.Ctrl, ui.KeyA)
+	tt.Type("updated-argument")
+	tt.Key(ui.Ctrl, ui.KeyZ)
+	if !tt.HasText(original.Args[0]) || tt.HasText("updated-argument") {
+		t.Fatal("undo did not restore the visible argument")
+	}
+	click(t, tt, a.T("set.layerfs.consent"))
+	click(t, tt, a.T("common.done"))
+	waitForApplied(t, a, tt)
+	got := a.cfg.base.FS.LayerFS
+	if !f.called("save config") || a.cfg.revision != "rev-1+1" || a.cfg.dirty() ||
+		got.Command != "updated-program" || !slices.Equal(got.Args, original.Args) {
+		t.Fatal("Done did not commit the visible pair in one write")
+	}
+	if tt.HasText(got.Command) || tt.HasText(original.Args[0]) || tt.HasText("updated-argument") {
+		t.Fatal("closing the editor exposed program values")
+	}
+}
+
+func TestLayerFSProgramUndoRedoRevokesConsent(t *testing.T) {
+	original := layerfs.Config{Command: "initial-program"}
+	f, a, tt := layerFSWindow(t, store.FSConfig{Backend: "layerfs", LayerFS: original}, "en", 1180, 760, false)
+	click(t, tt, a.T("set.layerfs.edit"))
+	command := a.T("set.layerfs.command")
+	focusSetting(t, tt, command)
+	for _, value := range []string{"first-program", "second-program"} {
+		tt.Key(ui.Ctrl, ui.KeyA)
+		tt.Type(value)
+	}
+	for _, key := range []ui.Key{ui.KeyZ, ui.KeyY} {
+		click(t, tt, a.T("set.layerfs.consent"))
+		focusSetting(t, tt, command)
+		tt.Key(ui.Ctrl, key)
+		if consent, ok := tt.AccessByRole(ui.RoleCheckBox, a.T("set.layerfs.consent")); !ok || consent.Checked || consent.Disabled {
+			t.Fatal("a changed command must require fresh consent")
+		}
+		tt.Key(ui.Ctrl, ui.KeyA)
+		tt.Key(ui.Ctrl, ui.KeyC)
+		state := tt.TextInputState()
+		field, ok := tt.AccessByRole(ui.RoleTextField, command)
+		if !ok || !field.Password || field.Value != "" || !state.Traits.Secure || state.Text != "" || tt.Clipboard() != "" ||
+			tt.HasText("first-program") || tt.HasText("second-program") {
+			t.Fatal("history exposed a masked command")
+		}
+		assertLayerFSDoneBlocked(t, a, tt)
+	}
+	click(t, tt, a.T("set.layerfs.reveal"))
+	if !tt.HasText("second-program") || f.called("save config") {
+		t.Fatal("redo did not stay in the isolated editor")
+	}
+	click(t, tt, a.T("set.layerfs.consent"))
+	click(t, tt, a.T("common.done"))
+	waitForApplied(t, a, tt)
+	if a.cfg.base.FS.LayerFS.Command != "second-program" || a.cfg.revision != "rev-1+1" || a.cfg.dirty() {
+		t.Fatal("Done did not commit the redone command once")
+	}
+}
+
 func TestLayerFSProgramCancelReopenAndReset(t *testing.T) {
 	original := layerfs.Config{Command: "private-program", Args: []string{"private-arg"}, WSLDistro: "example"}
 	f, a, tt := layerFSWindow(t, store.FSConfig{Backend: "layerfs", LayerFS: original}, "en", 1180, 760, false)
