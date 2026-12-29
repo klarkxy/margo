@@ -183,7 +183,7 @@ func (a *App) rulesView() {
 				e.errorText = ""
 				a.bump()
 			})
-			button.Solid(a.T("rule.run"), func() {
+			primaryButton(a.T("rule.run"), func() {
 				a.testRule()
 			}).Disabled(func() bool {
 				a.watch()

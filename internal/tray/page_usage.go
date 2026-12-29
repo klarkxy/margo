@@ -180,7 +180,8 @@ func (a *App) usageView() {
 		ui.Show(ready, func() {
 			headline := func(label string, mainFn, detailFn func() string) {
 				layout.Card(func() {
-					muted(label)
+					// A fixed row keeps Latin and CJK labels on one baseline.
+					ui.Row().Style(s.Height(18), s.Align(s.Center)).Children(func() { muted(label) })
 					kit.Numeric(mainFn).Style(s.FontSize(fsBig), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text))
 					muted(detailFn).Style(s.MaxLines(2)).Tooltip(detailFn)
 				}).Style(grow1, s.Padding(sp3), s.Gap(sp1))

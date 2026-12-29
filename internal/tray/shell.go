@@ -266,7 +266,7 @@ func (a *App) serviceBlock() {
 				starting, _ := a.serviceStartState()
 				return !starting && a.StartService != nil
 			}, func() {
-				button.Solid(a.T("service.start"), func() {
+				primaryButton(a.T("service.start"), func() {
 					a.startService()
 				}).Style(fillW)
 			})

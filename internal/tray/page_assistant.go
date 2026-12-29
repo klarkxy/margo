@@ -780,7 +780,7 @@ func (a *App) renderToolBlockBody(tb *assistant.ToolBlock, toolID string) {
 					a.confirmAssistant(confirmInfo.ID, false)
 				}).Disabled(disabled)
 				if confirmInfo.Danger {
-					dangerButton(a.T("asst.confirmAction"), func() {
+					dangerConfirmButton(a.T("asst.confirmAction"), func() {
 						a.confirmAssistant(confirmInfo.ID, true)
 					}).Disabled(disabled)
 				} else {

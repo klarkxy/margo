@@ -6,7 +6,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/ELY-Open-Source/CrychicUI/button"
 	cuiChoice "github.com/ELY-Open-Source/CrychicUI/choice"
 	"github.com/ELY-Open-Source/CrychicUI/layout"
 	"github.com/ELY-Open-Source/CrychicUI/overlay"
@@ -16,7 +15,7 @@ import (
 
 func (a *App) dialogButtons(open *bool, label string, enabled func() bool, danger bool, onConfirm func()) {
 	ui.Row().Style(fillW, s.Justify(s.End), s.Align(s.Center), s.Gap(sp2), s.Margin(sp2, 0, 0, 0)).Children(func() {
-		button.Ghost(a.T("common.cancel"), func() {
+		ghostButton(a.T("common.cancel"), func() {
 			*open = false
 			a.bump()
 		})
@@ -29,9 +28,9 @@ func (a *App) dialogButtons(open *bool, label string, enabled func() bool, dange
 		}
 		var b ui.Element
 		if danger {
-			b = dangerButton(label, doConfirm)
+			b = dangerConfirmButton(label, doConfirm)
 		} else {
-			b = button.Solid(label, doConfirm)
+			b = primaryButton(label, doConfirm)
 		}
 		b.Disabled(func() bool {
 			a.watch()

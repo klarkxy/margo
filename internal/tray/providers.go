@@ -11,7 +11,6 @@ import (
 	"github.com/ELY-Open-Source/CrychicUI/button"
 	cuiChoice "github.com/ELY-Open-Source/CrychicUI/choice"
 	"github.com/ELY-Open-Source/CrychicUI/input"
-	"github.com/ELY-Open-Source/CrychicUI/layout"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
@@ -79,7 +78,6 @@ func (a *App) providersView() {
 			}
 		})
 	})
-	layout.Divider(layout.DividerOptions{}).Style(s.Margin(sp1, 0))
 	magpieSig := bindSignal(a, &cfg.AllowLocalMagpie)
 	ui.Row().Style(fillW, s.Gap(sp2), s.Padding(sp2, 0), s.Align(s.Center)).Children(func() {
 		cuiChoice.Toggle(a.T("model.magpie"), magpieSig).OnChange(func() {
@@ -394,12 +392,12 @@ func (a *App) providerDialogs() {
 				a.bump()
 			})
 			ui.Row().Style(fillW, s.Justify(s.End), s.Align(s.Center), s.Gap(sp2), s.Margin(sp2, 0, 0, 0)).Children(func() {
-				button.Ghost(a.T("common.cancel"), func() {
+				ghostButton(a.T("common.cancel"), func() {
 					g.keyOpen = false
 					g.secret = ""
 					a.bump()
 				})
-				button.Solid(a.T("common.save"), func() {
+				primaryButton(a.T("common.save"), func() {
 					secret := strings.TrimSpace(g.secret)
 					name := g.name
 					g.keyOpen = false
@@ -500,7 +498,7 @@ func (a *App) providerDialogs() {
 						a.bump()
 					})
 				})
-				button.Solid(a.T("model.run"), func() {
+				primaryButton(a.T("model.run"), func() {
 					a.testProvider()
 				}).Disabled(func() bool {
 					a.watch()
