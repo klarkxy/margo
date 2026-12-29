@@ -182,22 +182,22 @@ margo config limits --per-hour 5 --per-day 30 --tokens-per-day 10M --json
 `config.json`-only fields (path from `margo config path`):
 - Top-level: `language` (`zh`|`en`|`ja`, default `zh`), `concurrency` (default `2`), `worker_concurrency` (default `8`), `max_lines` (`0` = unlimited globally; per-repo `0`/`default`/`unlimited` reverts to global), `inline_min_severity` (`critical`|`error`|`warning`|`info`, default `warning`), `conservative_filter` (`true`|`false`, default `true`), `process_priority` (`low`|`normal`), `fs` (`{backend: "local"|"git-tree"|"layerfs"}`).
 - `watch`: `owners` (`["org"]`, no `@` prefix), `interval` (`"2m"`), `debounce` (`"5m"`), `wait_for_checks` (`true`), `followup` (`true`, enables `/margo recheck` polling on active local Margo inline threads), `auto_post` (`false`), `job_timeout` (`"45m"`), `limits` (`per_hour` default `3`, `per_day` default `20`, `tokens_per_day` default `0`).
-  - **`watch.followup` persistence caveat**: `WatchConfig.MarshalJSON` currently omits `followup`, so any subsequent typed CLI write (`providers add`, `models`, `repos set`, `config limits`) silently drops `"followup": false` and reverts it to `true`. If disabling `followup`, re-apply `"followup": false` after CLI config writes, verify `config validate --json` + `config explain --json`, and confirm the running daemon loaded the updated config (no reload error in `serve.log`).
 - `routes`: Ordered rules matching `repos` (globs + `!` exclusions), `authors` (`@login*` or GitHub roles `OWNER`/`MEMBER`/`COLLABORATOR`/`CONTRIBUTOR`/`FIRST_TIME_CONTRIBUTOR`), and `who` (`me`|`requested`|`!me`|`!requested`).
   - Run settings (`model`, `effort`, `intensity`, `plan`, `timeout`): evaluated top-to-bottom per field across matching routes (including local `margo review` and manual `margo pr`), overriding `repos[]`/`people[]`.
   - Watch screening (`action`: `review`|`skip`, or omit `action` for field-only overrides): applies after watch scope gating (`watch.owners` and `repos[].watch_mode`); first matching rule with an `action` decides whether automatic watch reviews or skips the PR.
   - `auto_post`: evaluated against matching rules (up to the deciding `action` rule when one matches), falling back to `repos[].auto_post` -> `watch.auto_post` and gated by publish-time eligibility (`ShouldAutoPost`).
 
-**Omitting `routes` & `rules_migrated` (3 states)**:
-1. `config.json` does not exist yet -> defaults to `[{"name":"default","who":["me"],"action":"review"}]` (matches ONLY PRs authored by active GitHub user).
-2. `config.json` has `"rules_migrated": true` (automatically written by typed CLI writes such as `providers add`, `repos set`, `config limits`) -> omitting `routes` means **0 routes** (all PRs skipped as `no_rule_matched`, even though `config validate` returns `valid: true`). Always write `routes` explicitly.
-3. Legacy `config.json` without `rules_migrated: true` -> first load/validate migrates legacy `watch.who`/`watch.authors` by appending a fallback rule (even if `routes` already exists) and may rewrite `config.json`. Include `"rules_migrated": true` when hand-authoring modern `routes` in `config.json`.
+**Versioned configuration and rules**
+
+1. A fresh installation starts with a rule for the current user's PRs. Auto-post is off.
+2. When writing version 1 by hand, set `"config_version": 1` and specify `routes`. Omitted or empty routes do not trigger automatic reviews.
+3. Unversioned files use legacy semantics. Use `margo config migrate --json` to inspect effective rules and exclusions without writing. Check the revision and planned backup before applying a conversion. The first typed save also backs up the original file. Restore the backup before downgrading.
 
 Deep-merge example (merge individual keys inside `watch` without wiping existing `watch.limits`/`watch.job_timeout`, and preserve `providers`/`pools`/`model`; omit `model` on a route to inherit global default or set an already-configured model/`@pool`):
 
 ```json
 {
-  "rules_migrated": true,
+  "config_version": 1,
   "watch": {
     "owners": ["my-org"],
     "interval": "2m",
