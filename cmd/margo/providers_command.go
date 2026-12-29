@@ -108,41 +108,29 @@ func runProvidersList(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	defaultProv := ""
-	if cfg.Model != "" {
-		if pName, _, perr := llm.ParseModelSelection(cfg.Model); perr == nil {
-			defaultProv = pName
+	entries := make([]providerListEntry, 0, len(cfg.Providers))
+	for i, p := range cfg.Providers {
+		keySource, baseURL := inspectProviderKeySource(p)
+		proto := p.Protocol
+		if proto == "" {
+			proto = "auto"
 		}
-	}
-
-	var entries []providerListEntry
-	if len(cfg.Providers) > 0 {
-		if defaultProv == "" {
-			defaultProv = cfg.Providers[0].Name
-		}
-		for i, p := range cfg.Providers {
-			keySource, baseURL := inspectProviderKeySource(p)
-			proto := p.Protocol
-			if proto == "" {
-				proto = "auto"
-			}
-			isDef := (p.Name != "" && p.Name == defaultProv) || (p.Name == "" && i == 0 && defaultProv == "")
-			entries = append(entries, providerListEntry{
-				Name:      p.Name,
-				Protocol:  proto,
-				BaseURL:   baseURL,
-				APIKeyEnv: p.APIKeyEnv,
-				KeySource: keySource,
-				Default:   isDef,
-			})
-		}
+		entries = append(entries, providerListEntry{
+			Name:      p.Name,
+			Protocol:  proto,
+			BaseURL:   baseURL,
+			APIKeyEnv: p.APIKeyEnv,
+			KeySource: keySource,
+			Default:   i == 0, // ResolveModel uses providers[0] for unqualified IDs.
+		})
 	}
 
 	if *jsonOut {
-		if entries == nil {
-			entries = []providerListEntry{}
+		result := map[string]any{"providers": entries}
+		if cfg.Model != "" {
+			result["default_review_model"] = cfg.Model
 		}
-		data, _ := json.MarshalIndent(map[string]any{"providers": entries}, "", "  ")
+		data, _ := json.MarshalIndent(result, "", "  ")
 		fmt.Fprintln(stdout, string(data))
 		return 0
 	}
@@ -160,6 +148,16 @@ func runProvidersList(args []string, stdout, stderr io.Writer) int {
 			defMark = "*"
 		}
 		fmt.Fprintf(stdout, "%s %-14s  protocol=%-16s  key=%-18s  url=%s\n", defMark, name, e.Protocol, e.KeySource, e.BaseURL)
+	}
+	legend := helpText{
+		"The first provider handles unqualified model IDs.",
+		"未指定供应商的模型 ID 使用第一家供应商。",
+		"プロバイダー名を省略したモデル ID には先頭のプロバイダーを使用します。",
+	}
+	fmt.Fprintln(stdout, legend[cliHelpLanguage()])
+	if cfg.Model != "" {
+		label := helpText{"default review model", "默认审查模型", "既定のレビューモデル"}
+		fmt.Fprintf(stdout, "%s: %s\n", label[cliHelpLanguage()], cfg.Model)
 	}
 	return 0
 }
