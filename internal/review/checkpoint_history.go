@@ -1,6 +1,7 @@
 package review
 
 import (
+	"bytes"
 	"encoding/json"
 	"maps"
 	"reflect"
@@ -15,14 +16,60 @@ import (
 // restart the workers they don't recognize without ever resuming a bare tail.
 type checkpointRecord struct {
 	Checkpoint
-	Shared []checkpointHistory `json:"shared_histories,omitempty"`
+	SurveyToolArgs []checkpointToolArgs            `json:"survey_tool_args,omitempty"`
+	WorkerToolArgs map[string][]checkpointToolArgs `json:"worker_tool_args,omitempty"`
+	Shared         []checkpointHistory             `json:"shared_histories,omitempty"`
 }
 
 type checkpointHistory struct {
 	Model    string                          `json:"model"`
 	Survey   bool                            `json:"survey,omitempty"`
 	Messages []llm.Message                   `json:"messages,omitempty"`
+	ToolArgs []checkpointToolArgs            `json:"tool_args,omitempty"`
 	Tails    map[string]agent.TurnCheckpoint `json:"tails"`
+}
+
+// JSON compacts RawMessage and escapes HTML, but Chat replays arguments as
+// a string. Keep only spellings that would change, scoped to one transcript.
+type checkpointToolArgs struct {
+	Message int    `json:"message"`
+	Part    int    `json:"part"`
+	Args    string `json:"args"`
+}
+
+func captureToolArgs(messages []llm.Message) []checkpointToolArgs {
+	var saved []checkpointToolArgs
+	for i, msg := range messages {
+		for j, part := range msg.Parts {
+			call := part.ToolUse
+			if call == nil || len(call.Args) == 0 {
+				continue
+			}
+			if encoded, err := json.Marshal(call.Args); err == nil && !bytes.Equal(encoded, call.Args) {
+				saved = append(saved, checkpointToolArgs{i, j, string(call.Args)})
+			}
+		}
+	}
+	return saved
+}
+
+func restoreToolArgs(messages []llm.Message, saved []checkpointToolArgs) {
+	for _, entry := range saved {
+		if entry.Message < 0 || entry.Message >= len(messages) {
+			continue
+		}
+		parts := messages[entry.Message].Parts
+		if entry.Part < 0 || entry.Part >= len(parts) || parts[entry.Part].ToolUse == nil {
+			continue
+		}
+		// The original JSON value remains authoritative, including for
+		// legacy readers. Never substitute a different call's inputs.
+		call := parts[entry.Part].ToolUse
+		raw := json.RawMessage(entry.Args)
+		if encoded, err := json.Marshal(raw); err == nil && bytes.Equal(encoded, call.Args) {
+			call.Args = raw
+		}
+	}
 }
 
 func marshalCheckpoint(cp *Checkpoint) ([]byte, error) {
@@ -58,10 +105,10 @@ func safeCheckpointMessages(messages []llm.Message) []llm.Message {
 }
 
 func marshalCheckpointRecord(cp *Checkpoint) ([]byte, error) {
+	record := checkpointRecord{Checkpoint: *cp, SurveyToolArgs: captureToolArgs(cp.SurveyMessages)}
 	if len(cp.InProgressAgents) == 0 {
-		return json.Marshal(cp)
+		return json.Marshal(&record)
 	}
-	record := checkpointRecord{Checkpoint: *cp}
 	var groups []checkpointHistory
 	if cp.SurveyDone && len(cp.SurveyMessages) > 0 {
 		groups = append(groups, checkpointHistory{Model: cp.SurveyEndpoint, Survey: true, Messages: cp.SurveyMessages})
@@ -87,6 +134,16 @@ func marshalCheckpointRecord(cp *Checkpoint) ([]byte, error) {
 		worker.Messages = worker.Messages[n:]
 		groups[i].Tails[name] = worker
 	}
+	// Capture each shared prefix once. Worker positions are relative to
+	// their own stored suffix, before restoreHistories reattaches the prefix.
+	addArgs := func(name string, turn agent.TurnCheckpoint) {
+		if saved := captureToolArgs(turn.Messages); len(saved) > 0 {
+			if record.WorkerToolArgs == nil {
+				record.WorkerToolArgs = make(map[string][]checkpointToolArgs)
+			}
+			record.WorkerToolArgs[name] = saved
+		}
+	}
 	for _, g := range groups {
 		if len(g.Tails) == 0 || (!g.Survey && len(g.Tails) < 2) {
 			continue
@@ -97,16 +154,26 @@ func marshalCheckpointRecord(cp *Checkpoint) ([]byte, error) {
 		if g.Survey {
 			g.Messages = nil
 		}
-		for name := range g.Tails {
+		g.ToolArgs = captureToolArgs(g.Messages)
+		for name, tail := range g.Tails {
+			addArgs(name, tail)
 			delete(record.InProgressAgents, name)
 		}
 		record.Shared = append(record.Shared, g)
+	}
+	for name, turn := range record.InProgressAgents {
+		addArgs(name, turn)
 	}
 	return json.Marshal(&record)
 }
 
 func (r *checkpointRecord) restoreHistories() bool {
+	restoreToolArgs(r.SurveyMessages, r.SurveyToolArgs)
+	for name, turn := range r.InProgressAgents {
+		restoreToolArgs(turn.Messages, r.WorkerToolArgs[name])
+	}
 	for _, g := range r.Shared {
+		restoreToolArgs(g.Messages, g.ToolArgs)
 		prefix := g.Messages
 		if g.Survey {
 			if len(prefix) != 0 || !r.SurveyDone || g.Model != r.SurveyEndpoint {
@@ -127,6 +194,7 @@ func (r *checkpointRecord) restoreHistories() bool {
 			}
 			// CacheMarks remain relative to the original full transcript and
 			// are applied by agentHooks when the worker actually resumes.
+			restoreToolArgs(worker.Messages, r.WorkerToolArgs[name])
 			worker.Messages = append(agent.CloneMessagesWithCacheMarks(prefix, nil), worker.Messages...)
 			r.InProgressAgents[name] = worker
 		}
