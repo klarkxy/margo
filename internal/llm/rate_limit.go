@@ -37,12 +37,10 @@ func (e *HTTPError) setLimits(header http.Header, received time.Time, raw string
 	}
 	delay := parseRetryAfter(header, received)
 	if e.IsQuotaExhausted() {
-		if !allowanceSummary(raw) {
+		if !isUsageLimitSummary(raw) {
 			return // Preserve the existing cooldown for billing rejections.
 		}
-		reset := allowanceResetDelay(raw, received)
-		e.quotaHeaderOnly = reset == 0 && delay > 0
-		delay = max(delay, reset)
+		e.quotaHeaderOnly = delay > 0
 	} else if delay == 0 && e.StatusCode == http.StatusTooManyRequests {
 		delay = usageResetDelay(raw, received)
 	}
@@ -96,21 +94,18 @@ const DefaultQuotaCooldown = 20 * time.Minute
 const (
 	// A period may end a sentence, but never truncate a decimal offset.
 	resetZone         = ` UTC(?:([+-])(\d{1,2})(?::(\d\d))?)?(?:$|[^a-z0-9_+:.-]|\.(?:$|\D))`
-	allowanceLabel    = "out of its allowance: not asked again before"
 	maxAllowanceDelay = 7 * 24 * time.Hour
 )
 
 var (
 	usageReset        = regexp.MustCompile(`(?i)\b(?:usage|quota) will reset at (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)` + resetZone)
-	allowanceReset    = regexp.MustCompile(`(?i)\b` + allowanceLabel + ` ([a-z]{3} +\d{1,2} \d\d:\d\d)` + resetZone)
 	usageLimitSummary = regexp.MustCompile(`(?i)^(?:[\w-]+/)?usage_limit_reached(?:/[\w-]+)?(?::|$)`)
 	shortUsageRate    = regexp.MustCompile(`(?i)\b(?:rpm|tpm|rps|tps)\b|per[ _-]?(?:minute|second)`)
 )
 
-func allowanceSummary(text string) bool {
+func isUsageLimitSummary(text string) bool {
 	text = strings.TrimSpace(text)
-	return !strings.HasPrefix(text, "{") && (usageLimitSummary.MatchString(text) ||
-		strings.Contains(strings.ToLower(text), allowanceLabel))
+	return !strings.HasPrefix(text, "{") && usageLimitSummary.MatchString(text)
 }
 
 func resetLocation(m []string) *time.Location {
@@ -142,30 +137,6 @@ func usageResetDelay(body string, now time.Time) time.Duration {
 	return reset.Sub(now)
 }
 
-// The gateway omits the year. Resolve the December/January boundary
-// in its zone before capping the delay. Treat December dates seen in
-// January as expired.
-func allowanceResetDelay(body string, now time.Time) time.Duration {
-	m := allowanceReset.FindStringSubmatch(body)
-	loc := resetLocation(m)
-	if loc == nil {
-		return 0
-	}
-	local := now.In(loc)
-	year := local.Year()
-	switch {
-	case local.Month() == time.December && strings.EqualFold(m[1][:3], "Jan"):
-		year++
-	case local.Month() == time.January && strings.EqualFold(m[1][:3], "Dec"):
-		return 0
-	}
-	reset, err := time.ParseInLocation("2006 Jan 2 15:04", strconv.Itoa(year)+" "+m[1], loc)
-	if err != nil || !reset.After(now) {
-		return 0
-	}
-	return min(reset.Sub(now), maxAllowanceDelay)
-}
-
 // QuotaResetAt bounds even very large Retry-After headers at the time
 // of the response. A zero deadline asks the breaker for its usual fallback.
 func (e *HTTPError) QuotaResetAt(now time.Time) time.Time {
@@ -184,11 +155,6 @@ func (e *HTTPError) QuotaResetAt(now time.Time) time.Time {
 			return time.Time{}
 		}
 		return until
-	}
-	if !e.quotaChecked {
-		if delay := allowanceResetDelay(e.Body, now); delay > 0 {
-			return now.Add(delay)
-		}
 	}
 	return time.Time{}
 }

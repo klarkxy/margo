@@ -27,12 +27,11 @@ const (
 )
 
 type Provider struct {
-	Name       string `json:"name"`
-	Protocol   string `json:"protocol,omitempty"`
-	BaseURL    string `json:"base_url"`
-	APIKeyEnv  string `json:"api_key_env,omitempty"`
-	APIKey     string `json:"-"`
-	InstanceID string `json:"-"`
+	Name      string `json:"name"`
+	Protocol  string `json:"protocol,omitempty"`
+	BaseURL   string `json:"base_url"`
+	APIKeyEnv string `json:"api_key_env,omitempty"`
+	APIKey    string `json:"-"`
 }
 
 type Client struct {

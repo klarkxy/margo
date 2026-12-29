@@ -75,7 +75,7 @@ func TestModelPoolAndProviderActions(t *testing.T) {
 func TestDraftExclusionsSurviveNavigation(t *testing.T) {
 	f := sampleClient()
 	a, tt := newWindow(t, f)
-	draft := EventDraftReady{Repo: "klarkxy/dorothy", Number: 7}
+	draft := EventDraftReady{Repo: "example/chat", Number: 7}
 	a.OpenNotification(draft)
 	framesUntil(t, tt, func() bool { return tt.HasText(a.T("severity.critical") + "   1") })
 	tt.Advance(time.Second)
@@ -83,10 +83,10 @@ func TestDraftExclusionsSurviveNavigation(t *testing.T) {
 	if !slices.Equal(a.prs.detail.drops(), []string{"c1"}) {
 		t.Fatal("exclusion did not stick")
 	}
-	a.OpenNotification(EventReviewError{Repo: "fei-craft/ds-bot", Number: 4616})
+	a.OpenNotification(EventReviewError{Repo: "acme/web-app", Number: 4616})
 	tt.Frame()
 	a.OpenNotification(draft)
-	framesUntil(t, tt, func() bool { return a.prs.detail.draft.ID == "draft-dorothy-7" })
+	framesUntil(t, tt, func() bool { return a.prs.detail.draft.ID == "draft-chat-7" })
 	if !slices.Equal(a.prs.detail.drops(), []string{"c1"}) {
 		t.Fatal("selection lost after returning")
 	}
@@ -137,7 +137,7 @@ func TestConfigDelayedReadsAndFailedStop(t *testing.T) {
 func TestApprovalInvalidatedByScopeChange(t *testing.T) {
 	f := sampleClient()
 	f.config.Config.Watch.AutoPost = false
-	f.preview = api.WatchPreview{InventoryVersion: "one", Login: "margorita", RequiresConfirmation: true}
+	f.preview = api.WatchPreview{InventoryVersion: "one", Login: "reviewer", RequiresConfirmation: true}
 	a := newTestApp(f)
 	a.drain()
 	a.cfg.work.Watch.AutoPost = true
@@ -153,7 +153,7 @@ func TestApprovalInvalidatedByScopeChange(t *testing.T) {
 
 func TestScopeProjectionFollowsDraft(t *testing.T) {
 	f := sampleClient()
-	f.inventory.Repos = append(f.inventory.Repos, engine.WatchRepo{Name: "klarkxy/fork", Sources: []string{"owner"}, Flags: []string{"fork"}})
+	f.inventory.Repos = append(f.inventory.Repos, engine.WatchRepo{Name: "example/fork", Sources: []string{"owner"}, Flags: []string{"fork"}})
 	a := newTestApp(f)
 	a.drain()
 	_, before := a.repoRows()
@@ -169,7 +169,7 @@ func TestScopeProjectionFollowsDraft(t *testing.T) {
 	if _, restored := a.repoRows(); before != restored {
 		t.Fatal("discard did not restore scope")
 	}
-	row := store.RepoConfig{Name: "klarkxy/doro", MaxLines: 42}
+	row := store.RepoConfig{Name: "example/cli", MaxLines: 42}
 	a.storeRepo(row)
 	if store.FindRepo(a.cfg.work, row.Name) == nil {
 		t.Fatal("no override")

@@ -260,7 +260,7 @@ func TestBatchExitBlockedDuringRead(t *testing.T) {
 }
 
 func TestBatchDismissalAcrossReconnect(t *testing.T) {
-	for _, owner := range []string{"margorita", "second"} {
+	for _, owner := range []string{"reviewer", "second"} {
 		t.Run(owner, func(t *testing.T) {
 			a, f := batchApp()
 			a.retryBatch("commit")
@@ -282,7 +282,7 @@ func TestBatchDismissalAcrossReconnect(t *testing.T) {
 			f.receipts["sample"] = engine.BatchProgress{BatchID: "sample", Account: owner}
 			f.progressErr = nil
 			pollBatches(t, a)
-			if owner == "margorita" {
+			if owner == "reviewer" {
 				if a.prs.batch.tracking() || len(f.reads) != 1 || !a.canPreviewBatch() {
 					t.Fatalf("same owner lost dismissal: %+v, reads=%v", a.prs.batch, f.reads)
 				}

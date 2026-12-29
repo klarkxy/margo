@@ -28,9 +28,11 @@ func e2eRun(t *testing.T, dir, name string, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
-func TestE2EDotTestIncrementalReview(t *testing.T) {
-	if os.Getenv("MARGO_E2E_REPO") != "klarkxy/dot-test" || os.Getenv("MARGO_E2E_MODEL") == "" {
-		t.Skip("set MARGO_E2E_REPO=klarkxy/dot-test and MARGO_E2E_MODEL")
+func TestE2EIncrementalReview(t *testing.T) {
+	targetRepo := strings.TrimSpace(os.Getenv("MARGO_E2E_REPO"))
+	owner, repo, ok := strings.Cut(targetRepo, "/")
+	if !ok || owner == "" || repo == "" || strings.Contains(repo, "/") || os.Getenv("MARGO_E2E_MODEL") == "" {
+		t.Skip("set MARGO_E2E_REPO=<owner/test-repo> and MARGO_E2E_MODEL")
 	}
 	ctx := context.Background()
 	restoreCache := store.SetCacheDirForTest(t.TempDir())
@@ -40,8 +42,8 @@ func TestE2EDotTestIncrementalReview(t *testing.T) {
 		t.Fatal(err)
 	}
 	root := t.TempDir()
-	clone := filepath.Join(root, "dot-test")
-	e2eRun(t, root, "git", "clone", "https://github.com/klarkxy/dot-test", clone)
+	clone := filepath.Join(root, repo)
+	e2eRun(t, root, "git", "clone", "https://github.com/"+targetRepo, clone)
 	branch := "margo-e2e-" + strconv.FormatInt(time.Now().Unix(), 10)
 	e2eRun(t, clone, "git", "checkout", "-b", branch)
 	bug := `package e2e
@@ -57,8 +59,8 @@ func FirstPositive(values []int) int {
 	e2eRun(t, clone, "git", "-c", "user.name=margo-e2e", "-c", "user.email=margo-e2e@example.invalid", "commit", "-m", "add obvious empty slice bug")
 	head1 := e2eRun(t, clone, "git", "rev-parse", "HEAD")
 	e2eRun(t, clone, "git", "push", "-u", "origin", branch)
-	defaultBranch := e2eRun(t, clone, "gh", "repo", "view", "klarkxy/dot-test", "--json", "defaultBranchRef", "-q", ".defaultBranchRef.name")
-	out := e2eRun(t, clone, "gh", "pr", "create", "--repo", "klarkxy/dot-test", "--head", branch, "--base", defaultBranch, "--title", "margo e2e "+branch, "--body", "automated margo end-to-end test")
+	defaultBranch := e2eRun(t, clone, "gh", "repo", "view", targetRepo, "--json", "defaultBranchRef", "-q", ".defaultBranchRef.name")
+	out := e2eRun(t, clone, "gh", "pr", "create", "--repo", targetRepo, "--head", branch, "--base", defaultBranch, "--title", "margo e2e "+branch, "--body", "automated margo end-to-end test")
 	t.Logf("PR: %s", out)
 	number := 0
 	for _, line := range strings.Split(out, "\n") {
@@ -69,20 +71,20 @@ func FirstPositive(values []int) int {
 		}
 	}
 	if number == 0 {
-		view := e2eRun(t, clone, "gh", "pr", "view", branch, "--repo", "klarkxy/dot-test", "--json", "number", "--jq", ".number")
+		view := e2eRun(t, clone, "gh", "pr", "view", branch, "--repo", targetRepo, "--json", "number", "--jq", ".number")
 		number, _ = strconv.Atoi(view)
 	}
 	if number == 0 {
 		t.Fatal("could not determine PR number")
 	}
 	t.Cleanup(func() {
-		cmd := exec.Command("gh", "pr", "close", strconv.Itoa(number), "--repo", "klarkxy/dot-test", "--delete-branch")
+		cmd := exec.Command("gh", "pr", "close", strconv.Itoa(number), "--repo", targetRepo, "--delete-branch")
 		cmd.Dir = clone
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Logf("cleanup: %s: %v", out, err)
 		}
 	})
-	cfg.Repos = append(cfg.Repos, store.RepoConfig{Name: "klarkxy/dot-test"})
+	cfg.Repos = append(cfg.Repos, store.RepoConfig{Name: targetRepo})
 	st, err := state.Open(filepath.Join(t.TempDir(), "state"))
 	if err != nil {
 		t.Fatal(err)
@@ -93,7 +95,7 @@ func FirstPositive(values []int) int {
 	}
 	model := os.Getenv("MARGO_E2E_MODEL")
 	deps := Deps{Config: cfg, Ledger: db, Stderr: os.Stderr}
-	first, err := reviewPRForTest(ctx, deps, PRRequest{Owner: "klarkxy", Repo: "dot-test", Number: number, Model: model})
+	first, err := reviewPRForTest(ctx, deps, PRRequest{Owner: owner, Repo: repo, Number: number, Model: model})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +107,7 @@ func FirstPositive(values []int) int {
 		t.Fatal(err)
 	}
 	t.Logf("first review: %s", post1.HTMLURL)
-	rows, err := db.PRFindings("klarkxy/dot-test", number)
+	rows, err := db.PRFindings(targetRepo, number)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,7 +142,7 @@ func FirstPositive(values []int) int {
 	}
 	deadline := time.Now().Add(60 * time.Second)
 	for {
-		pr, err := client.GetPR(ctx, "klarkxy", "dot-test", number)
+		pr, err := client.GetPR(ctx, owner, repo, number)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -152,7 +154,7 @@ func FirstPositive(values []int) int {
 		}
 		time.Sleep(2 * time.Second)
 	}
-	second, err := reviewPRForTest(ctx, deps, PRRequest{Owner: "klarkxy", Repo: "dot-test", Number: number, Model: model})
+	second, err := reviewPRForTest(ctx, deps, PRRequest{Owner: owner, Repo: repo, Number: number, Model: model})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -176,7 +178,7 @@ func FirstPositive(values []int) int {
 	if len(post2.Warnings) != 0 {
 		t.Fatalf("post warnings %#v", post2.Warnings)
 	}
-	comments, err := client.ListPullComments(ctx, "klarkxy", "dot-test", number)
+	comments, err := client.ListPullComments(ctx, owner, repo, number)
 	if err != nil {
 		t.Fatal(err)
 	}

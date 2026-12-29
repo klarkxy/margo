@@ -20,20 +20,8 @@ import (
 )
 
 func TestValidatePRRequest(t *testing.T) {
-	t.Setenv("MARGO_ALLOW_LOCAL_MAGPIE", "")
-	if err := ValidatePRRequest(store.Config{}, PRRequest{Model: "magpie/model"}); !errors.Is(err, ErrUsage) {
-		t.Fatalf("unauthorized local Magpie selection: %v, want ErrUsage", err)
-	}
-	local := store.Config{AllowLocalMagpie: true}
-	if err := ValidatePRRequest(local, PRRequest{Model: "magpie/model"}); err != nil {
-		t.Fatalf("local Magpie selection: %v", err)
-	}
-	if err := ValidatePRRequest(local, PRRequest{Model: "typo/model"}); !errors.Is(err, ErrUsage) {
-		t.Fatalf("unknown local provider error = %v, want ErrUsage", err)
-	}
-	t.Setenv("MARGO_ALLOW_LOCAL_MAGPIE", "yes")
-	if err := ValidatePRRequest(store.Config{}, PRRequest{Model: "magpie/model"}); err != nil {
-		t.Fatalf("environment-authorized local Magpie selection: %v", err)
+	if err := ValidatePRRequest(store.Config{}, PRRequest{Model: "unknown/model"}); !errors.Is(err, ErrUsage) {
+		t.Fatalf("unknown provider selection: %v, want ErrUsage", err)
 	}
 	for _, req := range []PRRequest{
 		{Plan: "missing"},
@@ -73,11 +61,14 @@ func TestValidatePRRequest(t *testing.T) {
 
 func TestValidatePRRequestSavedModel(t *testing.T) {
 	req := PRRequest{Owner: "o", Repo: "r"}
-	cfg := store.Config{Model: "typo/global", AllowLocalMagpie: true}
+	cfg := store.Config{
+		Model:     "typo/global",
+		Providers: []store.ProviderConfig{{Name: "known", BaseURL: "https://known.example/v1"}},
+	}
 	if err := ValidatePRRequest(cfg, req); !errors.Is(err, ErrUsage) {
 		t.Fatalf("invalid global model: %v", err)
 	}
-	cfg.People = []store.PersonConfig{{Login: "alice", Model: "magpie/model"}}
+	cfg.People = []store.PersonConfig{{Login: "alice", Model: "known/model"}}
 	if err := ValidatePRRequest(cfg, req); err != nil {
 		t.Fatalf("global model may be overridden after fetching the author: %v", err)
 	}
@@ -85,7 +76,7 @@ func TestValidatePRRequestSavedModel(t *testing.T) {
 	if err := ValidatePRRequest(cfg, req); !errors.Is(err, ErrUsage) {
 		t.Fatalf("invalid repo model: %v", err)
 	}
-	req.Model = "magpie/model"
+	req.Model = "known/model"
 	if err := ValidatePRRequest(cfg, req); err != nil {
 		t.Fatalf("valid flag overrides repo model: %v", err)
 	}

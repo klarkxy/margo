@@ -329,10 +329,12 @@ func TestLoadConfigMigratesLegacyModelSelections(t *testing.T) {
 	path := filepath.Join(dir, "config.json")
 	data := []byte(`{
 		"grok_selection_migrated":true,
+		"legacy_removed_option":true,
 		"model":"vendor/model",
-		"repos":[{"name":"acme/r","model":"magpie/nested/model"},{"name":"acme/x","model":"//already/escaped"}],
+		"providers":[{"name":"relay","base_url":"https://relay.example/v1"}],
+		"repos":[{"name":"acme/r","model":"relay/nested/model"},{"name":"acme/x","model":"//already/escaped"}],
 		"people":[{"model":"other/review"},{"model":"bare"}],
-		"models":{"vendor/model":{"effort":"high"},"other/review":{"idle_timeout":"4m"},"magpie/nested/model":{"effort":"low"}}
+		"models":{"vendor/model":{"effort":"high"},"other/review":{"idle_timeout":"4m"},"relay/nested/model":{"effort":"low"}}
 	}`)
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatal(err)
@@ -348,12 +350,12 @@ func TestLoadConfigMigratesLegacyModelSelections(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Model != "//vendor/model" || cfg.Repos[0].Model != "magpie/nested/model" ||
+	if cfg.Model != "//vendor/model" || cfg.Repos[0].Model != "relay/nested/model" ||
 		cfg.Repos[1].Model != "//already/escaped" || cfg.People[0].Model != "//other/review" || cfg.People[1].Model != "bare" {
 		t.Fatalf("incorrect migrated selections: model=%q repos=%+v people=%+v", cfg.Model, cfg.Repos, cfg.People)
 	}
 	if len(cfg.Models) != 3 || cfg.Models["//vendor/model"].Effort != "high" ||
-		cfg.Models["//other/review"].IdleTimeout != "4m" || cfg.Models["magpie/nested/model"].Effort != "low" {
+		cfg.Models["//other/review"].IdleTimeout != "4m" || cfg.Models["relay/nested/model"].Effort != "low" {
 		t.Fatalf("incorrect migrated override keys: %+v", cfg.Models)
 	}
 	saved, err := os.ReadFile(path)

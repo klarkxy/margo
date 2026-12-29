@@ -312,20 +312,6 @@ func runDoctorIO(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
-		native := ""
-		if provider.Name == "magpie" {
-			models, err := llm.ListMagpieModels(ctx, provider)
-			if err != nil {
-				fmt.Fprintf(stderr, "warning: could not list magpie models: %v\n", err)
-			} else {
-				for _, item := range models {
-					if item.ID == modelID {
-						native = llm.NativeProtocol(modelID, item.NativeEndpoints)
-						break
-					}
-				}
-			}
-		}
 		modelSettings, _ := store.LookupModelSettings(cfg.Models, candidate, modelID)
 		if modelSettings.Protocol != "" {
 			provider.Protocol = modelSettings.Protocol
@@ -342,14 +328,6 @@ func runDoctorIO(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 		effective, source := selected, "doctor probing"
-		if native != "" {
-			if resolved, failedNative, fellBack := llm.ResolveNativeProtocol(native, selected, results); fellBack {
-				effective = resolved
-				source = fmt.Sprintf("doctor fallback; magpie native_endpoints %s failed check: system=%v tools=%v", native, failedNative.SystemOK, failedNative.ToolsOK)
-			} else {
-				effective, source = native, "magpie native_endpoints"
-			}
-		}
 		if provider.Protocol != "" {
 			effective, source = provider.Protocol, "configured protocol"
 		}

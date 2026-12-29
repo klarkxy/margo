@@ -165,8 +165,7 @@ func executeReviewPasses(ctx context.Context, cfg store.Config, opts ReviewOptio
 		}
 		r, err := llm.ClientForModel(ctx, cfg, candidate)
 		if err == nil {
-			if r.Provider.Name != store.LocalMagpieProviderName &&
-				r.ContextWindowSource != llm.MetadataSourceConfig &&
+			if r.ContextWindowSource != llm.MetadataSourceConfig &&
 				r.ContextWindowSource != llm.MetadataSourceProvider {
 				if cw := llm.LookupRemoteContextWindow(ctx, r.Provider, r.Model); cw > 0 {
 					r.ContextWindow = cw

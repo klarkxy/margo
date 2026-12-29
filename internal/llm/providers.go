@@ -8,9 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
-	"net/url"
 	"slices"
 	"sort"
 	"strings"
@@ -39,87 +37,20 @@ func ProvidersForConfig(ctx context.Context, cfg store.Config) ([]Provider, erro
 					provider.APIKey = trimmed
 				}
 			}
-			if resolved, ok := ApplyLocalMagpieAuth(ctx, cfg, provider); ok {
-				provider = resolved
-			}
 			out = append(out, provider)
 		}
 		return out, nil
 	}
-	if !localMagpieAllowed(cfg) {
-		return nil, fmt.Errorf("no providers configured; configure providers in config.json or set allow_local_magpie: true (or MARGO_ALLOW_LOCAL_MAGPIE=1) to authorize a local magpie gateway")
-	}
-	if magpie, ok := DetectMagpie(ctx); ok {
-		return []Provider{magpie}, nil
-	}
-	return nil, fmt.Errorf("no providers configured and no verified local magpie gateway detected")
+	return nil, fmt.Errorf("no providers configured; configure providers in config.json")
 }
 
-func localMagpieAllowed(cfg store.Config) bool {
-	return store.AllowsLocalMagpie(cfg)
-}
+type listModelsTimeoutError struct{ timeout time.Duration }
 
-func ApplyLocalMagpieAuth(ctx context.Context, cfg store.Config, provider Provider) (Provider, bool) {
-	if !localMagpieAllowed(cfg) || provider.Name != store.LocalMagpieProviderName || provider.APIKey != "" || strings.TrimSpace(provider.APIKeyEnv) != "" {
-		return provider, false
-	}
-	magpie, ok := DetectMagpie(ctx)
-	if !ok {
-		return provider, false
-	}
-	raw := strings.TrimSpace(provider.BaseURL)
-	if raw == "" {
-		provider.BaseURL = magpie.BaseURL
-		provider.APIKey = magpie.APIKey
-		provider.InstanceID = magpie.InstanceID
-		return provider, true
-	}
-	if sameLoopbackOrigin(raw, magpie.BaseURL) {
-		provider.APIKey = magpie.APIKey
-		provider.InstanceID = magpie.InstanceID
-		return provider, true
-	}
-	return provider, false
+func (e listModelsTimeoutError) Error() string {
+	return fmt.Sprintf("list models: no response within %s", e.timeout)
 }
-
-func sameLoopbackOrigin(a, b string) bool {
-	ua, errA := url.Parse(a)
-	ub, errB := url.Parse(b)
-	if errA != nil || errB != nil || !strings.EqualFold(ua.Scheme, ub.Scheme) {
-		return false
-	}
-	ha, hb := strings.ToLower(ua.Hostname()), strings.ToLower(ub.Hostname())
-	if !isLoopbackHost(ha) || !isLoopbackHost(hb) {
-		return false
-	}
-	pa, pb := ua.Port(), ub.Port()
-	if pa == "" {
-		pa = defaultSchemePort(ua.Scheme)
-	}
-	if pb == "" {
-		pb = defaultSchemePort(ub.Scheme)
-	}
-	return pa != "" && pa == pb
-}
-
-func isLoopbackHost(host string) bool {
-	if host == "localhost" {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
-}
-
-func defaultSchemePort(scheme string) string {
-	switch strings.ToLower(scheme) {
-	case "http":
-		return "80"
-	case "https":
-		return "443"
-	default:
-		return ""
-	}
-}
+func (e listModelsTimeoutError) Timeout() bool   { return true }
+func (e listModelsTimeoutError) Temporary() bool { return true }
 
 type ProviderModel struct {
 	ID               string `json:"id"`
@@ -139,18 +70,6 @@ func (m ProviderModel) ProviderRejectsTools() bool {
 }
 
 func ListProviderModels(ctx context.Context, provider Provider, refresh bool) ([]ProviderModel, error) {
-	if provider.Name == store.LocalMagpieProviderName {
-		entry, err := listMagpieModelsFor(ctx, provider, refresh, "")
-		if err != nil {
-			return nil, err
-		}
-		out := make([]ProviderModel, 0, len(entry.models))
-		for _, model := range entry.models {
-			toolCall := model.ToolCall
-			out = append(out, ProviderModel{ID: model.ID, ContextWindow: model.ContextWindow, ToolCall: &toolCall, ToolCallSource: MetadataSourceProvider})
-		}
-		return out, nil
-	}
 	mode := catalogList
 	if refresh {
 		mode = catalogRefresh
@@ -410,13 +329,13 @@ func cachedRemoteProviderContextWindow(provider Provider, modelID string) int {
 	return 0
 }
 
-// LookupRemoteContextWindow returns the declared context window for a non-Magpie
-// provider model, populating the TTL cache via a singleflight best-effort
+// LookupRemoteContextWindow returns the declared context window for a provider
+// model, populating the TTL cache via a singleflight best-effort
 // GET /v1/models request when the cache is cold or expired. When the provider
 // omits context window metadata or the lookup fails while ctx is still active,
 // it falls back to the offline models.dev snapshot before returning 0.
 func LookupRemoteContextWindow(ctx context.Context, provider Provider, modelID string) int {
-	if provider.Name == store.LocalMagpieProviderName || strings.TrimSpace(provider.BaseURL) == "" || modelID == "" {
+	if strings.TrimSpace(provider.BaseURL) == "" || modelID == "" {
 		return 0
 	}
 	if ctx.Err() != nil {
@@ -642,43 +561,6 @@ func ClientForModel(ctx context.Context, cfg store.Config, model string) (*Resol
 	}
 	var meta ModelMetadata
 	contextWindowSource := ""
-	var warnings []string
-	if provider.Name == store.LocalMagpieProviderName {
-		catalog, err := listMagpieModelsFor(ctx, provider, false, modelID)
-		if item, found := catalog.lookup(modelID); found {
-			if protocol == "" {
-				protocol = nativeProtocol(modelID, item.NativeEndpoints)
-			}
-			if item.ContextWindow > 0 {
-				meta.ContextWindow = item.ContextWindow
-				contextWindowSource = MetadataSourceProvider
-			}
-			toolCall := item.ToolCall
-			meta.ToolCall = &toolCall
-		}
-		// A gateway can serve a configured direct Codex model while listing
-		// only its auto and group routes. Use the native standard window for
-		// this exact route, never a sibling route's extended-context limit.
-		if meta.ContextWindow <= 0 && modelID == magpieCodexAstra {
-			meta.ContextWindow = 272_000
-			contextWindowSource = MetadataSourceProvider
-		}
-		var explicitContext bool
-		meta, explicitContext = applyExplicitModelLimits(meta, explicitContextWindow, explicitMaxOutput)
-		if explicitContext {
-			contextWindowSource = MetadataSourceConfig
-		}
-		if err != nil {
-			if protocol == "" {
-				return nil, fmt.Errorf("magpie model list unavailable: %w (set the provider protocol explicitly to bypass)", err)
-			}
-			if meta.ContextWindow > 0 {
-				warnings = append(warnings, fmt.Sprintf("magpie model list unavailable: %v; using fallback context window %d", err, meta.ContextWindow))
-			} else {
-				warnings = append(warnings, fmt.Sprintf("magpie model list unavailable: %v; context window unknown", err))
-			}
-		}
-	}
 	var results []store.DoctorResult
 	if protocol == "" {
 		var err error
@@ -686,46 +568,30 @@ func ClientForModel(ctx context.Context, cfg store.Config, model string) (*Resol
 		if err != nil {
 			return nil, err
 		}
-	} else if provider.Protocol == "" && modelSettings.Protocol == "" && provider.Name == store.LocalMagpieProviderName {
-		if state, loadErr := store.LoadDoctorState(); loadErr == nil {
-			if cachedNative, ok := store.FindDoctorResult(state, provider.Name, modelID, protocol, doctorCacheMaxAge); ok && !DoctorResultHealthy(cachedNative) {
-				if probedProtocol, probedResults, probeErr := ProtocolForModel(ctx, provider, modelID); probeErr == nil {
-					if resolvedProtocol, failedNative, fellBack := ResolveNativeProtocol(protocol, probedProtocol, probedResults); fellBack {
-						warnings = append(warnings, fmt.Sprintf("magpie native_endpoints suggested %s, but doctor check failed (system=%v tools=%v); using %s", protocol, failedNative.SystemOK, failedNative.ToolsOK, resolvedProtocol))
-						protocol = resolvedProtocol
-						results = probedResults
-					}
-				} else {
-					warnings = append(warnings, fmt.Sprintf("magpie native_endpoints suggested %s (cached doctor check failed: system=%v tools=%v), and fallback probing failed: %v", protocol, cachedNative.SystemOK, cachedNative.ToolsOK, probeErr))
-				}
-			}
-		}
 	}
 	provider.Protocol = protocol
-	if provider.Name != store.LocalMagpieProviderName {
-		if provModel, ok := cachedRemoteProviderModel(provider, modelID); ok {
-			meta = ModelMetadata{
-				ContextWindow:    provModel.ContextWindow,
-				MaxOutput:        provModel.MaxOutput,
-				Reasoning:        cloneBoolPtr(provModel.Reasoning),
-				ToolCall:         cloneBoolPtr(provModel.ToolCall),
-				StructuredOutput: cloneBoolPtr(provModel.StructuredOutput),
-			}
-			if meta.ContextWindow > 0 {
-				contextWindowSource = MetadataSourceProvider
-			}
+	if provModel, ok := cachedRemoteProviderModel(provider, modelID); ok {
+		meta = ModelMetadata{
+			ContextWindow:    provModel.ContextWindow,
+			MaxOutput:        provModel.MaxOutput,
+			Reasoning:        cloneBoolPtr(provModel.Reasoning),
+			ToolCall:         cloneBoolPtr(provModel.ToolCall),
+			StructuredOutput: cloneBoolPtr(provModel.StructuredOutput),
 		}
-		if snap, ok := LookupModelSnapshot(provider, modelID); ok {
-			if meta.ContextWindow <= 0 && snap.ContextWindow > 0 {
-				contextWindowSource = MetadataSourceSnapshot
-			}
-			meta = mergeModelMetadata(meta, snap)
+		if meta.ContextWindow > 0 {
+			contextWindowSource = MetadataSourceProvider
 		}
-		var explicitContext bool
-		meta, explicitContext = applyExplicitModelLimits(meta, explicitContextWindow, explicitMaxOutput)
-		if explicitContext {
-			contextWindowSource = MetadataSourceConfig
+	}
+	if snap, ok := LookupModelSnapshot(provider, modelID); ok {
+		if meta.ContextWindow <= 0 && snap.ContextWindow > 0 {
+			contextWindowSource = MetadataSourceSnapshot
 		}
+		meta = mergeModelMetadata(meta, snap)
+	}
+	var explicitContext bool
+	meta, explicitContext = applyExplicitModelLimits(meta, explicitContextWindow, explicitMaxOutput)
+	if explicitContext {
+		contextWindowSource = MetadataSourceConfig
 	}
 	client := &Client{Provider: provider, UserAgent: "Margo/" + Version, IdleTimeout: 120 * time.Second}
 	return &ResolvedModel{
@@ -740,6 +606,5 @@ func ClientForModel(ctx context.Context, cfg store.Config, model string) (*Resol
 		ToolCall:            meta.ToolCall,
 		StructuredOutput:    meta.StructuredOutput,
 		ContextWindowSource: contextWindowSource,
-		Warnings:            warnings,
 	}, nil
 }

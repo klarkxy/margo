@@ -160,18 +160,12 @@ func (d *fantasyHTTPClient) Do(req *http.Request) (*http.Response, error) {
 	return resp, nil
 }
 
-// prepareFantasyCall validates the provider BaseURL, verifies local Magpie
-// identity before any prompt or credentials leave the process, and constructs
-// an isolated per-call HTTP doer and lifecycle state for Fantasy providers.
+// prepareFantasyCall validates the provider BaseURL and constructs an isolated
+// per-call HTTP doer and lifecycle state for Fantasy providers.
 func (c *Client) prepareFantasyCall(ctx context.Context, protocol, sessionID string, idle time.Duration, wrap fantasyBodyWrapFunc) (baseURL, key string, doer *fantasyHTTPClient, state *fantasyHTTPState, err error) {
 	baseURL, err = fantasyBaseURL(c.Provider.BaseURL, protocol)
 	if err != nil {
 		return "", "", nil, nil, &RequestError{Err: fmt.Errorf("provider %q: %w", c.Provider.Name, err)}
-	}
-	if c.Provider.InstanceID != "" {
-		if err := verifyMagpieIdentity(ctx, c.Provider.BaseURL, c.Provider.InstanceID, c.httpClient()); err != nil {
-			return "", "", nil, nil, fmt.Errorf("provider %q: %w", c.Provider.Name, err)
-		}
 	}
 	key = apiKey(c.Provider)
 	state = &fantasyHTTPState{}
@@ -408,10 +402,6 @@ func mapFantasyStreamError(ctx context.Context, protocolLabel string, err error)
 	var transportErr *TransportError
 	if errors.As(err, &transportErr) {
 		return transportErr
-	}
-	var identityErr *MagpieIdentityError
-	if errors.As(err, &identityErr) {
-		return err
 	}
 	var streamErr *StreamError
 	if errors.As(err, &streamErr) {

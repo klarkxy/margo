@@ -118,7 +118,7 @@ func TestDeliveryTakeoverAfterRefresh(t *testing.T) {
 				f.mu.Unlock()
 				refreshIdentity(t, a)
 				refreshIdentity(t, a)
-				a.openPR("klarkxy/dorothy", 7)
+				a.openPR("example/chat", 7)
 				syncFrame(a, tt)
 				if !a.canAct() || a.identity() != "another" {
 					t.Fatal("confirmed account did not regain its own actions")
@@ -171,7 +171,7 @@ func TestDeliveryPreviousCommentCannotWithdrawAutoPost(t *testing.T) {
 	click(t, tt, a.T("severity.info")+"   1")
 	tt.Advance(time.Second)
 	if !tt.HasText(a.T("delivery.previous")) || tt.HasText(a.T("pr.include")) || len(a.prs.detail.drops()) > 0 ||
-		a.prs.dialog.open || f.called("takeover draft-dorothy-7") {
+		a.prs.dialog.open || f.called("takeover draft-chat-7") {
 		t.Fatalf("existing comment remained selectable: %v", tt.Texts())
 	}
 }
@@ -270,7 +270,7 @@ func TestDeliveryPartialNotificationAvoidsPlannedCount(t *testing.T) {
 		t.Fatal(events)
 	}
 	_, text, id := NotificationText("en", events[0])
-	if text != trf("en", "notify.partial", "klarkxy/dorothy#7") || id != "posted:"+d[0].ID {
+	if text != trf("en", "notify.partial", "example/chat#7") || id != "posted:"+d[0].ID {
 		t.Fatalf("partial announcement: %s %s", text, id)
 	}
 }
@@ -284,7 +284,7 @@ func TestDeliveryReconcileRevalidatesBeforeSending(t *testing.T) {
 	f.mu.Unlock()
 	click(t, tt, a.T("delivery.confirm.reconcile"))
 	settle(t, a, func() bool { return !a.isBusy("pr.action") })
-	if f.called("reconcile draft-dorothy-7 intent") || a.prs.receipts[a.prs.selected].err == nil {
+	if f.called("reconcile draft-chat-7 intent") || a.prs.receipts[a.prs.selected].err == nil {
 		t.Fatal("changed identity passed reconciliation")
 	}
 }

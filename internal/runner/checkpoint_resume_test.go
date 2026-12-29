@@ -12,9 +12,7 @@ import (
 	"os"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/llm"
@@ -363,61 +361,5 @@ func TestMalformedPlannerStreamCannotBecomeGenericReview(t *testing.T) {
 	var protocol *llm.StreamProtocolError
 	if !errors.As(err, &protocol) || !llm.IsFailoverEligibleError(err) || res.Coverage == nil || res.Coverage.RunFailure == nil || res.Coverage.RunFailure.Classification != store.FailureProvider {
 		t.Fatalf("damaged planner response: err=%v, coverage=%+v", err, res.Coverage)
-	}
-}
-
-func TestMagpiePlannerProbeCannotFallBackToGenericReview(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		status    int
-		body      string
-		transient bool
-	}{
-		{"unavailable", http.StatusServiceUnavailable, "untrusted response", true},
-		{"malformed", http.StatusOK, "{broken", false},
-		{"wrong gateway", http.StatusOK, `{"name":"other","instance_id":"local"}`, false},
-		{"wrong instance", http.StatusOK, `{"name":"magpie","instance_id":"impostor"}`, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var probes, posts atomic.Int32
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/api/hello" {
-					if r.Method != http.MethodGet || r.Header.Get("Authorization") != "" || r.Header.Get("x-api-key") != "" {
-						t.Error("the identity probe must be an unauthenticated GET")
-					}
-					if probes.Add(1) == 2 {
-						// A long backoff makes the final provider error deterministic.
-						w.Header().Set("Retry-After", "120")
-						w.WriteHeader(tc.status)
-						_, _ = io.WriteString(w, tc.body)
-						return
-					}
-					_, _ = io.WriteString(w, `{"name":"magpie","instance_id":"local"}`)
-					return
-				}
-				if posts.Add(1) == 1 {
-					writeOpenAIChatTextSSE(w, "Survey facts.", 10, 2)
-				} else {
-					writeOpenAIChatTextSSE(w, `{"findings":[]}`, 10, 2)
-				}
-			}))
-			defer server.Close()
-			client := &llm.Client{Provider: llm.Provider{Name: store.LocalMagpieProviderName, BaseURL: server.URL, InstanceID: "local", Protocol: llm.ProtocolOpenAIChat, APIKey: "test-key"}}
-			res, err := review.Run(t.Context(), review.Options{Client: client, Model: "fake", Plan: "survey", Input: multiFileSurveyInput(t)})
-			if err == nil || probes.Load() != 2 || posts.Load() != 1 || res.Coverage == nil || res.Coverage.RunFailure == nil || res.Coverage.RunFailure.Classification != store.FailureProvider {
-				t.Fatalf("unexpected planner fallback: probes=%d posts=%d err=%v coverage=%+v", probes.Load(), posts.Load(), err, res.Coverage)
-			}
-			var httpErr *llm.HTTPError
-			if tc.transient {
-				if !errors.As(err, &httpErr) || httpErr.StatusCode != tc.status || httpErr.RetryAfter != 120*time.Second {
-					t.Fatalf("lost probe status or Retry-After: %v", err)
-				}
-			} else if !errors.As(err, new(*llm.MagpieIdentityError)) {
-				t.Fatalf("missing identity refusal: %v", err)
-			}
-			if llm.IsTransientError(err) != tc.transient || llm.IsFailoverEligibleError(err) != tc.transient || strings.Contains(err.Error(), tc.body) {
-				t.Fatalf("unexpected probe classification or leaked response: %v", err)
-			}
-		})
 	}
 }

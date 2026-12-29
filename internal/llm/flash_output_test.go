@@ -3,7 +3,7 @@ package llm
 import "testing"
 
 func TestFlashChatOutputFields(t *testing.T) {
-	const model = "group/deepseek-v4.1-flash"
+	const model = "vendor/deepseek-v4.1-flash"
 	for _, tc := range []struct {
 		name, model, effort                 string
 		limit                               int
@@ -13,7 +13,7 @@ func TestFlashChatOutputFields(t *testing.T) {
 		{"explicit small limit", model, "none", 64, float64(64), nil, "none"},
 		{"explicit large limit", model, "high", 48_000, float64(48_000), nil, "high"},
 		{"bounded replay", model, "", 8192, float64(8192), nil, "low"},
-		{"other model", "group/another-model", "", 2048, nil, float64(2048), nil},
+		{"other model", "vendor/another-model", "", 2048, nil, float64(2048), nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := captureWireRequest(t, ProtocolOpenAIChat, Request{Model: tc.model, Effort: tc.effort, MaxTokens: tc.limit})
@@ -29,14 +29,14 @@ func TestFlashToolChoiceNoneBreaksCache(t *testing.T) {
 		name, protocol, model string
 		want                  bool
 	}{
-		{"chat default group", ProtocolOpenAIChat, "remote-magpie/group/deepseek-v4.1-flash", true},
+		{"chat nested model", ProtocolOpenAIChat, "gateway/vendor/deepseek-v4.1-flash", true},
 		{"empty protocol direct", "", "deepseek-v4.1-flash", true},
-		{"case insensitive", ProtocolOpenAIChat, "group/DeepSeek-V4.1-Flash", true},
-		{"responses protocol", ProtocolOpenAIResponses, "remote-magpie/group/deepseek-v4.1-flash", false},
-		{"anthropic protocol", ProtocolAnthropic, "remote-magpie/group/deepseek-v4.1-flash", false},
-		{"different suffix", ProtocolOpenAIChat, "group/deepseek-v4.1-flash-preview", false},
+		{"case insensitive", ProtocolOpenAIChat, "vendor/DeepSeek-V4.1-Flash", true},
+		{"responses protocol", ProtocolOpenAIResponses, "gateway/vendor/deepseek-v4.1-flash", false},
+		{"anthropic protocol", ProtocolAnthropic, "gateway/vendor/deepseek-v4.1-flash", false},
+		{"different suffix", ProtocolOpenAIChat, "vendor/deepseek-v4.1-flash-preview", false},
 		{"trailing segment", ProtocolOpenAIChat, "deepseek-v4.1-flash/other", false},
-		{"other model", ProtocolOpenAIChat, "group/gpt-6.3-astra", false},
+		{"other model", ProtocolOpenAIChat, "vendor/gpt-6.3-astra", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := &Client{Provider: Provider{Protocol: tc.protocol}}

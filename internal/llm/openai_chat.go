@@ -19,17 +19,16 @@ import (
 	"github.com/charmbracelet/openai-go/packages/param"
 	"github.com/charmbracelet/openai-go/packages/ssestream"
 	"github.com/charmbracelet/openai-go/shared"
-	"github.com/klarkxy/margo/internal/store"
 )
 
-// NeedsBoundedOutput identifies Chat routes where the gateway's implicit
-// completion limit can be much larger than a useful review turn. Match the
-// upstream model, including under group prefixes, never the selection alias.
+// NeedsBoundedOutput identifies Chat models where the implicit completion limit
+// can be much larger than a useful review turn. Match the upstream model name,
+// never the selection alias.
 func (c *Client) NeedsBoundedOutput(model string) bool {
 	return (c.Provider.Protocol == "" || c.Provider.Protocol == ProtocolOpenAIChat) && isDeepSeekFlash(model)
 }
 
-// ToolChoiceNoneBreaksCache identifies Chat routes where sending
+// ToolChoiceNoneBreaksCache identifies Chat models where sending
 // tool_choice="none" strips historical reasoning_content or invalidates the
 // KV prefix on the server, so callers should enforce tool-free turns locally.
 func (c *Client) ToolChoiceNoneBreaksCache(model string) bool {
@@ -40,11 +39,10 @@ func isDeepSeekFlash(model string) bool {
 	return strings.EqualFold(model[strings.LastIndexByte(model, '/')+1:], "deepseek-v4.1-flash")
 }
 
-func supportsChatCacheKey(p Provider, model string) bool {
+func supportsChatCacheKey(model string) bool {
 	base := model[strings.LastIndexByte(model, '/')+1:]
 	return strings.HasPrefix(strings.ToLower(base), "grok-") ||
-		isDeepSeekFlash(model) ||
-		p.Name == store.LocalMagpieProviderName
+		isDeepSeekFlash(model)
 }
 
 const (
@@ -310,15 +308,14 @@ func (b *chatSSEBoundary) wrap(rc io.ReadCloser) io.ReadCloser {
 }
 
 type chatStreamState struct {
-	openCalls     chatToolStream
-	usageMu       sync.Mutex
-	usage         chatUsageAccumulator
-	usageDirty    bool
-	finishReason  string
-	hasContent    bool
-	hasReasoning  bool
-	sawToolCalls  bool
-	answerStarted bool
+	openCalls    chatToolStream
+	usageMu      sync.Mutex
+	usage        chatUsageAccumulator
+	usageDirty   bool
+	finishReason string
+	hasContent   bool
+	hasReasoning bool
+	sawToolCalls bool
 }
 
 func (s *chatStreamState) recordUsage(u chatUsage) Usage {
@@ -375,10 +372,10 @@ func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Ev
 	session := effectiveSessionID(req)
 	idle := c.idleTimeout(req.IdleTimeout)
 
-	// Grok, DeepSeek Flash, and local Magpie routes support prompt_cache_key
-	// for sticky cache affinity on Chat Completions. Other compatible endpoints
-	// can reject unknown fields, so keep their request shape intact.
-	withKey := supportsChatCacheKey(c.Provider, req.Model) && !c.isFieldRejected(ProtocolOpenAIChat, "prompt_cache_key", req.Model)
+	// Grok and DeepSeek Flash support prompt_cache_key for sticky cache
+	// affinity on Chat Completions. Other compatible endpoints can reject
+	// unknown fields, so keep their request shape intact.
+	withKey := supportsChatCacheKey(req.Model) && !c.isFieldRejected(ProtocolOpenAIChat, "prompt_cache_key", req.Model)
 	effort := req.Effort
 	if req.MaxTokens > 0 && isDeepSeekFlash(req.Model) && effort == "" {
 		// A stream replay can clear low effort. Omitting it would select the
@@ -496,7 +493,6 @@ func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Ev
 			for _, choice := range chunk.Choices {
 				if choice.Delta.Content != "" {
 					st.hasContent = true
-					st.answerStarted = st.answerStarted || strings.TrimSpace(choice.Delta.Content) != ""
 				}
 				for _, tc := range choice.Delta.ToolCalls {
 					if !st.openCalls.delta(int(tc.Index), tc.ID, tc.Function.Name, tc.Function.Arguments, emitPart) {
@@ -504,7 +500,6 @@ func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Ev
 					}
 					if len(st.openCalls.order) > 0 {
 						st.sawToolCalls = true
-						st.answerStarted = true
 					}
 				}
 				if choice.FinishReason != "" {
@@ -698,9 +693,7 @@ func (c *openAIChatConsumer) MapError(err error, emit func(Event, error) bool) e
 				return nil
 			}
 		}
-		se := chatStreamError(raw, c.apiKey)
-		se.answerStarted = c.state.answerStarted
-		return se
+		return chatStreamError(raw, c.apiKey)
 	}
 	return mapFantasyStreamError(c.ctx, "openai chat", err)
 }

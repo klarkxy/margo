@@ -404,22 +404,14 @@ func TestSurveyUsesLastQuestionSectionAndAcceptsNA(t *testing.T) {
 	}
 }
 
-type surveyWireClient struct {
-	*llm.Client
-	scoped bool
-}
-
-func (c surveyWireClient) EffortScopedCache(string) bool { return c.scoped }
-
 func TestSurveyCompletionFitsAnthropicWireBudget(t *testing.T) {
 	for _, tc := range []struct {
-		name                            string
-		window                          int
-		scoped, wantRetry, wantThinking bool
+		name         string
+		window       int
+		wantThinking bool
 	}{
-		{"disable thinking to fit", 32768, false, true, false},
-		{"preserve effort when it fits", 64000, false, true, true},
-		{"cannot change scoped effort", 32768, true, false, false},
+		{"disable thinking to fit", 32768, false},
+		{"preserve effort when it fits", 64000, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			type payload struct {
@@ -451,19 +443,13 @@ func TestSurveyCompletionFitsAnthropicWireBudget(t *testing.T) {
 				writeAnthropicSSE(w, `{"type":"message_stop"}`)
 			}))
 			defer server.Close()
-			client := surveyWireClient{Client: &llm.Client{Provider: llm.Provider{Protocol: llm.ProtocolAnthropic, BaseURL: server.URL}, HTTPClient: server.Client()}, scoped: tc.scoped}
+			client := &llm.Client{Provider: llm.Provider{Protocol: llm.ProtocolAnthropic, BaseURL: server.URL}, HTTPClient: server.Client()}
 			res, err := runSurveyWithCompletion(t.Context(), client, agent.RunConfig{Model: "fake", Effort: "high", ContextWindow: tc.window}, []llm.Part{{Kind: llm.PartText, Text: "Survey."}})
 			if len(requests) == 0 {
 				t.Fatalf("no model request: %v", err)
 			}
 			if first := <-requests; first.MaxTokens != 25600 || first.Thinking == nil {
 				t.Fatalf("expected high thinking budget: %+v", first)
-			}
-			if !tc.wantRetry {
-				if !errors.Is(err, errIncompleteSurvey) || len(requests) != 0 || res.Stats.StopReason != agent.StopReasonContextWindow {
-					t.Fatalf("scoped effort overflow: err=%v extra=%d stats=%+v", err, len(requests), res.Stats)
-				}
-				return
 			}
 			if err != nil || len(requests) != 1 || res.Text != completeSurvey {
 				t.Fatalf("completion failed: err=%v extra=%d", err, len(requests))
@@ -541,7 +527,7 @@ func TestFlashSurveyFitsReducedRepairWindow(t *testing.T) {
 		cut := truncatedWrapUpReply()
 		cut[1].Usage = &llm.Usage{CacheRead: 30000, Output: 2}
 		client := flashWindowSurveyStream{&wrapUpScript{sequenceStreamer{responses: [][]llm.Event{cut, terminalEvents("", completeSurvey)}}}}
-		cfg := agent.RunConfig{Model: "remote-magpie/group/deepseek-v4.1-flash", Effort: "low", ContextWindow: 32000, MaxTokens: budget, MaxTurns: 5}
+		cfg := agent.RunConfig{Model: "gateway/deepseek-v4.1-flash", Effort: "low", ContextWindow: 32000, MaxTokens: budget, MaxTurns: 5}
 		res, err := runSurveyWithCompletion(t.Context(), client, cfg, []llm.Part{{Kind: llm.PartText, Text: "Survey."}})
 		if err != nil || res.Text != completeSurvey || len(client.requests) != 2 || res.Stats.FormatRetries != 1 || res.Usage.Total() != 30014 {
 			t.Fatalf("budget=%d calls=%d stats=%+v err=%v", budget, len(client.requests), res.Stats, err)

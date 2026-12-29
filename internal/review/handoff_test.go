@@ -192,7 +192,7 @@ func TestShouldSlimSurveyHistoryGating(t *testing.T) {
 	}
 }
 
-func TestAstraFanoutRequiresMeasuredSavingsAndKeepsWindowLimits(t *testing.T) {
+func TestMeasuredSurveyFanoutRequiresMeasuredSavingsAndKeepsWindowLimits(t *testing.T) {
 	common := CommonPrompts{Repository: "repo", Change: strings.Repeat("a", 184_000)}
 	survey := agent.Result{Text: strings.Repeat("facts ", 1_000)}
 	survey.Messages = []llm.Message{
@@ -204,11 +204,11 @@ func TestAstraFanoutRequiresMeasuredSavingsAndKeepsWindowLimits(t *testing.T) {
 		llm.TextMessage("assistant", survey.Text),
 	}
 	measured := llm.Usage{CacheRead: 52_000, UncachedInput: 3_000}
-	astra := Options{Model: "codex/gpt-6.3-astra", Client: &llm.Client{Provider: llm.Provider{Name: "magpie"}}}
-	surveyCache := astra.surveyCache
+	homeOpts := Options{Model: "test-model", Client: &llm.Client{Provider: llm.Provider{Name: "provider"}}}
+	surveyCache := homeOpts.surveyCache
 	oneTurn := agent.Stats{Turns: 1}
 	if (Options{}).surveyCache(true, agent.Stats{Turns: 1, StreamDrops: 1}, measured) != (plannerCache{warm: true}) {
-		t.Fatal("other endpoints inherited the Astra policy")
+		t.Fatal("stream drops should prevent verified input measurement")
 	}
 	warm := surveyCache(true, oneTurn, measured)
 	for _, tc := range []struct {
@@ -217,21 +217,21 @@ func TestAstraFanoutRequiresMeasuredSavingsAndKeepsWindowLimits(t *testing.T) {
 		cache          plannerCache
 		wantFull       bool
 	}{
-		{"hot", "magpie", 272_000, warm, true},
+		{"hot", "provider", 272_000, warm, true},
 		{"other provider warm measured", "other", 272_000, warm, true},
-		{"no fresh usage", "magpie", 272_000, plannerCache{warm: true}, false},
-		{"expired", "magpie", 272_000, surveyCache(false, oneTurn, measured), false},
-		{"multiple planner turns", "magpie", 272_000, surveyCache(true, agent.Stats{Turns: 2}, measured), false},
-		{"different effort on retry", "magpie", 272_000, surveyCache(true, agent.Stats{Turns: 1, StreamDrops: 1}, measured), false},
-		{"low reuse", "magpie", 272_000, surveyCache(true, oneTurn, llm.Usage{CacheRead: 32_000, UncachedInput: 23_000}), false},
-		{"reported prompt too large", "magpie", 272_000, surveyCache(true, oneTurn, llm.Usage{CacheRead: 95_000}), false},
-		{"window too small", "magpie", 100_000, warm, false},
-		{"reported input exceeds share", "magpie", 120_000, warm, false},
-		{"1M flash window retains 250k survey", "magpie", 1_048_576, surveyCache(true, oneTurn, llm.Usage{CacheRead: 245_000, UncachedInput: 5_000}), true},
-		{"1M flash window slims >400k survey", "magpie", 1_048_576, surveyCache(true, oneTurn, llm.Usage{CacheRead: 405_000, UncachedInput: 5_000}), false},
+		{"no fresh usage", "provider", 272_000, plannerCache{warm: true}, false},
+		{"expired", "provider", 272_000, surveyCache(false, oneTurn, measured), false},
+		{"multiple planner turns", "provider", 272_000, surveyCache(true, agent.Stats{Turns: 2}, measured), false},
+		{"different effort on retry", "provider", 272_000, surveyCache(true, agent.Stats{Turns: 1, StreamDrops: 1}, measured), false},
+		{"low reuse", "provider", 272_000, surveyCache(true, oneTurn, llm.Usage{CacheRead: 32_000, UncachedInput: 23_000}), false},
+		{"reported prompt too large", "provider", 272_000, surveyCache(true, oneTurn, llm.Usage{CacheRead: 95_000}), false},
+		{"window too small", "provider", 100_000, warm, false},
+		{"reported input exceeds share", "provider", 120_000, warm, false},
+		{"1M flash window retains 250k survey", "provider", 1_048_576, surveyCache(true, oneTurn, llm.Usage{CacheRead: 245_000, UncachedInput: 5_000}), true},
+		{"1M flash window slims >400k survey", "provider", 1_048_576, surveyCache(true, oneTurn, llm.Usage{CacheRead: 405_000, UncachedInput: 5_000}), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			opts := Options{Model: "codex/gpt-6.3-astra", EndpointModel: "//codex/gpt-6.3-astra", ContextWindow: tc.window,
+			opts := Options{Model: "test-model", EndpointModel: "provider/test-model", ContextWindow: tc.window,
 				surveyTaskText: "task", Client: &llm.Client{Provider: llm.Provider{Name: tc.provider}}}
 			history, full := directionHistory(opts, common, survey, 7, tc.cache)
 			home := history(opts.homeEndpoint())
@@ -245,8 +245,8 @@ func TestAstraFanoutRequiresMeasuredSavingsAndKeepsWindowLimits(t *testing.T) {
 		})
 	}
 	t.Run("resume without replaying worker turns", func(t *testing.T) {
-		opts := Options{Model: "codex/gpt-6.3-astra", ContextWindow: 272_000, surveyTaskText: "task",
-			Client: &llm.Client{Provider: llm.Provider{Name: "magpie"}}}
+		opts := Options{Model: "test-model", ContextWindow: 272_000, surveyTaskText: "task",
+			Client: &llm.Client{Provider: llm.Provider{Name: "provider"}}}
 		cps := NewCheckpointStore(t.TempDir())
 		key := strings.Repeat("e", 64)
 		cp := newCheckpointCoordinator(cps, key, opts.Model, false)

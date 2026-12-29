@@ -56,7 +56,6 @@ func toolDefs() []llm.ToolDef {
 				"inline_min_severity":{"type":"string","enum":["critical","error","warning","info"],"description":"Minimum severity posted as inline PR comments."},
 				"conservative_filter":{"type":"boolean","description":"Enable conservative secondary filtering."},
 				"generated_globs":{"type":"array","items":{"type":"string"},"description":"Glob patterns treated as generated files."},
-				"allow_local_magpie":{"type":"boolean","description":"Allow using a verified local Magpie gateway."},
 				"watch_interval":{"type":"string","description":"Watch poll interval duration, e.g. 2m."},
 				"watch_debounce":{"type":"string","description":"Delay after push before reviewing, e.g. 5m."},
 				"watch_job_timeout":{"type":"string","description":"Background job timeout duration, e.g. 45m."},
@@ -543,7 +542,6 @@ func (s *Service) toolUpdateSettings(ctx context.Context, msgID, toolID string, 
 		ConservativeFilter *bool    `json:"conservative_filter"`
 		GeneratedGlobs     []string `json:"generated_globs"`
 		HasGeneratedGlobs  bool     `json:"-"`
-		AllowLocalMagpie   *bool    `json:"allow_local_magpie"`
 
 		WatchInterval      *string `json:"watch_interval"`
 		WatchDebounce      *string `json:"watch_debounce"`
@@ -626,9 +624,6 @@ func (s *Service) toolUpdateSettings(ctx context.Context, msgID, toolID string, 
 	}
 	if in.HasGeneratedGlobs {
 		next.GeneratedGlobs = slices.Clone(in.GeneratedGlobs)
-	}
-	if in.AllowLocalMagpie != nil {
-		next.AllowLocalMagpie = *in.AllowLocalMagpie
 	}
 	if in.WatchInterval != nil {
 		next.Watch.Interval = strings.TrimSpace(*in.WatchInterval)

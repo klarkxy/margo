@@ -22,8 +22,8 @@ func (a *App) failureText(at *engine.AttemptView) string {
 	return firstLine(at.Error)
 }
 
-// Older daemons stored provider quota errors and reasoning-only completions
-// as transient failures. Preserve the original diagnostic in the timeline.
+// Older daemons stored provider quota errors as transient failures.
+// Preserve the original diagnostic in the timeline.
 func failureKey(at *engine.AttemptView) string {
 	if at == nil {
 		return ""
@@ -34,8 +34,6 @@ func failureKey(at *engine.AttemptView) string {
 		switch {
 		case legacyProviderQuota(message):
 			return "provider_quota"
-		case strings.Contains(message, "whole output spent on reasoning"):
-			return "reasoning_limit"
 		case strings.Contains(message, "final reply was cut off at the output length limit"):
 			return "output_limit"
 		case strings.Contains(message, "reached turn limit"), strings.Contains(message, "reached the turn limit"):
@@ -91,7 +89,7 @@ func modelFailure(at *engine.AttemptView) bool {
 	}
 	switch failureKey(at) {
 	case string(policy.ErrClassProviderStreamBreaker), string(policy.ErrClassProviderRejected), string(policy.ErrClassProviderQuota),
-		string(policy.ErrClassProviderTransient), "reasoning_limit", "output_limit":
+		string(policy.ErrClassProviderTransient), "output_limit":
 		return true
 	}
 	return false
@@ -99,10 +97,8 @@ func modelFailure(at *engine.AttemptView) bool {
 
 func init() {
 	register(map[string]msg{
-		"failure.reasoning_limit":         {"模型用完了输出额度，只返回了推理过程。请降低推理强度或换用其他模型。", "The model spent its output limit on reasoning and returned no answer. Try less reasoning or another model.", "出力上限まで推論が続き、回答がありません。推論強度を下げるか、別のモデルを選択してください。"},
 		"failure.output_limit":            {"模型的最终答复被截断，无法读取完整结果。请缩小审查范围或更换模型。", "The model's final answer was cut short. Review a smaller change or choose another model.", "最終回答が途中で切れました。レビュー範囲を絞るか、別のモデルを選択してください。"},
 		"failure.turn_limit":              {"达到审查轮次上限，部分检查未完成。请缩小审查范围。", "The review reached its turn limit with checks unfinished. Try a smaller scope.", "レビューのターン上限に達し、未完了の確認があります。対象を絞ってください。"},
-		"brief.reasoning_limit":           {"推理耗尽输出额度", "No answer after reasoning", "推論で出力上限に到達"},
 		"brief.output_limit":              {"答复被截断", "Answer truncated", "回答が途中で終了"},
 		"brief.turn_limit":                {"达到轮次上限", "Turn limit reached", "ターン上限"},
 		"brief.provider_quota":            {"模型额度已用完", "Provider quota exhausted", "モデルの上限に到達"},

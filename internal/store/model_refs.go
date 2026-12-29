@@ -2,7 +2,6 @@ package store
 
 import (
 	"fmt"
-	"os"
 	"slices"
 	"strings"
 )
@@ -31,18 +30,6 @@ func UnknownModelProvider(name string) error {
 	return fmt.Errorf("unknown model provider %q; use a configured provider name before the first slash", name)
 }
 
-func AllowsLocalMagpie(cfg Config) bool {
-	if cfg.AllowLocalMagpie {
-		return true
-	}
-	switch strings.ToLower(strings.TrimSpace(os.Getenv("MARGO_ALLOW_LOCAL_MAGPIE"))) {
-	case "1", "true", "yes":
-		return true
-	default:
-		return false
-	}
-}
-
 func ValidateModelSelection(cfg Config, model string) error {
 	if IsPoolSyntax(model) {
 		members, _, _, err := ExpandModelCandidates(cfg, model)
@@ -63,9 +50,6 @@ func validateConcreteModelSelection(cfg Config, model string) error {
 	name, _, err := ParseModelSelection(model)
 	if err != nil || name == "" {
 		return err
-	}
-	if len(cfg.Providers) == 0 && name == LocalMagpieProviderName && AllowsLocalMagpie(cfg) {
-		return nil
 	}
 	for _, provider := range cfg.Providers {
 		if provider.Name == name {
@@ -196,9 +180,6 @@ func CanonicalModelEndpoint(cfg Config, selection string) string {
 			return modelID
 		}
 		return cfg.Providers[0].Name + "/" + modelID
-	}
-	if AllowsLocalMagpie(cfg) {
-		return LocalMagpieProviderName + "/" + modelID
 	}
 	return modelID
 }

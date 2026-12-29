@@ -1,15 +1,9 @@
 package llm
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
-	"sync/atomic"
 	"testing"
-	"time"
-
-	"github.com/klarkxy/margo/internal/store"
 )
 
 func countAnthropicBreakpoints(payload map[string]any) int {
@@ -84,51 +78,6 @@ func TestAnthropicCacheBreakpointBudgetWithSurveyHistory(t *testing.T) {
 	payload2 := captureWireRequest(t, ProtocolAnthropic, req)
 	if got := countAnthropicBreakpoints(payload2); got > 4 {
 		t.Fatalf("expected at most 4 breakpoints even with extra Cache flags, got %d", got)
-	}
-}
-
-func TestListMagpieModelsTTLCacheAndUnknownModelPenetration(t *testing.T) {
-	store.IsolateUserDirsForTest(t)
-	ResetMagpieCache()
-	origTTL := magpieCacheTTL
-	magpieCacheTTL = 5 * time.Minute
-	t.Cleanup(func() {
-		magpieCacheTTL = origTTL
-		ResetMagpieCache()
-	})
-
-	var calls atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		n := calls.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		if n == 1 {
-			_, _ = w.Write([]byte(`{"data":[{"id":"model-a","tool_call":true,"context_window":128000,"native_endpoints":["/v1/responses"]}]}`))
-			return
-		}
-		_, _ = w.Write([]byte(`{"data":[{"id":"model-a","tool_call":true,"context_window":128000,"native_endpoints":["/v1/responses"]},{"id":"model-b","tool_call":true,"context_window":200000,"native_endpoints":["/v1/messages"]}]}`))
-	}))
-	defer srv.Close()
-
-	cfg := store.Config{
-		Providers: []store.ProviderConfig{{Name: "magpie", BaseURL: srv.URL}},
-	}
-	r1, err := ClientForModel(context.Background(), cfg, "magpie/model-a")
-	if err != nil || r1.ContextWindow != 128000 || r1.Protocol != ProtocolOpenAIResponses {
-		t.Fatalf("unexpected first resolve: %+v, err=%v", r1, err)
-	}
-	r2, err := ClientForModel(context.Background(), cfg, "magpie/model-a")
-	if err != nil || r2.ContextWindow != 128000 {
-		t.Fatalf("unexpected second resolve: %+v, err=%v", r2, err)
-	}
-	if got := calls.Load(); got != 1 {
-		t.Fatalf("expected 1 HTTP call (cached), got %d", got)
-	}
-	r3, err := ClientForModel(context.Background(), cfg, "magpie/model-b")
-	if err != nil || r3.ContextWindow != 200000 || r3.Protocol != ProtocolAnthropic {
-		t.Fatalf("unexpected penetrated resolve: %+v, err=%v", r3, err)
-	}
-	if got := calls.Load(); got != 2 {
-		t.Fatalf("expected 2 HTTP calls after cache miss penetration, got %d", got)
 	}
 }
 

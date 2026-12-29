@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"github.com/ELY-Open-Source/CrychicUI/button"
-	cuiChoice "github.com/ELY-Open-Source/CrychicUI/choice"
 	"github.com/ELY-Open-Source/CrychicUI/input"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -37,7 +36,7 @@ func (a *App) providerMatches(name string) bool {
 			return slices.Contains(a.cfg.base.Providers, p)
 		}
 	}
-	return name == store.LocalMagpieProviderName && len(a.cfg.work.Providers) == 0 && len(a.cfg.base.Providers) == 0 && a.cfg.work.AllowLocalMagpie == a.cfg.base.AllowLocalMagpie
+	return false
 }
 
 func (a *App) providersView() {
@@ -65,26 +64,10 @@ func (a *App) providersView() {
 				a.providerRow(p, j)
 				shown = true
 			}
-			if len(cfg.Providers) == 0 {
-				for _, p := range a.snap.Providers {
-					if p.Name == store.LocalMagpieProviderName {
-						a.providerRow(store.ProviderConfig{Name: p.Name, BaseURL: p.BaseURL, Protocol: p.Protocol}, -1)
-						shown = true
-					}
-				}
-			}
 			if !shown {
 				muted(a.T("model.emptyProviders"))
 			}
 		})
-	})
-	magpieSig := bindSignal(a, &cfg.AllowLocalMagpie)
-	ui.Row().Style(fillW, s.Gap(sp2), s.Padding(sp2, 0), s.Align(s.Center)).Children(func() {
-		cuiChoice.Toggle(a.T("model.magpie"), magpieSig).OnChange(func() {
-			cfg.AllowLocalMagpie = magpieSig.Peek()
-			a.bump()
-		})
-		infoTip(a.T("model.magpieHint"))
 	})
 }
 
@@ -512,7 +495,7 @@ func (a *App) providerDialogs() {
 func init() {
 	register(map[string]msg{
 		"model.providers":      {"供应商", "Providers", "プロバイダー"},
-		"model.emptyProviders": {"尚未配置供应商，请先添加一个网关或开启本机 Magpie。", "No providers configured yet. Add a provider or enable local Magpie.", "プロバイダーが未設定です。プロバイダーを追加するかローカル Magpie を有効にしてください。"},
+		"model.emptyProviders": {"尚未配置供应商，请先添加一个供应商或网关。", "No providers configured yet. Add a provider to get started.", "プロバイダーが未設定です。プロバイダーを追加してください。"},
 		"model.name":           {"名称", "Name", "名前"},
 		"model.new":            {"添加供应商", "Add provider", "プロバイダーを追加"},
 		"model.url":            {"服务地址", "Base URL", "ベース URL"},
@@ -522,8 +505,6 @@ func init() {
 		"model.noKey":          {"未配置密钥", "No API key", "キー未設定"},
 		"model.saveFirst":      {"待保存", "Unsaved", "未保存"},
 		"model.nextKey":        {"保存配置后，可以在供应商旁设置系统密钥、获取模型或测试连接。", "Save the configuration to set a key, fetch models or test the provider.", "設定を保存するとキーの設定やモデルの取得、接続のテストができます。"},
-		"model.magpie":         {"允许本机 Magpie", "Allow local Magpie", "ローカル Magpie を許可"},
-		"model.magpieHint":     {"允许服务使用已验证的本机 Magpie 网关", "Allow the service to use a verified local Magpie gateway", "確認済みのローカル Magpie を使用します"},
 		"model.keyHint":        {"密钥立即写入系统凭据库，不写入配置文件。", "Keys are saved immediately in the system credential store.", "キーはシステムの資格情報に直接保存されます。"},
 		"model.keyError":       {"密钥操作失败，请检查系统凭据库", "Check the system credential store and try again", "資格情報を確認して再試行してください"},
 		"model.removeKey":      {"移除已存密钥", "Remove saved key", "保存済みキーを削除"},

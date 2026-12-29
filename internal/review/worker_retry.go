@@ -98,7 +98,6 @@ func shouldRetryWorkerInPass(ctx context.Context, opts Options, slot agentSlot, 
 	}
 	if errors.Is(err, llm.ErrMissingAPIKey) ||
 		errors.Is(err, errWorkerWindow) ||
-		errors.As(err, new(*llm.MagpieIdentityError)) ||
 		errors.As(err, new(*llm.RequestError)) ||
 		errors.As(err, new(*ReportedAuthError)) {
 		return 0, false
@@ -175,8 +174,8 @@ func waitWorkerRetry(ctx context.Context, delay time.Duration) error {
 	}
 }
 
-func shouldStepDownWorkerRetryEffort(client agent.Streamer, model string, err error) bool {
-	return errors.As(err, new(*llm.StreamBreakerError)) && !agent.EffortScopedCache(client, model)
+func shouldStepDownWorkerRetryEffort(err error) bool {
+	return errors.As(err, new(*llm.StreamBreakerError))
 }
 
 func capWorkerRetryEffort(effort string) string {

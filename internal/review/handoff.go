@@ -108,12 +108,6 @@ type plannerCache struct {
 }
 
 func (opts Options) surveyCache(warm bool, stats agent.Stats, usage llm.Usage) plannerCache {
-	// On effort-scoped caches, a stream-drop replay can change the effort,
-	// hence the prefix partition. The response then says nothing about the
-	// original reviewers' cache.
-	if stats.StreamDrops > 0 && agent.EffortScopedCache(opts.Client, opts.Model) {
-		return plannerCache{}
-	}
 	p := plannerCache{warm: warm}
 	if warm && stats.Turns == 1 && stats.StreamDrops == 0 && usage.CacheHitRate() >= handoffWarmPlannerHitRate {
 		p.verifiedInput = usage.CacheRead + usage.UncachedInput + usage.CacheWrite

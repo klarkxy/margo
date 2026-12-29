@@ -36,9 +36,9 @@ func (f *metricsTestClient) Live(context.Context) (api.LiveSnapshot, error) {
 func sampleLiveWorkers() api.LiveSnapshot {
 	now := time.Now()
 	return api.LiveSnapshot{Workers: []review.LiveWorker{
-		{ID: "active", AttemptID: "att-run", State: review.WorkerTool, Label: "HTTP slot restoration", Model: "magpie/remote-magpie/group/deepseek-v4.1-flash", Turn: 8, UpdatedAt: now, ActiveTools: []string{"read_file"}},
-		{ID: "waiting", AttemptID: "att-run", State: review.WorkerQueued, Label: "Worker scheduling", Model: "magpie/codex/gpt-6.3-astra", UpdatedAt: now.Add(-time.Minute)},
-		{ID: "failed", AttemptID: "att-run", State: review.WorkerFailed, Label: "Queue replay", Model: "magpie/codex/gpt-6.3-astra", Turn: 3, Error: "HTTP 429: usage_limit_reached", UpdatedAt: now.Add(-time.Minute)},
+		{ID: "active", AttemptID: "att-run", State: review.WorkerTool, Label: "HTTP slot restoration", Model: "deepseek/deepseek-v4.1-flash", Turn: 8, UpdatedAt: now, ActiveTools: []string{"read_file"}},
+		{ID: "waiting", AttemptID: "att-run", State: review.WorkerQueued, Label: "Worker scheduling", Model: "openai/gpt-6.3-astra", UpdatedAt: now.Add(-time.Minute)},
+		{ID: "failed", AttemptID: "att-run", State: review.WorkerFailed, Label: "Queue replay", Model: "openai/gpt-6.3-astra", Turn: 3, Error: "HTTP 429: usage_limit_reached", UpdatedAt: now.Add(-time.Minute)},
 		{ID: "other", AttemptID: "other", State: review.WorkerRunning, Label: "Unrelated job"},
 	}}
 }
@@ -123,7 +123,7 @@ func TestLiveRefreshRejectsStaleWorkersAndRecovers(t *testing.T) {
 		tt.Frame()
 	}
 	refresh()
-	a.openPR("klarkxy/margo", 414)
+	a.openPR("example/core", 414)
 	syncFrame(a, tt)
 	refresh()
 	if !tt.HasText(a.Tf("pr.progress", 1, 1)) || !tt.HasText("read_file") || tt.HasText("Unrelated job") || !tt.HasText("HTTP 429") {
@@ -254,7 +254,7 @@ func TestLivePollDuringFrameAndOnExit(t *testing.T) {
 	f := sampleClient()
 	f.live = sampleLiveWorkers()
 	a, tt := newWindow(t, f)
-	a.openPR("klarkxy/margo", 414)
+	a.openPR("example/core", 414)
 	syncFrame(a, tt)
 	refresh := func() {
 		t.Helper()
@@ -290,7 +290,7 @@ func TestLivePollDuringFrameAndOnExit(t *testing.T) {
 	if !tt.HasText("read_file") {
 		t.Fatal("live data did not reload on return")
 	}
-	a.openPR("fei-craft/ds-bot", 4616)
+	a.openPR("acme/web-app", 4616)
 	syncFrame(a, tt)
 	refresh()
 	if a.hints.live || a.last.LiveLoaded || len(a.last.Live.Workers) != 0 {

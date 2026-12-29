@@ -247,12 +247,12 @@ func TestFantasyMultiTurnToolsAndReasoningRoundTrip(t *testing.T) {
 		}
 		var saved TurnCheckpoint
 		client := &llm.Client{
-			Provider:    llm.Provider{Name: "magpie", Protocol: llm.ProtocolOpenAIResponses, BaseURL: srv.URL, APIKey: "k"},
+			Provider:    llm.Provider{Name: "gateway", Protocol: llm.ProtocolOpenAIResponses, BaseURL: srv.URL, APIKey: "k"},
 			HTTPClient:  srv.Client(),
 			IdleTimeout: 5 * time.Second,
 		}
 		res, err := Run(t.Context(), client, RunConfig{
-			Model:        "codex/gpt-6.3-astra",
+			Model:        "vendor/gpt-6.3-astra",
 			System:       "system L0",
 			Effort:       "medium",
 			Tools:        []Tool{lookup},
@@ -283,7 +283,7 @@ func TestFantasyMultiTurnToolsAndReasoningRoundTrip(t *testing.T) {
 			t.Fatalf("turn 2 store = %#v, want false", turn2["store"])
 		}
 		input := turn2["input"].([]any)
-		// Astra split: input[0]=(L1,L2), input[1]=(L3), input[2]=reasoning(rs_1), input[3]=commentary msg, input[4..5]=function_calls, input[6..7]=function_call_outputs
+		// input[0]=(L1,L2,L3), input[1]=reasoning(rs_1), input[2]=commentary msg, input[3..4]=function_calls, input[5..6]=function_call_outputs
 		var foundReasIdx, foundFCIdx, foundMsgIdx int
 		foundReasIdx, foundFCIdx, foundMsgIdx = -1, -1, -1
 		for i, item := range input {
@@ -327,12 +327,12 @@ func TestFantasyMultiTurnToolsAndReasoningRoundTrip(t *testing.T) {
 		}))
 		defer resumeSrv.Close()
 		resumeClient := &llm.Client{
-			Provider:    llm.Provider{Name: "magpie", Protocol: llm.ProtocolOpenAIResponses, BaseURL: resumeSrv.URL, APIKey: "k"},
+			Provider:    llm.Provider{Name: "gateway", Protocol: llm.ProtocolOpenAIResponses, BaseURL: resumeSrv.URL, APIKey: "k"},
 			HTTPClient:  resumeSrv.Client(),
 			IdleTimeout: 5 * time.Second,
 		}
 		// Same model resumes with inline encrypted_content preserved.
-		for _, err := range resumeClient.Stream(t.Context(), llm.Request{Model: "codex/gpt-6.3-astra", System: "system L0", Messages: restored.Messages}) {
+		for _, err := range resumeClient.Stream(t.Context(), llm.Request{Model: "vendor/gpt-6.3-astra", System: "system L0", Messages: restored.Messages}) {
 			if err != nil {
 				t.Fatalf("same-model resume stream failed: %v", err)
 			}

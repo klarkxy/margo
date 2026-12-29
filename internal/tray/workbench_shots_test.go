@@ -31,10 +31,10 @@ func TestWorkbenchShots(t *testing.T) {
 		lang    string
 		prepare func(*App)
 	}{
-		{"draft", PagePRs, "en", func(a *App) { a.openPR("klarkxy/dorothy", 7) }},
+		{"draft", PagePRs, "en", func(a *App) { a.openPR("example/chat", 7) }},
 		{"history-small", PageHistory, "zh", showSampleHistory},
 		{"manual", PagePRs, "ja", func(a *App) { a.prs.manual.open = true }},
-		{"reviewing", PagePRs, "zh", func(a *App) { a.openPR("klarkxy/margo", 414) }},
+		{"reviewing", PagePRs, "zh", func(a *App) { a.openPR("example/core", 414) }},
 		{"directions-small", PagePRs, "zh", showSampleDirections},
 		{"directions-retrying", PagePRs, "zh", showSampleRetryingWorkers},
 		{"worker-stream-small", PagePRs, "zh", showSampleWorkerStream},
@@ -88,13 +88,13 @@ func TestWorkbenchShots(t *testing.T) {
 			showScope(a, queueFailed)
 		}},
 		{"workers", PagePRs, "zh", func(a *App) {
-			a.openPR("klarkxy/margo", 414)
+			a.openPR("example/core", 414)
 			s := *a.snap
 			s.Live, s.LiveLoaded = sampleLiveWorkers(), true
 			a.snap = &s
 		}},
 		{"workers-error", PagePRs, "zh", func(a *App) {
-			a.openPR("klarkxy/margo", 414)
+			a.openPR("example/core", 414)
 			s := *a.snap
 			s.LiveErr = errors.New("unavailable")
 			s.Items = append([]PRItem(nil), s.Items...)
@@ -149,13 +149,13 @@ func TestWorkbenchShots(t *testing.T) {
 		}},
 		{"assistant-empty", PageAssistant, "zh", func(a *App) {}},
 		{"assistant-chat-small", PageAssistant, "zh", populateSampleAssistantChat},
-		{"repo-detail", PageRepos, "zh", func(a *App) { a.repos.selected = "Fei-Craft/DS-Bot" }},
-		{"repo-expanded", PageRepos, "en", func(a *App) { a.repos.selected, a.repos.reviewOpen = "Fei-Craft/DS-Bot", true }},
+		{"repo-detail", PageRepos, "zh", func(a *App) { a.repos.selected = "Acme/Web-App" }},
+		{"repo-expanded", PageRepos, "en", func(a *App) { a.repos.selected, a.repos.reviewOpen = "Acme/Web-App", true }},
 		{"rules", PageRepos, "zh", func(a *App) { a.repos.tab = 1 }},
 		{"edit-rule", PageRepos, "en", func(a *App) { a.repos.tab = 1; a.editRule(0) }},
 		{"discover", PageRepos, "ja", func(a *App) {
 			a.repos.editorRev, a.repos.discovery = a.cfg.revision, true
-			a.repos.owners = []string{"klarkxy"}
+			a.repos.owners = []string{"example"}
 		}},
 		{"settings-review", PageSettings, "zh", func(a *App) { a.settings.jump = "review" }},
 		{"settings-reviewer", PageSettings, "zh", func(a *App) { a.settings.search = "方向审查" }},
@@ -170,7 +170,7 @@ func TestWorkbenchShots(t *testing.T) {
 			a.repos.inviteIdentity, a.repos.invite = a.invitationLogin(), true
 		}},
 		{"cancel-review", PagePRs, "ja", func(a *App) {
-			a.openPR("klarkxy/margo", 414)
+			a.openPR("example/core", 414)
 			it, _ := a.selectedPR()
 			a.askReview(it, "stop")
 		}},
@@ -224,9 +224,9 @@ func TestWorkbenchShots(t *testing.T) {
 }
 func sampleBatch(a *App) batchView {
 	return batchView{open: true, revision: a.snap.Config.Revision, id: "sample", excluded: map[string]bool{}, preview: engine.BatchPreview{ID: "sample-preview", Account: a.identity(), Retryable: 1, Verify: 1, Items: []engine.BatchItem{
-		{Key: mustKey("fei-craft/ds-bot#4616"), Status: "ready", AttemptID: "one", Head: "aaa111"},
-		{Key: mustKey("klarkxy/doro#12"), Status: "verify", AttemptID: "two", Head: "bbb222"},
-		{Key: mustKey("klarkxy/margo#414"), Status: "skipped", Reason: "head_changed", AttemptID: "three", Head: "ccc333"},
+		{Key: mustKey("acme/web-app#4616"), Status: "ready", AttemptID: "one", Head: "aaa111"},
+		{Key: mustKey("example/cli#12"), Status: "verify", AttemptID: "two", Head: "bbb222"},
+		{Key: mustKey("example/core#414"), Status: "skipped", Reason: "head_changed", AttemptID: "three", Head: "ccc333"},
 	}}}
 }
 
@@ -239,7 +239,7 @@ func populateSampleAssistantChat(a *App) {
 				ID:        "m1",
 				Role:      "user",
 				CreatedAt: now,
-				Blocks:    []assistant.Block{{Kind: assistant.BlockText, Text: "把并发改成 2、审查强度设为标准，顺便给 klarkxy/margo 开启自动发布。"}},
+				Blocks:    []assistant.Block{{Kind: assistant.BlockText, Text: "把并发改成 2、审查强度设为标准，顺便给 example/core 开启自动发布。"}},
 			},
 			{
 				ID:        "m2",
@@ -266,12 +266,12 @@ func populateSampleAssistantChat(a *App) {
 							ID:      "cfm-1",
 							Action:  assistant.ConfirmActionConfigAutoPost,
 							Title:   "Confirm automatic publication scope",
-							Summary: "This change enables automatic GitHub posting for klarkxy/margo.",
-							Details: []string{"Publishing as @margorita", "+ klarkxy/margo", "repo:klarkxy/margo: watch=follow -> watch=include, auto_post=true"},
+							Summary: "This change enables automatic GitHub posting for example/core.",
+							Details: []string{"Publishing as @reviewer", "+ example/core", "repo:example/core: watch=follow -> watch=include, auto_post=true"},
 							Danger:  true,
 						},
 					}},
-					{Kind: assistant.BlockText, Text: "已经将全局 **并发** 调整为 `2`，**审查强度** 设为 `medium`。\n\n为 `klarkxy/margo` 开启自动发布涉及直接向 GitHub 提交评论，请核对上方确认卡片后点击 **确认执行**。"},
+					{Kind: assistant.BlockText, Text: "已经将全局 **并发** 调整为 `2`，**审查强度** 设为 `medium`。\n\n为 `example/core` 开启自动发布涉及直接向 GitHub 提交评论，请核对上方确认卡片后点击 **确认执行**。"},
 				},
 			},
 		},
@@ -290,7 +290,7 @@ func init() {
 	extraShots["directions"] = showSampleDirections
 	extraShots["worker-stream"] = showSampleWorkerStream
 	extraShots["assistant-chat"] = func(a *App) { a.page = string(PageAssistant); populateSampleAssistantChat(a) }
-	extraShots["repo-open"] = func(a *App) { a.page = string(PageRepos); a.repos.selected = "Fei-Craft/DS-Bot" }
-	extraShots["pr-draft"] = func(a *App) { a.openPR("klarkxy/dorothy", 7); a.OpenURL = func(string) error { return nil } }
+	extraShots["repo-open"] = func(a *App) { a.page = string(PageRepos); a.repos.selected = "Acme/Web-App" }
+	extraShots["pr-draft"] = func(a *App) { a.openPR("example/chat", 7); a.OpenURL = func(string) error { return nil } }
 	extraShots["settings-providers"] = func(a *App) { a.page = string(PageSettings); a.settings.jump = "models" }
 }

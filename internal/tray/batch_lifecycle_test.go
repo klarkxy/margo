@@ -196,7 +196,7 @@ func TestBatchStaleReceiptCanExit(t *testing.T) {
 
 func TestBatchStartupDiscoveryAndAccountBoundaries(t *testing.T) {
 	f := &batchTestClient{fakeClient: sampleClient(), draftErr: errors.New("drafts failed")}
-	f.index = engine.BatchIndex{Account: "margorita", IDs: []string{"one", "two"}}
+	f.index = engine.BatchIndex{Account: "reviewer", IDs: []string{"one", "two"}}
 	f.receipts = map[string]engine.BatchProgress{
 		"one": {Account: f.index.Account, BatchID: "one", Stopped: true},
 		"two": {Account: f.index.Account, BatchID: "two"},
@@ -235,7 +235,7 @@ func TestBatchStartupDiscoveryAndAccountBoundaries(t *testing.T) {
 func TestBatchUnknownReceiptRejectsWrongAccountOrID(t *testing.T) {
 	for _, result := range []engine.BatchProgress{
 		{Account: "other", BatchID: "sample", Done: true},
-		{Account: "margorita", BatchID: "other", Done: true},
+		{Account: "reviewer", BatchID: "other", Done: true},
 		{},
 	} {
 		a, f := batchApp()

@@ -295,43 +295,10 @@ func providerStatusForConfig(provider store.ProviderConfig) ProviderStatus {
 	return status
 }
 
-func magpieProviderStatus(provider llm.Provider) ProviderStatus {
-	return ProviderStatus{
-		Name:      provider.Name,
-		Protocol:  provider.Protocol,
-		BaseURL:   provider.BaseURL,
-		APIKeyEnv: provider.APIKeyEnv,
-		KeySource: "magpie",
-	}
-}
-
-func providerStatuses(ctx context.Context, cfg store.Config) []ProviderStatus {
+func providerStatuses(cfg store.Config) []ProviderStatus {
 	statuses := make([]ProviderStatus, 0, len(cfg.Providers))
-	if len(cfg.Providers) > 0 {
-		for _, provider := range cfg.Providers {
-			st := providerStatusForConfig(provider)
-			if st.KeySource == "none" && provider.Name == store.LocalMagpieProviderName && strings.TrimSpace(provider.APIKeyEnv) == "" {
-				if resolved, ok := llm.ApplyLocalMagpieAuth(ctx, cfg, llm.Provider{
-					Name:      provider.Name,
-					Protocol:  provider.Protocol,
-					BaseURL:   provider.BaseURL,
-					APIKeyEnv: provider.APIKeyEnv,
-				}); ok {
-					st = magpieProviderStatus(resolved)
-				}
-			}
-			statuses = append(statuses, st)
-		}
-		return statuses
-	}
-	providers, err := llm.ProvidersForConfig(ctx, cfg)
-	if err != nil {
-		return statuses
-	}
-	for _, provider := range providers {
-		if provider.Name == store.LocalMagpieProviderName {
-			statuses = append(statuses, magpieProviderStatus(provider))
-		}
+	for _, provider := range cfg.Providers {
+		statuses = append(statuses, providerStatusForConfig(provider))
 	}
 	return statuses
 }
@@ -1149,7 +1116,7 @@ func NewServer(b Backend) *Handler {
 		if !ok {
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"providers": providerStatuses(r.Context(), config)})
+		writeJSON(w, http.StatusOK, map[string]any{"providers": providerStatuses(config)})
 	})
 
 	// A legacy default provider has an empty name. An empty path segment
@@ -1184,7 +1151,6 @@ func NewServer(b Backend) *Handler {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "could not store the API key in the OS credential store; configure api_key_env for this provider instead: " + llm.SanitizeErrorText(err.Error())})
 			return
 		}
-		llm.ResetMagpieCache()
 		writeJSON(w, http.StatusOK, providerStatusForConfig(provider))
 	})
 
@@ -1203,7 +1169,6 @@ func NewServer(b Backend) *Handler {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "could not delete the API key from the OS credential store: " + llm.SanitizeErrorText(err.Error())})
 			return
 		}
-		llm.ResetMagpieCache()
 		writeJSON(w, http.StatusOK, providerStatusForConfig(provider))
 	})
 
@@ -1329,7 +1294,6 @@ func NewServer(b Backend) *Handler {
 			writeError(w, err)
 			return
 		}
-		llm.ResetMagpieCache()
 		h.tryApplyConfiguredGitHub(r.Context(), next.GitHub)
 		eng.ConfigChanged()
 		saved := snapshotCfg(next, revision)

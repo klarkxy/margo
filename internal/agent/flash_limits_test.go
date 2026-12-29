@@ -4,14 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
-	"net/http/httptest"
 	"reflect"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"testing/synctest"
-	"time"
 
 	"github.com/klarkxy/margo/internal/llm"
 )
@@ -160,14 +156,14 @@ func TestFlashReplayAfterTool(t *testing.T) {
 }
 
 func TestFlashReplayFitsReportedWindow(t *testing.T) {
-	for _, prompt := range []int{30000, 31940, 32000} {
+	for _, prompt := range []int{30000, 32000} {
 		t.Run(fmt.Sprint(prompt), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				s := scriptedFlash{&scriptedDropStreamer{handlers: []func(int, llm.Request, func(llm.Event, error) bool){
 					func(n int, _ llm.Request, yield func(llm.Event, error) bool) {
 						if n == 0 {
 							yield(llm.Event{Kind: llm.EventUsage, Usage: &llm.Usage{CacheRead: prompt, Output: 1, Reasoning: 1}}, nil)
-							yield(llm.Event{}, &llm.StreamError{Type: "api_error", Summary: reasoningCut})
+							yield(llm.Event{Kind: llm.EventDone, StopReason: "length"}, nil)
 							return
 						}
 						for _, ev := range textEvents("ok", "stop") {
@@ -190,7 +186,7 @@ func TestFlashReplayFitsReportedWindow(t *testing.T) {
 				}
 				r := s.calls[1].req
 				added := EstimateMessagesTokens(r.Messages) - EstimateMessagesTokens(s.calls[0].req.Messages)
-				if (added > 0) != (prompt == 30000) || r.MaxTokens <= 0 || prompt+added+r.MaxTokens >= cfg.ContextWindow {
+				if added <= 0 || r.MaxTokens <= 0 || prompt+added+r.MaxTokens >= cfg.ContextWindow {
 					t.Fatalf("prompt=%d hint=%d limit=%d", prompt, added, r.MaxTokens)
 				}
 			})
@@ -221,10 +217,10 @@ func TestFlashTerminalValidationChargesRecovery(t *testing.T) {
 				if n == 0 {
 					evs = toolEvents("read_file", `{"path":"x"}`)
 				}
-				if n == 3 {
+				if n == 1 {
 					before = saved
 					yield(llm.Event{Kind: llm.EventUsage, Usage: &llm.Usage{Output: 7, Reasoning: 7}}, nil)
-					yield(llm.Event{}, &llm.StreamError{Type: "api_error", Summary: reasoningCut})
+					yield(llm.Event{Kind: llm.EventDone, StopReason: "length"}, nil)
 					return
 				}
 				for _, ev := range evs {
@@ -239,52 +235,17 @@ func TestFlashTerminalValidationChargesRecovery(t *testing.T) {
 		cfg.OnCheckpoint = func(cp TurnCheckpoint) { saved = cp }
 		initial := []llm.Part{{Text: "prefix", Cache: true}, {Text: "task"}}
 		res, err := Run(t.Context(), s, cfg, initial)
-		if err == nil || !strings.Contains(err.Error(), "expected JSON") || len(s.calls) != 5 || !strings.Contains(lastUserText(t, s.calls[4].req), "Output limit reached") {
+		if err == nil || !strings.Contains(err.Error(), "expected JSON") || len(s.calls) != 4 || !strings.Contains(lastUserText(t, s.calls[2].req), "Output limit reached") {
 			t.Fatalf("calls=%d err=%v", len(s.calls), err)
 		}
-		if before.FlashRecoveryUsed || !saved.FlashRecoveryUsed || saved.PriorUsage != res.Usage || saved.PriorBudgetOutput() != 15 || saved.CompletedTurns != before.CompletedTurns || !reflect.DeepEqual(saved.Messages, before.Messages) || !reflect.DeepEqual(saved.CacheMarks, before.CacheMarks) {
+		if before.FlashRecoveryUsed || !saved.FlashRecoveryUsed || saved.PriorUsage != res.Usage || saved.PriorBudgetOutput() != 13 || saved.CompletedTurns != before.CompletedTurns || !reflect.DeepEqual(saved.Messages, before.Messages) || !reflect.DeepEqual(saved.CacheMarks, before.CacheMarks) {
 			t.Fatalf("terminal repair lost accounting or committed a bad reply: saved=%+v actual=%+v used=%t", saved.PriorUsage, res.Usage, saved.FlashRecoveryUsed)
 		}
 		cfg.Resume = &saved
-		next := flashStreamer{&fakeStreamer{responses: [][]llm.Event{nil, textEvents("{}", "stop")}, errs: []error{&llm.StreamError{Type: "api_error", Summary: reasoningCut}}}}
+		next := flashStreamer{&fakeStreamer{responses: [][]llm.Event{textEvents("", "length"), textEvents("{}", "stop")}}}
 		got, err := Run(t.Context(), next, cfg, initial)
-		if err != nil || got.Usage.Total() != 12 || len(next.requests) != 2 || !reflect.DeepEqual(next.requests[0].Messages, next.requests[1].Messages) {
+		if err != nil || got.Usage.Total() != 24 || len(next.requests) != 2 || strings.Contains(lastUserText(t, next.requests[1]), "Output limit reached") {
 			t.Fatalf("resume granted another recovery: calls=%d usage=%+v err=%v", len(next.requests), got.Usage, err)
 		}
 	})
-}
-
-func TestFlashBufferedToolIsNotReasoningOnly(t *testing.T) {
-	old := retryBaseDelay
-	retryBaseDelay = time.Millisecond
-	t.Cleanup(func() { retryBaseDelay = old })
-	for _, call := range []string{
-		`{"index":0,"id":"c","function":{"arguments":"{"}}`,
-		`{"index":0,"function":{"name":"noop"}}`,
-		`{"index":0,"function":{"arguments":"{"}},{"index":1,"id":"other","function":{"name":"noop","arguments":"{}"}}`,
-	} {
-		var attempts atomic.Int32
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "text/event-stream")
-			if attempts.Add(1) == 1 {
-				fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[%s]}}]}\n\n", call)
-				fmt.Fprintf(w, "data: {\"error\":{\"type\":\"api_error\",\"message\":%q},\"usage\":{\"completion_tokens\":17}}\n\n", reasoningCut)
-				return
-			}
-			var req struct {
-				Messages json.RawMessage
-				Effort   string `json:"reasoning_effort"`
-			}
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.Contains(string(req.Messages), "Output limit reached") || req.Effort != "low" {
-				t.Errorf("unexpected repair %s, %v", req.Messages, err)
-			}
-			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
-		}))
-		client := &llm.Client{Provider: llm.Provider{Protocol: llm.ProtocolOpenAIChat, BaseURL: server.URL}, HTTPClient: server.Client()}
-		res, err := Run(t.Context(), client, RunConfig{Model: flashModel, Effort: "low", MaxConsecutiveStreamDrops: 1, Tools: []Tool{dummyTool{}}}, []llm.Part{{Text: "task"}})
-		server.Close()
-		if err != nil || res.Text != "ok" || attempts.Load() != 2 || res.Stats.StreamDrops != 0 || len(res.Stats.ToolCalls) != 0 || res.Usage.Output != 17 {
-			t.Errorf("partial call %s: requests=%d stats=%+v usage=%+v err=%v", call, attempts.Load(), res.Stats, res.Usage, err)
-		}
-	}
 }

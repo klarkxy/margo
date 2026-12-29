@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"sync"
 
-	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/secret"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -82,7 +81,6 @@ func (s *keyCleanupState) retry(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	llm.ResetMagpieCache()
 	if len(s.pending.Failed()) == 0 {
 		s.pending = nil
 		s.id = ""
