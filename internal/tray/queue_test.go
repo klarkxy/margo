@@ -3,9 +3,12 @@ package tray
 import (
 	"context"
 	"errors"
+	"maps"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf16"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
@@ -884,5 +887,240 @@ func TestWaitBreakdownFilteringAndClearing(t *testing.T) {
 		if wantBreakdown == "" || !strings.Contains(tip, wantBreakdown) {
 			t.Errorf("%s tooltip missing waiting breakdown %q: %q", lang, wantBreakdown, tip)
 		}
+	}
+}
+
+func TestTooltipUTF16BudgetPreservesAlerts(t *testing.T) {
+	allBuckets := map[waitBucket]int{
+		waitReady:     2,
+		waitCIPending: 2,
+		waitCIFailed:  1,
+		waitVerify:    2,
+		waitOther:     3,
+	}
+	for _, lang := range []string{"zh", "en", "ja"} {
+		t.Run(lang, func(t *testing.T) {
+			base := traySummary{
+				online:        true,
+				running:       1,
+				waiting:       10,
+				attention:     2,
+				waitingCounts: allBuckets,
+			}
+			cases := []struct {
+				name       string
+				sum        traySummary
+				wantAlerts []string
+				wantCounts string
+				wantPaused bool
+				wantFull   bool
+			}{
+				{
+					name:       "normal with full breakdown",
+					sum:        base,
+					wantCounts: trf(lang, "tray.counts", 1, 10, 2),
+					wantFull:   true,
+				},
+				{
+					name: "degraded",
+					sum: func() traySummary {
+						s := base
+						s.degraded = true
+						return s
+					}(),
+					wantAlerts: []string{tr(lang, "service.degraded")},
+					wantCounts: trf(lang, "tray.counts", 1, 10, 2),
+				},
+				{
+					name: "recovery failed",
+					sum: func() traySummary {
+						s := base
+						s.readiness = api.DaemonRecoveryFailed
+						return s
+					}(),
+					wantAlerts: []string{tr(lang, "service.recoveryFailed")},
+					wantCounts: trf(lang, "tray.counts", 1, 10, 2),
+				},
+				{
+					name: "paused and degraded",
+					sum: func() traySummary {
+						s := base
+						s.paused = true
+						s.degraded = true
+						return s
+					}(),
+					wantAlerts: []string{tr(lang, "service.degraded")},
+					wantCounts: trf(lang, "tray.counts", 1, 10, 2),
+					wantPaused: true,
+				},
+				{
+					name: "paused recovery failed and degraded",
+					sum: func() traySummary {
+						s := base
+						s.paused = true
+						s.readiness = api.DaemonRecoveryFailed
+						s.degraded = true
+						return s
+					}(),
+					wantAlerts: []string{tr(lang, "service.recoveryFailed"), tr(lang, "service.degraded")},
+					wantCounts: trf(lang, "tray.counts", 1, 10, 2),
+				},
+				{
+					name: "paused unknown counts and both alerts",
+					sum: traySummary{
+						online:       true,
+						paused:       true,
+						queueUnknown: true,
+						running:      12,
+						readiness:    api.DaemonRecoveryFailed,
+						degraded:     true,
+					},
+					wantAlerts: []string{tr(lang, "service.recoveryFailed"), tr(lang, "service.degraded")},
+					wantCounts: trf(lang, "tray.unknownCounts", 12),
+				},
+				{
+					name: "large counts paused and both alerts",
+					sum: traySummary{
+						online:        true,
+						paused:        true,
+						running:       12,
+						waiting:       345,
+						attention:     67,
+						waitingCounts: map[waitBucket]int{waitReady: 12, waitCIPending: 34, waitCIFailed: 56, waitVerify: 78, waitOther: 165},
+						readiness:     api.DaemonRecoveryFailed,
+						degraded:      true,
+					},
+					wantAlerts: []string{tr(lang, "service.recoveryFailed"), tr(lang, "service.degraded")},
+					wantCounts: trf(lang, "tray.counts", 12, 345, 67),
+				},
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					a := NewApp(sampleClient())
+					a.mu.Lock()
+					a.lang = lang
+					a.summary = tc.sum
+					a.mu.Unlock()
+					tip := a.Tooltip()
+					if n := len(utf16.Encode([]rune(tip))); n > maxTrayTooltipUTF16 {
+						t.Fatalf("tooltip exceeds %d UTF-16 code units (%d): %q", maxTrayTooltipUTF16, n, tip)
+					}
+					if tc.wantCounts != "" && !strings.Contains(tip, tc.wantCounts) {
+						t.Errorf("tooltip missing counts %q: %q", tc.wantCounts, tip)
+					}
+					if tc.wantPaused && !strings.Contains(tip, tr(lang, "service.paused")) {
+						t.Errorf("tooltip missing paused status: %q", tip)
+					}
+					for _, alert := range tc.wantAlerts {
+						if !strings.Contains(tip, alert) {
+							t.Errorf("tooltip truncated or dropped alert %q: %q", alert, tip)
+						}
+					}
+					if tc.wantFull {
+						full := formatWaitingBreakdown(lang, tc.sum.waitingCounts)
+						if !strings.Contains(tip, full) {
+							t.Errorf("short tooltip missing full breakdown %q: %q", full, tip)
+						}
+					}
+				})
+			}
+		})
+	}
+
+	// Specifically verify English degraded tooltip falls back to compact ready summary.
+	a := NewApp(sampleClient())
+	a.mu.Lock()
+	a.lang = "en"
+	a.summary = traySummary{
+		online:        true,
+		paused:        true,
+		running:       1,
+		waiting:       10,
+		attention:     2,
+		waitingCounts: allBuckets,
+		degraded:      true,
+	}
+	a.mu.Unlock()
+	tip := a.Tooltip()
+	if n := len(utf16.Encode([]rune(tip))); n > maxTrayTooltipUTF16 {
+		t.Fatalf("en paused+degraded tooltip exceeds limit (%d): %q", n, tip)
+	}
+	wantCompact := trf("en", "queue.wait.sidebar", 10, 2)
+	if !strings.Contains(tip, wantCompact) {
+		t.Errorf("en paused+degraded tooltip missing compact summary %q: %q", wantCompact, tip)
+	}
+	if !strings.Contains(tip, tr("en", "service.degraded")) {
+		t.Errorf("en paused+degraded tooltip missing degraded alert: %q", tip)
+	}
+}
+
+func TestPastedPRURLMatchesScopeAndWaitCounts(t *testing.T) {
+	f := sampleClient()
+	f.prs = append(f.prs[:1], mixedWaitingPRs(time.Now())...) // 1 running + 10 waiting
+	f.drafts = nil
+	a, tt := newWindow(t, f)
+
+	rowKeys := func(items []PRItem) []string {
+		keys := make([]string, len(items))
+		for i, it := range items {
+			keys[i] = it.Key
+		}
+		return keys
+	}
+
+	for _, view := range []struct {
+		name   string
+		filter int
+		scope  queueScope
+	}{
+		{"active", prFilterActive, ""},
+		{"active_waiting", prFilterActive, queueWaiting},
+		{"all", prFilterAll, ""},
+		{"all_waiting", prFilterAll, queueWaiting},
+	} {
+		t.Run(view.name, func(t *testing.T) {
+			a.prs.filter, a.prs.scope, a.prs.wait = view.filter, view.scope, ""
+			a.prs.query = "acme/web-app#11"
+			syncFrame(a, tt)
+			refRows := rowKeys(a.visiblePRs())
+			refScopes := a.scopeCounts()
+			refWaitMap := a.filteredWaitCounts()
+			refWaitBuckets := a.waitBucketCounts()
+			if len(refRows) != 1 || refRows[0] != "acme/web-app#11" {
+				t.Fatalf("baseline query returned %v, want [acme/web-app#11]", refRows)
+			}
+
+			for _, pasted := range []string{
+				"https://github.com/acme/web-app/pull/11",
+				"  HTTPS://GITHUB.COM/ACME/WEB-APP/PULL/11  ",
+			} {
+				a.prs.query = pasted
+				syncFrame(a, tt)
+				if got := rowKeys(a.visiblePRs()); !slices.Equal(got, refRows) {
+					t.Errorf("%q visiblePRs = %v, want %v", pasted, got, refRows)
+				}
+				if got := a.scopeCounts(); !slices.Equal(got, refScopes) {
+					t.Errorf("%q scopeCounts = %v, want %v", pasted, got, refScopes)
+				}
+				if got := a.filteredWaitCounts(); !maps.Equal(got, refWaitMap) {
+					t.Errorf("%q filteredWaitCounts = %v, want %v", pasted, got, refWaitMap)
+				}
+				if got := a.waitBucketCounts(); !slices.Equal(got, refWaitBuckets) {
+					t.Errorf("%q waitBucketCounts = %v, want %v", pasted, got, refWaitBuckets)
+				}
+			}
+
+			// Non-matching PR URL produces empty results across all helpers.
+			a.prs.query = "https://github.com/acme/web-app/pull/999"
+			syncFrame(a, tt)
+			if got := a.visiblePRs(); len(got) != 0 {
+				t.Errorf("non-matching URL visiblePRs = %v, want empty", rowKeys(got))
+			}
+			for b, n := range a.filteredWaitCounts() {
+				if n != 0 {
+					t.Errorf("non-matching URL filteredWaitCounts[%s] = %d, want 0", b, n)
+				}
+			}
+		})
 	}
 }

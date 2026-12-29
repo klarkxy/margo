@@ -214,7 +214,7 @@ type scopeCount struct {
 // chosen scope stays in the list when its last pull request leaves, so it can
 // always be cleared.
 func (a *App) scopeCounts() []scopeCount {
-	q := strings.ToLower(strings.TrimSpace(a.prs.query))
+	q := normalizePRQuery(a.prs.query)
 	counts := map[queueScope]int{}
 	for _, it := range a.snap.Items {
 		if inFilter(it, a.prs.filter) && matchesPRQuery(it, q) {
@@ -248,7 +248,7 @@ type waitBucketCount struct {
 }
 
 func (a *App) filteredWaitCounts() map[waitBucket]int {
-	q := strings.ToLower(strings.TrimSpace(a.prs.query))
+	q := normalizePRQuery(a.prs.query)
 	counts := make(map[waitBucket]int, len(waitBuckets))
 	for _, it := range a.snap.Items {
 		if inFilter(it, a.prs.filter) && matchesPRQuery(it, q) && queueFor(it) == queueWaiting {

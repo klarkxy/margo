@@ -28,12 +28,7 @@ func (a *App) showRepoPRs(name string) {
 
 func (a *App) visiblePRs() []PRItem {
 	p := &a.prs
-	q := strings.ToLower(strings.TrimSpace(p.query))
-	if strings.HasPrefix(q, "https://") {
-		if repo, number, ok := pastedPR(q); ok {
-			q = prRef(repo, number)
-		}
-	}
+	q := normalizePRQuery(p.query)
 	items := a.snap.Items
 	if p.showHistory() && len(p.history.rows) > 0 {
 		seen := make(map[string]bool, len(items))
