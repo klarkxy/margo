@@ -118,6 +118,7 @@ func (e *Engine) probeFailed(pr *prState, reason string, now time.Time) {
 type probeCandidate struct {
 	confirmDetail bool
 	key           state.PRKey
+	active        bool
 	localWork     bool
 	explicit      bool
 }
@@ -149,18 +150,27 @@ func (e *Engine) probeSnapshot(now time.Time) ([]probeCandidate, map[state.PRKey
 		if scope.Blocked || pr.detail != nil {
 			continue
 		}
-		local := pr.running != nil || e.hasOpenWork(key) || e.hasRecentFailure(pr, now)
+		active := pr.running != nil || pr.ready || (pr.obs != nil && e.book.Request(key) != nil)
+		local := active || e.hasOpenWork(key) || e.hasRecentFailure(pr, now)
 		if local || (scope.Watched && (pr.obs != nil || pr.verificationPending)) {
 			// Failure reasons change on retry. Cancellation and fresh observations
 			// advance the sequence and retire the original verification request.
 			explicit := pr.verificationPending && pr.explicitProbeSeq != 0 && pr.explicitProbeSeq == pr.observationSeq
-			keys = append(keys, probeCandidate{key: key, localWork: local, explicit: explicit, confirmDetail: e.needsDetailConfirmation(pr)})
+			keys = append(keys, probeCandidate{key: key, active: active, localWork: local, explicit: explicit, confirmDetail: e.needsDetailConfirmation(pr)})
 		}
 	}
 	sort.Slice(keys, func(i, j int) bool {
 		a, b := keys[i].key, keys[j].key
 		if x, y := e.prs[a].lastProbe, e.prs[b].lastProbe; !x.Equal(y) {
 			return x.Before(y)
+		}
+		// Favor current reviews within a round, retaining oldest-first
+		// rotation when the detail budget cannot cover all candidates.
+		if keys[i].active != keys[j].active {
+			return keys[i].active
+		}
+		if (e.prs[a].running != nil) != (e.prs[b].running != nil) {
+			return e.prs[a].running != nil
 		}
 		if a.FullName() != b.FullName() {
 			return a.FullName() < b.FullName()
@@ -201,12 +211,12 @@ func missingPulls(result watch.Result, candidates []probeCandidate) []state.PRKe
 		if seen[key] && !candidate.confirmDetail {
 			continue
 		}
-		// The inventory can change during Poll. Only real local work warrants
-		// a probe outside it. A failed, skipped or access-blocked watched list
-		// is not evidence that any individual PR went missing.
+		// An incomplete scan cannot confirm the state of an active review.
+		// Use the bounded detail pass for it, without fanning out to every
+		// historical PR or treating list absence as proof of closure.
 		repo := key.FullName()
 		complete, attempted := listed[repo]
-		if candidate.explicit || complete || (!attempted && !result.Watched[repo] && candidate.localWork) {
+		if candidate.active || candidate.explicit || complete || (!attempted && !result.Watched[repo] && candidate.localWork) {
 			missing = append(missing, key)
 		}
 	}
@@ -243,6 +253,12 @@ func (e *Engine) planProbes(missing []state.PRKey, versions map[state.PRKey]pull
 			}
 			e.watchRead(s)
 			continue
+		}
+		// A verification hold clears ready. Keep retrying this queued
+		// revision across incomplete scans until a fresh observation or
+		// cancellation advances the sequence.
+		if pr.ready {
+			pr.explicitProbeSeq = pr.observationSeq
 		}
 		if !pr.verificationPending {
 			pr.awaitVerification("awaiting_probe")
@@ -451,7 +467,7 @@ func (e *Engine) handlePollResult(ctx context.Context, result watch.Result, prob
 			if err := e.closePull(key); err != nil {
 				failed[key.FullName()] = err
 			}
-		case p.State == watch.ProbeOpen && p.Pull.State == "open" && p.Pull.Number == key.Number && p.Pull.HeadSHA != "":
+		case p.State == watch.ProbeOpen && p.Pull.ValidOpen() && p.Pull.Number == key.Number:
 			e.observeOpenPull(key, p.Pull, now)
 			if p.Detail != nil {
 				pr.preflight = &preparedPull{version: e.pullVersion(key), detail: p.Detail, receivedAt: p.Started}
