@@ -309,7 +309,7 @@ func setupRecheckInbox(t *testing.T, permissionBarrier ...func()) (*harness, *gh
 				close(done)
 				return
 			}
-			e.replies.afterWrite = append(e.replies.afterWrite, func() { close(done) })
+			e.replies.onPassDone = append(e.replies.onPassDone, func() { close(done) })
 		})
 		select {
 		case <-done:

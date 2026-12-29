@@ -78,6 +78,25 @@ func (e *Engine) pendingRechecks(k state.PRKey) []followup.Recheck {
 	return out
 }
 
+func (e *Engine) pendingAuthRecheckFindings(k state.PRKey) map[string]bool {
+	if !e.followupEnabled() {
+		return nil
+	}
+	c := e.readClient()
+	if c == nil {
+		return nil
+	}
+	viewer := c.ViewerID(e.me)
+	if viewer <= 0 {
+		return nil
+	}
+	return followup.PendingCommandFindings(e.store, e.book, c.BaseURL, viewer, k)
+}
+
+func (e *Engine) hasPendingAuthRechecks(k state.PRKey) bool {
+	return e.monitorsReplies(k.FullName()) && len(e.pendingAuthRecheckFindings(k)) > 0
+}
+
 // A newer reply on another head must not mask a draft handoff on this one.
 // Filter only the scheduling snapshot. Push reviews still need the full inbox.
 func (e *Engine) targetsOnHead(pr *prState, requests []followup.Recheck) []followup.Recheck {
@@ -103,12 +122,13 @@ func (e *Engine) dispatchRechecks(keys []state.PRKey, now time.Time) {
 	}
 	for _, k := range keys {
 		pr := e.prs[k]
-		if pr == nil || e.replies.writing[k.FullName()] || pr.ready || pr.running != nil || pr.publishing || len(pr.rechecks) == 0 {
+		repo := k.FullName()
+		if pr == nil || e.replies.isWriting(repo) || pr.ready || pr.running != nil || pr.publishing || len(pr.rechecks) == 0 {
 			continue
 		}
 		// Preflight clears ready while the due review still owns the evidence.
 		if pr.decision.Action == policy.ActionWait || pr.decision.Action == policy.ActionRun ||
-			(pr.detail != nil && (e.preparing[k.FullName()] == pr.detail || e.preparingPriority[k] == pr.detail)) {
+			(pr.detail != nil && (e.preparing[repo] == pr.detail || e.preparingPriority[k] == pr.detail)) {
 			continue
 		}
 		c := e.readClient()
@@ -116,6 +136,9 @@ func (e *Engine) dispatchRechecks(keys []state.PRKey, now time.Time) {
 			return
 		}
 		viewer := c.ViewerID(e.me)
+		if !e.tryEnterActorRepo(repo) {
+			continue
+		}
 		pr.rechecks = latestTargets(e.targetsOnHead(pr, pr.rechecks))
 		for len(pr.rechecks) > 0 {
 			i := len(pr.rechecks) - 1
@@ -152,6 +175,7 @@ func (e *Engine) dispatchRechecks(keys []state.PRKey, now time.Time) {
 			}
 			break
 		}
+		e.leaveActorRepo(repo)
 	}
 }
 
@@ -269,11 +293,11 @@ func (e *Engine) refreshPending(ctx context.Context, pr *prState, ra *runningAtt
 			if pr.running != ra || ra.cause != "" || ra.version.scope != e.scopeRevision {
 				return context.Canceled
 			}
-			if e.replies.writing[pr.key.FullName()] {
-				wait = make(chan struct{})
-				e.replies.afterWrite = append(e.replies.afterWrite, func() { close(wait) })
+			repo := pr.key.FullName()
+			if wait = e.enterActorOrWait(repo); wait != nil {
 				return nil
 			}
+			defer e.leaveActorRepo(repo)
 			pending = e.pendingRechecks(pr.key)
 			ra.attempt.Pending = pending
 			return nil
@@ -294,7 +318,7 @@ func (e *Engine) refreshPending(ctx context.Context, pr *prState, ra *runningAtt
 
 // Evidence arriving after the model's final input belongs to the next target.
 // A draft based on an older snapshot must not close that thread.
-func (e *Engine) protectUnread(pr *prState, a Attempt, d *store.Draft, rejected map[state.RecheckKey]bool) []state.RecheckKey {
+func (e *Engine) protectUnread(pr *prState, a Attempt, d *store.Draft, rejected map[state.RecheckKey]bool) ([]state.RecheckKey, map[string]bool) {
 	var unread []state.RecheckKey
 	// Filter exact inputs before choosing a handoff: an older group can arrive last.
 	pending := slices.DeleteFunc(e.pendingRechecks(pr.key), func(q followup.Recheck) bool {
@@ -329,7 +353,34 @@ func (e *Engine) protectUnread(pr *prState, a Attempt, d *store.Draft, rejected 
 			}
 		}
 	}
-	return unread
+	// Strip findings that already have a discovered /margo recheck command
+	// awaiting authorization in the inbox so a whole-PR draft cannot close
+	// the thread before CanRecheck completes. Report findings stripped solely
+	// due to pending authorization so callers do not consume already-authorized
+	// inputs that were not applied.
+	var pendingAuthStripped map[string]bool
+	if pendingAuth := e.pendingAuthRecheckFindings(pr.key); len(pendingAuth) > 0 {
+		d.Rechecks = slices.DeleteFunc(d.Rechecks, func(r finding.Recheck) bool {
+			if r.ExecutionFailed || !pendingAuth[r.ID] {
+				return false
+			}
+			if pendingAuthStripped == nil {
+				pendingAuthStripped = make(map[string]bool)
+			}
+			pendingAuthStripped[r.ID] = true
+			return true
+		})
+		for _, q := range latestTargets(a.Pending) {
+			if !pendingAuthStripped[q.FindingID] || strings.EqualFold(q.Head, d.HeadSHA) {
+				continue
+			}
+			key := q.Key()
+			if row, ok := e.book.RecheckTarget(pr.key, key); ok && row.ClosedByRecheck() {
+				unread = append(unread, key)
+			}
+		}
+	}
+	return unread, pendingAuthStripped
 }
 
 func consumedRechecks(a Attempt, draft store.Draft) []state.RecheckKey {

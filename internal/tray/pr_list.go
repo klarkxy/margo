@@ -28,12 +28,7 @@ func (a *App) showRepoPRs(name string) {
 
 func (a *App) visiblePRs() []PRItem {
 	p := &a.prs
-	q := strings.ToLower(strings.TrimSpace(p.query))
-	if strings.HasPrefix(q, "https://") {
-		if repo, number, ok := pastedPR(q); ok {
-			q = prRef(repo, number)
-		}
-	}
+	q := normalizePRQuery(p.query)
 	items := a.snap.Items
 	if p.showHistory() && len(p.history.rows) > 0 {
 		seen := make(map[string]bool, len(items))
@@ -51,6 +46,9 @@ func (a *App) visiblePRs() []PRItem {
 	out := make([]PRItem, 0, len(items))
 	for _, it := range items {
 		if p.scope != "" && queueFor(it) != p.scope {
+			continue
+		}
+		if p.wait != "" && waitBucketFor(it) != p.wait {
 			continue
 		}
 		if !inFilter(it, p.filter) {
@@ -171,7 +169,7 @@ func (a *App) prList() {
 			})
 			cuiChoice.Segments(a.T("nav.prs"), filterLabels, filterSig).OnChange(func() {
 				if idx := slices.Index(filterLabels, filterSig.Peek()); idx >= 0 {
-					p.filter, p.scope = idx, ""
+					p.filter, p.scope, p.wait = idx, "", ""
 					p.filterChosen = true
 					p.scrollToSelected = true
 					if p.showHistory() {
@@ -189,6 +187,7 @@ func (a *App) prList() {
 				})
 			})
 			a.scopeBar()
+			a.waitBar()
 		})
 
 		ui.Show(func() bool {
@@ -230,7 +229,7 @@ func (a *App) prList() {
 			ui.Column().Style(fillW, growV).Children(func() {
 				ui.Show(func() bool {
 					a.watch()
-					return a.snap.workbenchCurrent() && p.scope == "" && p.filter == prFilterAttention && p.query == ""
+					return a.snap.workbenchCurrent() && p.scope == "" && p.wait == "" && p.filter == prFilterAttention && p.query == ""
 				}, func() {
 					emptyState(a.T("pr.caughtUp"), a.T("pr.caughtUpHint"))
 				}, func() {
@@ -280,7 +279,7 @@ func (a *App) prList() {
 							a.watch()
 							it := current()
 							st, more := a.rowStatus(it)
-							return string(it.Kind) + "|" + st + "|" + more
+							return string(it.Kind) + "|" + string(waitBucketFor(it)) + "|" + st + "|" + more
 						}, func(_ string) {
 							a.queueLine(currentPeek())
 						})
@@ -358,6 +357,8 @@ func (a *App) prReason(it PRItem, includeTime bool) string {
 	k := "why." + r
 	if _, ok := catalog[k]; ok {
 		r = a.T(k)
+	} else if dk := "delivery.reason." + r; catalog[dk] != (msg{}) {
+		r = a.T(dk)
 	} else {
 		r = strings.ReplaceAll(r, "_", " ")
 	}
@@ -464,7 +465,7 @@ func (a *App) prsView() {
 			if a.snap.FetchedAt.IsZero() {
 				return "empty:loading"
 			}
-			if a.snap.workbenchCurrent() && len(a.snap.Items) == 0 && p.query == "" && p.scope == "" {
+			if a.snap.workbenchCurrent() && len(a.snap.Items) == 0 && p.query == "" && p.scope == "" && p.wait == "" {
 				return "empty:start"
 			}
 			return "empty:none"

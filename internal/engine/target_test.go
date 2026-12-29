@@ -2,7 +2,11 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -216,7 +220,7 @@ func TestTargetInboxInterleaving(t *testing.T) {
 		t.Run(status, func(t *testing.T) {
 			entered, release := make(chan struct{}), make(chan struct{})
 			unblock := sync.OnceFunc(func() { close(release) })
-			h, _, actor, scan := setupRecheckInbox(t, sync.OnceFunc(func() { close(entered); <-release }))
+			h, _, actor, scan := setupRecheckInbox(t, func() {})
 			defer unblock()
 			e := h.engine
 			k := state.NewPRKey("o", "r", 7)
@@ -225,12 +229,16 @@ func TestTargetInboxInterleaving(t *testing.T) {
 			scan(1)
 			a := h.awaitStarted()
 			before := e.book.PublishedPR(k)
+			actor(func() {
+				pause := sync.OnceFunc(func() { close(entered); <-release })
+				e.replies.onCommit = func(string) { pause() }
+			})
 			done := make(chan struct{})
 			go func() { defer close(done); scan(3) }()
 			select {
 			case <-entered:
 			case <-time.After(5 * time.Second):
-				t.Fatal("new command never reached authorization")
+				t.Fatal("new command never reached local commit")
 			}
 			// Deliver the old completion synchronously while QueueRechecks owns a live
 			// snapshot but has not yet checkpointed comment 22.
@@ -417,18 +425,22 @@ func TestTargetMergedVersion(t *testing.T) {
 func TestReplyWriterPushHandoff(t *testing.T) {
 	entered, release := make(chan struct{}), make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(release) })
-	h, _, actor, scan := setupRecheckInbox(t, sync.OnceFunc(func() { close(entered); <-release }))
+	h, _, actor, scan := setupRecheckInbox(t, func() {})
 	defer unblock()
 	e := h.engine
 	k := state.NewPRKey("o", "r", 7)
 	scan(0)
-	actor(func() { e.executor = targetExecutor{h.exec} })
+	actor(func() {
+		e.executor = targetExecutor{h.exec}
+		pause := sync.OnceFunc(func() { close(entered); <-release })
+		e.replies.onCommit = func(string) { pause() }
+	})
 	done := make(chan struct{})
 	go func() { defer close(done); scan(7) }()
 	select {
 	case <-entered:
 	case <-time.After(5 * time.Second):
-		t.Fatal("authorization never started")
+		t.Fatal("local commit never started")
 	}
 	actor(func() {
 		pr := e.prs[k]
@@ -1252,7 +1264,7 @@ func TestFullReviewWriterDrain(t *testing.T) {
 			mode, partial := strings.CutPrefix(scenario, "partial-")
 			entered, release := make(chan struct{}), make(chan struct{})
 			unblock := sync.OnceFunc(func() { close(release) })
-			h, _, actor, scan := setupRecheckInbox(t, sync.OnceFunc(func() { close(entered); <-release }))
+			h, _, actor, scan := setupRecheckInbox(t, func() {})
 			defer unblock()
 			e := h.engine
 			k := state.NewPRKey("o", "r", 7)
@@ -1262,6 +1274,8 @@ func TestFullReviewWriterDrain(t *testing.T) {
 				if partial {
 					e.settings.JobTimeout = time.Minute
 				}
+				pause := sync.OnceFunc(func() { close(entered); <-release })
+				e.replies.onCommit = func(string) { pause() }
 				pr := e.prs[k]
 				pr.decision = policy.Decision{Action: policy.ActionRun, Trigger: policy.TriggerWatch, Head: "same"}
 				e.startAttempt(pr, h.clock.Now(), nil)
@@ -1436,5 +1450,990 @@ func TestTargetReplyReceiptIsolation(t *testing.T) {
 	}
 	if _, ok := idx.Lookup(gh.PullComment{ID: 99, InReplyToID: 2}); ok {
 		t.Fatal("reply triggered itself")
+	}
+}
+
+func TestFullReviewDuringCanRecheckPreservesCommands(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	var pauseOnce sync.Once
+	h, c, actor, scan := setupRecheckInbox(t, func() {
+		pauseOnce.Do(func() {
+			close(entered)
+			<-release
+		})
+	})
+	defer unblock()
+	e := h.engine
+	k := state.NewPRKey("o", "r", 7)
+	scan(0)
+	actor(func() {
+		e.executor = targetExecutor{h.exec}
+		e.cfg.Watch.AutoPost = true
+		h.cfg.Watch.AutoPost = true
+		pr := e.prs[k]
+		pr.decision = policy.Decision{Action: policy.ActionRun, Trigger: policy.TriggerWatch, Head: "same"}
+		e.startAttempt(pr, h.clock.Now(), nil)
+	})
+	a := h.awaitStarted()
+
+	// Start reply sync for stage 7 (commands 29 and 25 on f2) and pause inside
+	// CanRecheck network I/O (not local commit!).
+	done := make(chan struct{})
+	go func() { defer close(done); scan(7) }()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("CanRecheck network read never started")
+	}
+
+	var writing bool
+	actor(func() { writing = e.replies.isWriting("o/r") })
+	if writing {
+		t.Fatal("write lock must not be held during CanRecheck network read")
+	}
+
+	// Complete the whole-PR review on "same" while CanRecheck is paused.
+	// Draft saving must complete immediately without blocking on CanRecheck,
+	// premature f2=resolved must not be published, and f2 must stay open.
+	d := draftFor("o", "r", 7, "same")
+	d.Rechecks = []finding.Recheck{
+		{ID: "f2", Status: finding.RecheckResolved, Note: "before replies"},
+		{ID: "f1", Status: finding.RecheckOpen},
+	}
+	v := h.finishAndWait(a.ID, ExecResult{Draft: d, Usage: &state.Usage{Output: 19}})
+	if v.Outcome != state.OutcomeSucceeded || v.DraftID == "" {
+		t.Fatalf("draft save blocked or failed during CanRecheck: %+v", v)
+	}
+	saved, err := e.book.LoadDraft(v.DraftID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(saved.Rechecks) != 1 || saved.Rechecks[0].ID != "f1" {
+		t.Fatalf("expected f2 stripped from saved draft while CanRecheck is pending, got %+v", saved.Rechecks)
+	}
+	if v.Publish == nil || v.Publish.Status != PublicationDeferred || v.Publish.Reason != ReasonRecheckPending {
+		t.Fatalf("expected auto-post deferred while CanRecheck is pending, got %+v", v.Publish)
+	}
+	expectNoPost(h)
+
+	// Unblock CanRecheck (returns maintain): commands 29 and 25 must NOT be dropped,
+	// and f2 must remain open and dispatch a target recheck on "same".
+	unblock()
+	<-done
+	b, err := followup.LoadInbox(h.store, c.BaseURL, 9, "o/r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok29 := b.Request(29); !ok29 {
+		t.Fatalf("command 29 dropped after CanRecheck completed: %+v", b.Rechecks)
+	}
+	if _, ok25 := b.Request(25); !ok25 {
+		t.Fatalf("command 25 dropped after CanRecheck completed: %+v", b.Rechecks)
+	}
+	doc := e.book.PublishedPR(k)
+	for _, row := range doc.Findings {
+		if row.Finding.ID == "f2" && row.Status != store.PRFindingOpen {
+			t.Fatalf("f2 closed prematurely: %+v", row)
+		}
+	}
+	target := h.awaitStarted()
+	if target.Trigger != triggerRecheck || target.RequestID != "f2" || target.Head != "same" {
+		t.Fatalf("expected target recheck on f2/same, got %+v", target)
+	}
+	h.finishAndWait(target.ID, ExecResult{Rechecks: []finding.Recheck{{ID: "f2", Status: finding.RecheckOpen, Note: "rechecked"}}})
+
+	// Even when the deferred draft publishes after CanRecheck/recheck finishes,
+	// it must only contain f1=open and never publish premature f2=resolved.
+	select {
+	case postedID := <-h.publisher.posts:
+		if postedID != v.DraftID && postedID != state.ReplyID(2, 25) {
+			t.Fatalf("unexpected posted draft %s", postedID)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("deferred publication did not resume after CanRecheck")
+	}
+	e.pubWG.Wait()
+	h.barrier()
+	reloaded, err := e.book.LoadDraft(v.DraftID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reloaded.Rechecks) != 1 || reloaded.Rechecks[0].ID != "f1" {
+		t.Fatalf("posted draft contained premature f2 verdict: %+v", reloaded.Rechecks)
+	}
+}
+
+func TestPushReviewDuringCanRecheckAdvancesTargetHead(t *testing.T) {
+	for _, mode := range []string{"completed_during_auth", "running_during_auth"} {
+		t.Run(mode, func(t *testing.T) {
+			h := newHarness(t)
+			e := h.engine
+			h.cfg.Watch.Debounce = "0s"
+			h.cfg.Watch.Authors = []string{"OWNER"}
+			h.cfg.Watch.Who = "all"
+			h.watcher.scopes["o/r"] = policy.RepoScope{Watched: true, WriteReview: true}
+
+			k := state.NewPRKey("o", "r", 7)
+			posted := store.Draft{
+				ID: "posted", Owner: "o", Repo: "r", Number: 7, HeadSHA: "same",
+				Status: store.DraftPosted,
+				Posted: &store.PostRecord{ReviewID: 3, PublisherID: 9, RootCommentIDs: map[string]int64{}},
+			}
+			doc := state.PRDoc{Key: k, Repo: "o/r", Number: 7, Tracked: true}
+			for i := int64(1); i <= 2; i++ {
+				f := finding.Finding{ID: fmt.Sprintf("f%d", i), Inline: true, Path: "a.go", StartLine: 1, EndLine: 1, Severity: finding.SeverityError, Kind: finding.KindBug}
+				posted.Findings = append(posted.Findings, f)
+				posted.Posted.RootCommentIDs[f.ID] = i
+				doc.Findings = append(doc.Findings, state.FindingEntry{PRFinding: store.PRFinding{Repo: "o/r", Number: 7, PostedDraftID: posted.ID, Finding: f, CommentID: i, Status: store.PRFindingOpen}})
+			}
+			doc.Drafts = []store.Draft{posted}
+			if err := h.store.SavePR(doc); err != nil {
+				t.Fatal(err)
+			}
+
+			now := h.clock.Now()
+			var stage atomic.Int32
+			var serverHead atomic.Value
+			serverHead.Store("same")
+			entered, release := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			var pauseOnce sync.Once
+
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				st := stage.Load()
+				if st == 0 {
+					w.Header().Set("Date", now.Format(http.TimeFormat))
+				} else {
+					w.Header().Set("Date", now.Add(10*time.Minute).Format(http.TimeFormat))
+				}
+				switch r.URL.Path {
+				case "/user":
+					fmt.Fprint(w, `{"id":9,"login":"me"}`)
+				case "/repos/o/r/pulls/7":
+					fmt.Fprintf(w, `{"number":7,"state":"open","user":{"id":42,"login":"alice"},"base":{"repo":{"full_name":"o/r"}},"head":{"sha":%q}}`, serverHead.Load().(string))
+				case "/repos/o/r/collaborators/alice/permission":
+					pauseOnce.Do(func() {
+						close(entered)
+						select {
+						case <-release:
+						case <-r.Context().Done():
+						}
+					})
+					fmt.Fprint(w, `{"role_name":"maintain","user":{"id":43,"login":"alice"}}`)
+				case "/repos/o/r/pulls/comments", "/repos/o/r/pulls/7/comments":
+					rows := []map[string]any{
+						{"id": 1, "in_reply_to_id": 0, "pull_request_review_id": 3, "pull_request_url": "http://" + r.Host + "/repos/o/r/pulls/7", "user": map[string]any{"id": 9, "login": "me", "type": "User"}, "body": "root", "created_at": now, "updated_at": now},
+						{"id": 2, "in_reply_to_id": 0, "pull_request_review_id": 3, "pull_request_url": "http://" + r.Host + "/repos/o/r/pulls/7", "user": map[string]any{"id": 9, "login": "me", "type": "User"}, "body": "root", "created_at": now, "updated_at": now},
+					}
+					if st >= 1 {
+						rows = append(rows,
+							map[string]any{"id": 29, "in_reply_to_id": 2, "pull_request_review_id": 3, "pull_request_url": "http://" + r.Host + "/repos/o/r/pulls/7", "user": map[string]any{"id": 43, "login": "alice", "type": "User"}, "body": "/margo recheck\nolder", "created_at": now, "updated_at": now.Add(time.Minute)},
+							map[string]any{"id": 25, "in_reply_to_id": 2, "pull_request_review_id": 3, "pull_request_url": "http://" + r.Host + "/repos/o/r/pulls/7", "user": map[string]any{"id": 42, "login": "alice", "type": "User"}, "body": "/margo recheck\nnewer", "created_at": now, "updated_at": now.Add(8 * time.Minute)},
+						)
+					}
+					if err := json.NewEncoder(w).Encode(rows); err != nil {
+						t.Error(err)
+					}
+				default:
+					t.Errorf("unexpected %s", r.URL)
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+
+			c := &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
+			if _, err := c.CurrentUser(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			e.watcher = localReads{h.watcher, c}
+			e.executor = targetExecutor{h.exec}
+			e.me = "me"
+			e.cfg = h.cfg
+			e.settings.Who = "all"
+			e.settings.Authors = []string{"OWNER"}
+			e.discovery.inventory.Repos = []WatchRepo{{Name: "o/r", InScope: true, ReadPulls: string(gh.AccessAvailable)}}
+			e.pr(k).obs = &policy.Observation{State: "open", HeadSHA: "same", AuthorAssociation: "OWNER", HeadSeenAt: now.Add(-time.Hour)}
+			var err error
+			e.book, err = state.OpenBook(h.store, h.clock.Now)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			go e.loop(h.ctx)
+			defer func() {
+				unblock()
+				h.cancel()
+				e.pubCancel()
+				select {
+				case <-e.loopDone:
+				case <-time.After(5 * time.Second):
+					t.Errorf("%s: cleanup timed out waiting for actor loop", mode)
+					return
+				}
+				bgDone := make(chan struct{})
+				go func() { e.bgWG.Wait(); close(bgDone) }()
+				select {
+				case <-bgDone:
+				case <-time.After(5 * time.Second):
+					t.Errorf("%s: cleanup timed out waiting for background reply sync", mode)
+				}
+			}()
+
+			actor := func(fn func()) {
+				t.Helper()
+				if err := e.call(t.Context(), func() error { fn(); return nil }); err != nil {
+					t.Fatal(err)
+				}
+			}
+			startScan := func(st int32) chan struct{} {
+				stage.Store(st)
+				done := make(chan struct{})
+				actor(func() {
+					e.stopReplies()
+					e.startReplies()
+					e.replies.onPassDone = append(e.replies.onPassDone, func() { close(done) })
+				})
+				return done
+			}
+
+			// Bootstrap stage 0, then start stage 1 which fetches HeadSHA=="same" and pauses in CanRecheck.
+			<-startScan(0)
+			pass1 := startScan(1)
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("CanRecheck barrier never reached")
+			}
+
+			// Push moves PR from "same" to "next" while CanRecheck is paused.
+			serverHead.Store("next")
+			actor(func() {
+				pr := e.prs[k]
+				pr.obs.HeadSHA = "next"
+				pr.obs.HeadSeenAt = now.Add(-time.Hour)
+				e.decideAndDispatch([]state.PRKey{k})
+			})
+			push := h.awaitStarted()
+			if push.Trigger != policy.TriggerWatch || push.Head != "next" || len(push.Pending) != 0 {
+				t.Fatalf("expected push review on next without authorizing commands, got %+v", push)
+			}
+			pending, err := push.RefreshPending(t.Context())
+			if err != nil || len(pending) != 0 {
+				t.Fatalf("expected empty RefreshPending during CanRecheck, got %+v err=%v", pending, err)
+			}
+
+			d := draftFor("o", "r", 7, "next")
+			d.Rechecks = []finding.Recheck{
+				{ID: "f2", Status: finding.RecheckResolved, Note: "stale before replies"},
+				{ID: "f1", Status: finding.RecheckOpen},
+			}
+			var pushView AttemptView
+			if mode == "completed_during_auth" {
+				pushView = h.finishAndWait(push.ID, ExecResult{Draft: d, Usage: &state.Usage{Output: 11}})
+				unblock()
+				select {
+				case <-pass1:
+				case <-time.After(5 * time.Second):
+					t.Fatal("reply sync did not finish")
+				}
+			} else {
+				unblock()
+				select {
+				case <-pass1:
+				case <-time.After(5 * time.Second):
+					t.Fatal("reply sync did not finish")
+				}
+				pushView = h.finishAndWait(push.ID, ExecResult{Draft: d, Usage: &state.Usage{Output: 11}})
+			}
+			h.barrier()
+
+			saved, err := e.book.LoadDraft(pushView.DraftID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(saved.Rechecks) != 1 || saved.Rechecks[0].ID != "f1" {
+				t.Fatalf("expected f2 stripped from push draft, got %+v", saved.Rechecks)
+			}
+
+			// Both commands must be queued on "next" (not orphaned on "same") and immediately
+			// dispatch a target recheck on "next".
+			b, err := followup.LoadInbox(h.store, c.BaseURL, 9, "o/r")
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, id := range []int64{29, 25} {
+				q, ok := b.Request(id)
+				if !ok || q.Head != "next" {
+					t.Fatalf("command %d expected Head=next, got ok=%v q=%+v", id, ok, q)
+				}
+			}
+			target := h.awaitStarted()
+			if target.Trigger != triggerRecheck || target.RequestID != "f2" || target.Head != "next" || target.ExpectedHead != "next" {
+				t.Fatalf("expected target recheck on next, got %+v", target)
+			}
+			final := finding.Recheck{ID: "f2", Status: finding.RecheckOpen, Note: "checked on next"}
+			tv := h.finishAndWait(target.ID, ExecResult{Rechecks: []finding.Recheck{final}, Usage: &state.Usage{Output: 7}})
+			if tv.Outcome != state.OutcomeSucceeded {
+				t.Fatalf("target recheck on next failed: %+v", tv)
+			}
+			q25, _ := b.Request(25)
+			if got, ok := e.book.RecheckResult(k, q25.Key()); !ok || got != final {
+				t.Fatalf("expected applied result on next, got ok=%v %+v", ok, got)
+			}
+			h.expectNoStart()
+		})
+	}
+}
+
+func TestReplyResolveReviewHeadNeverDowngrades(t *testing.T) {
+	t.Run("unit_history_and_closed", func(t *testing.T) {
+		var r replySchedule
+		k := state.NewPRKey("o", "r", 7)
+		r.recordObservedHead(k, "open", "head1")
+		before := r.currentReviewHeadSeq()
+		r.recordObservedHead(k, "open", "head2")
+		r.recordReviewHead(k, "head2")
+		if got := r.resolveReviewHead(k, "head1", before); got != "head2" {
+			t.Fatalf("expected head1 -> head2 advance, got %q", got)
+		}
+		// Unseen fresher head3 must never be downgraded to head2.
+		if got := r.resolveReviewHead(k, "head3", before); got != "head3" {
+			t.Fatalf("unseen head3 downgraded to %q", got)
+		}
+		// Closed PR must not advance head1 -> head2.
+		r.recordObservedHead(k, "closed", "")
+		if got := r.resolveReviewHead(k, "head1", before); got != "head1" {
+			t.Fatalf("closed PR advanced to %q", got)
+		}
+	})
+
+	t.Run("race_a_stale_review_starts_during_auth", func(t *testing.T) {
+		h := newHarness(t)
+		e := h.engine
+		h.cfg.Watch.Debounce = "0s"
+		h.cfg.Watch.Authors = []string{"OWNER"}
+		h.cfg.Watch.Who = "all"
+		h.watcher.scopes["o/r"] = policy.RepoScope{Watched: true, WriteReview: true}
+
+		k := state.NewPRKey("o", "r", 7)
+		f := finding.Finding{ID: "f1", Inline: true, Path: "a.go", StartLine: 1, EndLine: 1, Severity: finding.SeverityError, Kind: finding.KindBug}
+		posted := store.Draft{
+			ID: "posted", Owner: "o", Repo: "r", Number: 7, HeadSHA: "head0",
+			Status: store.DraftPosted, Findings: []finding.Finding{f},
+			Posted: &store.PostRecord{ReviewID: 3, PublisherID: 9, RootCommentIDs: map[string]int64{"f1": 100}},
+		}
+		doc := state.PRDoc{
+			Key: k, Repo: "o/r", Number: 7, Tracked: true,
+			Drafts:   []store.Draft{posted},
+			Findings: []state.FindingEntry{{PRFinding: store.PRFinding{Repo: "o/r", Number: 7, PostedDraftID: posted.ID, Finding: f, CommentID: 100, Status: store.PRFindingOpen}}},
+		}
+		if err := h.store.SavePR(doc); err != nil {
+			t.Fatal(err)
+		}
+
+		now := h.clock.Now()
+		var stage atomic.Int32
+		entered, release := make(chan struct{}), make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		defer unblock()
+		var pauseOnce sync.Once
+
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			st := stage.Load()
+			if st == 0 {
+				w.Header().Set("Date", now.Format(http.TimeFormat))
+			} else {
+				w.Header().Set("Date", now.Add(10*time.Minute).Format(http.TimeFormat))
+			}
+			reply := fmt.Sprintf(`{"id":701,"in_reply_to_id":100,"pull_request_review_id":3,"user":{"id":43,"login":"bob","type":"User"},"body":"/margo recheck\nverify","created_at":%q,"updated_at":%q,"pull_request_url":"http://%s/repos/o/r/pulls/7"}`, now.Add(time.Minute).Format(time.RFC3339), now.Add(time.Minute).Format(time.RFC3339), r.Host)
+			switch r.URL.Path {
+			case "/user":
+				fmt.Fprint(w, `{"id":9,"login":"me"}`)
+			case "/repos/o/r/pulls/comments":
+				if st == 0 {
+					fmt.Fprint(w, "[]")
+				} else {
+					fmt.Fprintf(w, "[%s]", reply)
+				}
+			case "/repos/o/r/pulls/7":
+				// GitHub already has fresher head2 while engine still observed head1.
+				fmt.Fprint(w, `{"number":7,"state":"open","user":{"id":42,"login":"alice"},"base":{"repo":{"full_name":"o/r"}},"head":{"sha":"head2"}}`)
+			case "/repos/o/r/pulls/7/comments":
+				fmt.Fprintf(w, `[{"id":100,"pull_request_review_id":3,"user":{"id":9}},%s]`, reply)
+			case "/repos/o/r/collaborators/bob/permission":
+				pauseOnce.Do(func() {
+					close(entered)
+					select {
+					case <-release:
+					case <-r.Context().Done():
+					}
+				})
+				fmt.Fprint(w, `{"role_name":"maintain","user":{"id":43,"login":"bob"}}`)
+			default:
+				t.Errorf("unexpected %s", r.URL)
+				http.NotFound(w, r)
+			}
+		}))
+		defer server.Close()
+
+		c := &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
+		if _, err := c.CurrentUser(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		e.watcher = localReads{h.watcher, c}
+		e.executor = targetExecutor{h.exec}
+		e.me = "me"
+		e.cfg = h.cfg
+		e.settings.Who = "all"
+		e.settings.Authors = []string{"OWNER"}
+		e.discovery.inventory.Repos = []WatchRepo{{Name: "o/r", InScope: true, ReadPulls: string(gh.AccessAvailable)}}
+		// Engine has only observed head1 (stale relative to GitHub head2).
+		e.pr(k).obs = &policy.Observation{State: "open", HeadSHA: "head1", AuthorAssociation: "OWNER", HeadSeenAt: now.Add(-time.Hour)}
+		var err error
+		e.book, err = state.OpenBook(h.store, h.clock.Now)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		go e.loop(h.ctx)
+		defer func() {
+			unblock()
+			h.cancel()
+			e.pubCancel()
+			select {
+			case <-e.loopDone:
+			case <-time.After(5 * time.Second):
+				t.Error("cleanup timed out waiting for actor loop")
+				return
+			}
+			bgDone := make(chan struct{})
+			go func() { e.bgWG.Wait(); close(bgDone) }()
+			select {
+			case <-bgDone:
+			case <-time.After(5 * time.Second):
+				t.Error("cleanup timed out waiting for background reply sync")
+			}
+		}()
+
+		actor := func(fn func()) {
+			t.Helper()
+			if err := e.call(t.Context(), func() error { fn(); return nil }); err != nil {
+				t.Fatal(err)
+			}
+		}
+		startScan := func(st int32) chan struct{} {
+			stage.Store(st)
+			done := make(chan struct{})
+			actor(func() {
+				e.stopReplies()
+				e.startReplies()
+				e.replies.onPassDone = append(e.replies.onPassDone, func() { close(done) })
+			})
+			return done
+		}
+
+		<-startScan(0)
+		pass1 := startScan(1)
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("CanRecheck never entered")
+		}
+
+		// While CanRecheck is paused after GetPR fetched fresher head2, the actor
+		// starts its queued review on stale head1 (bumping reviewHeadSeq > beforeSeq).
+		actor(func() {
+			pr := e.prs[k]
+			pr.decision = policy.Decision{Action: policy.ActionRun, Trigger: policy.TriggerWatch, Head: "head1"}
+			e.startAttempt(pr, now, nil)
+		})
+		staleAttempt := h.awaitStarted()
+		if staleAttempt.Head != "head1" {
+			t.Fatalf("expected stale head1 attempt, got %+v", staleAttempt)
+		}
+
+		unblock()
+		select {
+		case <-pass1:
+		case <-time.After(5 * time.Second):
+			t.Fatal("reply sync did not finish")
+		}
+		h.barrier()
+
+		b, err := followup.LoadInbox(h.store, c.BaseURL, 9, "o/r")
+		if err != nil {
+			t.Fatal(err)
+		}
+		q, ok := b.Request(701)
+		if !ok || q.Head != "head2" {
+			t.Fatalf("fresher head2 was downgraded: ok=%v q=%+v", ok, q)
+		}
+		h.finishAndWait(staleAttempt.ID, ExecResult{Err: context.Canceled})
+	})
+
+	t.Run("race_b_multi_pr_and_three_heads", func(t *testing.T) {
+		h := newHarness(t)
+		e := h.engine
+		h.cfg.Watch.Debounce = "0s"
+		h.cfg.Watch.Authors = []string{"OWNER"}
+		h.cfg.Watch.Who = "all"
+		h.watcher.scopes["o/r"] = policy.RepoScope{Watched: true, WriteReview: true}
+
+		k7 := state.NewPRKey("o", "r", 7)
+		k8 := state.NewPRKey("o", "r", 8)
+		savePR := func(num int, rootID int64, head string) {
+			f := finding.Finding{ID: fmt.Sprintf("f%d", num), Inline: true, Path: "a.go", StartLine: 1, EndLine: 1, Severity: finding.SeverityError, Kind: finding.KindBug}
+			posted := store.Draft{
+				ID: fmt.Sprintf("posted-%d", num), Owner: "o", Repo: "r", Number: num, HeadSHA: head,
+				Status: store.DraftPosted, Findings: []finding.Finding{f},
+				Posted: &store.PostRecord{ReviewID: int64(num), PublisherID: 9, RootCommentIDs: map[string]int64{f.ID: rootID}},
+			}
+			doc := state.PRDoc{
+				Key: state.NewPRKey("o", "r", num), Repo: "o/r", Number: num, Tracked: true,
+				Drafts:   []store.Draft{posted},
+				Findings: []state.FindingEntry{{PRFinding: store.PRFinding{Repo: "o/r", Number: num, PostedDraftID: posted.ID, Finding: f, CommentID: rootID, Status: store.PRFindingOpen}}},
+			}
+			if err := h.store.SavePR(doc); err != nil {
+				t.Fatal(err)
+			}
+		}
+		savePR(7, 100, "h7")
+		savePR(8, 200, "head1")
+
+		now := h.clock.Now()
+		var stage atomic.Int32
+		var pr8ServerHead atomic.Value
+		pr8ServerHead.Store("head2")
+		pr7Entered, releasePR7 := make(chan struct{}), make(chan struct{})
+		unblockPR7 := sync.OnceFunc(func() { close(releasePR7) })
+		defer unblockPR7()
+		var pausePR7 sync.Once
+		pr8Entered, releasePR8 := make(chan struct{}), make(chan struct{})
+		unblockPR8 := sync.OnceFunc(func() { close(releasePR8) })
+		defer unblockPR8()
+		var pausePR8 sync.Once
+
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			st := stage.Load()
+			if st == 0 {
+				w.Header().Set("Date", now.Format(http.TimeFormat))
+			} else {
+				w.Header().Set("Date", now.Add(10*time.Minute).Format(http.TimeFormat))
+			}
+			r7 := fmt.Sprintf(`{"id":701,"in_reply_to_id":100,"pull_request_review_id":7,"user":{"id":43,"login":"bob","type":"User"},"body":"/margo recheck\npr7","created_at":%q,"updated_at":%q,"pull_request_url":"http://%s/repos/o/r/pulls/7"}`, now.Add(time.Minute).Format(time.RFC3339), now.Add(time.Minute).Format(time.RFC3339), r.Host)
+			r8 := fmt.Sprintf(`{"id":801,"in_reply_to_id":200,"pull_request_review_id":8,"user":{"id":44,"login":"carol","type":"User"},"body":"/margo recheck\npr8","created_at":%q,"updated_at":%q,"pull_request_url":"http://%s/repos/o/r/pulls/8"}`, now.Add(2*time.Minute).Format(time.RFC3339), now.Add(2*time.Minute).Format(time.RFC3339), r.Host)
+			switch r.URL.Path {
+			case "/user":
+				fmt.Fprint(w, `{"id":9,"login":"me"}`)
+			case "/repos/o/r/pulls/comments":
+				if st == 0 {
+					fmt.Fprint(w, "[]")
+				} else {
+					fmt.Fprintf(w, "[%s,%s]", r7, r8)
+				}
+			case "/repos/o/r/pulls/7":
+				fmt.Fprint(w, `{"number":7,"state":"open","user":{"id":42,"login":"alice"},"base":{"repo":{"full_name":"o/r"}},"head":{"sha":"h7"}}`)
+			case "/repos/o/r/pulls/7/comments":
+				fmt.Fprintf(w, `[{"id":100,"pull_request_review_id":7,"user":{"id":9}},%s]`, r7)
+			case "/repos/o/r/pulls/8":
+				fmt.Fprintf(w, `{"number":8,"state":"open","user":{"id":42,"login":"alice"},"base":{"repo":{"full_name":"o/r"}},"head":{"sha":%q}}`, pr8ServerHead.Load().(string))
+			case "/repos/o/r/pulls/8/comments":
+				fmt.Fprintf(w, `[{"id":200,"pull_request_review_id":8,"user":{"id":9}},%s]`, r8)
+			case "/repos/o/r/collaborators/bob/permission":
+				pausePR7.Do(func() {
+					close(pr7Entered)
+					select {
+					case <-releasePR7:
+					case <-r.Context().Done():
+					}
+				})
+				fmt.Fprint(w, `{"role_name":"maintain","user":{"id":43,"login":"bob"}}`)
+			case "/repos/o/r/collaborators/carol/permission":
+				pausePR8.Do(func() {
+					close(pr8Entered)
+					select {
+					case <-releasePR8:
+					case <-r.Context().Done():
+					}
+				})
+				fmt.Fprint(w, `{"role_name":"maintain","user":{"id":44,"login":"carol"}}`)
+			default:
+				t.Errorf("unexpected %s", r.URL)
+				http.NotFound(w, r)
+			}
+		}))
+		defer server.Close()
+
+		c := &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
+		if _, err := c.CurrentUser(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		e.watcher = localReads{h.watcher, c}
+		e.executor = targetExecutor{h.exec}
+		e.me = "me"
+		e.cfg = h.cfg
+		e.settings.Who = "all"
+		e.settings.Authors = []string{"OWNER"}
+		e.discovery.inventory.Repos = []WatchRepo{{Name: "o/r", InScope: true, ReadPulls: string(gh.AccessAvailable)}}
+		e.pr(k7).obs = &policy.Observation{State: "open", HeadSHA: "h7", AuthorAssociation: "OWNER", HeadSeenAt: now.Add(-time.Hour)}
+		e.pr(k8).obs = &policy.Observation{State: "open", HeadSHA: "head1", AuthorAssociation: "OWNER", HeadSeenAt: now.Add(-time.Hour)}
+		var err error
+		e.book, err = state.OpenBook(h.store, h.clock.Now)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		go e.loop(h.ctx)
+		defer func() {
+			unblockPR7()
+			unblockPR8()
+			h.cancel()
+			e.pubCancel()
+			select {
+			case <-e.loopDone:
+			case <-time.After(5 * time.Second):
+				t.Error("cleanup timed out waiting for actor loop")
+				return
+			}
+			bgDone := make(chan struct{})
+			go func() { e.bgWG.Wait(); close(bgDone) }()
+			select {
+			case <-bgDone:
+			case <-time.After(5 * time.Second):
+				t.Error("cleanup timed out waiting for background reply sync")
+			}
+		}()
+
+		actor := func(fn func()) {
+			t.Helper()
+			if err := e.call(t.Context(), func() error { fn(); return nil }); err != nil {
+				t.Fatal(err)
+			}
+		}
+		startScan := func(st int32) chan struct{} {
+			stage.Store(st)
+			done := make(chan struct{})
+			actor(func() {
+				e.stopReplies()
+				e.startReplies()
+				e.replies.onPassDone = append(e.replies.onPassDone, func() { close(done) })
+			})
+			return done
+		}
+
+		<-startScan(0)
+		// Engine observes PR #8 moving head1 -> head2 before stage 1.
+		actor(func() {
+			e.observeOpenPull(k8, openPull(8, "alice", "head2"), now)
+		})
+
+		pass1 := startScan(1)
+		// Pause while PR #7 is in CanRecheck (before PR #8 is fetched).
+		select {
+		case <-pr7Entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("PR #7 CanRecheck never entered")
+		}
+		// While PR #7 is being fetched, PR #8 starts a review on head2, then pushes head3 on GitHub.
+		actor(func() {
+			pr := e.prs[k8]
+			pr.decision = policy.Decision{Action: policy.ActionRun, Trigger: policy.TriggerWatch, Head: "head2"}
+			e.startAttempt(pr, now, nil)
+		})
+		a8First := h.awaitStarted()
+		pr8ServerHead.Store("head3")
+		unblockPR7()
+
+		// Now QueueRechecks fetches PR #8 -> gets fresher head3 and pauses in PR #8 CanRecheck.
+		select {
+		case <-pr8Entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("PR #8 CanRecheck never entered")
+		}
+		// Even if PR #8 finishes head2 and starts another head2 attempt during CanRecheck,
+		// fresher unseen head3 must never be downgraded to head2.
+		h.finishAndWait(a8First.ID, ExecResult{Err: context.Canceled})
+		actor(func() {
+			pr := e.prs[k8]
+			pr.decision = policy.Decision{Action: policy.ActionRun, Trigger: policy.TriggerWatch, Head: "head2"}
+			e.startAttempt(pr, now, nil)
+		})
+		a8Second := h.awaitStarted()
+		unblockPR8()
+
+		select {
+		case <-pass1:
+		case <-time.After(5 * time.Second):
+			t.Fatal("reply sync did not finish")
+		}
+		h.barrier()
+
+		b, err := followup.LoadInbox(h.store, c.BaseURL, 9, "o/r")
+		if err != nil {
+			t.Fatal(err)
+		}
+		q8, ok := b.Request(801)
+		if !ok || q8.Head != "head3" {
+			t.Fatalf("PR #8 fresher head3 was downgraded: ok=%v q=%+v", ok, q8)
+		}
+		h.finishAndWait(a8Second.ID, ExecResult{Err: context.Canceled})
+	})
+}
+
+func TestAuthorizedRecheckPreservedWhenPendingCommandRejected(t *testing.T) {
+	for _, mode := range []string{"same_head", "push_head"} {
+		t.Run(mode, func(t *testing.T) {
+			h := newHarness(t)
+			e := h.engine
+			h.cfg.Watch.Debounce = "0s"
+			h.cfg.Watch.Authors = []string{"OWNER"}
+			h.cfg.Watch.Who = "all"
+			h.watcher.scopes["o/r"] = policy.RepoScope{Watched: true, WriteReview: true}
+
+			k := state.NewPRKey("o", "r", 7)
+			posted := store.Draft{
+				ID: "posted", Owner: "o", Repo: "r", Number: 7, HeadSHA: "same",
+				Status: store.DraftPosted,
+				Posted: &store.PostRecord{ReviewID: 3, PublisherID: 9, RootCommentIDs: map[string]int64{}},
+			}
+			doc := state.PRDoc{Key: k, Repo: "o/r", Number: 7, Tracked: true}
+			for i := int64(1); i <= 2; i++ {
+				f := finding.Finding{ID: fmt.Sprintf("f%d", i), Inline: true, Path: "a.go", StartLine: 1, EndLine: 1, Severity: finding.SeverityError, Kind: finding.KindBug}
+				posted.Findings = append(posted.Findings, f)
+				posted.Posted.RootCommentIDs[f.ID] = i
+				doc.Findings = append(doc.Findings, state.FindingEntry{PRFinding: store.PRFinding{Repo: "o/r", Number: 7, PostedDraftID: posted.ID, Finding: f, CommentID: i, Status: store.PRFindingOpen}})
+			}
+			doc.Drafts = []store.Draft{posted}
+			if err := h.store.SavePR(doc); err != nil {
+				t.Fatal(err)
+			}
+
+			now := h.clock.Now()
+			var stage atomic.Int32
+			var serverHead atomic.Value
+			serverHead.Store("same")
+			entered, release := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			var pauseOnce sync.Once
+
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				st := stage.Load()
+				if st == 0 {
+					w.Header().Set("Date", now.Format(http.TimeFormat))
+				} else {
+					w.Header().Set("Date", now.Add(10*time.Minute).Format(http.TimeFormat))
+				}
+				switch r.URL.Path {
+				case "/user":
+					fmt.Fprint(w, `{"id":9,"login":"me"}`)
+				case "/repos/o/r/pulls/7":
+					fmt.Fprintf(w, `{"number":7,"state":"open","user":{"id":42,"login":"alice"},"base":{"repo":{"full_name":"o/r"}},"head":{"sha":%q}}`, serverHead.Load().(string))
+				case "/repos/o/r/collaborators/outsider/permission":
+					pauseOnce.Do(func() {
+						close(entered)
+						select {
+						case <-release:
+						case <-r.Context().Done():
+						}
+					})
+					// Unauthorized user: read-only permission.
+					fmt.Fprint(w, `{"role_name":"read","user":{"id":44,"login":"outsider"}}`)
+				case "/repos/o/r/pulls/comments", "/repos/o/r/pulls/7/comments":
+					rows := []map[string]any{
+						{"id": 1, "in_reply_to_id": 0, "pull_request_review_id": 3, "pull_request_url": "http://" + r.Host + "/repos/o/r/pulls/7", "user": map[string]any{"id": 9, "login": "me", "type": "User"}, "body": "root", "created_at": now, "updated_at": now},
+						{"id": 2, "in_reply_to_id": 0, "pull_request_review_id": 3, "pull_request_url": "http://" + r.Host + "/repos/o/r/pulls/7", "user": map[string]any{"id": 9, "login": "me", "type": "User"}, "body": "root", "created_at": now, "updated_at": now},
+					}
+					if st >= 1 {
+						// Authorized PR author command 25 (q1).
+						rows = append(rows, map[string]any{
+							"id": 25, "in_reply_to_id": 2, "pull_request_review_id": 3,
+							"pull_request_url": "http://" + r.Host + "/repos/o/r/pulls/7",
+							"user":             map[string]any{"id": 42, "login": "alice", "type": "User"},
+							"body":             "/margo recheck\nauthorized q1",
+							"created_at":       now, "updated_at": now.Add(time.Minute),
+						})
+					}
+					if st >= 2 {
+						// Unauthorized outsider command 29 (c2).
+						rows = append(rows, map[string]any{
+							"id": 29, "in_reply_to_id": 2, "pull_request_review_id": 3,
+							"pull_request_url": "http://" + r.Host + "/repos/o/r/pulls/7",
+							"user":             map[string]any{"id": 44, "login": "outsider", "type": "User"},
+							"body":             "/margo recheck\nunauthorized c2",
+							"created_at":       now, "updated_at": now.Add(2 * time.Minute),
+						})
+					}
+					if err := json.NewEncoder(w).Encode(rows); err != nil {
+						t.Error(err)
+					}
+				default:
+					t.Errorf("unexpected %s", r.URL)
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+
+			c := &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
+			if _, err := c.CurrentUser(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			e.watcher = localReads{h.watcher, c}
+			e.me = "me"
+			e.cfg = h.cfg
+			e.settings.Who = "all"
+			e.settings.Authors = []string{"OWNER"}
+			e.discovery.inventory.Repos = []WatchRepo{{Name: "o/r", InScope: true, ReadPulls: string(gh.AccessAvailable)}}
+			e.pr(k).obs = &policy.Observation{State: "open", HeadSHA: "same", AuthorAssociation: "OWNER", HeadSeenAt: now.Add(-time.Hour)}
+			var err error
+			e.book, err = state.OpenBook(h.store, h.clock.Now)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			go e.loop(h.ctx)
+			defer func() {
+				unblock()
+				h.cancel()
+				e.pubCancel()
+				select {
+				case <-e.loopDone:
+				case <-time.After(5 * time.Second):
+					t.Errorf("%s: cleanup timed out waiting for actor loop", mode)
+					return
+				}
+				bgDone := make(chan struct{})
+				go func() { e.bgWG.Wait(); close(bgDone) }()
+				select {
+				case <-bgDone:
+				case <-time.After(5 * time.Second):
+					t.Errorf("%s: cleanup timed out waiting for background reply sync", mode)
+				}
+			}()
+
+			actor := func(fn func()) {
+				t.Helper()
+				if err := e.call(t.Context(), func() error { fn(); return nil }); err != nil {
+					t.Fatal(err)
+				}
+			}
+			startScan := func(st int32) chan struct{} {
+				stage.Store(st)
+				done := make(chan struct{})
+				actor(func() {
+					e.stopReplies()
+					e.startReplies()
+					e.replies.onPassDone = append(e.replies.onPassDone, func() { close(done) })
+				})
+				return done
+			}
+
+			// Stage 0 + 1: authorize and queue q1 (comment 25) on "same" without starting target recheck yet.
+			<-startScan(0)
+			<-startScan(1)
+			b, err := followup.LoadInbox(h.store, c.BaseURL, 9, "o/r")
+			if err != nil {
+				t.Fatal(err)
+			}
+			q1, ok := b.Request(25)
+			if !ok {
+				t.Fatalf("missing initial authorized q1: %+v", b.Rechecks)
+			}
+
+			// Enable target executor and start whole-PR review carrying q1 in a.Pending.
+			reviewHead := "same"
+			if mode == "push_head" {
+				reviewHead = "next"
+				serverHead.Store("next")
+			}
+			actor(func() {
+				e.executor = targetExecutor{h.exec}
+				e.cfg.Watch.AutoPost = true
+				h.cfg.Watch.AutoPost = true
+				pr := e.prs[k]
+				if mode == "push_head" {
+					nextPull := openPull(7, "alice", "next")
+					nextPull.AuthorAssociation = "OWNER"
+					e.observeOpenPull(k, nextPull, now)
+				}
+				pr.decision = policy.Decision{Action: policy.ActionRun, Trigger: policy.TriggerWatch, Head: reviewHead}
+				e.startAttempt(pr, now, nil)
+			})
+			whole := h.awaitStarted()
+			if whole.Head != reviewHead || len(whole.Pending) != 1 || whole.Pending[0].ID != 25 {
+				t.Fatalf("expected whole-PR review evaluating q1 on %s, got %+v", reviewHead, whole)
+			}
+
+			// Stage 2: unauthorized outsider comment 29 (c2) is discovered into b.Pending
+			// and pauses inside CanRecheck.
+			pass2 := startScan(2)
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("CanRecheck for outsider c2 never entered")
+			}
+
+			// Whole-PR review finishes while c2 is awaiting CanRecheck.
+			d := draftFor("o", "r", 7, reviewHead)
+			d.Rechecks = []finding.Recheck{
+				{ID: "f2", Status: finding.RecheckResolved, Note: "evaluated q1"},
+				{ID: "f1", Status: finding.RecheckOpen},
+			}
+			v := h.finishAndWait(whole.ID, ExecResult{Draft: d, Usage: &state.Usage{Output: 13}})
+			if v.Outcome != state.OutcomeSucceeded || v.DraftID == "" {
+				t.Fatalf("whole-PR review failed: %+v", v)
+			}
+			saved, err := e.book.LoadDraft(v.DraftID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(saved.Rechecks) != 1 || saved.Rechecks[0].ID != "f1" {
+				t.Fatalf("expected f2 stripped while c2 pending auth, got %+v", saved.Rechecks)
+			}
+			// Crucial invariant: q1 was NOT consumed since f2 was stripped solely due to pendingAuth!
+			if _, stillEligible := e.book.RecheckTarget(k, q1.Key()); !stillEligible {
+				t.Fatal("authorized q1 was prematurely consumed before c2 authorization finished")
+			}
+
+			// Release CanRecheck for c2 -> returns read (unauthorized) and drops c2.
+			unblock()
+			select {
+			case <-pass2:
+			case <-time.After(5 * time.Second):
+				t.Fatal("stage 2 reply sync did not finish")
+			}
+			h.barrier()
+
+			b, err = followup.LoadInbox(h.store, c.BaseURL, 9, "o/r")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, hasC2 := b.Request(29); hasC2 || len(b.Pending[29]) != 0 {
+				t.Fatalf("unauthorized c2 was not dropped cleanly: pending=%d rechecks=%+v", len(b.Pending[29]), b.Rechecks)
+			}
+			q1After, hasQ1 := b.Request(25)
+			if !hasQ1 || q1After.Head != reviewHead {
+				t.Fatalf("authorized q1 missing or wrong head after c2 rejection: ok=%v q=%+v wantHead=%s", hasQ1, q1After, reviewHead)
+			}
+			if _, stillEligible := e.book.RecheckTarget(k, q1After.Key()); !stillEligible {
+				t.Fatalf("authorized q1 no longer eligible after c2 rejection: %+v", q1After)
+			}
+
+			// q1 must immediately dispatch and complete on reviewHead!
+			target := h.awaitStarted()
+			if target.Trigger != triggerRecheck || target.RequestID != "f2" || target.Head != reviewHead {
+				t.Fatalf("expected target recheck for q1 on %s, got %+v", reviewHead, target)
+			}
+			final := finding.Recheck{ID: "f2", Status: finding.RecheckOpen, Note: "q1 preserved"}
+			tv := h.finishAndWait(target.ID, ExecResult{Rechecks: []finding.Recheck{final}, Usage: &state.Usage{Output: 7}})
+			if tv.Outcome != state.OutcomeSucceeded {
+				t.Fatalf("target recheck for preserved q1 failed: %+v", tv)
+			}
+			if got, ok := e.book.RecheckResult(k, q1After.Key()); !ok || got != final {
+				t.Fatalf("preserved q1 result not recorded: ok=%v %+v", ok, got)
+			}
+		})
 	}
 }

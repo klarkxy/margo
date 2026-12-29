@@ -43,6 +43,16 @@ type historyPage struct {
 	filter, index   int
 }
 
+func normalizePRQuery(raw string) string {
+	q := strings.ToLower(strings.TrimSpace(raw))
+	if strings.HasPrefix(q, "https://") {
+		if repo, number, ok := pastedPR(q); ok {
+			return prRef(repo, number)
+		}
+	}
+	return q
+}
+
 func matchesPRQuery(it PRItem, q string) bool {
 	if q == "" {
 		return true

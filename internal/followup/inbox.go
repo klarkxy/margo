@@ -64,13 +64,26 @@ const overlap = time.Minute
 // Poll stages every matching page before moving Since. A failed or interrupted
 // pass starts again at page one, since page numbers are not stable cursors.
 func Poll(ctx context.Context, st *state.Store, c *gh.Client, login, repo string, idx Index, enabled time.Time) error {
+	return PollWithCommit(ctx, st, c, login, repo, idx, enabled, nil, nil)
+}
+
+// PollWithCommit runs all GitHub network reads outside commit, then re-checks
+// newly discovered replies against fresh (when non-nil) and writes the inbox
+// inside commit. Pre-existing Pending entries are never removed by Poll.
+func PollWithCommit(ctx context.Context, st *state.Store, c *gh.Client, login, repo string, idx Index, enabled time.Time, fresh func() Index, commit func(func() error) error) error {
 	viewer := c.ViewerID(login)
 	if viewer <= 0 || len(idx.roots) == 0 {
 		return nil
 	}
 	host := c.BaseURL
 	b, err := LoadInbox(st, host, viewer, repo)
-	save := func() error {
+	runCommit := func(fn func() error) error {
+		if commit != nil {
+			return commit(fn)
+		}
+		return fn()
+	}
+	saveLocked := func() error {
 		if ctx.Err() != nil || c.ViewerID(login) != viewer {
 			return context.Canceled
 		}
@@ -84,7 +97,7 @@ func Poll(ctx context.Context, st *state.Store, c *gh.Client, login, repo string
 	if errors.Is(err, os.ErrNotExist) {
 		enabled = enabled.UTC().Truncate(time.Second)
 		b = Inbox{Enabled: enabled, Since: enabled.Add(-overlap), Pending: make(map[int64][]gh.ReplyComment)}
-		err = save()
+		err = runCommit(saveLocked)
 	}
 	if err != nil {
 		return err
@@ -171,7 +184,7 @@ func Poll(ctx context.Context, st *state.Store, c *gh.Client, login, repo string
 					page.Next = cached.next
 				}
 			}
-			dirty := false
+			var candidates []gh.ReplyComment
 			for _, r := range page.Comments {
 				current = append(current, stamp{r.ID, r.UpdatedAt})
 				thread, ok := idx.Lookup(r.PullComment)
@@ -181,24 +194,32 @@ func Poll(ctx context.Context, st *state.Store, c *gh.Client, login, repo string
 				if slices.ContainsFunc(b.Pending[r.ID], func(old gh.ReplyComment) bool { return old.UpdatedAt.Equal(r.UpdatedAt) && old.Body == r.Body }) {
 					continue
 				}
-				b.Pending[r.ID] = append(b.Pending[r.ID], r)
-				dirty = true
+				candidates = append(candidates, r)
 			}
-			if dirty {
-				b.ETag = ""
-				if err := save(); err != nil {
-					return err
+			stageCandidates := func(checkIdx Index) bool {
+				staged := false
+				for _, r := range candidates {
+					thread, ok := checkIdx.Lookup(r.PullComment)
+					if !ok || thread.PublisherID != viewer || thread.PR.Number != r.Number || thread.PR.FullName() != repo || r.CreatedAt.Before(b.Enabled) {
+						continue
+					}
+					if slices.ContainsFunc(b.Pending[r.ID], func(old gh.ReplyComment) bool { return old.UpdatedAt.Equal(r.UpdatedAt) && old.Body == r.Body }) {
+						continue
+					}
+					b.Pending[r.ID] = append(b.Pending[r.ID], r)
+					staged = true
 				}
+				return staged
 			}
-			// Scope validators to the exact request in the previous pass.
-			// Always refetch the last page: the body may be unchanged even
-			// though a newly appended page now follows it.
-			if page.Next != "" && page.ETag != "" {
-				pages[next] = verifiedPage{page.ETag, page.Next, start, len(current)}
-			}
-			if page.Next == "" {
-				single := next == "" && pass == 0
-				if single || slices.Equal(previous, current) {
+			single := page.Next == "" && next == "" && pass == 0
+			finalVerified := page.Next == "" && (single || slices.Equal(previous, current))
+			if finalVerified {
+				return runCommit(func() error {
+					checkIdx := idx
+					if fresh != nil {
+						checkIdx = fresh()
+					}
+					stageCandidates(checkIdx)
 					b.ETag = ""
 					if since.After(b.Since) {
 						b.Since = since
@@ -213,8 +234,31 @@ func Poll(ctx context.Context, st *state.Store, c *gh.Client, login, repo string
 							b.RootSince[root] = b.Since
 						}
 					}
-					return save()
+					return saveLocked()
+				})
+			}
+			if len(candidates) > 0 {
+				if err := runCommit(func() error {
+					checkIdx := idx
+					if fresh != nil {
+						checkIdx = fresh()
+					}
+					if !stageCandidates(checkIdx) {
+						return nil
+					}
+					b.ETag = ""
+					return saveLocked()
+				}); err != nil {
+					return err
 				}
+			}
+			// Scope validators to the exact request in the previous pass.
+			// Always refetch the last page: the body may be unchanged even
+			// though a newly appended page now follows it.
+			if page.Next != "" && page.ETag != "" {
+				pages[next] = verifiedPage{page.ETag, page.Next, start, len(current)}
+			}
+			if page.Next == "" {
 				previous = current
 				validators = pages
 				b.ETag = ""

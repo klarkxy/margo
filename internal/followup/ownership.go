@@ -47,6 +47,10 @@ func (t Thread) retryOnly() bool {
 	return t.TechnicalStatus == store.PRFindingResolved || t.TechnicalStatus == store.PRFindingRebutted
 }
 
+func (i Index) HasRoots() bool {
+	return len(i.roots) > 0
+}
+
 func (i Index) Lookup(reply gh.PullComment) (Thread, bool) {
 	t, ok := i.lookupPending(reply)
 	if t.retryOnly() {

@@ -39,20 +39,7 @@ func TestWorkbenchShots(t *testing.T) {
 		{"directions-retrying", PagePRs, "zh", showSampleRetryingWorkers},
 		{"worker-stream-small", PagePRs, "zh", showSampleWorkerStream},
 		{"queue-wait", PagePRs, "zh", func(a *App) {
-			s := *a.snap
-			s.Items = append([]PRItem(nil), s.Items...)
-			for i := range s.Items {
-				item := &s.Items[i]
-				if item.Kind == kindQueued {
-					item.Attention = attnBlocked
-					item.Reason = string(policy.ReasonTokenBudgetRepo)
-					item.View.Current = &engine.RunStatus{State: "candidate", NextAt: time.Now().Add(12 * time.Minute)}
-					a.prs.selected = item.Key
-				}
-			}
-			s.Status.Concurrency, s.Status.Running = 5, 6
-			a.snap = &s
-			showScope(a, queueWaiting)
+			prepareMixedWaitingShot(a, prFilterAll, queueWaiting, "")
 		}},
 		{"queue-draft-timeout", PagePRs, "zh", func(a *App) {
 			s := *a.snap
@@ -285,6 +272,33 @@ func populateSampleAssistantChat(a *App) {
 	}
 }
 
+func prepareMixedWaitingShot(a *App, filter int, scope queueScope, bucket waitBucket) {
+	a.drain()
+	now := time.Now()
+	s := *a.snap
+	// Replace the two simple sample waits with a realistic mixed waiting set.
+	filtered := make([]api.WorkbenchPull, 0, len(s.PRs)+10)
+	for _, row := range s.PRs {
+		if row.Key.String() == "acme/web-app#2644" || row.Key.String() == "acme/web-app#3377" {
+			continue
+		}
+		filtered = append(filtered, row)
+	}
+	for _, v := range mixedWaitingPRs(now) {
+		filtered = append(filtered, api.WorkbenchPull{PRView: v, Review: api.DescribePull(v, nil)})
+	}
+	s.PRs = filtered
+	s.Items = inbox(filtered, s.Drafts)
+	s.Status.Concurrency, s.Status.Running = 5, 1
+	a.snap = &s
+	a.prs.filter, a.prs.filterChosen = filter, true
+	a.prs.scope, a.prs.wait = scope, bucket
+	a.prs.selected = "acme/web-app#15"
+	if bucket == waitReady {
+		a.prs.selected = "acme/web-app#11"
+	}
+}
+
 func init() {
 	extraShots["history"] = showSampleHistory
 	extraShots["directions"] = showSampleDirections
@@ -293,4 +307,15 @@ func init() {
 	extraShots["repo-open"] = func(a *App) { a.page = string(PageRepos); a.repos.selected = "Acme/Web-App" }
 	extraShots["pr-draft"] = func(a *App) { a.openPR("example/chat", 7); a.OpenURL = func(string) error { return nil } }
 	extraShots["settings-providers"] = func(a *App) { a.page = string(PageSettings); a.settings.jump = "models" }
+	extraShots["queue-waiting"] = func(a *App) {
+		a.OpenURL = func(string) error { return nil }
+		prepareMixedWaitingShot(a, prFilterActive, "", "")
+	}
+	extraShots["queue-waiting-en"] = func(a *App) {
+		a.OpenURL = func(string) error { return nil }
+		a.mu.Lock()
+		a.lang = "en"
+		a.mu.Unlock()
+		prepareMixedWaitingShot(a, prFilterActive, queueWaiting, waitReady)
+	}
 }

@@ -2,9 +2,11 @@ package tray
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf16"
 
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/perf"
@@ -92,15 +94,16 @@ type reloadFlags struct {
 }
 
 type traySummary struct {
-	online       bool
-	paused       bool
-	state        State
-	running      int
-	waiting      int
-	attention    int
-	queueUnknown bool
-	degraded     bool
-	readiness    string
+	online        bool
+	paused        bool
+	state         State
+	running       int
+	waiting       int
+	waitingCounts map[waitBucket]int
+	attention     int
+	queueUnknown  bool
+	degraded      bool
+	readiness     string
 }
 
 // requestReload marks data to read again and wakes the poller.
@@ -456,7 +459,7 @@ func summarize(s *Snapshot) traySummary {
 		sum.readiness = h.Readiness
 	}
 	queue := s.queueStats()
-	sum.waiting, sum.attention = queue.counts[queueWaiting], queue.attention
+	sum.waiting, sum.waitingCounts, sum.attention = queue.counts[queueWaiting], queue.waitingCounts, queue.attention
 	sum.queueUnknown = queue.counts == nil
 	sum.degraded = sum.queueUnknown || s.ConfigErr != nil || pollFailed(s.Status)
 	switch {
@@ -493,6 +496,29 @@ func (a *App) TrayState() State {
 	return a.summary.state
 }
 
+const maxTrayTooltipUTF16 = 127
+
+func utf16Len(s string) int {
+	return len(utf16.Encode([]rune(s)))
+}
+
+func trimUTF16(s string, max int) string {
+	var b strings.Builder
+	n := 0
+	for _, r := range s {
+		w := utf16.RuneLen(r)
+		if w < 0 {
+			w = 1
+		}
+		if n+w > max {
+			break
+		}
+		b.WriteRune(r)
+		n += w
+	}
+	return b.String()
+}
+
 // Tooltip is the tray icon's tooltip. Safe from any goroutine.
 func (a *App) Tooltip() string {
 	a.mu.Lock()
@@ -508,20 +534,73 @@ func (a *App) Tooltip() string {
 		}
 		return "Margo: " + tr(lang, "service.offline")
 	}
-	lines := []string{"Margo"}
+	title := "Margo"
+	header := title
 	if sum.paused {
-		lines[0] += " · " + tr(lang, "service.paused")
+		header += " · " + tr(lang, "service.paused")
 	}
+	var counts string
 	if sum.queueUnknown {
-		lines = append(lines, trf(lang, "tray.unknownCounts", sum.running))
+		counts = trf(lang, "tray.unknownCounts", sum.running)
 	} else {
-		lines = append(lines, trf(lang, "tray.counts", sum.running, sum.waiting, sum.attention))
+		counts = trf(lang, "tray.counts", sum.running, sum.waiting, sum.attention)
 	}
+	var alerts []string
 	if sum.readiness == api.DaemonRecoveryFailed {
-		lines = append(lines, tr(lang, "service.recoveryFailed"))
+		alerts = append(alerts, tr(lang, "service.recoveryFailed"))
 	}
 	if sum.degraded {
-		lines = append(lines, tr(lang, "service.degraded"))
+		alerts = append(alerts, tr(lang, "service.degraded"))
 	}
-	return strings.Join(lines, "\n")
+
+	// Windows truncates NOTIFYICONDATAW.szTip at 127 UTF-16 code units.
+	// Reserve room for title, primary counts, and alerts ahead of the waiting
+	// breakdown so alerts are never clipped at the end.
+	assemble := func(hdr, cnt, detail string) string {
+		lines := []string{hdr}
+		if cnt != "" {
+			lines = append(lines, cnt)
+		}
+		if detail != "" {
+			lines = append(lines, detail)
+		}
+		lines = append(lines, alerts...)
+		return strings.Join(lines, "\n")
+	}
+
+	if !sum.queueUnknown {
+		if full := formatWaitingBreakdown(lang, sum.waitingCounts); full != "" {
+			details := []string{full}
+			compact := trf(lang, "queue.wait.sidebar", sum.waiting, sum.waitingCounts[waitReady])
+			if compact != full {
+				details = append(details, compact)
+			}
+			if ready := sum.waitingCounts[waitReady]; ready > 0 {
+				readyOnly := fmt.Sprintf("%s %d", tr(lang, string(waitReady)), ready)
+				if readyOnly != full && readyOnly != compact {
+					details = append(details, readyOnly)
+				}
+			}
+			for _, detail := range details {
+				if tip := assemble(header, counts, detail); utf16Len(tip) <= maxTrayTooltipUTF16 {
+					return tip
+				}
+			}
+		}
+	}
+	if tip := assemble(header, counts, ""); utf16Len(tip) <= maxTrayTooltipUTF16 {
+		return tip
+	}
+	// If paused + counts + both alerts still exceed 127 UTF-16 code units
+	// (e.g. English), drop paused from the header before dropping counts or alerts.
+	if tip := assemble(title, counts, ""); utf16Len(tip) <= maxTrayTooltipUTF16 {
+		return tip
+	}
+	if tip := assemble(header, "", ""); utf16Len(tip) <= maxTrayTooltipUTF16 {
+		return tip
+	}
+	if tip := assemble(title, "", ""); utf16Len(tip) <= maxTrayTooltipUTF16 {
+		return tip
+	}
+	return trimUTF16(assemble(title, "", ""), maxTrayTooltipUTF16)
 }

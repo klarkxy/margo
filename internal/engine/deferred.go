@@ -331,7 +331,7 @@ func (e *Engine) retryDeferredPublications(now time.Time) {
 			e.abandonDeferred(pr, id, d, abandonReason)
 			continue
 		}
-		if len(draft.PendingRechecks) > 0 {
+		if len(draft.PendingRechecks) > 0 || (draft.Reply == nil && e.hasPendingAuthRechecks(d.key)) {
 			e.updateDeferredHold(pr, id, ReasonRecheckPending, time.Time{})
 			continue
 		}

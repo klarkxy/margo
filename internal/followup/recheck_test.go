@@ -337,3 +337,151 @@ func TestQueueRechecksIsolatesFailingPRWithBackoffAndQuarantine(t *testing.T) {
 		t.Fatalf("PRFailures[7] not cleared after recovery: %+v", b.PRFailures)
 	}
 }
+
+func TestQueueRechecksAtWithCommitRunsNetworkOutsideCommit(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	start := now.Add(-time.Hour)
+	at1 := start.Add(5 * time.Minute)
+	at2 := start.Add(6 * time.Minute)
+
+	st, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := finding.Finding{ID: "f1", Title: "bug", Inline: true, Path: "a.go", StartLine: 1, EndLine: 1, Severity: finding.SeverityError, Kind: finding.KindBug}
+	d := store.Draft{ID: "d-7", Owner: "o", Repo: "r", Number: 7, HeadSHA: "h1", Status: store.DraftPosted, Findings: []finding.Finding{f}, Posted: &store.PostRecord{ReviewID: 70, PublisherID: 9, RootCommentIDs: map[string]int64{f.ID: 100}}}
+	row := store.PRFinding{Repo: "o/r", Number: 7, PostedDraftID: d.ID, Finding: f, CommentID: 100, Status: store.PRFindingOpen, LastCheckedHead: "h1"}
+	k := state.NewPRKey("o", "r", 7)
+	if err := st.SavePR(state.PRDoc{Key: k, Repo: "o/r", Number: 7, Tracked: true, Drafts: []store.Draft{d}, Findings: []state.FindingEntry{{PRFinding: row}}}); err != nil {
+		t.Fatal(err)
+	}
+	book, err := state.OpenBook(st, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var inCommit atomic.Bool
+	var networkDuringCommit atomic.Bool
+	var stage atomic.Int32
+	var closeOnPerm atomic.Bool
+	var permErr atomic.Bool
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if inCommit.Load() {
+			networkDuringCommit.Store(true)
+			t.Errorf("GitHub request %s ran while commit lock was held", r.URL.Path)
+		}
+		w.Header().Set("Date", now.Format(http.TimeFormat))
+		reply1 := fmt.Sprintf(`{"id":101,"in_reply_to_id":100,"user":{"id":42,"login":"alice","type":"User"},"body":"/margo recheck\nfirst","created_at":%q,"updated_at":%q,"pull_request_url":"http://%s/repos/o/r/pulls/7"}`, at1.Format(time.RFC3339), at1.Format(time.RFC3339), r.Host)
+		reply2 := fmt.Sprintf(`{"id":102,"in_reply_to_id":100,"user":{"id":43,"login":"bob","type":"User"},"body":"/margo recheck\nsecond","created_at":%q,"updated_at":%q,"pull_request_url":"http://%s/repos/o/r/pulls/7"}`, at2.Format(time.RFC3339), at2.Format(time.RFC3339), r.Host)
+		switch r.URL.Path {
+		case "/user":
+			fmt.Fprint(w, `{"id":9,"login":"me"}`)
+		case "/repos/o/r/pulls/comments":
+			if stage.Load() == 1 {
+				fmt.Fprintf(w, "[%s]", reply1)
+			} else if stage.Load() == 2 {
+				fmt.Fprintf(w, "[%s,%s]", reply1, reply2)
+			} else {
+				fmt.Fprint(w, "[]")
+			}
+		case "/repos/o/r/pulls/7":
+			fmt.Fprint(w, `{"number":7,"state":"open","user":{"id":42,"login":"alice"},"base":{"repo":{"full_name":"o/r"}},"head":{"sha":"h1"}}`)
+		case "/repos/o/r/pulls/7/comments":
+			if stage.Load() == 1 {
+				fmt.Fprintf(w, `[{"id":100,"pull_request_review_id":70,"user":{"id":9}},%s]`, reply1)
+			} else {
+				fmt.Fprintf(w, `[{"id":100,"pull_request_review_id":70,"user":{"id":9}},%s,%s]`, reply1, reply2)
+			}
+		case "/repos/o/r/collaborators/bob/permission":
+			// Simulate the actor closing f1 via ApplyRecheck for reply 101 while
+			// QueueRechecksAtWithCommit is still in its network phase for reply 102.
+			if closeOnPerm.Swap(false) {
+				b, loadErr := LoadInbox(st, "http://"+r.Host, 9, "o/r")
+				if loadErr != nil {
+					permErr.Store(true)
+					t.Errorf("load inbox: %v", loadErr)
+				} else if q, ok := b.Request(101); !ok {
+					permErr.Store(true)
+					t.Errorf("missing request 101")
+				} else if before, ok := book.RecheckTarget(k, q.Key()); !ok {
+					permErr.Store(true)
+					t.Errorf("missing recheck target 101")
+				} else if applied, applyErr := book.ApplyRecheck(k, q.Key(), before, finding.Recheck{ID: "f1", Status: finding.RecheckRebutted, Note: "closed"}, state.AttemptEvent{
+					Ev: state.EvFinished, ID: "a1", PR: k.String(), Head: "h1", At: now, Outcome: state.OutcomeSucceeded,
+				}); applyErr != nil || !applied {
+					permErr.Store(true)
+					t.Errorf("ApplyRecheck: applied=%v err=%v", applied, applyErr)
+				}
+			}
+			fmt.Fprint(w, `{"role_name":"maintain","user":{"id":43,"login":"bob"}}`)
+		default:
+			t.Errorf("unexpected request %s", r.URL)
+			w.WriteHeader(404)
+		}
+	}))
+	defer server.Close()
+
+	c := &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
+	if _, err := c.CurrentUser(ctx); err != nil {
+		t.Fatal(err)
+	}
+	idx := Registered(book, 9, func(state.PRKey) bool { return true })["o/r"]
+
+	var commits atomic.Int32
+	commit := func(write func() error) error {
+		commits.Add(1)
+		inCommit.Store(true)
+		defer inCommit.Store(false)
+		return write()
+	}
+
+	// Pass 0 (idle): no pending commands, so commit must not be invoked at all.
+	if err := Poll(ctx, st, c, "me", "o/r", idx, start); err != nil {
+		t.Fatal(err)
+	}
+	if err := QueueRechecksAtWithCommit(ctx, st, book, c, "me", "o/r", idx, now, commit); err != nil {
+		t.Fatal(err)
+	}
+	if commits.Load() != 0 {
+		t.Fatalf("idle pass invoked commit %d times, want 0", commits.Load())
+	}
+
+	// Pass 1: queue reply 101. Commit runs once, after all HTTP reads.
+	stage.Store(1)
+	if err := Poll(ctx, st, c, "me", "o/r", idx, start); err != nil {
+		t.Fatal(err)
+	}
+	if err := QueueRechecksAtWithCommit(ctx, st, book, c, "me", "o/r", idx, now, commit); err != nil {
+		t.Fatal(err)
+	}
+	if commits.Load() != 1 || networkDuringCommit.Load() {
+		t.Fatalf("pass 1 commits=%d networkDuringCommit=%v", commits.Load(), networkDuringCommit.Load())
+	}
+
+	// Pass 2: reply 102 arrives; during its CanRecheck HTTP call, reply 101 closes f1 in book.
+	// Commit must re-evaluate against fresh book state and expand group 101 with trigger 102.
+	stage.Store(2)
+	closeOnPerm.Store(true)
+	if err := Poll(ctx, st, c, "me", "o/r", idx, start); err != nil {
+		t.Fatal(err)
+	}
+	if err := QueueRechecksAtWithCommit(ctx, st, book, c, "me", "o/r", idx, now, commit); err != nil {
+		t.Fatal(err)
+	}
+	if commits.Load() != 2 || networkDuringCommit.Load() || permErr.Load() {
+		t.Fatalf("pass 2 commits=%d networkDuringCommit=%v permErr=%v", commits.Load(), networkDuringCommit.Load(), permErr.Load())
+	}
+	b, err := LoadInbox(st, server.URL, 9, "o/r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	q, ok := b.Request(102)
+	if !ok || q.ID != 101 || len(q.Triggers) != 2 {
+		t.Fatalf("expected reply 102 merged into closed group 101, got ok=%v q=%+v", ok, q)
+	}
+	if _, eligible := book.RecheckTarget(k, q.Key()); !eligible {
+		t.Fatalf("expanded group %+v should remain eligible for retry after concurrent closure", q)
+	}
+}

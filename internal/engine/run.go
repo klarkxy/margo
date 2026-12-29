@@ -498,10 +498,12 @@ func (e *Engine) loop(ctx context.Context) {
 			e.shutdownGraceTimer.Stop()
 		}
 		close(e.loopDone)
+		e.replies.clearCompletedWrites()
 	}()
 	done := ctx.Done()
 	for {
-		if e.shutdown && ((len(e.runningAttempts()) == 0 && e.inFlightPubs == 0) || e.shutdownGraceExpired) {
+		replyWriting := e.replies.hasWriters() && e.replies.cancel != nil
+		if e.shutdown && ((len(e.runningAttempts()) == 0 && e.inFlightPubs == 0 && !replyWriting) || e.shutdownGraceExpired) {
 			return
 		}
 		// A canceled probe can disappear before admission, so the gate may
@@ -567,7 +569,7 @@ func (e *Engine) beginDrain(ctx context.Context, restart bool, accept func() err
 		if restart && e.recoveryFailed {
 			return errors.New("cannot hand off after engine recovery failed")
 		}
-		if e.inFlightPubs != 0 || e.reconciling || len(e.replies.writing) != 0 || e.replies.cancel != nil {
+		if e.inFlightPubs != 0 || e.reconciling || e.replies.hasWriters() || e.replies.cancel != nil {
 			return ErrHandoffBusy
 		}
 		if accept != nil {
@@ -611,7 +613,7 @@ func (e *Engine) beginShutdown() {
 	// Withdrawing interest wakes queued workers synchronously. Cancel their
 	// attempts first so no newly granted worker can start another call.
 	e.pool.SetPriorityWaiters(nil, 0)
-	if !e.handoff && (e.inFlightPubs > 0 || len(e.runningAttempts()) > 0) {
+	if !e.handoff && (e.inFlightPubs > 0 || len(e.runningAttempts()) > 0 || (e.replies.hasWriters() && e.replies.cancel != nil)) {
 		e.shutdownGraceTimer = time.AfterFunc(e.shutdownGrace, func() {
 			e.pubCancel()
 			e.send(func() {

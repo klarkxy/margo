@@ -588,6 +588,7 @@ func (e *Engine) updateOpenPull(key state.PRKey, pull gh.Pull, now time.Time) bo
 		pr.gen++
 	}
 	pr.obs = openObservation(pr.obs, pull, now)
+	e.replies.recordObservedHead(key, "open", pr.obs.HeadSHA)
 	if pull.Title != "" {
 		pr.title = pull.Title
 	}
@@ -671,6 +672,7 @@ func (e *Engine) closePull(key state.PRKey) error {
 	pr.verificationReason = ""
 	pr.probeRetry = probeRetry{}
 	pr.obs = &policy.Observation{State: "closed"}
+	e.replies.recordObservedHead(key, "closed", "")
 	e.observeCheckpointHead(key, "")
 	pr.decision = policy.Decision{Action: policy.ActionIdle, Reason: policy.ReasonClosed, MatchedRuleIndex: -1}
 	pr.invalidateChecks()

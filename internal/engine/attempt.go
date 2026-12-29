@@ -108,6 +108,12 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 		e.logf("start attempt %s: %v", attempt.ID, err)
 		return false
 	}
+	if target == nil && head != "" {
+		if pr.obs != nil {
+			e.replies.recordObservedHead(pr.key, pr.obs.State, pr.obs.HeadSHA)
+		}
+		e.replies.recordReviewHead(pr.key, head)
+	}
 	if target == nil && pr.recovery != nil {
 		if pr.isRecoveredAttempt(d) {
 			*pr.recovery.next = now.Add(time.Second)
@@ -189,6 +195,7 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 				}
 				if p.Head != "" && current.running.attempt.Head == "" {
 					current.running.attempt.Head = p.Head
+					e.replies.recordReviewHead(pr.key, p.Head)
 					if v, ok := e.attempts[attempt.ID]; ok {
 						v.Head = p.Head
 					}
@@ -227,12 +234,24 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 			result.Draft = nil
 		}
 	}
-	if result.Err == nil && ra.cause == "" && e.replies.writing[key.FullName()] {
-		// Whole-review execution is complete. A later cancellation can stop
-		// publication but cannot revoke the draft while the inbox drains.
-		ra.awaitingHandoff = ra.target == nil && result.Draft != nil
-		e.replies.afterWrite = append(e.replies.afterWrite, func() { e.finishAttempt(key, id, result) })
-		return
+	repo := key.FullName()
+	var leaveRepo func()
+	willSaveShutdownDraft := ra.cause == causeShutdown && ra.target == nil && result.Draft != nil && (!e.handoff || result.completedReview())
+	if result.Err == nil && (ra.cause == "" || ra.awaitingHandoff || willSaveShutdownDraft) {
+		if !e.enterActorOrAfterWrite(repo, func() { e.finishAttempt(key, id, result) }) {
+			// Whole-review execution is complete. A later cancellation can stop
+			// publication but cannot revoke the draft while the inbox drains.
+			ra.awaitingHandoff = ra.target == nil && result.Draft != nil
+			return
+		}
+		left := false
+		leaveRepo = func() {
+			if !left {
+				left = true
+				e.leaveActorRepo(repo)
+			}
+		}
+		defer leaveRepo()
 	}
 	pr.running = nil
 	e.pool.ReleaseLane(ra.lane)
@@ -352,7 +371,12 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 			checked.Pending = result.RecheckInput
 		}
 		consumed := consumedRechecks(checked, draft)
-		unread := e.protectUnread(pr, checked, &draft, result.rejected)
+		unread, pendingAuthStripped := e.protectUnread(pr, checked, &draft, result.rejected)
+		if len(pendingAuthStripped) > 0 {
+			consumed = slices.DeleteFunc(consumed, func(k state.RecheckKey) bool {
+				return pendingAuthStripped[k.FindingID]
+			})
+		}
 		var rejected []state.RecheckKey
 		for k := range result.rejected {
 			rejected = append(rejected, k)
@@ -415,6 +439,13 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		} else if err := e.book.AcknowledgeAttemptFinish(key, id); err != nil {
 			e.logf("acknowledge finish %s: %v", id, err)
 		}
+	}
+	if ra.target == nil && outcome == state.OutcomeSucceeded && head != "" && !stale &&
+		!strings.EqualFold(ra.attempt.Head, head) && (pr.obs == nil || strings.EqualFold(pr.obs.HeadSHA, head)) {
+		e.replies.recordReviewHead(key, head)
+	}
+	if leaveRepo != nil {
+		leaveRepo()
 	}
 
 	selection := strings.TrimSpace(result.Model)
@@ -605,6 +636,8 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 			// A review that only finishes during graceful shutdown is queued
 			// for the next start, which confirms the scope before publishing.
 			e.deferAutoPost(pr, id, draftID, head, delivery, ReasonShutdown)
+		case e.hasPendingAuthRechecks(key):
+			e.deferAutoPost(pr, id, draftID, head, delivery, ReasonRecheckPending)
 		default:
 			account := ""
 			if ra.attempt.Trigger == policy.TriggerManual {
