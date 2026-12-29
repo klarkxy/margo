@@ -722,25 +722,17 @@ func LoadConfig() (Config, error) {
 const MissingConfigRevision = "missing"
 
 func LoadConfigRevision() (Config, string, error) {
-	return loadConfigRevision(nil)
+	return readConfigRevision(nil)
 }
 
 // InspectConfigRevision validates a candidate's startup configuration while
 // another service owns the state. Do not persist any migrations during this read.
 func InspectConfigRevision() (Config, string, error) {
-	return readConfigRevision(nil, false)
+	return LoadConfigRevision()
 }
 
 func LoadConfigRevisionWithFallback(lastGood Config) (Config, string, error) {
-	return loadConfigRevision(&lastGood)
-}
-
-func loadConfigRevision(lastGood *Config) (Config, string, error) {
-	cfg, revision, err := readConfigRevision(lastGood, true)
-	if errors.Is(err, ErrConfigConflict) {
-		return readConfigRevision(lastGood, false)
-	}
-	return cfg, revision, err
+	return readConfigRevision(&lastGood)
 }
 
 type configOnDisk struct {
@@ -750,7 +742,9 @@ type configOnDisk struct {
 	RulesMigrationExcludedRepos []string `json:"rules_migration_excluded_repos,omitempty"`
 }
 
-func readConfigRevision(lastGood *Config, persistMigration bool) (Config, string, error) {
+// Legacy conversions are a read projection. Only an explicit write can
+// change the file, and the returned revision always identifies its bytes.
+func readConfigRevision(lastGood *Config) (Config, string, error) {
 	cfg := DefaultConfig()
 	path, err := ConfigPath()
 	if err != nil {
@@ -779,12 +773,10 @@ func readConfigRevision(lastGood *Config, persistMigration bool) (Config, string
 		return invalid(fmt.Errorf("%w: parse %s: config must be a JSON object", ErrInvalidConfig, path))
 	}
 	currentData := data
-	var migrated []byte
 	if !parsed.ModelSelectionsMigrated {
 		var m []byte
 		m, err = migrateLegacyModelSelections(currentData, cfg.Providers)
 		if err == nil && m != nil {
-			migrated = m
 			currentData = m
 			cfg = DefaultConfig()
 			cfg.Routes = nil
@@ -797,12 +789,8 @@ func readConfigRevision(lastGood *Config, persistMigration bool) (Config, string
 	}
 	if !parsed.RulesMigrated {
 		var m []byte
-		var shouldPersist bool
-		m, shouldPersist, err = migrateLegacyRules(currentData)
+		m, _, err = migrateLegacyRules(currentData)
 		if err == nil && m != nil {
-			if shouldPersist {
-				migrated = m
-			}
 			currentData = m
 			cfg = DefaultConfig()
 			cfg.Routes = nil
@@ -825,15 +813,6 @@ func readConfigRevision(lastGood *Config, persistMigration bool) (Config, string
 	cfg.Repos = repos
 	if err := validateConfig(cfg); err != nil {
 		return invalid(fmt.Errorf("%w: validate %s: %w", ErrInvalidConfig, path, err))
-	}
-	if migrated != nil && persistMigration && len(ConfigIssues(cfg)) == 0 {
-		newRevision, err := writeConfigData(path, migrated, revision, false, nil)
-		if errors.Is(err, ErrConfigConflict) {
-			return invalid(err)
-		}
-		if err == nil {
-			revision = newRevision
-		}
 	}
 	if cfg.Language == "" {
 		cfg.Language = "zh"
@@ -973,7 +952,7 @@ func saveConfigAtRevision(cfg Config, revision string, cleanup *ProviderKeyClean
 	if revision == "" {
 		return "", ErrConfigConflict
 	}
-	previous, current, err := readConfigRevision(nil, false)
+	previous, current, err := LoadConfigRevision()
 	if current != "" && revision != current {
 		return "", ErrConfigConflict
 	}

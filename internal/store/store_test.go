@@ -267,8 +267,14 @@ func TestLoadConfigMigratesLegacyGrokSelectionUnlessAutoProviderExists(t *testin
 				t.Fatalf("model overrides after loading: %#v", got.Models)
 			}
 			saved, err := os.ReadFile(path)
-			if err != nil || revision != configRevision(saved) || revision == configRevision(data) {
-				t.Fatalf("migration did not return persisted revision: %v", err)
+			if err != nil || revision != configRevision(data) || string(saved) != string(data) {
+				t.Fatalf("read changed the file or its revision: %v", err)
+			}
+			// Exercise the actual transformed bytes when simulating an
+			// external edit to a previously migrated provider list.
+			saved, err = migrateLegacyModelSelections(data, cfg.Providers)
+			if err != nil {
+				t.Fatal(err)
 			}
 			if !strings.Contains(string(saved), `"future_setting": 12345678901234567890`) {
 				t.Fatal("migration lost or modified an unrelated config field")
@@ -359,12 +365,12 @@ func TestLoadConfigMigratesLegacyModelSelections(t *testing.T) {
 		t.Fatalf("incorrect migrated override keys: %+v", cfg.Models)
 	}
 	saved, err := os.ReadFile(path)
-	if err != nil || revision != configRevision(saved) || !strings.Contains(string(saved), `"model_selections_migrated": true`) {
-		t.Fatalf("generalized migration did not persist its marker: %v", err)
+	if err != nil || revision != configRevision(data) || string(saved) != string(data) {
+		t.Fatalf("loading legacy model selections changed the file: %v", err)
 	}
 }
 
-func TestModelSelectionMigrationPersistsNormalizedDeepSeekProtocol(t *testing.T) {
+func TestModelSelectionMigrationPreservesUnknownFields(t *testing.T) {
 	dir := t.TempDir()
 	t.Cleanup(SetConfigDirForTest(dir))
 	path := filepath.Join(dir, "config.json")
@@ -383,11 +389,19 @@ func TestModelSelectionMigrationPersistsNormalizedDeepSeekProtocol(t *testing.T)
 		t.Fatalf("unexpected migrated config: %+v, %v", cfg, err)
 	}
 	saved, err := os.ReadFile(path)
-	if err != nil || revision != configRevision(saved) ||
+	if err != nil || revision != configRevision(data) || string(saved) != string(data) {
+		t.Fatalf("loading changed the file: %v", err)
+	}
+	var original Config
+	if err := json.Unmarshal(data, &original); err != nil {
+		t.Fatal(err)
+	}
+	saved, err = migrateLegacyModelSelections(data, original.Providers)
+	if err != nil ||
 		!strings.Contains(string(saved), `"protocol": "openai-chat"`) ||
 		!strings.Contains(string(saved), `"protocol": "anthropic"`) ||
 		!strings.Contains(string(saved), `"future_setting": true`) {
-		t.Fatalf("migration did not persist normalized protocol while preserving other provider fields: %v", err)
+		t.Fatalf("migration did not normalize protocol while preserving other provider fields: %v", err)
 	}
 }
 

@@ -498,6 +498,21 @@ func LegacyConfigNotices(data []byte) ([]ConfigNotice, error) {
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return nil, err
 	}
+	// Show the same exclusions before the first save as after a legacy
+	// migration, without relying on a preceding write from LoadConfig.
+	if raw["rules_migrated"] != true && raw["repos"] != nil {
+		converted, _, err := migrateLegacyRules(data)
+		if err != nil {
+			return nil, err
+		}
+		if converted != nil {
+			var preview map[string]any
+			if err := json.Unmarshal(converted, &preview); err != nil {
+				return nil, err
+			}
+			raw = preview
+		}
+	}
 	out := []ConfigNotice{}
 	for i, item := range configRawArray(raw["repos"]) {
 		entry := configRawObject(item)
