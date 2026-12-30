@@ -131,12 +131,23 @@ func TestConfigVersionRejectsUnrepairedSelectorsOnSave(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg.Watch.AutoPost = false
-	if _, err := SaveConfigAtRevision(cfg, rev); !errors.Is(err, ErrInvalidConfig) {
-		t.Fatalf("expected ErrInvalidConfig for unrepaired legacy selectors, got %v", err)
+	edited := cfg
+	edited.Language = "en"
+	if _, err := SaveConfigAtRevision(edited, rev); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig for non-stop edit with unrepaired legacy selectors, got %v", err)
 	}
 	if after, err := os.ReadFile(path); err != nil || !bytes.Equal(raw, after) {
 		t.Fatalf("rejected save modified file: %v", err)
+	}
+	// An exact emergency auto-post stop succeeds while preserving the malformed
+	// legacy selector unversioned for repair.
+	cfg.Watch.AutoPost = false
+	if _, err := SaveConfigAtRevision(cfg, rev); err != nil {
+		t.Fatalf("emergency auto-post stop failed: %v", err)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil || !bytes.Contains(after, []byte(`" MEMBER "`)) || bytes.Contains(after, []byte("config_version")) {
+		t.Fatalf("emergency stop normalized or versioned unrepaired selectors: %s, %v", after, err)
 	}
 }
 

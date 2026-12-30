@@ -1009,8 +1009,31 @@ func migrateLegacyModelSelectionsWithPrevious(data []byte, providers []ProviderC
 	return encodeConfigData(file)
 }
 
+// IsAutoPostStop matches only the result of stopping all posting on a loaded
+// config. Compare the API representation so omitted empty collections survive
+// a client round trip, while explicit denials and watch.authors stay distinct.
+func IsAutoPostStop(previous, next Config) bool {
+	if next.AnyAutoPostEnabled() {
+		return false
+	}
+	prevBytes, err := json.Marshal(previous)
+	if err != nil {
+		return false
+	}
+	var cloned Config
+	if err := json.Unmarshal(prevBytes, &cloned); err != nil || !cloned.DisableAllAutoPost() {
+		return false
+	}
+	want, err := json.Marshal(cloned)
+	if err != nil {
+		return false
+	}
+	got, err := json.Marshal(next)
+	return err == nil && bytes.Equal(got, want)
+}
+
 func SaveConfig(cfg Config) error {
-	_, err := saveConfig(cfg, "", nil, nil)
+	_, err := saveConfig(cfg, "", nil, nil, false, false)
 	return err
 }
 
@@ -1060,7 +1083,20 @@ func saveConfigAtRevision(cfg Config, revision string, cleanup *ProviderKeyClean
 		cleanup.names = RemovedProviderNames(previous, cfg)
 		cleanup.check = ProviderNamesToCheck(previous, cfg)
 	}
-	return saveConfig(cfg, revision, previous.Watch.Authors, cleanup)
+	// A partial decode during repair is never a trusted baseline for a stop.
+	stopOnly := err == nil && IsAutoPostStop(previous, cfg)
+	preserveRulesMigrated := false
+	if stopOnly {
+		if path, pathErr := ConfigPath(); pathErr == nil {
+			if raw, rawRev, readErr := readConfigData(path); readErr == nil && rawRev == revision {
+				var disk configOnDisk
+				if json.Unmarshal(raw, &disk) == nil {
+					preserveRulesMigrated = disk.RulesMigrated
+				}
+			}
+		}
+	}
+	return saveConfig(cfg, revision, previous.Watch.Authors, cleanup, stopOnly, preserveRulesMigrated)
 }
 
 func readConfigData(path string) ([]byte, string, error) {
@@ -1085,8 +1121,8 @@ func configRevision(data []byte) string {
 	return hex.EncodeToString(hash[:])
 }
 
-func saveConfig(cfg Config, revision string, previousAuthors []string, keys *ProviderKeyCleanup) (string, error) {
-	if issues := ConfigIssues(cfg); len(issues) > 0 {
+func saveConfig(cfg Config, revision string, previousAuthors []string, keys *ProviderKeyCleanup, stopOnly, preserveRulesMigrated bool) (string, error) {
+	if issues := ConfigIssues(cfg); len(issues) > 0 && !stopOnly {
 		details := make([]string, 0, len(issues))
 		for _, issue := range issues {
 			details = append(details, issue.Field+": "+issue.Message)
@@ -1111,7 +1147,15 @@ func saveConfig(cfg Config, revision string, previousAuthors []string, keys *Pro
 	if err != nil {
 		return "", err
 	}
-	data, err := encodeConfigFile(cfg)
+	var data []byte
+	if stopOnly && len(ConfigIssues(cfg)) > 0 && (cfg.Watch.Who != "" || cfg.Watch.Authors != nil) {
+		// An emergency auto-post stop can preserve malformed legacy selectors
+		// for repair without turning them into versioned rules as a side effect.
+		rulesMigrated := (cfg.Watch.Who == "" && cfg.Watch.Authors == nil) || preserveRulesMigrated
+		data, err = encodeConfigData(configOnDisk{Config: &cfg, ModelSelectionsMigrated: true, RulesMigrated: rulesMigrated})
+	} else {
+		data, err = encodeConfigFile(cfg)
+	}
 	if err != nil {
 		return "", err
 	}

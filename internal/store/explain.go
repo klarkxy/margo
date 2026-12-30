@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"reflect"
@@ -656,8 +657,17 @@ type UnknownKey struct {
 var configType = reflect.TypeOf(configOnDisk{})
 
 func UnknownConfigKeys(data []byte) ([]UnknownKey, error) {
+	if err := validateConfigKeys(data); err != nil {
+		return nil, err
+	}
+	if !json.Valid(data) {
+		var raw any
+		return nil, json.Unmarshal(data, &raw)
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
 	var raw any
-	if err := unmarshalConfigJSON(data, &raw); err != nil {
+	if err := dec.Decode(&raw); err != nil {
 		return nil, err
 	}
 	var out []UnknownKey

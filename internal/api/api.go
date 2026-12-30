@@ -1262,10 +1262,7 @@ func NewServer(b Backend) *Handler {
 			return
 		}
 		next := *update.Config
-		for i := range next.Repos {
-			next.Repos[i].Name = strings.TrimSpace(next.Repos[i].Name)
-		}
-		previous, _, loadErr := configFile.Load()
+		previous, current, loadErr := configFile.Load()
 		if loadErr != nil && configFile.Raw != nil {
 			if raw, rerr := configFile.Raw(); rerr == nil {
 				var rawCfg store.Config
@@ -1274,9 +1271,21 @@ func NewServer(b Backend) *Handler {
 				}
 			}
 		}
-		if issues := store.ValidateConfigDraft(next); len(issues) > 0 {
-			writeConfigIssues(w, issues)
-			return
+		// Check before trimming names: an emergency stop must preserve even
+		// repairable inputs exactly as they appeared in the saved snapshot.
+		if loadErr == nil && store.IsAutoPostStop(previous, next) {
+			if update.Revision == "" || update.Revision != current {
+				writeError(w, store.ErrConfigConflict)
+				return
+			}
+		} else {
+			for i := range next.Repos {
+				next.Repos[i].Name = strings.TrimSpace(next.Repos[i].Name)
+			}
+			if issues := store.ValidateConfigDraft(next); len(issues) > 0 {
+				writeConfigIssues(w, issues)
+				return
+			}
 		}
 		if err := store.ValidateModelTransition(previous, next); err != nil {
 			writeError(w, err)

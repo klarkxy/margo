@@ -898,6 +898,101 @@ func TestRevisionSaveMigratesLegacyRolesAndPreservesOwners(t *testing.T) {
 	}
 }
 
+func TestEmergencyStopRequiresExactRevisionAndUnchangedSettings(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(SetConfigDirForTest(dir))
+	path := filepath.Join(dir, "config.json")
+	const raw = `{"watch":{"owners":["@acme"]},"routes":[{"action":"review","auto_post":true}]}`
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stop, rev, err := LoadConfigRevision()
+	if err != nil || !stop.DisableAllAutoPost() {
+		t.Fatalf("load posting grant: %v", err)
+	}
+	if err := SaveConfig(stop); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("unconditional save = %v", err)
+	}
+	mixed := stop
+	mixed.GitHub.User = "reviewer"
+	if _, err := SaveConfigAtRevision(mixed, rev); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("mixed edit = %v", err)
+	}
+	if _, err := SaveConfigAtRevision(stop, rev); err != nil {
+		t.Fatalf("rule-only stop: %v", err)
+	}
+	if _, err := SaveConfigAtRevision(stop, rev); !errors.Is(err, ErrConfigConflict) {
+		t.Fatalf("stale stop = %v", err)
+	}
+
+	future := strings.Replace(raw, `"auto_post":true`, `"auto_post":true,"future_field":1`, 1)
+	if err := os.WriteFile(path, []byte(future), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SaveConfigAtRevision(stop, configRevision([]byte(future))); !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), "future_field") {
+		t.Fatalf("unknown field = %v", err)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != future {
+		t.Fatalf("rejected stop changed file: %q, %v", got, err)
+	}
+
+	// A failed decode can still populate the posting flags and owners.
+	broken := []byte(`{"watch":{"owners":["@acme"],"auto_post":true},"language":123}`)
+	if err := os.WriteFile(path, broken, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	partial := Config{Watch: WatchConfig{Owners: []string{"@acme"}}}
+	if _, err := SaveConfigAtRevision(partial, configRevision(broken)); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("stop based on a partial decode = %v", err)
+	}
+
+	// Preserving rules_migrated=true keeps empty watch.authors=[] blocking
+	// default review rules after reload.
+	migrated := `{"rules_migrated":true,"watch":{"authors":[],"owners":["@acme"],"auto_post":true},"repos":[{"name":"acme/app","watch":true}],"routes":[{"name":"default","authors":["MEMBER"],"action":"review"}]}`
+	if err := os.WriteFile(path, []byte(migrated), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, migratedRev, err := LoadConfigRevision()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(EffectiveRoutes(loaded)) != 0 {
+		t.Fatalf("expected empty effective routes before stop, got %+v", EffectiveRoutes(loaded))
+	}
+	stopMigrated := loaded
+	if !stopMigrated.DisableAllAutoPost() {
+		t.Fatal("expected auto_post to be disabled")
+	}
+	if _, err := SaveConfigAtRevision(stopMigrated, migratedRev); err != nil {
+		t.Fatalf("stop migrated config: %v", err)
+	}
+	reloaded, err := LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.AnyAutoPostEnabled() || len(EffectiveRoutes(reloaded)) != 0 {
+		t.Fatalf("reload after stop restored default rule or posting: auto=%v routes=%+v", reloaded.AnyAutoPostEnabled(), EffectiveRoutes(reloaded))
+	}
+
+	// Huge JSON numbers (beyond float64) in unknown fields must still block overwrite.
+	hugeUnknown := `{"rules_migrated":true,"model_selections_migrated":true,"watch":{"owners":["@acme"],"auto_post":true},"future_field":1e400}`
+	if err := os.WriteFile(path, []byte(hugeUnknown), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hugeCfg, hugeRev, err := LoadConfigRevision()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hugeStop := hugeCfg
+	hugeStop.DisableAllAutoPost()
+	if _, err := SaveConfigAtRevision(hugeStop, hugeRev); !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), "future_field") {
+		t.Fatalf("huge unknown number allowed overwrite: %v", err)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != hugeUnknown {
+		t.Fatalf("rejected stop modified huge unknown file: %q, %v", got, err)
+	}
+}
+
 func TestRevisionSaveRequiresLegacyRoleRepair(t *testing.T) {
 	dir := t.TempDir()
 	t.Cleanup(SetConfigDirForTest(dir))
