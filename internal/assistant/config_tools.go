@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 
@@ -618,14 +617,8 @@ func (s *toolSession) toolManageModels(ctx context.Context, msgID, toolID string
 		next.Pools[name] = pool
 	}
 	if p := strings.TrimPrefix(strings.TrimSpace(in.DeletePool), "@"); p != "" {
-		foundKey := ""
-		for existing := range maps.Keys(next.Pools) {
-			if strings.EqualFold(existing, p) {
-				foundKey = existing
-				break
-			}
-		}
-		if foundKey == "" {
+		_, foundKey, found := store.LookupPool(next.Pools, p)
+		if !found {
 			return errOutcome(fmt.Errorf("model pool @%s does not exist", p))
 		}
 		if poolReferenced(next, foundKey) {
@@ -641,15 +634,13 @@ func (s *toolSession) toolManageModels(ctx context.Context, msgID, toolID string
 			return errOutcome(fmt.Errorf("invalid model reference %q", p.Model))
 		}
 		hasEdits := p.MaxConcurrency != nil || p.Effort != nil || p.IdleTimeout != nil || p.Protocol != nil
-		bare := modelSettingsFallback(next, m)
 		base, exists := next.Models[m]
-		// A bare key resolving to the first provider cannot be copied
-		// into a different endpoint, even if the upstream ID is identical.
-		canon := store.CanonicalModelEndpoint(next, m)
-		collision := bare != "" && store.ValidateModelSelection(next, bare) == nil && store.CanonicalModelEndpoint(next, bare) != canon
-		if !exists && hasEdits && bare != "" && !collision && modelSettingsFallback(next, bare) == "" {
-			inherited := next.Models[bare]
-			base.Protocol, base.Effort, base.IdleTimeout = inherited.Protocol, inherited.Effort, inherited.IdleTimeout
+		if !exists && hasEdits {
+			// Follow store's runtime lookup so creating an exact key preserves
+			// effective string overrides unless the fallback key is also being removed.
+			if inherited, source := store.EffectiveModelSettings(next, m); source != "" && source != remove {
+				base.Protocol, base.Effort, base.IdleTimeout = inherited.Protocol, inherited.Effort, inherited.IdleTimeout
+			}
 		}
 		settings := base
 		if p.MaxConcurrency != nil {
@@ -665,36 +656,20 @@ func (s *toolSession) toolManageModels(ctx context.Context, msgID, toolID string
 			}
 			next.Models[m] = settings
 		}
-		if p.MaxConcurrency != nil && *p.MaxConcurrency == 0 && bare != "" {
-			// ModelConcurrency skips zero and checks the canonical key before
-			// the bare ID. Never clear another key on the caller's behalf.
-			for _, key := range []string{canon, bare} {
-				if key == bare && collision {
-					continue
-				}
-				if limit := next.Models[key].MaxConcurrency; key != remove && limit > 0 {
-					return errOutcome(fmt.Errorf("cannot clear max_concurrency for %q: models[%q] would still limit it to %d; changing that key may affect other models", m, key, limit))
-				}
+		if remove != "" {
+			delete(next.Models, remove)
+		}
+		if p.MaxConcurrency != nil && *p.MaxConcurrency == 0 {
+			// Check the candidate config with store's runtime resolver so an
+			// explicit clear never silently falls back to another active key.
+			if limit, source := store.ModelConcurrencyFallback(next, m); limit > 0 {
+				return errOutcome(fmt.Errorf("cannot clear max_concurrency for %q: models[%q] would still limit it to %d; changing that key may affect other models", m, source, limit))
 			}
 		}
-	}
-	if remove != "" {
+	} else if remove != "" {
 		delete(next.Models, remove)
 	}
 	return s.proposeConfigSave(ctx, msgID, toolID, prev, next, rev, deletePool)
-}
-
-// modelSettingsFallback returns the bare ID for a qualified or escaped selection.
-func modelSettingsFallback(cfg store.Config, model string) string {
-	provider, bare, err := store.ParseModelSelection(model)
-	if err != nil || bare == model {
-		return ""
-	}
-	// With a single unnamed provider, vendor/model is itself the upstream ID.
-	if provider != "" && !slices.ContainsFunc(cfg.Providers, func(p store.ProviderConfig) bool { return p.Name == provider }) {
-		return ""
-	}
-	return bare
 }
 
 func poolReferenced(cfg store.Config, name string) bool {

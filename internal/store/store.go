@@ -374,6 +374,13 @@ func EffectiveWorkerConcurrency(cfg Config) int {
 // ModelConcurrency returns the configured per-model concurrent worker cap,
 // or 0 when the model has no per-model rate limit (bounded only by the global worker limit).
 func ModelConcurrency(cfg Config, selection string) int {
+	limit, _ := ModelConcurrencySource(cfg, selection)
+	return limit
+}
+
+// ModelConcurrencySource returns the configured per-model concurrent worker cap
+// and the models map key supplying it, or (0, "") when no per-model cap applies.
+func ModelConcurrencySource(cfg Config, selection string) (int, string) {
 	if len(cfg.Models) > 0 {
 		canon := CanonicalModelEndpoint(cfg, selection)
 		bare := bareModelIDForSettings(canon, cfg.Providers)
@@ -382,11 +389,22 @@ func ModelConcurrency(cfg Config, selection string) int {
 				continue
 			}
 			if ms, ok := cfg.Models[key]; ok && ms.MaxConcurrency > 0 {
-				return ms.MaxConcurrency
+				return ms.MaxConcurrency, key
 			}
 		}
 	}
-	return 0
+	return 0, ""
+}
+
+// ModelConcurrencyFallback reports whether clearing selection's own
+// max_concurrency still leaves a positive runtime limit from another key.
+// Clearing a bare key itself is always allowed so callers can remove a shared
+// cap independently of provider-specific overrides.
+func ModelConcurrencyFallback(cfg Config, selection string) (int, string) {
+	if bareModelIDForSettings(selection, cfg.Providers) == selection {
+		return 0, ""
+	}
+	return ModelConcurrencySource(cfg, selection)
 }
 
 // LookupModelLimits resolves explicit per-model context_window and max_output
@@ -429,6 +447,13 @@ func LookupModelLimits(cfg Config, selection, bareModelID string) (contextWindow
 		}
 	}
 	return contextWindow, maxOutput
+}
+
+// EffectiveModelSettings returns the active ModelSettings entry and source key
+// for selection using the same fallback order as runtime model resolution.
+func EffectiveModelSettings(cfg Config, selection string) (ModelSettings, string) {
+	bare := bareModelIDForSettings(selection, cfg.Providers)
+	return LookupModelSettings(cfg.Models, selection, bare)
 }
 
 func LookupModelSettings(models map[string]ModelSettings, selection, bareModelID string) (ModelSettings, string) {

@@ -305,13 +305,34 @@ func TestDesktopModelOverrideScope(t *testing.T) {
 	if out.IsError || s.plan.work.Models["gateway/model"] != want || s.plan.work.Models["model"] != bare || store.ModelConcurrency(s.plan.work, "gateway/model") != 2 {
 		t.Fatalf("explicit effort reset: %s, models %+v", out.Output, s.plan.work.Models)
 	}
-	// A plain model ID belongs to the first provider.
+	// Editing a second provider's concurrency preserves runtime-effective string
+	// settings inherited from the bare ID rather than silently resetting them.
+	beforeVendor, _ := store.EffectiveModelSettings(s.plan.work, "vendor/model")
 	out = edit(`{"upsert_model_settings":{"model":"vendor/model","max_concurrency":4}}`)
-	if out.IsError || s.plan.work.Models["vendor/model"] != (store.ModelSettings{MaxConcurrency: 4}) || s.plan.work.Models["model"] != bare {
-		t.Fatalf("copied another provider's settings: %s, models %+v", out.Output, s.plan.work.Models)
+	wantVendor := store.ModelSettings{Protocol: bare.Protocol, Effort: bare.Effort, IdleTimeout: bare.IdleTimeout, MaxConcurrency: 4}
+	afterVendor, _ := store.EffectiveModelSettings(s.plan.work, "vendor/model")
+	if out.IsError || s.plan.work.Models["vendor/model"] != wantVendor || s.plan.work.Models["model"] != bare ||
+		afterVendor.Protocol != beforeVendor.Protocol || afterVendor.Effort != beforeVendor.Effort || afterVendor.IdleTimeout != beforeVendor.IdleTimeout ||
+		store.ModelConcurrency(s.plan.work, "vendor/model") != 4 {
+		t.Fatalf("second provider concurrency edit: %s, models %+v", out.Output, s.plan.work.Models)
+	}
+	// Clearing max_concurrency on the second provider is still blocked while
+	// models["model"] would supply a positive runtime fallback cap.
+	out = edit(`{"upsert_model_settings":{"model":"vendor/model","max_concurrency":0}}`)
+	if !out.IsError || !strings.Contains(out.Summary, `models["model"]`) || store.ModelConcurrency(s.plan.work, "vendor/model") != 4 {
+		t.Fatalf("second provider clear escaped fallback cap: %s, models %+v", out.Output, s.plan.work.Models)
+	}
+	// Explicitly clearing protocol when an overlapping upstream ID key supplies
+	// the effective protocol creates an exact override so runtime sees "".
+	out = edit(`{"upsert_model_settings":{"model":"gateway/vendor/x","protocol":""}}`)
+	wantGatewayVendor := store.ModelSettings{Effort: bare.Effort, IdleTimeout: bare.IdleTimeout}
+	afterGatewayVendor, _ := store.EffectiveModelSettings(s.plan.work, "gateway/vendor/x")
+	if out.IsError || s.plan.work.Models["gateway/vendor/x"] != wantGatewayVendor || afterGatewayVendor.Protocol != "" || s.plan.work.Models["vendor/x"] != bare {
+		t.Fatalf("clear overlapping protocol: %s, models %+v", out.Output, s.plan.work.Models)
 	}
 	out = edit(`{"upsert_model_settings":{"model":"gateway/vendor/x","max_concurrency":3}}`)
-	if out.IsError || s.plan.work.Models["vendor/x"] != bare || s.plan.work.Models["gateway/vendor/x"] != (store.ModelSettings{MaxConcurrency: 3}) {
+	wantGatewayVendor.MaxConcurrency = 3
+	if out.IsError || s.plan.work.Models["vendor/x"] != bare || s.plan.work.Models["gateway/vendor/x"] != wantGatewayVendor {
 		t.Fatalf("cross-provider edit: %s, models %+v", out.Output, s.plan.work.Models)
 	}
 	out = edit(`{"upsert_model_settings":{"model":"//vendor/x","max_concurrency":0}}`)
@@ -321,6 +342,24 @@ func TestDesktopModelOverrideScope(t *testing.T) {
 	out = edit(`{"upsert_model_settings":{"model":"gateway/model","max_concurrency":0},"remove_model_settings":"model"}`)
 	if out.IsError || s.plan.work.Models["gateway/model"] != want || store.ModelConcurrency(s.plan.work, "gateway/model") != 0 {
 		t.Fatalf("explicit removal of fallback: %s, models %+v", out.Output, s.plan.work.Models)
+	}
+}
+
+func TestDesktopUpsertPreservesExplicitFieldWhenRemovingSharedKey(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Providers = []store.ProviderConfig{{Name: "gateway", BaseURL: "https://gateway.example.com"}}
+	cfg.Models = map[string]store.ModelSettings{"model": {Protocol: "anthropic", Effort: "high", MaxConcurrency: 2}}
+	s := toolSession{plan: &draftPlan{input: cfg, work: cloneConfig(cfg)}}
+	out := s.toolManageModels(t.Context(), "m", "t", json.RawMessage(`{"upsert_model_settings":{"model":"gateway/model","effort":"high"},"remove_model_settings":"model"}`))
+	if out.IsError {
+		t.Fatalf("unexpected error: %s", out.Output)
+	}
+	if _, exists := s.plan.work.Models["model"]; exists {
+		t.Fatalf("shared key was not removed: %+v", s.plan.work.Models)
+	}
+	got, source := store.EffectiveModelSettings(s.plan.work, "gateway/model")
+	if source != "gateway/model" || got != (store.ModelSettings{Effort: "high"}) {
+		t.Fatalf("effective settings after move = %+v (source %q), want effort=high", got, source)
 	}
 }
 
