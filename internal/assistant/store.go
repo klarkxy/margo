@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -43,10 +44,20 @@ func loadConversation(dir string) persistedConversation {
 		conv.Messages = []Message{}
 	}
 	// Any tool left in running state from a crashed service becomes an interrupted error.
+	// Compact json.RawMessage fields so MarshalIndent on disk does not alter wire bytes after reload.
 	for i := range conv.Messages {
 		for j := range conv.Messages[i].Blocks {
+			if rb := conv.Messages[i].Blocks[j].Reasoning; rb != nil && len(rb.Raw) > 0 {
+				rb.Raw = compactRawJSON(rb.Raw)
+			}
 			tb := conv.Messages[i].Blocks[j].Tool
-			if tb != nil && tb.Status == ToolStatusRunning {
+			if tb == nil {
+				continue
+			}
+			if len(tb.Args) > 0 {
+				tb.Args = compactRawJSON(tb.Args)
+			}
+			if tb.Status == ToolStatusRunning {
 				tb.Status = ToolStatusError
 				tb.IsError = true
 				if tb.Output == "" {
@@ -58,7 +69,30 @@ func loadConversation(dir string) persistedConversation {
 			}
 		}
 	}
+	if conv.TrimStartMessageID != "" && !hasUserMessageID(conv.Messages, conv.TrimStartMessageID) {
+		conv.TrimStartMessageID = ""
+	}
 	return conv
+}
+
+func compactRawJSON(raw json.RawMessage) json.RawMessage {
+	var buf bytes.Buffer
+	if err := json.Compact(&buf, raw); err != nil {
+		return raw
+	}
+	return json.RawMessage(buf.Bytes())
+}
+
+func hasUserMessageID(messages []Message, id string) bool {
+	if id == "" {
+		return false
+	}
+	for _, m := range messages {
+		if m.Role == "user" && m.ID == id {
+			return true
+		}
+	}
+	return false
 }
 
 func freshConversation() persistedConversation {
@@ -84,6 +118,9 @@ func saveConversation(dir string, conv persistedConversation) error {
 		}
 		if start < len(conv.Messages) {
 			conv.Messages = append([]Message(nil), conv.Messages[start:]...)
+			if conv.TrimStartMessageID != "" && !hasUserMessageID(conv.Messages, conv.TrimStartMessageID) {
+				conv.TrimStartMessageID = ""
+			}
 		}
 	}
 	data, err := json.MarshalIndent(conv, "", "  ")

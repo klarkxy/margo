@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"iter"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -660,5 +662,469 @@ func TestManageModelsUpsertPreservesExplicitModelLimits(t *testing.T) {
 	got := b.cfg.Models["openai/gpt-4.1"]
 	if got.ContextWindow != 64000 || got.MaxOutput != 4096 || got.Effort != "high" || got.MaxConcurrency != 3 {
 		t.Fatalf("upsert_model_settings cleared or altered limits: %+v", got)
+	}
+}
+
+func TestRunLoopPinsRoundRobinPoolAcrossToolRounds(t *testing.T) {
+	llm.ResetPoolCursorsForTest()
+	b := newFakeBackend()
+	b.cfg.Model = "@rr"
+	b.cfg.Pools = map[string]store.PoolConfig{
+		"rr": {
+			Models:   []string{"provider-a/model-1", "provider-b/model-2"},
+			Strategy: store.PoolStrategyRoundRobin,
+		},
+	}
+
+	var (
+		mu         sync.Mutex
+		calls      []string
+		scriptIdx  int
+		roundSteps = [][]llm.Event{
+			// Turn 1: 3 rounds (2 tool calls + final text)
+			{{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{Index: 0, ID: "tc-1", Name: "get_status", Args: `{}`}}},
+			{{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{Index: 0, ID: "tc-2", Name: "list_repos", Args: `{}`}}},
+			{{Kind: llm.EventTextDelta, Text: "Turn 1 complete."}},
+			// Turn 2: 2 rounds (1 tool call + final text)
+			{{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{Index: 0, ID: "tc-3", Name: "get_status", Args: `{}`}}},
+			{{Kind: llm.EventTextDelta, Text: "Turn 2 complete."}},
+		}
+	)
+
+	svc := NewService(Options{StateDir: t.TempDir(), Backend: b})
+	svc.candidateStream = func(_ context.Context, _ store.Config, candidate string, _ llm.Request) (iter.Seq2[llm.Event, error], error) {
+		mu.Lock()
+		calls = append(calls, candidate)
+		evs := roundSteps[scriptIdx]
+		scriptIdx++
+		mu.Unlock()
+		return func(yield func(llm.Event, error) bool) {
+			for _, ev := range evs {
+				if !yield(ev, nil) {
+					return
+				}
+			}
+		}, nil
+	}
+
+	if _, err := svc.SendMessage("Check status and repos", ""); err != nil {
+		t.Fatal(err)
+	}
+	snap1 := waitIdle(t, svc)
+	if snap1.Error != "" {
+		t.Fatalf("turn 1 error: %s", snap1.Error)
+	}
+	if snap1.Messages[1].Model != "provider-a/model-1" {
+		t.Fatalf("turn 1 model = %q, want provider-a/model-1", snap1.Messages[1].Model)
+	}
+	mu.Lock()
+	turn1Calls := slices.Clone(calls)
+	mu.Unlock()
+	wantTurn1 := []string{"provider-a/model-1", "provider-a/model-1", "provider-a/model-1"}
+	if !slices.Equal(turn1Calls, wantTurn1) {
+		t.Fatalf("turn 1 candidates = %v, want %v", turn1Calls, wantTurn1)
+	}
+
+	// Next turn rotates round-robin once and pins all of its tool rounds to the second endpoint.
+	if _, err := svc.SendMessage("Check again", ""); err != nil {
+		t.Fatal(err)
+	}
+	snap2 := waitIdle(t, svc)
+	if snap2.Error != "" {
+		t.Fatalf("turn 2 error: %s", snap2.Error)
+	}
+	if snap2.Messages[3].Model != "provider-b/model-2" {
+		t.Fatalf("turn 2 model = %q, want provider-b/model-2", snap2.Messages[3].Model)
+	}
+	mu.Lock()
+	turn2Calls := slices.Clone(calls[len(turn1Calls):])
+	mu.Unlock()
+	wantTurn2 := []string{"provider-b/model-2", "provider-b/model-2"}
+	if !slices.Equal(turn2Calls, wantTurn2) {
+		t.Fatalf("turn 2 candidates = %v, want %v", turn2Calls, wantTurn2)
+	}
+}
+
+func TestRunLoopFailoverPinsSucceededCandidateAcrossRemainingRounds(t *testing.T) {
+	llm.ResetPoolCursorsForTest()
+	b := newFakeBackend()
+	b.cfg.Model = "@rr"
+	b.cfg.Pools = map[string]store.PoolConfig{
+		"rr": {
+			Models:   []string{"provider-a/model-1", "provider-b/model-2", "provider-c/model-3"},
+			Strategy: store.PoolStrategyRoundRobin,
+		},
+	}
+
+	var (
+		mu       sync.Mutex
+		attempts []string
+		step     int
+	)
+	svc := NewService(Options{StateDir: t.TempDir(), Backend: b})
+	svc.candidateStream = func(_ context.Context, _ store.Config, candidate string, _ llm.Request) (iter.Seq2[llm.Event, error], error) {
+		mu.Lock()
+		attempts = append(attempts, candidate)
+		curStep := step
+		if candidate == "provider-a/model-1" && curStep == 0 {
+			mu.Unlock()
+			return func(yield func(llm.Event, error) bool) {
+				yield(llm.Event{}, &llm.HTTPError{StatusCode: 503, Body: "service unavailable"})
+			}, nil
+		}
+		step++
+		mu.Unlock()
+
+		var evs []llm.Event
+		switch curStep {
+		case 0:
+			evs = []llm.Event{{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{Index: 0, ID: "tc-1", Name: "get_status", Args: `{}`}}}
+		case 1:
+			evs = []llm.Event{{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{Index: 0, ID: "tc-2", Name: "manage_draft", Args: `{"action":"post","draft_id":"draft-1"}`}}}
+		default:
+			evs = []llm.Event{{Kind: llm.EventTextDelta, Text: "Published."}}
+		}
+		return func(yield func(llm.Event, error) bool) {
+			for _, ev := range evs {
+				if !yield(ev, nil) {
+					return
+				}
+			}
+		}, nil
+	}
+
+	if _, err := svc.SendMessage("Check status then post draft-1", ""); err != nil {
+		t.Fatal(err)
+	}
+	snap := waitIdle(t, svc)
+	if snap.Error != "" {
+		t.Fatalf("unexpected error: %s", snap.Error)
+	}
+	if snap.Messages[1].Model != "provider-b/model-2" {
+		t.Fatalf("model = %q, want provider-b/model-2", snap.Messages[1].Model)
+	}
+
+	// Confirm the pending draft post and ensure the resumed loop also stays pinned to provider-b/model-2.
+	var confirmID string
+	for _, blk := range snap.Messages[1].Blocks {
+		if blk.Tool != nil && blk.Tool.Confirm != nil {
+			confirmID = blk.Tool.Confirm.ID
+		}
+	}
+	if confirmID == "" {
+		t.Fatalf("expected confirmation block, got %+v", snap.Messages[1].Blocks)
+	}
+	if _, err := svc.Confirm(context.Background(), confirmID, true); err != nil {
+		t.Fatal(err)
+	}
+	snap = waitIdle(t, svc)
+	if snap.Error != "" {
+		t.Fatalf("post-confirm error: %s", snap.Error)
+	}
+
+	mu.Lock()
+	gotAttempts := slices.Clone(attempts)
+	mu.Unlock()
+	// Round 0 fails on provider-a/model-1 and fails over to provider-b/model-2;
+	// Round 1 and the post-confirm resumed round must stay pinned to provider-b/model-2.
+	wantAttempts := []string{
+		"provider-a/model-1",
+		"provider-b/model-2",
+		"provider-b/model-2",
+		"provider-b/model-2",
+	}
+	if !slices.Equal(gotAttempts, wantAttempts) {
+		t.Fatalf("candidate attempts = %v, want %v", gotAttempts, wantAttempts)
+	}
+}
+
+func TestReasoningPreservedAcrossToolRoundsAndReload(t *testing.T) {
+	dir := t.TempDir()
+	b := newFakeBackend()
+
+	var (
+		mu       sync.Mutex
+		seenReqs [][]llm.Message
+		round    int
+	)
+	redactedRaw := json.RawMessage(`{"type":"redacted_thinking","data":"opaque-payload"}`)
+	streamFn := func(_ context.Context, _ store.Config, sel string, req llm.Request) (string, iter.Seq2[llm.Event, error], error) {
+		mu.Lock()
+		r := round
+		round++
+		seenReqs = append(seenReqs, slices.Clone(req.Messages))
+		mu.Unlock()
+
+		var evs []llm.Event
+		switch r {
+		case 0:
+			// Anthropic-style streaming reasoning + redacted block before text and tool call.
+			evs = []llm.Event{
+				{Kind: llm.EventReasoningDelta, Reasoning: &llm.ReasoningBlock{Index: 0, Protocol: llm.ProtocolAnthropic, TextDelta: "first "}},
+				{Kind: llm.EventReasoningDelta, Reasoning: &llm.ReasoningBlock{Index: 0, Protocol: llm.ProtocolAnthropic, TextDelta: "thought", SignatureDelta: "sig-"}},
+				{Kind: llm.EventReasoningDelta, Reasoning: &llm.ReasoningBlock{Index: 0, Protocol: llm.ProtocolAnthropic, SignatureDelta: "part1"}},
+				{Kind: llm.EventReasoningDelta, Reasoning: &llm.ReasoningBlock{Index: 1, Protocol: llm.ProtocolAnthropic, Raw: redactedRaw, Complete: true}},
+				{Kind: llm.EventTextDelta, Text: "Checking status..."},
+				{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{Index: 2, ID: "tc-1", Name: "get_status", Args: `{}`}},
+			}
+		case 1:
+			// OpenAI Responses-style text + tool call followed by completed encrypted reasoning block.
+			evs = []llm.Event{
+				{Kind: llm.EventTextDelta, Index: 1, HasIndex: true, Phase: "commentary", PhaseModel: "provider-a/model-1", PhaseProto: llm.ProtocolOpenAIResponses, Text: "Checking repos..."},
+				{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{Index: 2, ID: "tc-2", Name: "list_repos", Args: `{}`}},
+				{Kind: llm.EventReasoningDelta, Reasoning: &llm.ReasoningBlock{
+					Index:            0,
+					Protocol:         llm.ProtocolOpenAIResponses,
+					Model:            "provider-a/model-1",
+					EncryptedContent: "enc-xyz",
+					Complete:         true,
+				}},
+			}
+		case 2:
+			evs = []llm.Event{
+				{Kind: llm.EventReasoningDelta, Text: "final reasoning", Reasoning: &llm.ReasoningBlock{Index: 0, Protocol: llm.ProtocolOpenAIChat, TextDelta: "final reasoning"}},
+				{Kind: llm.EventTextDelta, Text: "All done."},
+			}
+		default:
+			evs = []llm.Event{{Kind: llm.EventTextDelta, Text: "Follow-up reply."}}
+		}
+		return sel, func(yield func(llm.Event, error) bool) {
+			for _, ev := range evs {
+				if !yield(ev, nil) {
+					return
+				}
+			}
+		}, nil
+	}
+
+	svc := NewService(Options{StateDir: dir, Backend: b, Stream: streamFn})
+	_, subCh, unsub := svc.Subscribe()
+	defer unsub()
+
+	if _, err := svc.SendMessage("Inspect service", ""); err != nil {
+		t.Fatal(err)
+	}
+	snap := waitIdle(t, svc)
+	if snap.Error != "" {
+		t.Fatalf("unexpected error: %s", snap.Error)
+	}
+
+	// Snapshot must hide internal BlockReasoning blocks so UI block indices remain stable.
+	for _, blk := range snap.Messages[1].Blocks {
+		if blk.Kind == BlockReasoning {
+			t.Fatalf("public snapshot leaked BlockReasoning: %+v", snap.Messages[1].Blocks)
+		}
+	}
+	// Visible blocks in snapshot: Text("Checking status..."), Tool(tc-1), Text("Checking repos..."), Tool(tc-2), Text("All done.").
+	if len(snap.Messages[1].Blocks) != 5 {
+		t.Fatalf("visible blocks = %d, want 5: %+v", len(snap.Messages[1].Blocks), snap.Messages[1].Blocks)
+	}
+	var deltaIndices []int
+	for len(subCh) > 0 {
+		ev := <-subCh
+		if ev.Op == "delta" {
+			deltaIndices = append(deltaIndices, ev.BlockIndex)
+		}
+	}
+	if !slices.Equal(deltaIndices, []int{0, 2, 4}) {
+		t.Fatalf("delta block indices = %v, want [0 2 4]", deltaIndices)
+	}
+
+	mu.Lock()
+	reqs := slices.Clone(seenReqs)
+	mu.Unlock()
+	if len(reqs) != 3 {
+		t.Fatalf("requests = %d, want 3", len(reqs))
+	}
+
+	// Round 1 must receive Round 0's assistant turn with both reasoning blocks before text and tool_use.
+	r1Asst := reqs[1][1]
+	if r1Asst.Role != "assistant" || len(r1Asst.Parts) != 4 {
+		t.Fatalf("round 1 assistant parts = %+v", r1Asst)
+	}
+	if r1Asst.Parts[0].Kind != llm.PartReasoning || r1Asst.Parts[0].Reasoning == nil ||
+		r1Asst.Parts[0].Reasoning.Protocol != llm.ProtocolAnthropic ||
+		r1Asst.Parts[0].Reasoning.Text != "first thought" ||
+		r1Asst.Parts[0].Reasoning.Signature != "sig-part1" {
+		t.Fatalf("part[0] = %+v", r1Asst.Parts[0])
+	}
+	if r1Asst.Parts[1].Kind != llm.PartReasoning || r1Asst.Parts[1].Reasoning == nil ||
+		string(r1Asst.Parts[1].Reasoning.Raw) != string(redactedRaw) {
+		t.Fatalf("part[1] = %+v", r1Asst.Parts[1])
+	}
+	if r1Asst.Parts[2].Kind != llm.PartText || r1Asst.Parts[2].Text != "Checking status..." {
+		t.Fatalf("part[2] = %+v", r1Asst.Parts[2])
+	}
+	if r1Asst.Parts[3].Kind != llm.PartToolUse || r1Asst.Parts[3].ToolUse == nil ||
+		r1Asst.Parts[3].ToolUse.ID != "tc-1" || r1Asst.Parts[3].ToolUse.Index != 2 {
+		t.Fatalf("part[3] = %+v", r1Asst.Parts[3])
+	}
+
+	// Round 2 must preserve Round 0's prefix and include Round 1's Responses reasoning + text phase/index + tool index.
+	if !reflect.DeepEqual(reqs[2][:3], reqs[1][:3]) {
+		t.Fatalf("round 2 broke round 1 prefix:\nwant: %+v\ngot:  %+v", reqs[1][:3], reqs[2][:3])
+	}
+	r2Asst := reqs[2][3]
+	if r2Asst.Role != "assistant" || len(r2Asst.Parts) != 3 {
+		t.Fatalf("round 2 assistant parts = %+v", r2Asst)
+	}
+	if r2Asst.Parts[0].Kind != llm.PartText || !r2Asst.Parts[0].HasIndex || r2Asst.Parts[0].Index != 1 || r2Asst.Parts[0].Phase != "commentary" {
+		t.Fatalf("round 2 part[0] = %+v", r2Asst.Parts[0])
+	}
+	if r2Asst.Parts[1].Kind != llm.PartReasoning || r2Asst.Parts[1].Reasoning == nil ||
+		r2Asst.Parts[1].Reasoning.Protocol != llm.ProtocolOpenAIResponses ||
+		r2Asst.Parts[1].Reasoning.Model != "provider-a/model-1" ||
+		r2Asst.Parts[1].Reasoning.EncryptedContent != "enc-xyz" {
+		t.Fatalf("round 2 part[1] = %+v", r2Asst.Parts[1])
+	}
+	if r2Asst.Parts[2].Kind != llm.PartToolUse || r2Asst.Parts[2].ToolUse == nil || r2Asst.Parts[2].ToolUse.Index != 2 {
+		t.Fatalf("round 2 part[2] = %+v", r2Asst.Parts[2])
+	}
+
+	// Reload service from StateDir and verify persisted reasoning replays on the next turn.
+	restarted := NewService(Options{StateDir: dir, Backend: b, Stream: streamFn})
+	if _, err := restarted.SendMessage("Follow up", ""); err != nil {
+		t.Fatal(err)
+	}
+	_ = waitIdle(t, restarted)
+
+	mu.Lock()
+	afterReload := slices.Clone(seenReqs[3])
+	mu.Unlock()
+	if !reflect.DeepEqual(afterReload[:5], reqs[2][:5]) {
+		t.Fatalf("reloaded prefix mismatch:\nwant: %+v\ngot:  %+v", reqs[2][:5], afterReload[:5])
+	}
+	finalAsst := afterReload[5]
+	if finalAsst.Role != "assistant" || len(finalAsst.Parts) != 2 ||
+		finalAsst.Parts[0].Kind != llm.PartReasoning || finalAsst.Parts[0].Reasoning == nil ||
+		finalAsst.Parts[0].Reasoning.Text != "final reasoning" ||
+		finalAsst.Parts[1].Kind != llm.PartText || finalAsst.Parts[1].Text != "All done." {
+		t.Fatalf("reloaded final assistant message = %+v", finalAsst)
+	}
+}
+
+func TestChunkedHistoryTrimmingPreservesPrefixAcrossTurnsAndReload(t *testing.T) {
+	// 1. Deterministic unit test of chunked epoch anchor behavior.
+	const (
+		maxChars    = 1000
+		targetChars = 650
+	)
+	makeTurn := func(n int) []Message {
+		uText := fmt.Sprintf("u%02d:%s", n, strings.Repeat("a", 46)) // 50 chars
+		aText := fmt.Sprintf("a%02d:%s", n, strings.Repeat("b", 46)) // 50 chars
+		return []Message{
+			{ID: fmt.Sprintf("u-%d", n), Role: "user", Blocks: []Block{{Kind: BlockText, Text: uText}}},
+			{ID: fmt.Sprintf("a-%d", n), Role: "assistant", Blocks: []Block{{Kind: BlockText, Text: aText}}},
+		}
+	}
+
+	var history []Message
+	anchor := ""
+	for turn := 1; turn <= 10; turn++ {
+		history = append(history, makeTurn(turn)...)
+	}
+	msgs, nextAnchor := buildLLMMessagesWithAnchor(history, anchor, maxChars, targetChars)
+	if nextAnchor != "" || len(msgs) != 20 {
+		t.Fatalf("under limit: anchor=%q len=%d, want \"\", 20", nextAnchor, len(msgs))
+	}
+
+	// Turn 11 pushes total to 1100 > 1000 -> trims once in a chunk down to <= 650 (turns 6..11 = 600 chars).
+	history = append(history, makeTurn(11)...)
+	msgs11, anchor := buildLLMMessagesWithAnchor(history, anchor, maxChars, targetChars)
+	if anchor != "u-6" {
+		t.Fatalf("turn 11 anchor = %q, want u-6", anchor)
+	}
+	if len(msgs11) != 12 || !strings.HasPrefix(msgs11[0].Parts[0].Text, "u06:") {
+		t.Fatalf("turn 11 msgs = len %d first=%q", len(msgs11), msgs11[0].Parts[0].Text)
+	}
+
+	// Consecutive turns 12..15 grow kept suffix from 700 -> 1000 (<= maxChars):
+	// anchor MUST remain "u-6" and prefix MUST stay identical on every turn!
+	prev := msgs11
+	for turn := 12; turn <= 15; turn++ {
+		history = append(history, makeTurn(turn)...)
+		cur, next := buildLLMMessagesWithAnchor(history, anchor, maxChars, targetChars)
+		if next != "u-6" {
+			t.Fatalf("turn %d shifted anchor to %q, want u-6", turn, next)
+		}
+		if !reflect.DeepEqual(cur[:len(prev)], prev) {
+			t.Fatalf("turn %d busted prefix:\nprev: %+v\ncur:  %+v", turn, prev, cur[:len(prev)])
+		}
+		prev = cur
+		anchor = next
+	}
+
+	// Turn 16 pushes kept suffix to 1100 > 1000 -> next trim epoch drops turns 6..10 in one chunk.
+	history = append(history, makeTurn(16)...)
+	msgs16, anchor := buildLLMMessagesWithAnchor(history, anchor, maxChars, targetChars)
+	if anchor != "u-11" {
+		t.Fatalf("turn 16 anchor = %q, want u-11", anchor)
+	}
+	if len(msgs16) != 12 || !strings.HasPrefix(msgs16[0].Parts[0].Text, "u11:") {
+		t.Fatalf("turn 16 msgs = len %d first=%q", len(msgs16), msgs16[0].Parts[0].Text)
+	}
+
+	// Turn 17 stays pinned to "u-11" with identical prefix to Turn 16.
+	history = append(history, makeTurn(17)...)
+	msgs17, nextAnchor := buildLLMMessagesWithAnchor(history, anchor, maxChars, targetChars)
+	if nextAnchor != "u-11" || !reflect.DeepEqual(msgs17[:len(msgs16)], msgs16) {
+		t.Fatalf("turn 17 broke new epoch prefix: anchor=%q", nextAnchor)
+	}
+
+	// 2. End-to-end Service persistence test across SendMessage turns and restart.
+	dir := t.TempDir()
+	b := newFakeBackend()
+	var (
+		mu       sync.Mutex
+		captured [][]llm.Message
+	)
+	replyBody := strings.Repeat("r", 15_000)
+	streamFn := func(_ context.Context, _ store.Config, sel string, req llm.Request) (string, iter.Seq2[llm.Event, error], error) {
+		mu.Lock()
+		captured = append(captured, slices.Clone(req.Messages))
+		mu.Unlock()
+		return sel, func(yield func(llm.Event, error) bool) {
+			yield(llm.Event{Kind: llm.EventTextDelta, Text: replyBody}, nil)
+		}, nil
+	}
+
+	svc := NewService(Options{StateDir: dir, Backend: b, Stream: streamFn})
+	// 5 turns x ~30K chars (15K user + 15K assistant) exceeds maxHistoryChars (120K) on turn 5.
+	for i := 1; i <= 5; i++ {
+		prompt := fmt.Sprintf("turn-%02d:%s", i, strings.Repeat("u", 15_000))
+		if _, err := svc.SendMessage(prompt, ""); err != nil {
+			t.Fatal(err)
+		}
+		_ = waitIdle(t, svc)
+	}
+	// Turn 5 triggered a chunked trim; now send Turn 6 (small turn, stays within headroom)
+	// and verify the prefix sent on Turn 6 starts with the exact same messages as Turn 5.
+	if _, err := svc.SendMessage("turn-06:short follow-up", ""); err != nil {
+		t.Fatal(err)
+	}
+	_ = waitIdle(t, svc)
+
+	// Restart service from StateDir and send Turn 7; persisted anchor must keep the exact same prefix!
+	restarted := NewService(Options{StateDir: dir, Backend: b, Stream: streamFn})
+	if _, err := restarted.SendMessage("turn-07:after reload", ""); err != nil {
+		t.Fatal(err)
+	}
+	_ = waitIdle(t, restarted)
+
+	mu.Lock()
+	reqs := slices.Clone(captured)
+	mu.Unlock()
+	if len(reqs) != 7 {
+		t.Fatalf("captured requests = %d, want 7", len(reqs))
+	}
+	req5, req6, req7 := reqs[4], reqs[5], reqs[6]
+	if strings.HasPrefix(req5[0].Parts[0].Text, "turn-01:") {
+		t.Fatalf("expected turn 5 to trim oldest turns, still starts at %q", req5[0].Parts[0].Text[:12])
+	}
+	if !reflect.DeepEqual(req6[:len(req5)], req5) {
+		t.Fatalf("turn 6 did not preserve turn 5 trimmed prefix (len5=%d len6=%d)", len(req5), len(req6))
+	}
+	if !reflect.DeepEqual(req7[:len(req6)], req6) {
+		t.Fatalf("turn 7 after reload did not preserve turn 6 trimmed prefix (len6=%d len7=%d)", len(req6), len(req7))
 	}
 }

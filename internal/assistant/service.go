@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -25,6 +26,7 @@ var (
 const (
 	maxToolRounds   = 12
 	maxHistoryChars = 120_000
+	trimTargetChars = maxHistoryChars * 65 / 100
 )
 
 // Options configures a Service instance.
@@ -34,12 +36,15 @@ type Options struct {
 	Stream   StreamFunc // optional override for tests
 }
 
+type candidateStreamFunc func(ctx context.Context, cfg store.Config, candidate string, req llm.Request) (iter.Seq2[llm.Event, error], error)
+
 // Service owns the single persisted assistant conversation, active streaming
 // turn, confirmation workflow, and SSE subscribers.
 type Service struct {
-	stateDir string
-	backend  Backend
-	streamFn StreamFunc
+	stateDir        string
+	backend         Backend
+	streamFn        StreamFunc
+	candidateStream candidateStreamFunc
 
 	mu         sync.Mutex
 	conv       persistedConversation
@@ -56,31 +61,38 @@ type Service struct {
 // NewService creates or restores the persisted single-session assistant.
 func NewService(opts Options) *Service {
 	s := &Service{
-		stateDir: opts.StateDir,
-		backend:  opts.Backend,
-		streamFn: opts.Stream,
-		conv:     loadConversation(opts.StateDir),
-		subs:     map[uint64]chan StreamEvent{},
-	}
-	if s.streamFn == nil {
-		s.streamFn = defaultStreamFunc
+		stateDir:        opts.StateDir,
+		backend:         opts.Backend,
+		streamFn:        opts.Stream,
+		candidateStream: defaultCandidateStream,
+		conv:            loadConversation(opts.StateDir),
+		subs:            map[uint64]chan StreamEvent{},
 	}
 	return s
 }
 
-func defaultStreamFunc(ctx context.Context, cfg store.Config, selection string, req llm.Request) (string, iter.Seq2[llm.Event, error], error) {
-	candidates, _, _, err := llm.NextPoolCandidates(cfg, selection, nil)
+func defaultCandidateStream(ctx context.Context, cfg store.Config, candidate string, req llm.Request) (iter.Seq2[llm.Event, error], error) {
+	resolved, err := llm.ClientForModel(ctx, cfg, candidate)
 	if err != nil {
-		return "", nil, err
+		return nil, err
 	}
-	if len(candidates) == 0 {
-		return "", nil, ErrNoModel
+	reqCopy := req
+	reqCopy.Model = resolved.Model
+	return resolved.Client.Stream(ctx, reqCopy), nil
+}
+
+func (s *Service) openCandidateStream(ctx context.Context, cfg store.Config, candidate string, req llm.Request) (iter.Seq2[llm.Event, error], error) {
+	if s.candidateStream != nil {
+		return s.candidateStream(ctx, cfg, candidate, req)
 	}
-	primary := candidates[0]
-	seq := func(yield func(llm.Event, error) bool) {
+	return defaultCandidateStream(ctx, cfg, candidate, req)
+}
+
+func (s *Service) streamCandidates(ctx context.Context, cfg store.Config, candidates []string, req llm.Request, onCandidate func(idx int, candidate string)) iter.Seq2[llm.Event, error] {
+	return func(yield func(llm.Event, error) bool) {
 		var lastErr error
 		for i, candidate := range candidates {
-			resolved, err := llm.ClientForModel(ctx, cfg, candidate)
+			stream, err := s.openCandidateStream(ctx, cfg, candidate, req)
 			if err != nil {
 				lastErr = err
 				if i+1 < len(candidates) && llm.IsFailoverEligibleError(err) {
@@ -89,11 +101,10 @@ func defaultStreamFunc(ctx context.Context, cfg store.Config, selection string, 
 				yield(llm.Event{}, err)
 				return
 			}
-			reqCopy := req
-			reqCopy.Model = resolved.Model
 			emitted := false
+			reported := false
 			failedOver := false
-			for ev, streamErr := range resolved.Client.Stream(ctx, reqCopy) {
+			for ev, streamErr := range stream {
 				if streamErr != nil {
 					lastErr = streamErr
 					if !emitted && i+1 < len(candidates) && llm.IsFailoverEligibleError(streamErr) {
@@ -103,14 +114,21 @@ func defaultStreamFunc(ctx context.Context, cfg store.Config, selection string, 
 					yield(llm.Event{}, streamErr)
 					return
 				}
-				if ev.Kind == llm.EventTextDelta || ev.Kind == llm.EventToolCallStart || ev.Kind == llm.EventToolCallEnd {
+				if isOutputStreamEvent(ev) {
 					emitted = true
+					if !reported && onCandidate != nil {
+						reported = true
+						onCandidate(i, candidate)
+					}
 				}
 				if !yield(ev, nil) {
 					return
 				}
 			}
 			if !failedOver {
+				if !reported && onCandidate != nil {
+					onCandidate(i, candidate)
+				}
 				return
 			}
 		}
@@ -118,7 +136,27 @@ func defaultStreamFunc(ctx context.Context, cfg store.Config, selection string, 
 			yield(llm.Event{}, lastErr)
 		}
 	}
-	return primary, seq, nil
+}
+
+func isOutputStreamEvent(ev llm.Event) bool {
+	switch ev.Kind {
+	case llm.EventTextDelta:
+		return ev.Text != ""
+	case llm.EventReasoningDelta, llm.EventToolCallStart, llm.EventToolCallArgsDelta, llm.EventToolCallEnd:
+		return true
+	default:
+		return false
+	}
+}
+
+func rotateCandidates(candidates []string, idx int) []string {
+	if idx <= 0 || idx >= len(candidates) {
+		return candidates
+	}
+	out := make([]string, 0, len(candidates))
+	out = append(out, candidates[idx:]...)
+	out = append(out, candidates[:idx]...)
+	return out
 }
 
 // Snapshot returns a deep copy of the public conversation view.
@@ -132,9 +170,13 @@ func (s *Service) snapshotLocked() Snapshot {
 	msgs := make([]Message, len(s.conv.Messages))
 	for i, m := range s.conv.Messages {
 		cp := m
-		cp.Blocks = make([]Block, len(m.Blocks))
-		for j, b := range m.Blocks {
+		cp.Blocks = make([]Block, 0, len(m.Blocks))
+		for _, b := range m.Blocks {
+			if b.Kind == BlockReasoning {
+				continue
+			}
 			bc := b
+			bc.Reasoning = nil
 			if b.Tool != nil {
 				tc := *b.Tool
 				tc.Args = slices.Clone(b.Tool.Args)
@@ -146,7 +188,7 @@ func (s *Service) snapshotLocked() Snapshot {
 				}
 				bc.Tool = &tc
 			}
-			cp.Blocks[j] = bc
+			cp.Blocks = append(cp.Blocks, bc)
 		}
 		msgs[i] = cp
 	}
@@ -496,6 +538,20 @@ func (s *Service) findMessageIndexLocked(msgID string) int {
 	return -1
 }
 
+func (s *Service) nextMessageRoundLocked(msgID string) int {
+	idx := s.findMessageIndexLocked(msgID)
+	if idx < 0 {
+		return 1
+	}
+	maxRound := 0
+	for _, b := range s.conv.Messages[idx].Blocks {
+		if b.Round > maxRound {
+			maxRound = b.Round
+		}
+	}
+	return maxRound + 1
+}
+
 func (s *Service) runLoop(ctx context.Context, seq uint64, msgID string) {
 	defer func() {
 		s.mu.Lock()
@@ -516,14 +572,68 @@ func (s *Service) runLoop(ctx context.Context, seq uint64, msgID string) {
 
 	tools := toolDefs()
 
+	if ctx.Err() != nil {
+		return
+	}
+	cfg, _, _, err := s.backend.LoadConfig()
+	if err != nil {
+		s.failRun(seq, msgID, fmt.Errorf("load config: %w", err))
+		return
+	}
+	s.mu.Lock()
+	if s.runSeq != seq {
+		s.mu.Unlock()
+		return
+	}
+	pinnedSelection := strings.TrimSpace(s.conv.Model)
+	if pinnedSelection == "" {
+		pinnedSelection = strings.TrimSpace(cfg.Model)
+	}
+	existingModel := ""
+	if idx := s.findMessageIndexLocked(msgID); idx >= 0 {
+		existingModel = strings.TrimSpace(s.conv.Messages[idx].Model)
+	}
+	s.mu.Unlock()
+	if pinnedSelection == "" {
+		s.failRun(seq, msgID, ErrNoModel)
+		return
+	}
+
+	// Resolve pool candidates once per runLoop so round_robin pools stay pinned
+	// to the same endpoint across all tool rounds of a turn (including resumes
+	// after a confirmation pause on the same assistant message).
+	var pinnedCandidates []string
+	if s.streamFn == nil {
+		if existingModel != "" {
+			if members, _, _, expandErr := store.ExpandModelCandidates(cfg, pinnedSelection); expandErr == nil {
+				if idx := slices.Index(members, existingModel); idx >= 0 {
+					pinnedCandidates = rotateCandidates(members, idx)
+				}
+			}
+		}
+		if len(pinnedCandidates) == 0 {
+			pinnedCandidates, _, _, err = llm.NextPoolCandidates(cfg, pinnedSelection, nil)
+			if err != nil {
+				s.failRun(seq, msgID, err)
+				return
+			}
+		}
+		if len(pinnedCandidates) == 0 {
+			s.failRun(seq, msgID, ErrNoModel)
+			return
+		}
+	}
+
 	for round := 0; round < maxToolRounds; round++ {
 		if ctx.Err() != nil {
 			return
 		}
-		cfg, _, _, err := s.backend.LoadConfig()
-		if err != nil {
-			s.failRun(seq, msgID, fmt.Errorf("load config: %w", err))
-			return
+		if round > 0 {
+			cfg, _, _, err = s.backend.LoadConfig()
+			if err != nil {
+				s.failRun(seq, msgID, fmt.Errorf("load config: %w", err))
+				return
+			}
 		}
 		s.mu.Lock()
 		if s.runSeq != seq {
@@ -535,7 +645,9 @@ func (s *Service) runLoop(ctx context.Context, seq uint64, msgID string) {
 			selection = strings.TrimSpace(cfg.Model)
 		}
 		sessionID := s.conv.SessionID
-		llmMsgs := buildLLMMessages(s.conv.Messages)
+		llmMsgs, nextAnchor := buildLLMMessagesWithAnchor(s.conv.Messages, s.conv.TrimStartMessageID, maxHistoryChars, trimTargetChars)
+		s.conv.TrimStartMessageID = nextAnchor
+		roundNum := s.nextMessageRoundLocked(msgID)
 		s.statusText = "thinking"
 		s.mu.Unlock()
 
@@ -551,32 +663,65 @@ func (s *Service) runLoop(ctx context.Context, seq uint64, msgID string) {
 			SessionID: sessionID,
 		}
 
-		resolvedModel, stream, err := s.streamFn(ctx, cfg, selection, req)
-		if err != nil {
-			if ctx.Err() != nil {
+		var (
+			stream      iter.Seq2[llm.Event, error]
+			selectedIdx int
+		)
+		if s.streamFn != nil {
+			var resolvedModel string
+			resolvedModel, stream, err = s.streamFn(ctx, cfg, selection, req)
+			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				s.failRun(seq, msgID, err)
 				return
 			}
-			s.failRun(seq, msgID, err)
-			return
-		}
-
-		s.mu.Lock()
-		if s.runSeq != seq {
+			s.mu.Lock()
+			if s.runSeq != seq {
+				s.mu.Unlock()
+				return
+			}
+			if idx := s.findMessageIndexLocked(msgID); idx >= 0 && resolvedModel != "" {
+				s.conv.Messages[idx].Model = resolvedModel
+			}
 			s.mu.Unlock()
-			return
+		} else {
+			if selection != pinnedSelection || len(pinnedCandidates) == 0 {
+				pinnedCandidates, _, _, err = llm.NextPoolCandidates(cfg, selection, nil)
+				if err != nil {
+					s.failRun(seq, msgID, err)
+					return
+				}
+				if len(pinnedCandidates) == 0 {
+					s.failRun(seq, msgID, ErrNoModel)
+					return
+				}
+				pinnedSelection = selection
+			}
+			stream = s.streamCandidates(ctx, cfg, pinnedCandidates, req, func(idx int, candidate string) {
+				selectedIdx = idx
+				s.mu.Lock()
+				if s.runSeq == seq {
+					if msgIdx := s.findMessageIndexLocked(msgID); msgIdx >= 0 && candidate != "" {
+						s.conv.Messages[msgIdx].Model = candidate
+					}
+				}
+				s.mu.Unlock()
+			})
 		}
-		if idx := s.findMessageIndexLocked(msgID); idx >= 0 && resolvedModel != "" {
-			s.conv.Messages[idx].Model = resolvedModel
-		}
-		s.mu.Unlock()
 
-		toolCalls, streamErr := s.consumeStream(ctx, seq, msgID, stream)
+		toolCalls, streamErr := s.consumeStream(ctx, seq, msgID, roundNum, stream)
 		if streamErr != nil {
 			if ctx.Err() != nil {
 				return
 			}
 			s.failRun(seq, msgID, streamErr)
 			return
+		}
+		if s.streamFn == nil && selectedIdx > 0 {
+			// Pin whichever failover candidate succeeded for all remaining rounds of this loop.
+			pinnedCandidates = rotateCandidates(pinnedCandidates, selectedIdx)
 		}
 		if len(toolCalls) == 0 {
 			return
@@ -590,7 +735,8 @@ func (s *Service) runLoop(ctx context.Context, seq uint64, msgID string) {
 			}
 			if pausedForConfirm {
 				// Keep tool_use / tool_result pairs valid when pausing on an earlier gated tool.
-				s.recordToolBlock(seq, msgID, ToolBlock{
+				s.recordToolBlock(seq, msgID, roundNum, ToolBlock{
+					Index:   tc.Index,
 					ID:      tc.ID,
 					Name:    tc.Name,
 					Args:    tc.Args,
@@ -609,8 +755,10 @@ func (s *Service) runLoop(ctx context.Context, seq uint64, msgID string) {
 			s.statusText = "tool:" + tc.Name
 			if idx := s.findMessageIndexLocked(msgID); idx >= 0 {
 				s.conv.Messages[idx].Blocks = append(s.conv.Messages[idx].Blocks, Block{
-					Kind: BlockTool,
+					Kind:  BlockTool,
+					Round: roundNum,
 					Tool: &ToolBlock{
+						Index:  tc.Index,
 						ID:     tc.ID,
 						Name:   tc.Name,
 						Args:   tc.Args,
@@ -666,7 +814,7 @@ func (s *Service) runLoop(ctx context.Context, seq uint64, msgID string) {
 	}
 }
 
-func (s *Service) recordToolBlock(seq uint64, msgID string, tb ToolBlock) {
+func (s *Service) recordToolBlock(seq uint64, msgID string, roundNum int, tb ToolBlock) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.runSeq != seq {
@@ -674,8 +822,9 @@ func (s *Service) recordToolBlock(seq uint64, msgID string, tb ToolBlock) {
 	}
 	if idx := s.findMessageIndexLocked(msgID); idx >= 0 {
 		s.conv.Messages[idx].Blocks = append(s.conv.Messages[idx].Blocks, Block{
-			Kind: BlockTool,
-			Tool: &tb,
+			Kind:  BlockTool,
+			Round: roundNum,
+			Tool:  &tb,
 		})
 	}
 }
@@ -697,19 +846,57 @@ func (s *Service) failRun(seq uint64, msgID string, err error) {
 }
 
 type assembledToolCall struct {
-	ID   string
-	Name string
-	Args json.RawMessage
+	Index int
+	ID    string
+	Name  string
+	Args  json.RawMessage
 }
 
-func (s *Service) consumeStream(ctx context.Context, seq uint64, msgID string, stream iter.Seq2[llm.Event, error]) ([]assembledToolCall, error) {
+func visibleBlockIndex(blocks []Block, rawIdx int) int {
+	vis := 0
+	for i := 0; i < rawIdx && i < len(blocks); i++ {
+		if blocks[i].Kind != BlockReasoning {
+			vis++
+		}
+	}
+	return vis
+}
+
+func cloneReasoningBlock(r *llm.ReasoningBlock) *llm.ReasoningBlock {
+	if r == nil {
+		return nil
+	}
+	cp := *r
+	if len(r.Raw) > 0 {
+		cp.Raw = bytes.Clone(r.Raw)
+	}
+	return &cp
+}
+
+func hasReasoningPayload(r *llm.ReasoningBlock) bool {
+	if r == nil {
+		return false
+	}
+	return r.Text != "" || r.Signature != "" || r.EncryptedContent != "" || len(r.Raw) > 0
+}
+
+func (s *Service) consumeStream(ctx context.Context, seq uint64, msgID string, roundNum int, stream iter.Seq2[llm.Event, error]) ([]assembledToolCall, error) {
 	type partialTool struct {
-		id   string
-		name string
-		args strings.Builder
+		index int
+		id    string
+		name  string
+		args  strings.Builder
+	}
+	type partialReasoning struct {
+		block     *llm.ReasoningBlock
+		text      strings.Builder
+		signature strings.Builder
+		insertAt  int
 	}
 	toolsByIdx := map[int]*partialTool{}
 	var toolOrder []int
+	reasoningByIdx := map[int]*partialReasoning{}
+	var reasoningOrder []int
 	textBlockIdx := -1
 
 	for ev, err := range stream {
@@ -721,7 +908,36 @@ func (s *Service) consumeStream(ctx context.Context, seq uint64, msgID string, s
 		}
 		switch ev.Kind {
 		case llm.EventTextDelta:
+			applyTextMeta := func(b *Block) {
+				if ev.Phase != "" && b.Phase == "" {
+					b.Phase = ev.Phase
+				}
+				if ev.PhaseModel != "" && b.PhaseModel == "" {
+					b.PhaseModel = ev.PhaseModel
+				}
+				if ev.PhaseProto != "" && b.PhaseProto == "" {
+					b.PhaseProto = ev.PhaseProto
+				}
+				if ev.HasIndex && !b.HasIndex {
+					b.TextIndex = ev.Index
+					b.HasIndex = true
+				} else if ev.Index > 0 && b.TextIndex == 0 {
+					b.TextIndex = ev.Index
+					b.HasIndex = true
+				}
+			}
 			if ev.Text == "" {
+				if ev.Phase != "" || ev.HasIndex || ev.Index > 0 {
+					s.mu.Lock()
+					if s.runSeq != seq {
+						s.mu.Unlock()
+						return nil, context.Canceled
+					}
+					if idx := s.findMessageIndexLocked(msgID); idx >= 0 && textBlockIdx >= 0 && textBlockIdx < len(s.conv.Messages[idx].Blocks) && s.conv.Messages[idx].Blocks[textBlockIdx].Kind == BlockText {
+						applyTextMeta(&s.conv.Messages[idx].Blocks[textBlockIdx])
+					}
+					s.mu.Unlock()
+				}
 				continue
 			}
 			s.mu.Lock()
@@ -732,20 +948,96 @@ func (s *Service) consumeStream(ctx context.Context, seq uint64, msgID string, s
 			idx := s.findMessageIndexLocked(msgID)
 			if idx >= 0 {
 				blocks := s.conv.Messages[idx].Blocks
-				if textBlockIdx < 0 || textBlockIdx >= len(blocks) || blocks[textBlockIdx].Kind != BlockText {
-					s.conv.Messages[idx].Blocks = append(blocks, Block{Kind: BlockText, Text: ev.Text})
+				reuse := false
+				if textBlockIdx >= 0 && textBlockIdx < len(blocks) && blocks[textBlockIdx].Kind == BlockText {
+					cur := &blocks[textBlockIdx]
+					sameIdx := !ev.HasIndex || !cur.HasIndex || cur.TextIndex == ev.Index
+					samePhase := ev.Phase == "" || cur.Phase == "" || cur.Phase == ev.Phase
+					reuse = sameIdx && samePhase
+				}
+				if !reuse {
+					s.conv.Messages[idx].Blocks = append(blocks, Block{
+						Kind:       BlockText,
+						Round:      roundNum,
+						Text:       ev.Text,
+						TextIndex:  ev.Index,
+						HasIndex:   ev.HasIndex || ev.Index > 0,
+						Phase:      ev.Phase,
+						PhaseModel: ev.PhaseModel,
+						PhaseProto: ev.PhaseProto,
+					})
 					textBlockIdx = len(s.conv.Messages[idx].Blocks) - 1
 				} else {
+					applyTextMeta(&s.conv.Messages[idx].Blocks[textBlockIdx])
 					s.conv.Messages[idx].Blocks[textBlockIdx].Text += ev.Text
 				}
 				s.broadcastLocked(StreamEvent{
 					Op:         "delta",
 					MessageID:  msgID,
-					BlockIndex: textBlockIdx,
+					BlockIndex: visibleBlockIndex(s.conv.Messages[idx].Blocks, textBlockIdx),
 					Text:       ev.Text,
 				})
 			}
 			s.mu.Unlock()
+
+		case llm.EventReasoningDelta:
+			r := ev.Reasoning
+			if r == nil {
+				if ev.Text == "" {
+					continue
+				}
+				r = &llm.ReasoningBlock{TextDelta: ev.Text}
+			}
+			pr, ok := reasoningByIdx[r.Index]
+			if !ok {
+				insertAt := 0
+				s.mu.Lock()
+				if s.runSeq != seq {
+					s.mu.Unlock()
+					return nil, context.Canceled
+				}
+				if idx := s.findMessageIndexLocked(msgID); idx >= 0 {
+					insertAt = len(s.conv.Messages[idx].Blocks)
+				}
+				s.mu.Unlock()
+				pr = &partialReasoning{
+					block: &llm.ReasoningBlock{
+						Index:    r.Index,
+						Protocol: r.Protocol,
+						Model:    r.Model,
+					},
+					insertAt: insertAt,
+				}
+				reasoningByIdx[r.Index] = pr
+				reasoningOrder = append(reasoningOrder, r.Index)
+			} else {
+				if r.Protocol != "" && pr.block.Protocol == "" {
+					pr.block.Protocol = r.Protocol
+				}
+				if r.Model != "" && pr.block.Model == "" {
+					pr.block.Model = r.Model
+				}
+			}
+			if r.Complete && r.Text != "" {
+				pr.text.Reset()
+				pr.text.WriteString(r.Text)
+			} else if r.TextDelta != "" {
+				pr.text.WriteString(r.TextDelta)
+			} else if !r.Complete && ev.Text != "" {
+				pr.text.WriteString(ev.Text)
+			}
+			if r.Complete && r.Signature != "" {
+				pr.signature.Reset()
+				pr.signature.WriteString(r.Signature)
+			} else if r.SignatureDelta != "" {
+				pr.signature.WriteString(r.SignatureDelta)
+			}
+			if r.EncryptedContent != "" {
+				pr.block.EncryptedContent = r.EncryptedContent
+			}
+			if len(r.Raw) > 0 {
+				pr.block.Raw = bytes.Clone(r.Raw)
+			}
 
 		case llm.EventToolCallStart:
 			if ev.ToolCall == nil {
@@ -753,7 +1045,7 @@ func (s *Service) consumeStream(ctx context.Context, seq uint64, msgID string, s
 			}
 			pt, ok := toolsByIdx[ev.ToolCall.Index]
 			if !ok {
-				pt = &partialTool{}
+				pt = &partialTool{index: ev.ToolCall.Index}
 				toolsByIdx[ev.ToolCall.Index] = pt
 				toolOrder = append(toolOrder, ev.ToolCall.Index)
 			}
@@ -773,7 +1065,7 @@ func (s *Service) consumeStream(ctx context.Context, seq uint64, msgID string, s
 			}
 			pt, ok := toolsByIdx[ev.ToolCall.Index]
 			if !ok {
-				pt = &partialTool{}
+				pt = &partialTool{index: ev.ToolCall.Index}
 				toolsByIdx[ev.ToolCall.Index] = pt
 				toolOrder = append(toolOrder, ev.ToolCall.Index)
 			}
@@ -791,7 +1083,7 @@ func (s *Service) consumeStream(ctx context.Context, seq uint64, msgID string, s
 			}
 			pt, ok := toolsByIdx[ev.ToolCall.Index]
 			if !ok {
-				pt = &partialTool{}
+				pt = &partialTool{index: ev.ToolCall.Index}
 				toolsByIdx[ev.ToolCall.Index] = pt
 				toolOrder = append(toolOrder, ev.ToolCall.Index)
 			}
@@ -806,6 +1098,43 @@ func (s *Service) consumeStream(ctx context.Context, seq uint64, msgID string, s
 				pt.args.WriteString(ev.ToolCall.Args)
 			}
 		}
+	}
+
+	if len(reasoningOrder) > 0 {
+		s.mu.Lock()
+		if s.runSeq != seq {
+			s.mu.Unlock()
+			return nil, context.Canceled
+		}
+		if idx := s.findMessageIndexLocked(msgID); idx >= 0 {
+			inserted := 0
+			for _, rIdx := range reasoningOrder {
+				pr := reasoningByIdx[rIdx]
+				if pr == nil {
+					continue
+				}
+				pr.block.Text = pr.text.String()
+				pr.block.Signature = pr.signature.String()
+				if !hasReasoningPayload(pr.block) {
+					continue
+				}
+				pos := pr.insertAt + inserted
+				blocks := s.conv.Messages[idx].Blocks
+				if pos < 0 {
+					pos = 0
+				}
+				if pos > len(blocks) {
+					pos = len(blocks)
+				}
+				s.conv.Messages[idx].Blocks = slices.Insert(blocks, pos, Block{
+					Kind:      BlockReasoning,
+					Round:     roundNum,
+					Reasoning: cloneReasoningBlock(pr.block),
+				})
+				inserted++
+			}
+		}
+		s.mu.Unlock()
 	}
 
 	out := make([]assembledToolCall, 0, len(toolOrder))
@@ -826,9 +1155,10 @@ func (s *Service) consumeStream(ctx context.Context, seq uint64, msgID string, s
 			raw = "{}"
 		}
 		out = append(out, assembledToolCall{
-			ID:   id,
-			Name: pt.name,
-			Args: json.RawMessage(raw),
+			Index: pt.index,
+			ID:    id,
+			Name:  pt.name,
+			Args:  json.RawMessage(raw),
 		})
 	}
 	return out, nil
@@ -837,7 +1167,21 @@ func (s *Service) consumeStream(ctx context.Context, seq uint64, msgID string, s
 // buildLLMMessages converts persisted UI turns into valid alternating LLM messages
 // while keeping every tool_use paired with its tool_result.
 func buildLLMMessages(messages []Message) []llm.Message {
+	msgs, _ := buildLLMMessagesWithAnchor(messages, "", maxHistoryChars, trimTargetChars)
+	return msgs
+}
+
+// buildLLMMessagesWithAnchor builds alternating LLM messages and maintains a
+// prefix-stable trim anchor across consecutive turns. Once the kept suffix
+// exceeds maxChars, the anchor advances in a single chunk down to targetChars
+// and remains fixed on subsequent turns until the suffix exceeds maxChars again.
+func buildLLMMessagesWithAnchor(messages []Message, anchorMsgID string, maxChars, targetChars int) ([]llm.Message, string) {
 	var all []llm.Message
+	var sourceMsgID []string
+	appendMsg := func(m llm.Message, msgID string) {
+		all = append(all, m)
+		sourceMsgID = append(sourceMsgID, msgID)
+	}
 	for _, m := range messages {
 		if m.Role == "user" {
 			var sb strings.Builder
@@ -850,39 +1194,73 @@ func buildLLMMessages(messages []Message) []llm.Message {
 				}
 			}
 			if text := strings.TrimSpace(sb.String()); text != "" {
-				all = append(all, llm.TextMessage("user", text))
+				appendMsg(llm.TextMessage("user", text), m.ID)
 			}
 			continue
 		}
 		if m.Role != "assistant" {
 			continue
 		}
-		// Group contiguous text + tool calls into assistant message, followed by user tool_result message.
+		// Group contiguous reasoning + text + tool calls into an assistant message,
+		// followed by a user tool_result message.
 		var curParts []llm.Part
 		var curResults []llm.Part
+		curRound := 0
 		flush := func() {
 			if len(curParts) > 0 {
-				all = append(all, llm.Message{Role: "assistant", Parts: curParts})
+				appendMsg(llm.Message{Role: "assistant", Parts: curParts}, m.ID)
 				curParts = nil
 			}
 			if len(curResults) > 0 {
-				all = append(all, llm.Message{Role: "user", Parts: curResults})
+				appendMsg(llm.Message{Role: "user", Parts: curResults}, m.ID)
 				curResults = nil
 			}
+			curRound = 0
 		}
 		for _, b := range m.Blocks {
 			switch b.Kind {
+			case BlockReasoning:
+				if !hasReasoningPayload(b.Reasoning) {
+					continue
+				}
+				if len(curResults) > 0 || (b.Round > 0 && curRound > 0 && b.Round != curRound) {
+					flush()
+				}
+				if b.Round > 0 {
+					curRound = b.Round
+				}
+				curParts = append(curParts, llm.Part{
+					Kind:      llm.PartReasoning,
+					Reasoning: cloneReasoningBlock(b.Reasoning),
+				})
 			case BlockText:
 				if b.Text == "" {
 					continue
 				}
-				if len(curResults) > 0 {
+				if len(curResults) > 0 || (b.Round > 0 && curRound > 0 && b.Round != curRound) {
 					flush()
 				}
-				curParts = append(curParts, llm.Part{Kind: llm.PartText, Text: b.Text})
+				if b.Round > 0 {
+					curRound = b.Round
+				}
+				curParts = append(curParts, llm.Part{
+					Kind:       llm.PartText,
+					Index:      b.TextIndex,
+					HasIndex:   b.HasIndex,
+					Text:       b.Text,
+					Phase:      b.Phase,
+					PhaseModel: b.PhaseModel,
+					PhaseProto: b.PhaseProto,
+				})
 			case BlockTool:
 				if b.Tool == nil {
 					continue
+				}
+				if len(curResults) > 0 && b.Round > 0 && curRound > 0 && b.Round != curRound {
+					flush()
+				}
+				if b.Round > 0 {
+					curRound = b.Round
 				}
 				args := b.Tool.Args
 				if len(args) == 0 || !json.Valid(args) {
@@ -891,9 +1269,10 @@ func buildLLMMessages(messages []Message) []llm.Message {
 				curParts = append(curParts, llm.Part{
 					Kind: llm.PartToolUse,
 					ToolUse: &llm.ToolUse{
-						ID:   b.Tool.ID,
-						Name: b.Tool.Name,
-						Args: args,
+						Index: b.Tool.Index,
+						ID:    b.Tool.ID,
+						Name:  b.Tool.Name,
+						Args:  args,
 					},
 				})
 				out := b.Tool.Output
@@ -913,33 +1292,81 @@ func buildLLMMessages(messages []Message) []llm.Message {
 		flush()
 	}
 
-	// Trim oldest turns if total size exceeds maxHistoryChars, always starting on a plain user text turn.
-	total := 0
+	if len(all) == 0 {
+		return nil, ""
+	}
+	if targetChars <= 0 || targetChars > maxChars {
+		targetChars = maxChars
+	}
+
 	sizes := make([]int, len(all))
 	for i, m := range all {
-		sz := 0
-		for _, p := range m.Parts {
-			sz += len(p.Text)
-			if p.ToolUse != nil {
-				sz += len(p.ToolUse.Name) + len(p.ToolUse.Args)
-			}
-			if p.ToolResult != nil {
-				sz += len(p.ToolResult.Content)
-			}
-		}
-		sizes[i] = sz
-		total += sz
+		sizes[i] = llmMessageSize(m)
 	}
+
 	start := 0
-	for start < len(all)-1 && total > maxHistoryChars {
-		total -= sizes[start]
-		start++
-		for start < len(all)-1 && !isPlainUserMessage(all[start]) {
-			total -= sizes[start]
-			start++
+	nextAnchor := ""
+	if anchorMsgID != "" {
+		for i := range all {
+			if sourceMsgID[i] == anchorMsgID && isPlainUserMessage(all[i]) {
+				start = i
+				nextAnchor = anchorMsgID
+				break
+			}
 		}
 	}
-	return all[start:]
+
+	total := 0
+	for i := start; i < len(all); i++ {
+		total += sizes[i]
+	}
+
+	if total > maxChars {
+		for total > targetChars {
+			next := nextPlainUserIndex(all, start+1)
+			if next < 0 {
+				break
+			}
+			for i := start; i < next; i++ {
+				total -= sizes[i]
+			}
+			start = next
+		}
+		if start > 0 && isPlainUserMessage(all[start]) {
+			nextAnchor = sourceMsgID[start]
+		}
+	}
+	return all[start:], nextAnchor
+}
+
+func llmMessageSize(m llm.Message) int {
+	sz := 0
+	for _, p := range m.Parts {
+		sz += len(p.Text)
+		if p.Reasoning != nil {
+			if len(p.Reasoning.Text) > 0 || len(p.Reasoning.EncryptedContent) > 0 {
+				sz += len(p.Reasoning.Text) + len(p.Reasoning.EncryptedContent)
+			} else {
+				sz += len(p.Reasoning.Raw)
+			}
+		}
+		if p.ToolUse != nil {
+			sz += len(p.ToolUse.Name) + len(p.ToolUse.Args)
+		}
+		if p.ToolResult != nil {
+			sz += len(p.ToolResult.Content)
+		}
+	}
+	return sz
+}
+
+func nextPlainUserIndex(all []llm.Message, from int) int {
+	for i := from; i < len(all); i++ {
+		if isPlainUserMessage(all[i]) {
+			return i
+		}
+	}
+	return -1
 }
 
 func isPlainUserMessage(m llm.Message) bool {

@@ -4,12 +4,14 @@ import (
 	"encoding/json"
 	"time"
 
+	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/store"
 )
 
 const (
-	BlockText = "text"
-	BlockTool = "tool"
+	BlockText      = "text"
+	BlockTool      = "tool"
+	BlockReasoning = "reasoning"
 
 	ToolStatusRunning        = "running"
 	ToolStatusDone           = "done"
@@ -45,15 +47,23 @@ type Message struct {
 	Error     string    `json:"error,omitempty"`
 }
 
-// Block is an ordered text or tool-call segment inside a message.
+// Block is an ordered text, reasoning, or tool-call segment inside a message.
 type Block struct {
-	Kind string     `json:"kind"`
-	Text string     `json:"text,omitempty"`
-	Tool *ToolBlock `json:"tool,omitempty"`
+	Kind       string              `json:"kind"`
+	Round      int                 `json:"round,omitempty"`
+	Text       string              `json:"text,omitempty"`
+	TextIndex  int                 `json:"text_index,omitempty"`
+	HasIndex   bool                `json:"has_index,omitempty"`
+	Phase      string              `json:"phase,omitempty"`
+	PhaseModel string              `json:"phase_model,omitempty"`
+	PhaseProto string              `json:"phase_protocol,omitempty"`
+	Tool       *ToolBlock          `json:"tool,omitempty"`
+	Reasoning  *llm.ReasoningBlock `json:"reasoning,omitempty"`
 }
 
 // ToolBlock describes one tool invocation and its structured outcome.
 type ToolBlock struct {
+	Index   int             `json:"index,omitempty"`
 	ID      string          `json:"id"`
 	Name    string          `json:"name"`
 	Args    json.RawMessage `json:"args,omitempty"`
@@ -150,10 +160,11 @@ type pendingAction struct {
 }
 
 type persistedConversation struct {
-	Version   int            `json:"version"`
-	SessionID string         `json:"session_id"`
-	Model     string         `json:"model,omitempty"`
-	UpdatedAt time.Time      `json:"updated_at,omitempty,omitzero"`
-	Messages  []Message      `json:"messages"`
-	Pending   *pendingAction `json:"pending,omitempty"`
+	Version            int            `json:"version"`
+	SessionID          string         `json:"session_id"`
+	Model              string         `json:"model,omitempty"`
+	UpdatedAt          time.Time      `json:"updated_at,omitempty,omitzero"`
+	Messages           []Message      `json:"messages"`
+	TrimStartMessageID string         `json:"trim_start_message_id,omitempty"`
+	Pending            *pendingAction `json:"pending,omitempty"`
 }
