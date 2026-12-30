@@ -18,7 +18,7 @@ func (a *App) rejectedModels() map[string]bool {
 		if a.providerMatches(name) {
 			for _, m := range list {
 				if m.ProviderRejectsTools() {
-					rejected[modelRef(name, m.ID)] = true
+					rejected[store.CanonicalModelEndpoint(a.cfg.work, modelRef(name, m.ID))] = true
 				}
 			}
 		}
