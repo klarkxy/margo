@@ -1,9 +1,10 @@
 package sink
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/klarkxy/margo/internal/diff"
@@ -46,14 +47,12 @@ func ExcludedFiles(set *diff.Set) []ExcludedFile {
 }
 
 func SortFindings(findings []finding.Finding) {
-	sort.SliceStable(findings, func(i, j int) bool {
-		if findings[i].Severity.Rank() != findings[j].Severity.Rank() {
-			return findings[i].Severity.Rank() > findings[j].Severity.Rank()
-		}
-		if findings[i].Path != findings[j].Path {
-			return findings[i].Path < findings[j].Path
-		}
-		return findings[i].StartLine < findings[j].StartLine
+	slices.SortStableFunc(findings, func(a, b finding.Finding) int {
+		return cmp.Or(
+			cmp.Compare(b.Severity.Rank(), a.Severity.Rank()),
+			cmp.Compare(a.Path, b.Path),
+			cmp.Compare(a.StartLine, b.StartLine),
+		)
 	})
 }
 

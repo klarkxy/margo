@@ -1,7 +1,8 @@
 package api
 
 import (
-	"sort"
+	"cmp"
+	"slices"
 	"strings"
 	"time"
 
@@ -424,15 +425,12 @@ func buildMetricsForWindow(attempts []engine.AttemptView, snap *engine.Snapshot,
 		}
 		m.ByModel = append(m.ByModel, mm)
 	}
-	sort.Slice(m.ByModel, func(i, j int) bool {
-		ti, tj := usageTotal(m.ByModel[i].Usage), usageTotal(m.ByModel[j].Usage)
-		if ti != tj {
-			return ti > tj
-		}
-		if m.ByModel[i].Runs != m.ByModel[j].Runs {
-			return m.ByModel[i].Runs > m.ByModel[j].Runs
-		}
-		return m.ByModel[i].Model < m.ByModel[j].Model
+	slices.SortFunc(m.ByModel, func(a, b ModelMetrics) int {
+		return cmp.Or(
+			cmp.Compare(usageTotal(b.Usage), usageTotal(a.Usage)),
+			cmp.Compare(b.Runs, a.Runs),
+			cmp.Compare(a.Model, b.Model),
+		)
 	})
 
 	for key, agg := range repos {
@@ -448,15 +446,12 @@ func buildMetricsForWindow(attempts []engine.AttemptView, snap *engine.Snapshot,
 		}
 		m.ByRepo = append(m.ByRepo, rm)
 	}
-	sort.Slice(m.ByRepo, func(i, j int) bool {
-		ti, tj := usageTotal(m.ByRepo[i].Usage), usageTotal(m.ByRepo[j].Usage)
-		if ti != tj {
-			return ti > tj
-		}
-		if m.ByRepo[i].Runs != m.ByRepo[j].Runs {
-			return m.ByRepo[i].Runs > m.ByRepo[j].Runs
-		}
-		return m.ByRepo[i].Repo < m.ByRepo[j].Repo
+	slices.SortFunc(m.ByRepo, func(a, b RepoMetrics) int {
+		return cmp.Or(
+			cmp.Compare(usageTotal(b.Usage), usageTotal(a.Usage)),
+			cmp.Compare(b.Runs, a.Runs),
+			cmp.Compare(a.Repo, b.Repo),
+		)
 	})
 
 	if m.ByModel == nil {

@@ -1,8 +1,9 @@
 package source
 
 import (
+	"cmp"
 	"context"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/klarkxy/margo/internal/diff"
@@ -26,15 +27,17 @@ func limitReviewLines(set *diff.Set, remaining int) {
 			files = append(files, candidate{file: f, secondary: removal || diff.IsSecondaryPath(f.Path)})
 		}
 	}
-	sort.SliceStable(files, func(i, j int) bool {
-		a, b := files[i], files[j]
+	slices.SortStableFunc(files, func(a, b candidate) int {
 		if a.secondary != b.secondary {
-			return !a.secondary
+			if !a.secondary {
+				return -1
+			}
+			return 1
 		}
-		if a.file.ChangedLines() != b.file.ChangedLines() {
-			return a.file.ChangedLines() < b.file.ChangedLines()
-		}
-		return a.file.Path < b.file.Path
+		return cmp.Or(
+			cmp.Compare(a.file.ChangedLines(), b.file.ChangedLines()),
+			cmp.Compare(a.file.Path, b.file.Path),
+		)
 	})
 	for _, c := range files {
 		if lines := c.file.ChangedLines(); lines <= remaining {

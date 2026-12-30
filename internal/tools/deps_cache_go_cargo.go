@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"net/url"
@@ -8,7 +9,6 @@ import (
 	pathpkg "path"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/klarkxy/margo/internal/codefs"
@@ -212,7 +212,7 @@ func (m *goModFile) knownModules() []string {
 	for k := range m.versionedReplaces {
 		add(k.mod)
 	}
-	sort.Strings(mods)
+	slices.Sort(mods)
 	return mods
 }
 
@@ -248,7 +248,7 @@ func (m *goModFile) resolveModule(mod, explicitVer string) (goModResolution, boo
 				matchedOldVer = vers[0]
 				rep, hasRep = m.versionedReplaces[goModVerKey{mod: mod, ver: matchedOldVer}], true
 			} else if len(vers) > 1 {
-				sort.Strings(vers)
+				slices.Sort(vers)
 				return goModResolution{}, true, fmt.Errorf("multiple versioned replaces for %s in go.mod (%s); specify gomod/%s@<version>/...", mod, strings.Join(vers, ", "), mod)
 			}
 		}
@@ -729,7 +729,7 @@ func (env Env) walkGoModGlob(ctx context.Context, baseDir, ns, restGlob, fullGlo
 			break
 		}
 	}
-	sort.Slice(out.files, func(i, j int) bool { return out.files[i].path < out.files[j].path })
+	slices.SortFunc(out.files, func(a, b dependencyFile) int { return cmp.Compare(a.path, b.path) })
 	return out, nil
 }
 
@@ -1053,14 +1053,12 @@ func (lf *cargoLockFile) resolveCrate(rawName, explicitVer string) (name, versio
 			uniq = append(uniq, t)
 		}
 	}
-	sort.Slice(uniq, func(i, j int) bool {
-		if uniq[i].name != uniq[j].name {
-			return uniq[i].name < uniq[j].name
-		}
-		if uniq[i].ver != uniq[j].ver {
-			return uniq[i].ver < uniq[j].ver
-		}
-		return uniq[i].src < uniq[j].src
+	slices.SortFunc(uniq, func(a, b triple) int {
+		return cmp.Or(
+			cmp.Compare(a.name, b.name),
+			cmp.Compare(a.ver, b.ver),
+			cmp.Compare(a.src, b.src),
+		)
 	})
 	if explicitVer != "" {
 		var verMatches []triple
@@ -1229,11 +1227,11 @@ func (env Env) locateCargoCrateDir(name, version, source string) (cacheRoot, pkg
 			dirs = append(dirs, idxCandidate{name: e.Name(), priority: prio})
 		}
 	}
-	sort.Slice(dirs, func(i, j int) bool {
-		if dirs[i].priority != dirs[j].priority {
-			return dirs[i].priority < dirs[j].priority
-		}
-		return dirs[i].name < dirs[j].name
+	slices.SortFunc(dirs, func(a, b idxCandidate) int {
+		return cmp.Or(
+			cmp.Compare(a.priority, b.priority),
+			cmp.Compare(a.name, b.name),
+		)
 	})
 	crateDirName := name + "-" + version
 	var matched []string
@@ -1347,7 +1345,7 @@ func (env Env) walkCargoGlob(ctx context.Context, baseDir, restGlob, fullGlob st
 	if err != nil {
 		return depWalkResult{}, err
 	}
-	sort.Slice(files, func(i, j int) bool { return files[i].path < files[j].path })
+	slices.SortFunc(files, func(a, b dependencyFile) int { return cmp.Compare(a.path, b.path) })
 	return depWalkResult{
 		files: files,
 		hit:   hit,

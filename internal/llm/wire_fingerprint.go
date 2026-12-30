@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 )
@@ -454,7 +453,7 @@ func decodeSortedStringArray(raw json.RawMessage) string {
 		return ""
 	}
 	cp := slices.Clone(arr)
-	sort.Strings(cp)
+	slices.Sort(cp)
 	return strings.Join(cp, ",")
 }
 

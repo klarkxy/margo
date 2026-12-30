@@ -1,11 +1,12 @@
 package tools
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"regexp"
-	"sort"
+	"slices"
 	"unicode/utf8"
 
 	"github.com/klarkxy/margo/internal/codefs"
@@ -201,7 +202,7 @@ func (env Env) queryFilesParsed(ctx context.Context, a findArgs) ([]string, *dep
 		return nil, nil, err
 	}
 	lines = env.filterAllowedPaths(lines)
-	sort.Strings(lines)
+	slices.Sort(lines)
 	return lines, nil, ctx.Err()
 }
 
@@ -306,7 +307,7 @@ func (env Env) queryGrep(ctx context.Context, o grepOptions, notes []string) (gr
 		for path, count := range counts {
 			r.counts = append(r.counts, pathCount{path, count})
 		}
-		sort.Slice(r.counts, func(i, j int) bool { return r.counts[i].path < r.counts[j].path })
+		slices.SortFunc(r.counts, func(a, b pathCount) int { return cmp.Compare(a.path, b.path) })
 	}
 	return r, ctx.Err()
 }

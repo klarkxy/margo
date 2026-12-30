@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -356,8 +356,8 @@ func CompareSuites(labelA, labelB string, a, b SuiteReport) ComparisonReport {
 		}
 		byB[r.Case] = r
 	}
-	sort.Strings(dupA)
-	sort.Strings(dupB)
+	slices.Sort(dupA)
+	slices.Sort(dupB)
 	var pairedNames []string
 	var onlyA, onlyB []string
 	for name := range byA {
@@ -372,9 +372,9 @@ func CompareSuites(labelA, labelB string, a, b SuiteReport) ComparisonReport {
 			onlyB = append(onlyB, name)
 		}
 	}
-	sort.Strings(pairedNames)
-	sort.Strings(onlyA)
-	sort.Strings(onlyB)
+	slices.Sort(pairedNames)
+	slices.Sort(onlyA)
+	slices.Sort(onlyB)
 
 	var pairedA, pairedB []Report
 	cases := make([]CaseComparison, 0, len(pairedNames))

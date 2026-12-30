@@ -2,6 +2,7 @@ package review
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,7 +14,7 @@ import (
 	pathpkg "path"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -159,11 +160,11 @@ func mergeHeadIntervals(intervals []headInterval) []headInterval {
 	if len(intervals) <= 1 {
 		return intervals
 	}
-	sort.Slice(intervals, func(i, j int) bool {
-		if intervals[i].start != intervals[j].start {
-			return intervals[i].start < intervals[j].start
-		}
-		return intervals[i].end < intervals[j].end
+	slices.SortFunc(intervals, func(a, b headInterval) int {
+		return cmp.Or(
+			cmp.Compare(a.start, b.start),
+			cmp.Compare(a.end, b.end),
+		)
 	})
 	merged := intervals[:0]
 	for _, iv := range intervals {

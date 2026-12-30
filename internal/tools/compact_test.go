@@ -71,3 +71,58 @@ func TestCompactReadKeepsPageAndChecksUnclippedText(t *testing.T) {
 		t.Fatalf("different tails folded: %q", got)
 	}
 }
+
+func TestBuildGrepUnitsTieBreakingAndStability(t *testing.T) {
+	entries := []grepEntry{
+		{path: "b.go", line: 5, text: "b-match", match: true},
+		{path: "a.go", line: 10, text: "match-first", match: true},
+		{path: "a.go", line: 10, text: "ctx-first", match: false},
+		{path: "a.go", line: 10, text: "match-second", match: true},
+		{path: "a.go", line: 10, text: "ctx-second", match: false},
+	}
+	units := buildGrepUnits(entries, 1)
+	if len(units) != 3 {
+		t.Fatalf("got %d units, want 3", len(units))
+	}
+	if units[0].path != "a.go" || units[1].path != "a.go" || units[2].path != "b.go" {
+		t.Fatalf("unexpected unit path order: %v, %v, %v", units[0].path, units[1].path, units[2].path)
+	}
+	gotTexts := make([]string, len(units[0].entries))
+	for i, e := range units[0].entries {
+		gotTexts[i] = e.text
+	}
+	wantTexts := []string{"ctx-first", "ctx-second", "match-first"}
+	if strings.Join(gotTexts, ",") != strings.Join(wantTexts, ",") {
+		t.Fatalf("unit 0 entries = %v, want %v", gotTexts, wantTexts)
+	}
+	if len(units[1].entries) != 1 || units[1].entries[0].text != "match-second" {
+		t.Fatalf("unit 1 entries = %+v, want [match-second]", units[1].entries)
+	}
+}
+
+func TestClosestMatchBoundaryLookups(t *testing.T) {
+	tests := []struct {
+		name         string
+		matchLines   []int
+		line         int
+		contextLines int
+		want         int
+	}{
+		{name: "empty", matchLines: nil, line: 5, contextLines: 2, want: -1},
+		{name: "before_first_within", matchLines: []int{10, 20}, line: 8, contextLines: 2, want: 0},
+		{name: "before_first_outside", matchLines: []int{10, 20}, line: 7, contextLines: 2, want: -1},
+		{name: "exact_hit", matchLines: []int{10, 20, 30}, line: 20, contextLines: 0, want: 1},
+		{name: "between_closer_left", matchLines: []int{10, 20}, line: 13, contextLines: 5, want: 0},
+		{name: "between_closer_right", matchLines: []int{10, 20}, line: 17, contextLines: 5, want: 1},
+		{name: "between_tie_prefers_left", matchLines: []int{10, 20}, line: 15, contextLines: 5, want: 0},
+		{name: "after_last_within", matchLines: []int{10, 20}, line: 22, contextLines: 2, want: 1},
+		{name: "after_last_outside", matchLines: []int{10, 20}, line: 23, contextLines: 2, want: -1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := closestMatch(tc.matchLines, tc.line, tc.contextLines); got != tc.want {
+				t.Fatalf("closestMatch(%v, %d, %d) = %d, want %d", tc.matchLines, tc.line, tc.contextLines, got, tc.want)
+			}
+		})
+	}
+}

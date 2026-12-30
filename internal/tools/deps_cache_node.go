@@ -1,13 +1,14 @@
 package tools
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"os"
 	pathpkg "path"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -308,7 +309,7 @@ func parsePnpmLock(content string) *parsedPnpmLock {
 		}
 	}
 	for pkg := range out.packages {
-		sort.Strings(out.packages[pkg])
+		slices.Sort(out.packages[pkg])
 	}
 	return out
 }
@@ -879,7 +880,7 @@ func (env Env) resolveLocalPnpmPackage(fsRoot, nmParentDir, pkgName, exactVer, p
 		for _, e := range entries {
 			names = append(names, e.Name())
 		}
-		sort.Strings(names)
+		slices.Sort(names)
 		prefUnder := escapedPkg + "@" + exactVer + "_"
 		prefParen := escapedPkg + "@" + exactVer + "("
 		for _, name := range names {
@@ -1028,7 +1029,7 @@ func (env Env) tryNodeModulesPnpmWalk(ctx context.Context, cleanGlob string) (de
 	if err != nil {
 		return depWalkResult{}, true, err
 	}
-	sort.Slice(files, func(i, j int) bool { return files[i].path < files[j].path })
+	slices.SortFunc(files, func(a, b dependencyFile) int { return cmp.Compare(a.path, b.path) })
 	return depWalkResult{
 		files: files,
 		hit:   hit,
@@ -1096,7 +1097,7 @@ func (env Env) enrichNodeModulesWalk(ctx context.Context, cleanGlob string, res 
 						kept = append(kept, f)
 					}
 				}
-				sort.Slice(kept, func(i, j int) bool { return kept[i].path < kept[j].path })
+				slices.SortFunc(kept, func(a, b dependencyFile) int { return cmp.Compare(a.path, b.path) })
 				res.files = kept
 				res.hit = res.hit || hit
 				res.notes = append(res.notes, systemCacheTag(t.pkgName, headVer.exact))

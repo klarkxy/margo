@@ -2,7 +2,7 @@ package tray
 
 import (
 	"fmt"
-	"sort"
+	"slices"
 )
 
 // msg is one string in the three UI languages.
@@ -65,7 +65,7 @@ func catalogKeys() []string {
 	for k := range catalog {
 		keys = append(keys, k)
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 	return keys
 }
 

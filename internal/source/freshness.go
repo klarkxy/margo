@@ -5,7 +5,7 @@ import (
 	"context"
 	"errors"
 	"os/exec"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -120,7 +120,7 @@ func parseMergeTreeOutput(stdout string, exitCode int) (treeOID string, conflict
 			}
 		}
 	}
-	sort.Strings(conflicts)
+	slices.Sort(conflicts)
 	return first, conflicts, true
 }
 
@@ -191,6 +191,6 @@ func ChangedFilesBetween(ctx context.Context, dir, fromSHA, toSHA string) ([]str
 			paths = append(paths, p)
 		}
 	}
-	sort.Strings(paths)
+	slices.Sort(paths)
 	return paths, nil
 }

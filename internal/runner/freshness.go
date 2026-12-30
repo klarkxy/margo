@@ -1,9 +1,10 @@
 package runner
 
 import (
+	"cmp"
 	"context"
 	"fmt"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -91,7 +92,7 @@ func zeroNetDiffExcluded(input *source.ReviewInput) []sink.ExcludedFile {
 	for path, reason := range byPath {
 		out = append(out, sink.ExcludedFile{Path: path, Reason: reason})
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	slices.SortFunc(out, func(a, b sink.ExcludedFile) int { return cmp.Compare(a.Path, b.Path) })
 	return out
 }
 

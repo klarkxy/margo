@@ -3,6 +3,7 @@ package tools
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -11,7 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -135,7 +136,7 @@ func (env Env) dependencyFiles(ctx context.Context, glob string) (depWalkResult,
 			return depWalkResult{}, err
 		}
 		files = env.filterAllowedPaths(files)
-		sort.Strings(files)
+		slices.Sort(files)
 		out := depWalkResult{files: make([]dependencyFile, len(files))}
 		for i, p := range files {
 			out.files[i] = dependencyFile{path: p, fromSnapshot: true}
@@ -224,7 +225,7 @@ func (env Env) dependencyFiles(ctx context.Context, glob string) (depWalkResult,
 					}
 					if len(out.files) > 0 {
 						out.base = true
-						sort.Slice(out.files, func(i, j int) bool { return out.files[i].path < out.files[j].path })
+						slices.SortFunc(out.files, func(a, b dependencyFile) int { return cmp.Compare(a.path, b.path) })
 						return out, nil
 					}
 				}
@@ -314,7 +315,7 @@ func (env Env) dependencyFiles(ctx context.Context, glob string) (depWalkResult,
 	if err := ctx.Err(); err != nil {
 		return out, err
 	}
-	sort.Slice(out.files, func(i, j int) bool { return out.files[i].path < out.files[j].path })
+	slices.SortFunc(out.files, func(a, b dependencyFile) int { return cmp.Compare(a.path, b.path) })
 	out, err = env.enrichNodeModulesWalk(ctx, cleanGlob, out)
 	if err != nil {
 		return out, err

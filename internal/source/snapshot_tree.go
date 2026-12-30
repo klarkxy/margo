@@ -10,7 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -305,8 +305,8 @@ func parseStatusPorcelainZ(out string) statusDelta {
 	for p := range removeSet {
 		delta.removes = append(delta.removes, p)
 	}
-	sort.Strings(delta.writes)
-	sort.Strings(delta.removes)
+	slices.Sort(delta.writes)
+	slices.Sort(delta.removes)
 	return delta
 }
 
@@ -475,7 +475,7 @@ func (c *snapshotCache) applyWorktreeDelta(ctx context.Context, branch, head str
 
 	var removes []worktreeOp
 	if hasHead && len(maybeRemove) > 0 {
-		sort.Strings(maybeRemove)
+		slices.Sort(maybeRemove)
 		inHead, err := c.headSyncedPaths(ctx, head, maybeRemove)
 		if err != nil {
 			return err

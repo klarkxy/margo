@@ -1,13 +1,13 @@
 package state
 
 import (
+	"cmp"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -324,11 +324,11 @@ func (t *bookTx) commitWith(apply func()) error {
 			keys = append(keys, key)
 		}
 	}
-	sort.Slice(keys, func(i, j int) bool {
-		if keys[i].FullName() != keys[j].FullName() {
-			return keys[i].FullName() < keys[j].FullName()
-		}
-		return keys[i].Number < keys[j].Number
+	slices.SortFunc(keys, func(a, b PRKey) int {
+		return cmp.Or(
+			cmp.Compare(a.FullName(), b.FullName()),
+			cmp.Compare(a.Number, b.Number),
+		)
 	})
 	if len(keys) == 0 {
 		if apply != nil {
@@ -364,17 +364,16 @@ func (t *bookTx) commitWith(apply func()) error {
 }
 
 func sortDocDrafts(doc *PRDoc) {
-	sort.SliceStable(doc.Drafts, func(i, j int) bool {
-		a, c := doc.Drafts[i], doc.Drafts[j]
-		if !a.CreatedAt.Equal(c.CreatedAt) {
-			return a.CreatedAt.Before(c.CreatedAt)
-		}
-		return a.ID < c.ID
+	slices.SortStableFunc(doc.Drafts, func(a, b store.Draft) int {
+		return cmp.Or(
+			a.CreatedAt.Compare(b.CreatedAt),
+			cmp.Compare(a.ID, b.ID),
+		)
 	})
 }
 
 func sortDocFindings(doc *PRDoc) {
-	sort.Slice(doc.Findings, func(i, j int) bool { return doc.Findings[i].Finding.ID < doc.Findings[j].Finding.ID })
+	slices.SortFunc(doc.Findings, func(a, b FindingEntry) int { return cmp.Compare(a.Finding.ID, b.Finding.ID) })
 }
 
 func normalizeBookDraftStatus(d *store.Draft) {
@@ -438,7 +437,7 @@ func (b *Book) PRFindings(repo string, number int) ([]store.PRFinding, error) {
 	for _, entry := range doc.Findings {
 		out = append(out, clonePRFinding(entry.PRFinding))
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Finding.ID < out[j].Finding.ID })
+	slices.SortFunc(out, func(a, b store.PRFinding) int { return cmp.Compare(a.Finding.ID, b.Finding.ID) })
 	return out, nil
 }
 
@@ -648,11 +647,11 @@ func (b *Book) PendingAttemptFinishes() []AttemptEvent {
 			events = append(events, cloneAttemptEvent(event))
 		}
 	}
-	sort.Slice(events, func(i, j int) bool {
-		if !events[i].At.Equal(events[j].At) {
-			return events[i].At.Before(events[j].At)
-		}
-		return events[i].ID < events[j].ID
+	slices.SortFunc(events, func(a, b AttemptEvent) int {
+		return cmp.Or(
+			a.At.Compare(b.At),
+			cmp.Compare(a.ID, b.ID),
+		)
 	})
 	return events
 }
@@ -1485,11 +1484,11 @@ func (b *Book) Keys() []PRKey {
 	for k := range b.docs {
 		keys = append(keys, k)
 	}
-	sort.Slice(keys, func(i, j int) bool {
-		if keys[i].FullName() != keys[j].FullName() {
-			return keys[i].FullName() < keys[j].FullName()
-		}
-		return keys[i].Number < keys[j].Number
+	slices.SortFunc(keys, func(a, b PRKey) int {
+		return cmp.Or(
+			cmp.Compare(a.FullName(), b.FullName()),
+			cmp.Compare(a.Number, b.Number),
+		)
 	})
 	return keys
 }
@@ -1505,7 +1504,7 @@ func (b *Book) PendingIntents() []string {
 			}
 		}
 	}
-	sort.Strings(ids)
+	slices.Sort(ids)
 	return ids
 }
 

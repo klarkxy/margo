@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/klarkxy/margo/internal/diff"
@@ -574,14 +573,12 @@ func Dedupe(in []Finding) []Finding {
 		widenAnchor(&g.finding, g.members)
 		out = append(out, g.finding)
 	}
-	sort.SliceStable(out, func(i, j int) bool {
-		if out[i].Severity.Rank() != out[j].Severity.Rank() {
-			return out[i].Severity.Rank() > out[j].Severity.Rank()
-		}
-		if out[i].Path != out[j].Path {
-			return out[i].Path < out[j].Path
-		}
-		return out[i].StartLine < out[j].StartLine
+	slices.SortStableFunc(out, func(a, b Finding) int {
+		return cmp.Or(
+			cmp.Compare(b.Severity.Rank(), a.Severity.Rank()),
+			cmp.Compare(a.Path, b.Path),
+			cmp.Compare(a.StartLine, b.StartLine),
+		)
 	})
 	return out
 }

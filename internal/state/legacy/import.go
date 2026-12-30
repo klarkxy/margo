@@ -1,6 +1,7 @@
 package legacy
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -9,7 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -427,31 +428,29 @@ func Import(ctx context.Context, dbPath string, dst *state.Store, now time.Time)
 		docs[key].Tracked = true
 		report.TrackedMarked++
 	}
-	sort.Slice(keys, func(i, j int) bool {
-		if keys[i].Owner != keys[j].Owner {
-			return keys[i].Owner < keys[j].Owner
-		}
-		if keys[i].Repo != keys[j].Repo {
-			return keys[i].Repo < keys[j].Repo
-		}
-		return keys[i].Number < keys[j].Number
+	slices.SortFunc(keys, func(a, b state.PRKey) int {
+		return cmp.Or(
+			cmp.Compare(a.Owner, b.Owner),
+			cmp.Compare(a.Repo, b.Repo),
+			cmp.Compare(a.Number, b.Number),
+		)
 	})
 	for _, key := range keys {
 		d := docs[key]
-		sort.SliceStable(d.Drafts, func(i, j int) bool {
-			if !d.Drafts[i].CreatedAt.Equal(d.Drafts[j].CreatedAt) {
-				return d.Drafts[i].CreatedAt.Before(d.Drafts[j].CreatedAt)
-			}
-			return d.Drafts[i].ID < d.Drafts[j].ID
+		slices.SortStableFunc(d.Drafts, func(a, b store.Draft) int {
+			return cmp.Or(
+				a.CreatedAt.Compare(b.CreatedAt),
+				cmp.Compare(a.ID, b.ID),
+			)
 		})
-		sort.Slice(d.Findings, func(i, j int) bool { return d.Findings[i].Finding.ID < d.Findings[j].Finding.ID })
+		slices.SortFunc(d.Findings, func(a, b state.FindingEntry) int { return cmp.Compare(a.Finding.ID, b.Finding.ID) })
 		if err := dst.SavePR(*d); err != nil {
 			return report, fmt.Errorf("save %s: %w", key, err)
 		}
 		report.PRDocsWritten++
 	}
 
-	sort.SliceStable(events, func(i, j int) bool { return events[i].At.Before(events[j].At) })
+	slices.SortStableFunc(events, func(a, b state.AttemptEvent) int { return a.At.Compare(b.At) })
 	for _, ev := range events {
 		if err := dst.AppendAttempt(ev); err != nil {
 			return report, fmt.Errorf("append attempt %s: %w", ev.ID, err)

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,7 +10,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -422,12 +422,11 @@ func evictCheckpoints(dir string, groups map[string]*checkpointFiles, now time.T
 		return
 	}
 	defer unlock()
-	sort.Slice(retained, func(i, j int) bool {
-		a, b := retained[i], retained[j]
-		if a.modified.Equal(b.modified) {
-			return a.key < b.key
-		}
-		return a.modified.Before(b.modified)
+	slices.SortFunc(retained, func(a, b *checkpointFiles) int {
+		return cmp.Or(
+			a.modified.Compare(b.modified),
+			cmp.Compare(a.key, b.key),
+		)
 	})
 	for _, group := range retained {
 		if total <= limit {

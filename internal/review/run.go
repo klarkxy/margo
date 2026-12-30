@@ -1,6 +1,7 @@
 package review
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -1370,11 +1370,11 @@ func uniquifyFindingIDs(findings []finding.Finding) {
 		if len(idxs) == 1 {
 			continue
 		}
-		sort.SliceStable(idxs, func(a, b int) bool {
-			if findings[idxs[a]].StartLine != findings[idxs[b]].StartLine {
-				return findings[idxs[a]].StartLine < findings[idxs[b]].StartLine
-			}
-			return findings[idxs[a]].EndLine < findings[idxs[b]].EndLine
+		slices.SortStableFunc(idxs, func(a, b int) int {
+			return cmp.Or(
+				cmp.Compare(findings[a].StartLine, findings[b].StartLine),
+				cmp.Compare(findings[a].EndLine, findings[b].EndLine),
+			)
 		})
 		for n, fi := range idxs[1:] {
 			findings[fi].ID = fmt.Sprintf("%s-%d", base, n+2)

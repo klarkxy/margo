@@ -2,7 +2,7 @@ package review
 
 import (
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -853,7 +853,7 @@ func computeStragglerRatio(durs []time.Duration) float64 {
 	}
 	sorted := make([]time.Duration, n)
 	copy(sorted, durs)
-	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+	slices.Sort(sorted)
 	var median float64
 	if n%2 == 1 {
 		median = float64(sorted[n/2])

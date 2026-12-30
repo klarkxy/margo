@@ -1,12 +1,13 @@
 package state
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -545,11 +546,11 @@ func (s *Store) LoadPRs() ([]PRDoc, LoadReport, error) {
 		}
 		docs = append(docs, doc)
 	}
-	sort.Slice(docs, func(i, j int) bool {
-		if docs[i].Repo != docs[j].Repo {
-			return docs[i].Repo < docs[j].Repo
-		}
-		return docs[i].Number < docs[j].Number
+	slices.SortFunc(docs, func(a, b PRDoc) int {
+		return cmp.Or(
+			cmp.Compare(a.Repo, b.Repo),
+			cmp.Compare(a.Number, b.Number),
+		)
 	})
 	report.Files = len(docs)
 	report.Duration = time.Since(start)

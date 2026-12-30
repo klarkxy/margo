@@ -7,7 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 )
@@ -109,7 +109,7 @@ func (s *Store) ScanAttempts(fn func(AttemptEvent) error) (ScanReport, error) {
 		}
 		names = append(names, name)
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	for _, name := range names {
 		if err := s.scanAttemptFile(dir, name, fn, &report); err != nil {
 			report.Duration = time.Since(start)

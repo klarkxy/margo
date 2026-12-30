@@ -1,13 +1,14 @@
 package engine
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -517,11 +518,11 @@ func newRequestID(now time.Time) string {
 }
 
 func prKeyOrder(keys []state.PRKey) {
-	sort.Slice(keys, func(i, j int) bool {
-		if keys[i].FullName() != keys[j].FullName() {
-			return keys[i].FullName() < keys[j].FullName()
-		}
-		return keys[i].Number < keys[j].Number
+	slices.SortFunc(keys, func(a, b state.PRKey) int {
+		return cmp.Or(
+			cmp.Compare(a.FullName(), b.FullName()),
+			cmp.Compare(a.Number, b.Number),
+		)
 	})
 }
 

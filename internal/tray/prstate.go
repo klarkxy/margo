@@ -1,8 +1,9 @@
 package tray
 
 import (
+	"cmp"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -114,11 +115,11 @@ func inbox(rows []api.WorkbenchPull, drafts []store.DraftSummary) []PRItem {
 			add(v, api.ReviewState{}, d)
 		}
 	}
-	sort.SliceStable(items, func(i, j int) bool {
-		if !items[i].Activity.Equal(items[j].Activity) {
-			return items[i].Activity.After(items[j].Activity)
-		}
-		return items[i].Key < items[j].Key
+	slices.SortStableFunc(items, func(a, b PRItem) int {
+		return cmp.Or(
+			b.Activity.Compare(a.Activity),
+			cmp.Compare(a.Key, b.Key),
+		)
 	})
 	return items
 }

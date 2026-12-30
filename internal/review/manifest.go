@@ -1,11 +1,12 @@
 package review
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -738,8 +739,8 @@ func (b *ManifestBuilder) buildCoverageLocked() ManifestCoverage {
 		}
 		cov.Excluded = append(cov.Excluded, ex)
 	}
-	sort.SliceStable(cov.Excluded, func(i, j int) bool {
-		return cov.Excluded[i].Path < cov.Excluded[j].Path
+	slices.SortStableFunc(cov.Excluded, func(a, b ExcludedItem) int {
+		return cmp.Compare(a.Path, b.Path)
 	})
 	for _, bf := range b.files {
 		if b.isSensitiveLocked(bf.item.Path) || b.isSensitiveLocked(bf.item.OldPath) {
@@ -910,19 +911,19 @@ func cloneDirectionItems(src []DirectionItem) []DirectionItem {
 }
 
 func sortFileItems(items []FileItem) {
-	sort.SliceStable(items, func(i, j int) bool {
-		return items[i].Path < items[j].Path
+	slices.SortStableFunc(items, func(a, b FileItem) int {
+		return cmp.Compare(a.Path, b.Path)
 	})
 }
 
 func sortDirectionItems(items []DirectionItem) {
-	sort.SliceStable(items, func(i, j int) bool {
-		ni, oki := parseDirectionOrder(items[i].ID)
-		nj, okj := parseDirectionOrder(items[j].ID)
-		if oki && okj && ni != nj {
-			return ni < nj
+	slices.SortStableFunc(items, func(a, b DirectionItem) int {
+		na, oka := parseDirectionOrder(a.ID)
+		nb, okb := parseDirectionOrder(b.ID)
+		if oka && okb && na != nb {
+			return cmp.Compare(na, nb)
 		}
-		return items[i].ID < items[j].ID
+		return cmp.Compare(a.ID, b.ID)
 	})
 }
 

@@ -7,7 +7,6 @@ import (
 	pathpkg "path"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 
@@ -57,7 +56,7 @@ func (idx *diffIndex) availablePaths() []string {
 		for p := range idx.byPath {
 			avail = append(avail, p)
 		}
-		sort.Strings(avail)
+		slices.Sort(avail)
 		idx.available = avail
 	})
 	return idx.available

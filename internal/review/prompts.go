@@ -1,11 +1,11 @@
 package review
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	pathpkg "path"
 	"slices"
-	"sort"
 	"strings"
 	"unicode/utf8"
 
@@ -122,14 +122,17 @@ func renderBudgetedDiff(files []*diff.File, budget int) (diffText string, totalB
 			stub:      stub,
 		})
 	}
-	sort.SliceStable(candidates, func(i, j int) bool {
-		if candidates[i].preferred != candidates[j].preferred {
-			return candidates[i].preferred
+	slices.SortStableFunc(candidates, func(a, b foldCandidate) int {
+		if a.preferred != b.preferred {
+			if a.preferred {
+				return -1
+			}
+			return 1
 		}
-		if candidates[i].savings != candidates[j].savings {
-			return candidates[i].savings > candidates[j].savings
-		}
-		return candidates[i].path < candidates[j].path
+		return cmp.Or(
+			cmp.Compare(b.savings, a.savings),
+			cmp.Compare(a.path, b.path),
+		)
 	})
 
 	stubs = make([]string, len(files))
@@ -367,14 +370,12 @@ func renderKnownFindings(known []finding.Finding) string {
 		return ""
 	}
 	ordered := append([]finding.Finding(nil), known...)
-	sort.SliceStable(ordered, func(i, j int) bool {
-		if ordered[i].Path != ordered[j].Path {
-			return ordered[i].Path < ordered[j].Path
-		}
-		if ordered[i].StartLine != ordered[j].StartLine {
-			return ordered[i].StartLine < ordered[j].StartLine
-		}
-		return ordered[i].ID < ordered[j].ID
+	slices.SortStableFunc(ordered, func(a, b finding.Finding) int {
+		return cmp.Or(
+			cmp.Compare(a.Path, b.Path),
+			cmp.Compare(a.StartLine, b.StartLine),
+			cmp.Compare(a.ID, b.ID),
+		)
 	})
 	var b strings.Builder
 	b.WriteString("\n\n## Findings already reported\n\nThese problems were reported on this pull request before. Do not report them again; a separate reviewer checks whether the open ones were fixed.\n")
@@ -542,7 +543,7 @@ func issueCatalogText(pr *source.PRRef, prose func(string) string) string {
 		return excerpt(index.String()+strings.Join(rows, "")+bodyText, catalogRunes-40, "\n[directory truncated]") + "\n[discussion not loaded]"
 	}
 	// Short threads give their unused share back to longer threads.
-	sort.SliceStable(active, func(i, j int) bool { return demand[active[i]] < demand[active[j]] })
+	slices.SortStableFunc(active, func(a, b int) int { return cmp.Compare(demand[a], demand[b]) })
 	threads := make([]string, len(rows))
 	for k, i := range active {
 		item := pr.Issues[i]
@@ -640,11 +641,11 @@ func renderRuleFilesWithCap(input *source.ReviewInput, maxCap int) string {
 	omitted := []string{}
 	if total > maxCap {
 		byDistance := append([]renderedRule(nil), rules...)
-		sort.SliceStable(byDistance, func(i, j int) bool {
-			if byDistance[i].weight != byDistance[j].weight {
-				return byDistance[i].weight < byDistance[j].weight
-			}
-			return byDistance[i].path < byDistance[j].path
+		slices.SortStableFunc(byDistance, func(a, b renderedRule) int {
+			return cmp.Or(
+				cmp.Compare(a.weight, b.weight),
+				cmp.Compare(a.path, b.path),
+			)
 		})
 		keptCount := 0
 		for n := len(byDistance); n >= 0; n-- {
@@ -657,7 +658,7 @@ func renderRuleFilesWithCap(input *source.ReviewInput, maxCap int) string {
 				for i := n; i < len(byDistance); i++ {
 					omittedPaths = append(omittedPaths, byDistance[i].path)
 				}
-				sort.Strings(omittedPaths)
+				slices.Sort(omittedPaths)
 				keptSize += len("Omitted because of the size limit: "+strings.Join(omittedPaths, ", ")) + 2
 			}
 			if keptSize <= maxCap || n == 0 {
@@ -669,7 +670,7 @@ func renderRuleFilesWithCap(input *source.ReviewInput, maxCap int) string {
 		for _, r := range byDistance[keptCount:] {
 			omitted = append(omitted, r.path)
 		}
-		sort.Slice(kept, func(i, j int) bool { return kept[i].path < kept[j].path })
+		slices.SortFunc(kept, func(a, b renderedRule) int { return cmp.Compare(a.path, b.path) })
 	}
 	if len(kept) == 0 {
 		return "No repository rules were found."
@@ -680,7 +681,7 @@ func renderRuleFilesWithCap(input *source.ReviewInput, maxCap int) string {
 	}
 	out := strings.Join(parts, "\n\n")
 	if len(omitted) > 0 {
-		sort.Strings(omitted)
+		slices.Sort(omitted)
 		out += "\n\nOmitted because of the size limit: " + strings.Join(omitted, ", ")
 	}
 	return out

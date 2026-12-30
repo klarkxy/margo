@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"maps"
 	"slices"
-	"sort"
 	"time"
 
 	"github.com/klarkxy/margo/internal/policy"
@@ -250,8 +249,8 @@ func normalizedPRIndexKey(pr string) string {
 func (e *Engine) removeFromPR(pr string, pos int) {
 	pr = normalizedPRIndexKey(pr)
 	positions := e.attemptsByPR[pr]
-	idx := sort.SearchInts(positions, pos)
-	if idx >= len(positions) || positions[idx] != pos {
+	idx, found := slices.BinarySearch(positions, pos)
+	if !found {
 		return
 	}
 	positions = slices.Delete(positions, idx, idx+1)
@@ -480,7 +479,7 @@ func (e *Engine) prAttemptsPage(key state.PRKey, beforeID string, limit int) []A
 		if !ok {
 			return []AttemptView{}
 		}
-		end = sort.SearchInts(positions, beforePos)
+		end, _ = slices.BinarySearch(positions, beforePos)
 	}
 	if end == 0 {
 		return []AttemptView{}

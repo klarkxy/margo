@@ -8,7 +8,7 @@ import (
 	"os"
 	pathpkg "path"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/klarkxy/margo/internal/codefs"
@@ -497,7 +497,7 @@ func (env Env) repoHasNamespaceFiles(ctx context.Context, baseDir, ns, cleanGlob
 			return nil, false, false, nil
 		}
 		files = env.filterAllowedPaths(files)
-		sort.Strings(files)
+		slices.Sort(files)
 		return files, len(files) > 0, false, nil
 	}
 	if gitDir, headSHA, _ := env.pinnedGitRepo(); gitDir != "" && headSHA != "" {
@@ -521,7 +521,7 @@ func (env Env) repoHasNamespaceFiles(ctx context.Context, baseDir, ns, cleanGlob
 				files = append(files, b.path)
 			}
 		}
-		sort.Strings(files)
+		slices.Sort(files)
 		return files, len(files) > 0, hit, nil
 	}
 	files, err := env.backend().FindFiles(ctx, cleanGlob)
@@ -532,7 +532,7 @@ func (env Env) repoHasNamespaceFiles(ctx context.Context, baseDir, ns, cleanGlob
 		return nil, false, false, nil
 	}
 	files = env.filterAllowedPaths(files)
-	sort.Strings(files)
+	slices.Sort(files)
 	return files, len(files) > 0, false, nil
 }
 

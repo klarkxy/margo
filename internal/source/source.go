@@ -13,7 +13,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -148,7 +148,7 @@ func (input *ReviewInput) SensitivePaths() []string {
 	for path := range paths {
 		out = append(out, path)
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 
@@ -1345,7 +1345,7 @@ func loadRules(ctx context.Context, dir, base string) ([]RuleFile, error) {
 			paths = append(paths, p)
 		}
 	}
-	sort.Strings(paths)
+	slices.Sort(paths)
 	if len(paths) == 0 {
 		return nil, nil
 	}

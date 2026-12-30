@@ -1,6 +1,7 @@
 package review
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -8,7 +9,6 @@ import (
 	"fmt"
 	pathpkg "path"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -327,7 +327,7 @@ func newChecklistSnapshot(ctx context.Context, input *source.ReviewInput, disabl
 	byteCap = effectiveChecklistByteCap(byteCap)
 	resolver := NewChecklistResolverWithContext(ctx, input, disableBuiltins)
 	paths := reviewedPaths(input)
-	sort.Strings(paths)
+	slices.Sort(paths)
 	paths = slices.Compact(paths)
 
 	byPath := make(map[string]string, len(paths))
@@ -424,7 +424,7 @@ func renderChecklistsWithLookup(paths []string, lookup func(string) string, byte
 	if len(sorted) == 0 {
 		return ""
 	}
-	sort.Strings(sorted)
+	slices.Sort(sorted)
 	sorted = slices.Compact(sorted)
 
 	type ruleBlock struct {
@@ -460,8 +460,8 @@ func renderChecklistsWithLookup(paths []string, lookup func(string) string, byte
 		return truncateToBytes(blocks[0].rule, byteCap, checklistTruncateNote)
 	}
 	if priority != nil {
-		sort.SliceStable(blocks, func(i, j int) bool {
-			return blocks[i].priority > blocks[j].priority
+		slices.SortStableFunc(blocks, func(a, b ruleBlock) int {
+			return cmp.Compare(b.priority, a.priority)
 		})
 	}
 

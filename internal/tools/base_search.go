@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -231,7 +230,7 @@ func parseTreeGrepOutput(env Env, rev, out string, o GrepRequest) []GrepMatch {
 				add(path, 1, false)
 			}
 		}
-		sort.Strings(order)
+		slices.Sort(order)
 		for _, p := range order {
 			matches = append(matches, GrepMatch{Path: p, IsHit: true, Count: seen[p]})
 		}

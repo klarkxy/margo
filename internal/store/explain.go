@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -744,12 +743,12 @@ func walkUnknownKeys(node any, t reflect.Type, path string, out *[]UnknownKey) {
 		for name := range keys {
 			known = append(known, name)
 		}
-		sort.Strings(known)
+		slices.Sort(known)
 		names := make([]string, 0, len(object))
 		for name := range object {
 			names = append(names, name)
 		}
-		sort.Strings(names)
+		slices.Sort(names)
 		for _, name := range names {
 			value := object[name]
 			child := path + "." + name
@@ -780,7 +779,7 @@ func walkUnknownKeys(node any, t reflect.Type, path string, out *[]UnknownKey) {
 		for name := range object {
 			names = append(names, name)
 		}
-		sort.Strings(names)
+		slices.Sort(names)
 		for _, name := range names {
 			walkUnknownKeys(object[name], t.Elem(), fmt.Sprintf("%s[%q]", path, name), out)
 		}

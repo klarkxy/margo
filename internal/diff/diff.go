@@ -2,9 +2,10 @@ package diff
 
 import (
 	"bytes"
+	"cmp"
 	"fmt"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -405,7 +406,7 @@ func assignLineNumbers(f *File) {
 }
 
 func (s *Set) Sort() {
-	sort.Slice(s.Files, func(i, j int) bool { return s.Files[i].Path < s.Files[j].Path })
+	slices.SortFunc(s.Files, func(a, b *File) int { return cmp.Compare(a.Path, b.Path) })
 }
 
 func (s *Set) Reviewed() []*File {
@@ -415,7 +416,7 @@ func (s *Set) Reviewed() []*File {
 			out = append(out, f)
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	slices.SortFunc(out, func(a, b *File) int { return cmp.Compare(a.Path, b.Path) })
 	return out
 }
 
@@ -426,7 +427,7 @@ func (s *Set) Excluded() []*File {
 			out = append(out, f)
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	slices.SortFunc(out, func(a, b *File) int { return cmp.Compare(a.Path, b.Path) })
 	return out
 }
 

@@ -1,10 +1,11 @@
 package store
 
 import (
+	"cmp"
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -178,11 +179,11 @@ func CleanupLogs(now time.Time, settings LogSettings) {
 	if settings.MaxDebugRuns <= 0 || len(debugDirs) <= settings.MaxDebugRuns {
 		return
 	}
-	sort.Slice(debugDirs, func(i, j int) bool {
-		if !debugDirs[i].modTime.Equal(debugDirs[j].modTime) {
-			return debugDirs[i].modTime.After(debugDirs[j].modTime)
-		}
-		return debugDirs[i].name > debugDirs[j].name
+	slices.SortFunc(debugDirs, func(a, b debugDir) int {
+		return cmp.Or(
+			b.modTime.Compare(a.modTime),
+			cmp.Compare(b.name, a.name),
+		)
 	})
 	for _, d := range debugDirs[settings.MaxDebugRuns:] {
 		for _, f := range d.files {

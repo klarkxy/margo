@@ -1,11 +1,11 @@
 package plan
 
 import (
+	"cmp"
 	"fmt"
 	"path"
 	"regexp"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/klarkxy/margo/internal/diff"
@@ -347,7 +347,7 @@ func ChangeHints(files []*diff.File, maxBytes int) string {
 		maxBytes = DefaultHintMaxBytes
 	}
 	sorted := append([]*diff.File(nil), files...)
-	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Path < sorted[j].Path })
+	slices.SortFunc(sorted, func(a, b *diff.File) int { return cmp.Compare(a.Path, b.Path) })
 
 	// Compute lightweight profiles without building full numbered diff strings.
 	profiles := make([]fileProfile, len(sorted))

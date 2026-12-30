@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -220,7 +220,7 @@ func BuildTimeline(v *engine.PRView, attempts []engine.AttemptView, limit int) T
 		}
 		t.Events = append(t.Events, TimelineEvent{Kind: "attempt", At: at, Attempt: a})
 	}
-	sort.SliceStable(t.Events, func(i, j int) bool { return t.Events[i].At.After(t.Events[j].At) })
+	slices.SortStableFunc(t.Events, func(a, b TimelineEvent) int { return b.At.Compare(a.At) })
 	return t
 }
 func (c *Client) Timeline(ctx context.Context, key state.PRKey, before string) (Timeline, error) {

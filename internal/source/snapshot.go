@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -607,7 +607,7 @@ func (c snapshotCache) collect(timeout time.Duration) {
 		for sha := range c.entries {
 			keys = append(keys, sha)
 		}
-		sort.Slice(keys, func(i, j int) bool { return c.entries[keys[i]].Used.Before(c.entries[keys[j]].Used) })
+		slices.SortFunc(keys, func(a, b string) int { return c.entries[a].Used.Compare(c.entries[b].Used) })
 		for _, sha := range keys[:len(keys)-snapshotLimit] {
 			err := c.Call(ctx, nil, nil, "branch", "remove", c.project, c.entries[sha].Branch)
 			if err != nil && !layerfs.IsCode(err, "NotFound") {
@@ -626,7 +626,7 @@ func (c snapshotCache) collect(timeout time.Duration) {
 		for branch := range c.ephemeral {
 			branches = append(branches, branch)
 		}
-		sort.Strings(branches)
+		slices.Sort(branches)
 		for _, branch := range branches {
 			err := c.Call(ctx, nil, nil, "branch", "remove", c.project, branch)
 			if err != nil && !layerfs.IsCode(err, "NotFound") && !layerfs.IsCode(err, "InvalidInput") {

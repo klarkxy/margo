@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,7 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -545,12 +546,11 @@ func (c *Client) DraftsForTray(ctx context.Context) ([]store.DraftSummary, error
 	for _, draft := range byID {
 		drafts = append(drafts, draft)
 	}
-	sort.Slice(drafts, func(i, j int) bool {
-		a, b := drafts[i].CreatedAt.UnixMilli(), drafts[j].CreatedAt.UnixMilli()
-		if a != b {
-			return a > b
-		}
-		return drafts[i].ID < drafts[j].ID
+	slices.SortFunc(drafts, func(a, b store.DraftSummary) int {
+		return cmp.Or(
+			cmp.Compare(b.CreatedAt.UnixMilli(), a.CreatedAt.UnixMilli()),
+			cmp.Compare(a.ID, b.ID),
+		)
 	})
 	return drafts, nil
 }

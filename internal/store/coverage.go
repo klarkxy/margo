@@ -3,7 +3,6 @@ package store
 import (
 	"encoding/json"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/klarkxy/margo/internal/finding"
@@ -185,7 +184,7 @@ func (c *CoverageSummary) Sanitized() *CoverageSummary {
 			seen[p] = true
 			out.UnreviewedFiles = append(out.UnreviewedFiles, p)
 		}
-		sort.Strings(out.UnreviewedFiles)
+		slices.Sort(out.UnreviewedFiles)
 	}
 	out.SkipReasons = nil
 	if len(c.SkipReasons) > 0 {

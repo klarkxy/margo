@@ -2,12 +2,13 @@ package tools
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -498,7 +499,7 @@ func parseGrepCounts(out string) []pathCount {
 	for i, path := range order {
 		counts[i] = pathCount{path: path, count: seen[path]}
 	}
-	sort.Slice(counts, func(i, j int) bool { return counts[i].path < counts[j].path })
+	slices.SortFunc(counts, func(a, b pathCount) int { return cmp.Compare(a.path, b.path) })
 	return counts
 }
 
@@ -603,15 +604,17 @@ func parseGrepLine(raw string, known map[string]bool) (grepEntry, bool, bool) {
 }
 
 func buildGrepUnits(entries []grepEntry, contextLines int) []grepUnit {
-	sort.SliceStable(entries, func(i, j int) bool {
-		a, b := entries[i], entries[j]
-		if a.path != b.path {
-			return a.path < b.path
+	slices.SortStableFunc(entries, func(a, b grepEntry) int {
+		if c := cmp.Or(cmp.Compare(a.path, b.path), cmp.Compare(a.line, b.line)); c != 0 {
+			return c
 		}
-		if a.line != b.line {
-			return a.line < b.line
+		if a.match != b.match {
+			if !a.match {
+				return -1
+			}
+			return 1
 		}
-		return !a.match && b.match
+		return 0
 	})
 	byPath := map[string][]grepEntry{}
 	var order []string
@@ -645,12 +648,17 @@ func buildGrepUnits(entries []grepEntry, contextLines int) []grepUnit {
 			pathUnits[i].entries = append(pathUnits[i].entries, e)
 		}
 		for i := range pathUnits {
-			sort.SliceStable(pathUnits[i].entries, func(x, y int) bool {
-				a, b := pathUnits[i].entries[x], pathUnits[i].entries[y]
-				if a.line != b.line {
-					return a.line < b.line
+			slices.SortStableFunc(pathUnits[i].entries, func(a, b grepEntry) int {
+				if c := cmp.Compare(a.line, b.line); c != 0 {
+					return c
 				}
-				return !a.match && b.match
+				if a.match != b.match {
+					if !a.match {
+						return -1
+					}
+					return 1
+				}
+				return 0
 			})
 		}
 		units = append(units, pathUnits...)
@@ -661,7 +669,7 @@ func buildGrepUnits(entries []grepEntry, contextLines int) []grepUnit {
 func closestMatch(matchLines []int, line, contextLines int) int {
 	best := -1
 	bestDist := 0
-	idx := sort.SearchInts(matchLines, line)
+	idx, _ := slices.BinarySearch(matchLines, line)
 	for _, i := range []int{idx - 1, idx} {
 		if i < 0 || i >= len(matchLines) {
 			continue

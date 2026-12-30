@@ -1,13 +1,13 @@
 package engine
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 
@@ -160,23 +160,29 @@ func (e *Engine) probeSnapshot(now time.Time) ([]probeCandidate, map[state.PRKey
 			keys = append(keys, probeCandidate{key: key, active: active, ready: pr.ready, localWork: local, explicit: explicit, confirmDetail: e.needsDetailConfirmation(pr)})
 		}
 	}
-	sort.Slice(keys, func(i, j int) bool {
-		a, b := keys[i].key, keys[j].key
-		if x, y := e.prs[a].lastProbe, e.prs[b].lastProbe; !x.Equal(y) {
-			return x.Before(y)
+	slices.SortFunc(keys, func(a, b probeCandidate) int {
+		if c := e.prs[a.key].lastProbe.Compare(e.prs[b.key].lastProbe); c != 0 {
+			return c
 		}
 		// Favor current reviews within a round, retaining oldest-first
 		// rotation when the detail budget cannot cover all candidates.
-		if keys[i].active != keys[j].active {
-			return keys[i].active
+		if a.active != b.active {
+			if a.active {
+				return -1
+			}
+			return 1
 		}
-		if (e.prs[a].running != nil) != (e.prs[b].running != nil) {
-			return e.prs[a].running != nil
+		aRun, bRun := e.prs[a.key].running != nil, e.prs[b.key].running != nil
+		if aRun != bRun {
+			if aRun {
+				return -1
+			}
+			return 1
 		}
-		if a.FullName() != b.FullName() {
-			return a.FullName() < b.FullName()
-		}
-		return a.Number < b.Number
+		return cmp.Or(
+			cmp.Compare(a.key.FullName(), b.key.FullName()),
+			cmp.Compare(a.key.Number, b.key.Number),
+		)
 	})
 	return keys, versions
 }
