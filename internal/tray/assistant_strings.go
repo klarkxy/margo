@@ -33,13 +33,8 @@ func init() {
 		"guide.openPR":          {"查看 %s", "Open %s", "%s を開く"},
 		"guide.currentDraft":    {"基于未保存的设置", "Using unsaved settings", "未保存の設定を使用"},
 		"guide.upgrade":         {"更新并重启服务后，即可用助手生成设置草稿。", "Update and restart the service to use assistant drafts.", "設定案を作成するにはサービスを更新して再起動してください。"},
-		"guide.diagnose":        {"分析原因", "Diagnose", "原因を調べる"},
-		"guide.status":          {"询问进度", "Ask about progress", "進捗を確認"},
 		"guide.askFinding":      {"解释这条意见", "Explain finding", "指摘の説明"},
 		"guide.findingPrompt":   {"这条意见的依据是什么？是否值得发布？", "What supports this finding? Is it worth posting?", "この指摘の根拠と公開する価値を教えて。"},
-		"guide.failurePrompt":   {"分析这次失败。请区分已知原因和推测，优先考虑只改这一次的解决办法。", "Diagnose this failure. Separate evidence from guesses and suggest a fix for this run first.", "今回の失敗について、事実と推測を分け、今回のみの対策から提案して。"},
-		"guide.progressPrompt":  {"总结当前进度，还有什么尚未完成？", "Summarize progress and what remains.", "現在の進捗と残りの作業を教えて。"},
-		"guide.reviewPrompt":    {"哪些意见值得发布？请按风险说明理由。", "Which findings are worth posting? Explain by risk.", "どの指摘を公開すべきか、リスク順に理由を説明して。"},
 		"guide.inspectUsage":    {"分析用量", "Analyze usage", "使用量を分析"},
 		"guide.usagePrompt":     {"分析所选时段的用量。哪些仓库、模型和重复审查贡献最多？标明缺失数据。", "Analyze usage for this window. Identify the largest contributors by repository, model and repeated reviews. Note missing data.", "この期間の使用量をリポジトリ、モデル、再試行別に分析し、不足データを明記して。"},
 	})

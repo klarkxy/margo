@@ -135,7 +135,7 @@ func TestGuidedDrawerDoesNotRetargetPendingAction(t *testing.T) {
 	populateGuidedProposal(f)
 	a, tt := newWindow(t, f)
 	defer a.stopAssistantStream()
-	click(t, tt, a.T("guide.diagnose"))
+	a.openAssistant(a.T("guide.explain"))
 	framesUntil(t, tt, func() bool { return a.assistant.loaded })
 	if !a.assistant.otherDecision() || tt.HasText(a.T("guide.take")) || !tt.HasText(a.T("guide.otherContext")) {
 		t.Fatalf("leaked a different settings proposal: %q", tt.Texts())

@@ -226,33 +226,45 @@ func TestLiveDirectionFollowsQueuedRowAcrossGroups(t *testing.T) {
 }
 
 func TestLiveReviewScopeRestoresVisibleSelection(t *testing.T) {
-	a, tt := newWindow(t, sampleClient())
-	showManyDirections(a)
-	target, ok := a.selectedPR()
-	if !ok || target.Key != sampleStreamPR {
-		t.Fatal("missing running PR")
-	}
-	items := make([]PRItem, 30)
-	for i := range items {
-		key := prKey("example/app", i+1)
-		items[i] = PRItem{Key: key, Repo: "example/app", Number: i + 1, Title: key, Kind: kindQueued}
-	}
-	items[24] = target
-	a.snap.Items = items
-	syncFrame(a, tt)
-	pickStatus(t, tt, a, scopeButton(a, queueRunning))
-	settleFrames(tt)
-	label := target.Key + " " + target.Title + " " + a.T(kindKey(target.Kind))
-	row, found := tt.AccessByRole(ui.RoleListItem, label)
-	if a.prs.selected != target.Key || a.prs.row != 24 || !found || !row.Selected || row.Offscreen || row.Bounds.H <= 0 {
-		t.Fatalf("selected %q at %d, found=%v, bounds=%v", a.prs.selected, a.prs.row, found, row.Bounds)
-	}
-	tt.ClickAt(ui.Point{X: row.Bounds.X + row.Bounds.W/2, Y: row.Bounds.Y + row.Bounds.H/2})
-	tt.Frame()
-	tt.Key(0, ui.KeyDown)
-	settleFrames(tt)
-	if a.prs.selected != items[25].Key {
-		t.Fatalf("keyboard moved to %q, want %q", a.prs.selected, items[25].Key)
+	// All restores a distant row. Active moves the running review to the top.
+	for _, tc := range []struct {
+		name              string
+		filter, row, next int
+	}{
+		{"all", prFilterAll, 24, 25},
+		{"active", prFilterActive, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, tt := newWindow(t, sampleClient())
+			showManyDirections(a)
+			a.prs.filter = tc.filter
+			target, ok := a.selectedPR()
+			if !ok || target.Key != sampleStreamPR {
+				t.Fatal("missing running PR")
+			}
+			items := make([]PRItem, 30)
+			for i := range items {
+				key := prKey("example/app", i+1)
+				items[i] = PRItem{Key: key, Repo: "example/app", Number: i + 1, Title: key, Kind: kindQueued}
+			}
+			items[24] = target
+			a.snap.Items = items
+			syncFrame(a, tt)
+			pickStatus(t, tt, a, scopeButton(a, queueRunning))
+			settleFrames(tt)
+			label := target.Key + " " + target.Title + " " + a.T(kindKey(target.Kind))
+			row, found := tt.AccessByRole(ui.RoleListItem, label)
+			if a.prs.selected != target.Key || a.prs.row != tc.row || !found || !row.Selected || row.Offscreen || row.Bounds.H <= 0 {
+				t.Fatalf("selected %q at %d, found=%v, bounds=%v", a.prs.selected, a.prs.row, found, row.Bounds)
+			}
+			tt.ClickAt(ui.Point{X: row.Bounds.X + row.Bounds.W/2, Y: row.Bounds.Y + row.Bounds.H/2})
+			tt.Frame()
+			tt.Key(0, ui.KeyDown)
+			settleFrames(tt)
+			if a.prs.selected != items[tc.next].Key {
+				t.Fatalf("keyboard moved to %q, want %q", a.prs.selected, items[tc.next].Key)
+			}
+		})
 	}
 }
 

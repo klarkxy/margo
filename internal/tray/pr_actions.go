@@ -21,7 +21,7 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
-func (a *App) prActions(it PRItem, d *prDetails, menu *ui.Signal[bool]) {
+func (a *App) prActions(it PRItem, d *prDetails) {
 	disabled := func() bool {
 		a.watch()
 		return !a.canAct() || a.isBusy("pr.action") || a.isBusy("pr.preview")
@@ -77,24 +77,24 @@ func (a *App) prActions(it PRItem, d *prDetails, menu *ui.Signal[bool]) {
 				a.reviewAgain(it)
 			}).Disabled(disabled)
 		}
-		a.askAboutReview(it)
-		var other []secondaryAction
 		if a.snap.Status.RulePreviews && a.cfg.loaded {
-			other = append(other, secondaryAction{label: a.T("trial.effective"), disabled: !a.configReady() || !a.snap.workbenchCurrent(), run: func() { a.openTrial(it, false) }})
+			ghostButton(a.T("trial.effective"), func() { a.openTrial(it, false) }).Disabled(func() bool {
+				a.watch()
+				return !a.configReady() || !a.snap.workbenchCurrent()
+			})
 		}
-		other = append(other, secondaryAction{label: a.T("common.openGH"), disabled: a.OpenURL == nil || it.URL == "", run: func() {
-			if a.OpenURL != nil {
+		ghostButton(a.T("common.openGH"), func() {
+			if a.OpenURL != nil && it.URL != "" {
 				a.toastErr(a.OpenURL(it.URL))
 			}
-		}})
+		}).Disabled(func() bool { return a.OpenURL == nil || it.URL == "" })
 		if showDiscard {
-			other = append(other, secondaryAction{label: a.T("pr.discard"), danger: true, disabled: disabled(), run: func() {
+			dangerButton(a.T("pr.discard"), func() {
 				if !disabled() && a.prs.detail == d {
 					a.askReview(it, "discard")
 				}
-			}})
+			}).Disabled(disabled)
 		}
-		a.moreActions(menu, other)
 		a.removalAction(it)
 	})
 }

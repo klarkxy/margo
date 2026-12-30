@@ -157,9 +157,6 @@ func (a *App) details(it PRItem) *prDetails {
 
 func (a *App) prDetail(key string) {
 	size := ui.Current().Size()
-	// Keep an open menu across timeline updates, never across targets.
-	var menuFor *prDetails
-	var menu *ui.Signal[bool]
 	ui.Effect(func() {
 		a.watch()
 		needLive := false
@@ -207,9 +204,6 @@ func (a *App) prDetail(key string) {
 					return
 				}
 				d := a.details(it)
-				if menuFor != d {
-					menuFor, menu = d, ui.NewSignal(false)
-				}
 				ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Center), s.Margin(sp2, 0, sp1, 0)).Children(func() {
 					label, statusTone := a.itemStatusChip(it)
 					if it.Kind == kindDone && it.Draft != nil && it.Draft.Status == store.DraftPosted {
@@ -223,7 +217,7 @@ func (a *App) prDetail(key string) {
 				})
 				a.publicationStatus(it, d)
 				a.reviewGuidance(it, d)
-				a.prActions(it, d, menu)
+				a.prActions(it, d)
 				a.prCacheSummary(it, d)
 				a.showReceipt(it)
 				if it.Kind == kindRunning {

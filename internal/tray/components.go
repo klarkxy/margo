@@ -226,7 +226,7 @@ func banner(t tone, text, action string, onAction func()) ui.Element {
 	})
 }
 
-// Align filled and text actions without a visible outline.
+// Align all button variants without a visible outline.
 var solidEdge = s.Of(s.BorderWidth(1), s.BorderColor(s.Transparent))
 
 // primaryButton is a CrychicUI solid accent button.
@@ -234,20 +234,29 @@ func primaryButton[L ui.StringValue](label L, onClick func()) ui.Element {
 	return button.Solid(label, onClick).Style(solidEdge)
 }
 
-// Secondary actions read as links until hovered or focused.
+// Keep actions visible before hover, including on cards and in the sidebar.
+func buttonFill(ink s.Color, opacity float32) s.Attr {
+	return s.Of(s.Background(ink.Alpha(opacity)),
+		s.Hover(s.Background(ink.Alpha(opacity+0.06))),
+		s.Pressed(s.Background(ink.Alpha(opacity+0.12))))
+}
+
+var (
+	neutralButtonFill = buttonFill(s.Palette.Text, 0.10)
+	accentButtonFill  = buttonFill(colAccentInk, 0.16)
+	dangerButtonFill  = buttonFill(colDangerInk, 0.14)
+)
+
 func actionButton[L ui.StringValue](label L, onClick func()) ui.Element {
-	return button.Ghost(label, onClick).Style(solidEdge, s.TextColor(colAccentInk))
+	return button.Ghost(label, onClick).Style(solidEdge, accentButtonFill, s.TextColor(colAccentInk))
 }
 
-// ghostButton is a CrychicUI borderless tertiary button.
 func ghostButton[L ui.StringValue](label L, onClick func()) ui.Element {
-	return button.Ghost(label, onClick).Style(solidEdge)
+	return button.Ghost(label, onClick).Style(solidEdge, neutralButtonFill)
 }
 
-// dangerButton offers an action that loses state. It stays quiet on a page;
-// only the button that commits the loss is filled, see dangerConfirmButton.
 func dangerButton[L ui.StringValue](label L, onClick func()) ui.Element {
-	return button.Ghost(label, onClick).Style(solidEdge, s.TextColor(colDangerInk), s.Hover(s.Background(colDangerSoft)))
+	return button.Ghost(label, onClick).Style(solidEdge, dangerButtonFill, s.TextColor(colDangerInk))
 }
 
 // dangerConfirmButton is the filled button that commits a destructive or
@@ -264,7 +273,7 @@ func detailGroup(content func()) ui.Element {
 func plainIcon(label, glyph string, run func()) ui.Element {
 	return kit.Press(ui.ButtonBase().Label(label).Tooltip(label).Style(s.Width(32), s.Height(32),
 		s.Align(s.Center), s.Justify(s.Center), s.Radius(radius), s.TextColor(s.Palette.TextMuted),
-		s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Text)), s.Pressed(s.Background(colAccentSoft)))).
+		neutralButtonFill, s.Hover(s.TextColor(s.Palette.Text)))).
 		OnClick(run).Children(func() { ui.Icon(icon.Must(glyph)).Style(s.Width(16), s.Height(16)) })
 }
 

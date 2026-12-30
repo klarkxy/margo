@@ -60,8 +60,8 @@ tray offline until you start or reconnect the service.
 5. Choose which findings to include and inspect the rendered publication,
    account and inline comments. Publishing requires a separate click.
    If a previous write is uncertain, use **Check publication** before
-   considering another submission. **More → Discard draft** requires
-   confirmation. **Open on GitHub** is also available under **More**.
+   considering another submission. **Discard draft** requires
+   confirmation. Select **Open on GitHub** to view the PR in your browser.
 
 ## Follow a review
 
@@ -149,7 +149,7 @@ gaps in discovery before confirming.
 Use **Repositories → Test rules** to test a known PR URL or a repository
 and author. Missing reviewer and role information stays unknown. When
 there are known PRs, **Settings** also offers **Try a PR**. Choose one and
-select **Preview**. On a PR, choose **More → Effective settings**.
+select **Preview**. On a PR, choose **Effective settings**.
 
 Expand **Settings and sources** to check the review decision, model, time
 limit and publication policy. Different rules can supply different values.
@@ -171,7 +171,7 @@ duration such as `15m` and choose **Preview** to check the effect.
 
 ## Ask from the current page
 
-Open the assistant beside a PR, finding, run, repository, settings section
+For general PR questions, open **Assistant** from the sidebar. You can also open the assistant beside a finding, run, repository, settings section
 or usage window. Check the pinned target and edit the question before
 selecting **Send**. Opening a panel or choosing a suggestion does not
 contact a model. **Full chat** shows the same conversation, including other

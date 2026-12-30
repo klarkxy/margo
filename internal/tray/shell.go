@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ELY-Open-Source/CrychicUI/button"
 	"github.com/ELY-Open-Source/CrychicUI/overlay"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -386,7 +385,7 @@ func (a *App) alerts() {
 						label = a.T("alert.fewer")
 					}
 					ui.Row().Style(fillW, s.Padding(sp1, sp5)).Children(func() {
-						button.Ghost(label, func() {
+						ghostButton(label, func() {
 							a.settings.alertsExpanded = !a.settings.alertsExpanded
 							a.bump()
 						})
