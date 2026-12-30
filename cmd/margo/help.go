@@ -22,7 +22,7 @@ var helpGroups = []struct {
 var helpSubcommands = map[string]string{
 	"jobs": "wait retry", "drafts": "preview", "serve": "status stop restart",
 	"github": "status login import use logout accept", "providers": "list add remove set-key clear-key test",
-	"pools": "list add remove", "repos": "list set clear", "config": "path validate explain limits",
+	"pools": "list add remove", "repos": "list set clear", "config": "path validate explain migrate limits",
 }
 
 var (
@@ -296,13 +296,16 @@ func reviewHelpFlags(path string) *flag.FlagSet {
 // Metavariables and translations are display metadata, not accepted flags.
 // VisitAll on the real FlagSet (or the tested review/PR adapter) defines the list.
 var helpMetavar = map[string]string{
-	"fs": "BACKEND", "base": "REV", "head": "REV", "layerfs-project": "STORE/PROJECT", "layerfs-branch": "BRANCH", "layerfs-root": "DIR",
+	"revision": "REV",
+	"fs":       "BACKEND", "base": "REV", "head": "REV", "layerfs-project": "STORE/PROJECT", "layerfs-branch": "BRANCH", "layerfs-root": "DIR",
 	"model": "ID", "set": "ID", "effort": "LEVEL", "timeout": "DURATION", "idle-timeout": "DURATION", "plan": "MODE", "intensity": "LEVEL",
 	"drop": "ID[,ID...]", "preset": "NAME", "url": "URL", "protocol": "PROTO", "key-env": "ENV", "provider": "NAME", "filter": "TEXT", "strategy": "STRATEGY",
 	"watch": "MODE", "language": "LANG", "auto-post": "POLICY", "max-lines": "N|unlimited", "inline-min-severity": "LEVEL|default", "repo": "REPO", "path": "DIR", "author": "LOGIN", "me": "LOGIN", "role": "ROLE", "tokens-per-day": "BUDGET", "db": "PATH", "out": "DIR", "per-hour": "N", "per-day": "N", "max-concurrency": "N",
 }
 
 var helpFlagText = map[string]helpText{
+	"apply":                    {"Back up and convert the file.", "备份并转换文件。", "バックアップ後に設定を変換します。"},
+	"revision":                 {"Require the revision shown by the preview.", "仅转换预览时的文件版本。", "プレビュー時と同じファイルの場合のみ変換します。"},
 	"all":                      {"", "遍历所有草稿页。", "すべての下書きページを取得します。"},
 	"json":                     {"Write JSON.", "以 JSON 格式输出。", "JSON 形式で出力します。"},
 	"md":                       {"Write Markdown.", "以 Markdown 格式输出。", "Markdown 形式で出力します。"},
@@ -637,6 +640,11 @@ var helpPages = map[string]helpPage{
 		args:     "[options]",
 		summary:  helpText{"Explain which review settings apply to a given context.", "说明在指定场景下哪些审查设置会生效。", "指定した条件で適用されるレビュー設定とその根拠を表示します。"},
 		examples: []string{"margo config explain --repo owner/repo --author octocat --json"},
+	},
+	"config migrate": {
+		args:     "[options]",
+		summary:  helpText{"Preview a config upgrade. Use --apply to back up and convert the file.", "预览配置升级。使用 --apply 备份并转换文件。", "設定の移行をプレビューします。--apply でバックアップ後に変換します。"},
+		examples: []string{"margo config migrate", "margo config migrate --apply"},
 	},
 	"config limits": {
 		args:     "[options]",

@@ -437,7 +437,7 @@ func TestRunnerPublisherMapsRemoteRefusalsToGateReasons(t *testing.T) {
 				Book:        h.book,
 				LoadForPost: func() (store.Config, error) { return cfg, nil },
 			}
-			res := pub.AutoPost(context.Background(), draft.ID, func(gh.PR) bool { return true })
+			res := pub.AutoPost(context.Background(), draft.ID, func(gh.PR, store.Config) bool { return true })
 			if res.Status != "skipped" || res.Reason != tc.wantReason {
 				t.Fatalf("AutoPost = %+v, want skipped with reason %q", res, tc.wantReason)
 			}
@@ -490,17 +490,17 @@ func TestAutoPostGateRefusesMovedHeadAndDraftPull(t *testing.T) {
 	if err := h.engine.call(h.ctx, func() error {
 		pr := h.engine.pr(key)
 		version := h.engine.pullVersion(key)
-		if g := h.engine.autoPostGate(pr, key, version, policy.TriggerWatch, "aaa111", &moved); g.ok || g.reason != policy.Reason(ReasonHeadChanged) {
+		if g := h.engine.autoPostGate(pr, key, version, policy.TriggerWatch, "aaa111", &moved, h.cfg); g.ok || g.reason != policy.Reason(ReasonHeadChanged) {
 			t.Errorf("gate on a moved head = %+v, want head_changed refusal", g)
 		}
-		if g := h.engine.autoPostGate(pr, key, version, policy.TriggerWatch, "aaa111", &draft); g.ok || g.reason != policy.ReasonDraftPR {
+		if g := h.engine.autoPostGate(pr, key, version, policy.TriggerWatch, "aaa111", &draft, h.cfg); g.ok || g.reason != policy.ReasonDraftPR {
 			t.Errorf("gate on a draft pull = %+v, want draft_pr refusal", g)
 		}
 		closed := gh.PR{Number: 1, State: "closed", BaseRepo: "o/r", HeadSHA: "aaa111"}
-		if g := h.engine.autoPostGate(pr, key, version, policy.TriggerWatch, "aaa111", &closed); g.ok || g.reason != policy.ReasonClosed {
+		if g := h.engine.autoPostGate(pr, key, version, policy.TriggerWatch, "aaa111", &closed, h.cfg); g.ok || g.reason != policy.ReasonClosed {
 			t.Errorf("gate on a closed pull = %+v, want closed refusal", g)
 		}
-		if g := h.engine.autoPostGate(pr, key, version, policy.TriggerWatch, "aaa111", nil); !g.ok {
+		if g := h.engine.autoPostGate(pr, key, version, policy.TriggerWatch, "aaa111", nil, h.cfg); !g.ok {
 			t.Errorf("gate on the current scope = %+v, want admitted", g)
 		}
 		return nil

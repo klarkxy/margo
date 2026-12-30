@@ -312,7 +312,7 @@ func runDoctorIO(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
-		modelSettings, _ := store.LookupModelSettings(cfg.Models, candidate, modelID)
+		modelSettings := store.ResolveModelSettings(cfg, candidate)
 		if modelSettings.Protocol != "" {
 			provider.Protocol = modelSettings.Protocol
 		}

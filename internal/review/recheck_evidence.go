@@ -47,7 +47,30 @@ func decodeRechecks(raw json.RawMessage) ([]recheckResponse, error) {
 	return payload.Rechecks, nil
 }
 
-func validateRebuttals(raw json.RawMessage) error {
+func indexRechecks(rechecks []recheckResponse) map[string]recheckResponse {
+	byID := make(map[string]recheckResponse, len(rechecks))
+	for _, raw := range rechecks {
+		if previous, duplicate := byID[raw.ID]; duplicate && previous != raw {
+			// Conflicts stay invalid even if a later entry repeats the
+			// original. Identical decisions carry no extra information.
+			byID[raw.ID] = recheckResponse{}
+			continue
+		}
+		byID[raw.ID] = raw
+	}
+	return byID
+}
+
+func isValidRecheckStatus(status string) bool {
+	switch status {
+	case finding.RecheckOpen, finding.RecheckUnclear, finding.RecheckResolved, finding.RecheckRebutted:
+		return true
+	default:
+		return false
+	}
+}
+
+func validateRecheckReply(raw json.RawMessage, required []source.PriorFinding) error {
 	rechecks, err := decodeRechecks(raw)
 	if err != nil {
 		return err
@@ -58,6 +81,18 @@ func validateRebuttals(raw json.RawMessage) error {
 		}
 		if strings.TrimSpace(item.Note) == "" || item.Evidence.normalizedPath() == "" || !item.Evidence.validLine() {
 			return fmt.Errorf("rebutted recheck %q requires a non-empty note and evidence with a repository-relative path and a valid line number", item.ID)
+		}
+	}
+	if len(required) > 0 {
+		byID := indexRechecks(rechecks)
+		var missing []string
+		for _, item := range required {
+			if !isValidRecheckStatus(byID[item.Finding.ID].Status) {
+				missing = append(missing, item.Finding.ID)
+			}
+		}
+		if len(missing) > 0 {
+			return fmt.Errorf("missing or conflicting recheck decisions for %q. Return the complete list with one decision per original finding ID. Use unclear when evidence is insufficient", missing)
 		}
 	}
 	return nil
@@ -506,8 +541,21 @@ func runRecheckWithCheckpoint(
 	}
 	defer gateLease.release()
 
+	wrapCfg := peerWrapUpConfig{Total: 1, TimeMessage: recheckTimeMessage}
+	if budget, _ := ctx.Value(budgetKey{}).(*timeBudget); budget != nil {
+		wrapCfg.RemainingTime = budget.remaining
+	}
+	wrapUp := newPeerWrapUpCoordinator(ctx, wrapCfg)
+	defer wrapUp.Close()
+	var retryErr error
 	baseToolset := toolset
-	forceLowEffort := false
+	streamBreakerRetry := false
+	// Spend the existing format retry allowance before repeating a review.
+	// The final reply still goes through normal partial-result handling.
+	var required []source.PriorFinding
+	if opts.RetryIncomplete && !opts.TargetOnly {
+		required = prior
+	}
 
 	for attempt := 0; ; attempt++ {
 		slotPrio := priorityFanout
@@ -522,8 +570,16 @@ func runRecheckWithCheckpoint(
 			return out
 		}
 
-		out.rechecks = nil
 		ownsTurn = false
+		if retryErr != nil && !workerRetryFits(ctx, 0) {
+			slot.release()
+			slot = agentSlot{}
+			finish(retryErr)
+			return out
+		}
+
+		var timing workerTurnTiming
+		out.rechecks = nil
 		attemptErr := func() error {
 			defer slot.release()
 			liveWorker.SlotAcquired(slot.Name, slot.spilled)
@@ -537,7 +593,7 @@ func runRecheckWithCheckpoint(
 			report.Model = ""
 			slot.report(&report)
 			effort := opts.stageEffort(slot.Effort, stageRecheck)
-			if forceLowEffort {
+			if streamBreakerRetry && !agent.EffortScopedCache(slot.Client, slot.Model) {
 				effort = capWorkerRetryEffort(effort)
 			}
 			obs.SetModel(slotMetricsModel(slot), effort, slot.spilled)
@@ -563,9 +619,14 @@ func runRecheckWithCheckpoint(
 				System:          common.System,
 				Tools:           attemptToolset,
 				Finish:          jsonFinish(rechecksSchemaFor(opts.Experiments.ReasoningFirst), logger),
-				RetryFinish:     validateRebuttals,
+				RetryFinish:     func(raw json.RawMessage) error { return validateRecheckReply(raw, required) },
 				OnReadPage:      fileReader.recordPage,
-				OnToolResults:   fileReader.recordToolResults,
+				WrapUpSignal:    wrapUp.Signal(0),
+				OnStart:         func(cp *agent.TurnCheckpoint) { wrapUp.start(0, cp) },
+				OnToolResults: func(prior []llm.Message, calls []*llm.ToolUse, results []llm.Part) {
+					fileReader.recordToolResults(prior, calls, results)
+					wrapUp.afterTools(0, timing.slowest)
+				},
 				MaxTurns:        60,
 				ContextWindow:   slot.ContextWindow,
 				ToolOutputCap:   reviewToolOutputCap,
@@ -574,7 +635,7 @@ func runRecheckWithCheckpoint(
 				CanFailover:     opts.canFailover,
 				Logger:          logger,
 				Observer:        agentObserverInterface(obs),
-				OnLiveEvent:     wrapLiveEventWithBudget(liveWorker.OnAgentEvent, opts.budgetTracker),
+				OnLiveEvent:     timing.observe(wrapLiveEventWithBudget(liveWorker.OnAgentEvent, opts.budgetTracker)),
 				History:         history,
 				OnFirstResponse: onFirstResponse,
 			}
@@ -605,20 +666,11 @@ func runRecheckWithCheckpoint(
 			if isTruncatedStop(res.Stats) {
 				return errTruncatedRecheck
 			}
-			byID := map[string]recheckResponse{}
 			rechecks, err := decodeRechecks(res.Raw)
 			if err != nil {
 				return err
 			}
-			for _, raw := range rechecks {
-				if previous, duplicate := byID[raw.ID]; duplicate && previous != raw {
-					// A conflicting ID stays invalid even if a later entry repeats
-					// the original. Identical decisions carry no extra information.
-					byID[raw.ID] = recheckResponse{}
-					continue
-				}
-				byID[raw.ID] = raw
-			}
+			byID := indexRechecks(rechecks)
 			if opts.TargetOnly && len(byID) != 1 {
 				byID = nil
 			}
@@ -693,16 +745,18 @@ func runRecheckWithCheckpoint(
 		}
 
 		delay, retry := shouldRetryWorkerInPass(ctx, opts, slot, attemptErr, report.Stats, attempt+1)
-		if !retry {
+		if !retry || timing.stalled(attemptErr, slot.IdleTimeout) {
 			finish(attemptErr)
 			return out
 		}
+		retryErr = slot.wrap(attemptErr)
 		gateLease.release()
+		wrapUp.pauseForRetry(0)
 		if ownsTurn {
 			resetFailedRecheck(cp, attemptErr, report.Stats)
 		}
-		if shouldStepDownWorkerRetryEffort(attemptErr) {
-			forceLowEffort = true
+		if isStreamBreakerRetry(attemptErr) {
+			streamBreakerRetry = true
 		}
 		if logger != nil {
 			logger.Log("worker_retry", map[string]any{
@@ -710,7 +764,7 @@ func runRecheckWithCheckpoint(
 				"max_retries":       opts.WorkerRetries,
 				"delay_ms":          delay.Milliseconds(),
 				"model":             slot.Name,
-				"effort_stepped_dn": forceLowEffort,
+				"effort_stepped_dn": streamBreakerRetry && !agent.EffortScopedCache(slot.Client, slot.Model),
 				"error":             llm.SanitizeErrorText(attemptErr.Error()),
 			})
 		}

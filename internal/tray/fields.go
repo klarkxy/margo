@@ -225,16 +225,19 @@ func init() {
 
 func init() {
 	register(map[string]msg{
-		"opt.low":    {"低", "Low", "低"},
-		"opt.medium": {"中", "Medium", "中"},
-		"opt.high":   {"高", "High", "高"},
-		"opt.light":  {"轻量", "Light", "軽量"},
-		"opt.heavy":  {"深入", "Thorough", "詳細"},
-		"opt.survey": {"先调研", "Survey", "事前調査"},
-		"opt.groups": {"分组（兼容调研）", "Groups (survey alias)", "グループ（調査の旧名）"},
-		"opt.zh":     {"简体中文", "简体中文", "简体中文"},
-		"opt.en":     {"English", "English", "English"},
-		"opt.ja":     {"日本語", "日本語", "日本語"},
-		"opt.normal": {"正常", "Normal", "通常"},
+		"opt.low":      {"低", "Low", "低"},
+		"opt.medium":   {"中", "Medium", "中"},
+		"opt.high":     {"高", "High", "高"},
+		"opt.light":    {"轻量", "Light", "軽量"},
+		"opt.heavy":    {"深入", "Thorough", "詳細"},
+		"opt.survey":   {"先调研", "Survey", "事前調査"},
+		"opt.groups":   {"分组（兼容调研）", "Groups (survey alias)", "グループ（調査の旧名）"},
+		"opt.zh":       {"简体中文", "简体中文", "简体中文"},
+		"opt.en":       {"English", "English", "English"},
+		"opt.ja":       {"日本語", "日本語", "日本語"},
+		"opt.normal":   {"正常", "Normal", "通常"},
+		"opt.local":    {"本地", "Local", "ローカル"},
+		"opt.git-tree": {"git-tree", "git-tree", "git-tree"},
+		"opt.layerfs":  {"layerfs", "layerfs", "layerfs"},
 	})
 }

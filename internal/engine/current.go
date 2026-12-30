@@ -13,6 +13,8 @@ import (
 // RunStatus describes the current decision independently of paged history.
 // Attempts includes durable preflight failures and a matching live execution.
 type RunStatus struct {
+	Retry         int          `json:"retry,omitempty"`
+	RetryLimit    int          `json:"retry_limit,omitempty"`
 	RetryEligible *bool        `json:"retry_eligible,omitempty"` // Only set for a failed run.
 	State         string       `json:"state"`
 	Attempts      int          `json:"attempts"`
@@ -25,6 +27,10 @@ type RunStatus struct {
 type runKey struct {
 	head, request string
 	trigger       policy.Trigger
+}
+
+func (attempt *AttemptView) Canceled() bool {
+	return attempt != nil && (attempt.Outcome == state.OutcomeStopped || attempt.Outcome == state.OutcomeFailed && attempt.ErrorClass == policy.ErrClassCanceled)
 }
 
 type runHistory struct {
@@ -219,6 +225,9 @@ func (e *Engine) currentRun(pr *prState, v *PRView) *RunStatus {
 		(v.Head == "" || strings.EqualFold(a.Head, v.Head)) &&
 		(v.Request == nil || a.Trigger == requestTrigger(v.Request) && pr.running.attempt.RequestID == v.Request.ID && (v.Request.ID != "" || !a.StartedAt.Before(v.Request.RequestedAt))) {
 		s.State, s.Reason, s.Latest = "running", "", a
+		if a.Retry > 0 {
+			s.Retry, s.RetryLimit = a.Retry, policy.EffectiveMaxRetries(e.settings)
+		}
 		s.Attempts++
 		return s
 	}
@@ -258,7 +267,8 @@ func (e *Engine) currentRun(pr *prState, v *PRView) *RunStatus {
 	case v.Reason == policy.ReasonAlreadyReviewed:
 		if v.Last == nil || s.Latest != nil && s.Latest.Outcome == state.OutcomeSucceeded ||
 			e.me != "" && (legacyUntagged(v.Last) && v.Last.Outcome == state.OutcomeSucceeded ||
-				v.Head != "" && !strings.EqualFold(v.Last.Head, v.Head) && (legacyUntagged(v.Last) || e.currentOwner(pr, v.Last))) {
+				v.Head != "" && (legacyUntagged(v.Last) || e.currentOwner(pr, v.Last)) &&
+					(!strings.EqualFold(v.Last.Head, v.Head) || e.book.CoveredHeads(pr.key)[strings.ToLower(v.Head)])) {
 			s.State = "done"
 		}
 	case v.Action == policy.ActionIdle:
@@ -301,6 +311,7 @@ func (e *Engine) currentRun(pr *prState, v *PRView) *RunStatus {
 			break
 		}
 		s.State = "retry"
+		s.Retry, s.RetryLimit = pr.decision.Retry, policy.EffectiveMaxRetries(e.settings)
 	case v.Action == policy.ActionRun || v.Action == policy.ActionWait:
 		s.State = "candidate"
 	}
@@ -330,7 +341,7 @@ func retryFromFailure(history []policy.AttemptSummary, v *PRView, id, explicitID
 	for i := len(history) - 1; i >= 0; i-- {
 		a := history[i]
 		if req := v.Request; req != nil {
-			if a.Trigger != policy.TriggerManual || (req.ID != "" && a.RequestID != req.ID) || (req.ID == "" && a.StartedAt.Before(req.RequestedAt)) {
+			if a.Trigger != requestTrigger(req) || (req.ID != "" && a.RequestID != req.ID) || (req.ID == "" && a.StartedAt.Before(req.RequestedAt)) {
 				continue
 			}
 		} else if a.Trigger != policy.TriggerWatch || !strings.EqualFold(a.Head, v.Head) {

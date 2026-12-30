@@ -258,23 +258,32 @@ func (b *apiAssistantBackend) ListRepos(_ context.Context, filter, query string)
 	}, nil
 }
 
-func (b *apiAssistantBackend) ListPulls(_ context.Context, filter, repo, query string, limit int) (any, error) {
+func (b *apiAssistantBackend) ListPulls(ctx context.Context, filter, repo, query string, limit int) (any, error) {
 	snap := b.h.engine.Snapshot()
 	book := b.h.engine.Book()
 	now := time.Now()
+	scope := assistantReviews(snap)
+	pending := b.reviewDrafts(ctx, scope, nil)
+	hasDraft := make(map[state.PRKey]bool, len(pending))
+	for _, d := range pending {
+		hasDraft[state.NewPRKey(d.Owner, d.Repo, d.Number)] = true
+	}
 	pulls := []engine.PRView{}
-	for _, pv := range snap.PRs {
+	for _, row := range snap.PRs {
+		pv := scope.pull(*row, hasDraft[row.Key])
+		if pv == nil {
+			continue
+		}
 		if pv.State == "closed" {
-			if pv.Running != nil || book.HasPendingDraft(pv.Key) {
+			if pv.Running != nil || hasDraft[pv.Key] {
 				pulls = append(pulls, *pv)
 			}
 			continue
 		}
-		if pv.State == "open" || pv.Request != nil || pv.Running != nil || book.HasPendingDraft(pv.Key) || hasRecentFailedAttempt(*pv, book, now) {
+		if pv.State == "open" || pv.Request != nil || pv.Running != nil || hasDraft[pv.Key] || hasRecentFailedAttempt(*pv, book, now) {
 			pulls = append(pulls, *pv)
 		}
 	}
-	pending, _, _ := book.ListPendingDraftSummaries(0, 0, "")
 	wb := workbenchPulls(pulls, pending)
 	filter = strings.ToLower(strings.TrimSpace(filter))
 	repoFilter := strings.ToLower(strings.TrimSpace(repo))
@@ -354,7 +363,7 @@ func (b *apiAssistantBackend) ListPulls(_ context.Context, filter, repo, query s
 			break
 		}
 	}
-	return map[string]any{"count": len(out), "pulls": out}, nil
+	return b.reviewResult(snap, map[string]any{"count": len(out), "pulls": out})
 }
 
 func (b *apiAssistantBackend) GetPRDetail(ctx context.Context, pr string, focus *assistant.Focus) (any, error) {
@@ -374,7 +383,13 @@ func (b *apiAssistantBackend) GetPRDetail(ctx context.Context, pr string, focus 
 	}
 	attempts := b.h.engine.PRAttempts(key, "", 20)
 	if focus != nil && strings.EqualFold(focus.PR, key.String()) {
-		return b.focusedReview(ctx, *focus, pv, snap, key, attempts), nil
+		return b.reviewResult(snap, b.focusedReview(ctx, *focus, pv, snap, key, attempts))
+	}
+	scope := assistantReviews(snap)
+	attempts = slices.DeleteFunc(attempts, func(at engine.AttemptView) bool { return !scope.attempt(at) })
+	drafts := b.reviewDrafts(ctx, scope, &key)
+	if pv != nil {
+		pv = scope.pull(*pv, len(attempts) != 0 || len(drafts) != 0)
 	}
 	tl := BuildTimeline(pv, attempts, 20)
 	out := map[string]any{
@@ -383,17 +398,11 @@ func (b *apiAssistantBackend) GetPRDetail(ctx context.Context, pr string, focus 
 		"timeline": tl,
 	}
 	if book := b.h.engine.Book(); book != nil {
-		pending, _, _ := book.ListPendingDraftSummaries(0, 0, "")
-		var drafts []store.DraftSummary
-		for _, d := range pending {
-			if state.NewPRKey(d.Owner, d.Repo, d.Number) == key {
-				drafts = append(drafts, d)
-			}
-		}
 		out["drafts"] = drafts
 		if pv != nil {
 			if rd := ReviewDraft(*pv, drafts); rd != nil {
-				if full, derr := book.LoadDraft(rd.ID); derr == nil {
+				if full, derr := book.LoadDraft(rd.ID); derr == nil && full.ID == rd.ID && full.Reply == nil &&
+					state.NewPRKey(full.Owner, full.Repo, full.Number) == key && strings.EqualFold(full.HeadSHA, rd.HeadSHA) {
 					out["active_draft"] = map[string]any{
 						"id":         full.ID,
 						"status":     full.Status,
@@ -406,7 +415,7 @@ func (b *apiAssistantBackend) GetPRDetail(ctx context.Context, pr string, focus 
 			}
 		}
 	}
-	return out, nil
+	return b.reviewResult(snap, out)
 }
 
 func (b *apiAssistantBackend) GetUsage(_ context.Context, window string) (any, error) {

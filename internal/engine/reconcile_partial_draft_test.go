@@ -333,7 +333,7 @@ func TestRunnerPublisherAutoPostPreservesReviewIDOnPartialAbandon(t *testing.T) 
 		},
 	}
 
-	got := pub.AutoPost(context.Background(), draft.ID, func(gh.PR) bool { return true })
+	got := pub.AutoPost(context.Background(), draft.ID, func(gh.PR, store.Config) bool { return true })
 	if got.Status != "failed" || got.ReviewID != 100 || got.HTMLURL == "" {
 		t.Fatalf("AutoPost partial abandon should preserve landed ReviewID/HTMLURL instead of skipped/closed: %+v", got)
 	}

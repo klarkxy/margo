@@ -1124,7 +1124,7 @@ func TestValidateRebuttalsBoundsEvidenceLine(t *testing.T) {
 		{line: "1000000001"},
 		{line: "9223372036854775808.0"},
 	} {
-		err := validateRebuttals(json.RawMessage(fmt.Sprintf(`{"rechecks":[{"id":"f1","status":"rebutted","note":"Guarded.","evidence":{"path":"caller.go","line":%s}}]}`, tc.line)))
+		err := validateRecheckReply(json.RawMessage(fmt.Sprintf(`{"rechecks":[{"id":"f1","status":"rebutted","note":"Guarded.","evidence":{"path":"caller.go","line":%s}}]}`, tc.line)), nil)
 		if (err == nil) != tc.ok {
 			t.Errorf("line %s: error %v, want valid = %t", tc.line, err, tc.ok)
 		}

@@ -49,7 +49,7 @@ func TestRunnerPublisherReconcilesUnknownWriteWithoutReposting(t *testing.T) {
 		LoadForPost: func() (store.Config, error) { return cfg, nil },
 	}
 
-	res := pub.AutoPost(context.Background(), draft.ID, func(gh.PR) bool { return true })
+	res := pub.AutoPost(context.Background(), draft.ID, func(gh.PR, store.Config) bool { return true })
 	if res.Status != "failed" || !strings.Contains(strings.Join(res.Warnings, " "), "reconcile") {
 		t.Fatalf("unknown write result = %+v, want a failed publication with a reconcile step", res)
 	}
@@ -65,7 +65,7 @@ func TestRunnerPublisherReconcilesUnknownWriteWithoutReposting(t *testing.T) {
 	}
 
 	// The retry reconciles; it must not send a second review.
-	res = pub.AutoPost(context.Background(), draft.ID, func(gh.PR) bool { return true })
+	res = pub.AutoPost(context.Background(), draft.ID, func(gh.PR, store.Config) bool { return true })
 	if got := reviews.Load(); got != 1 {
 		t.Fatalf("reconciliation sent %d reviews, want the original one only", got)
 	}

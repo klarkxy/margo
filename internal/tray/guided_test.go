@@ -112,7 +112,7 @@ func TestGuidedTrialRejectsStaleDraftAndPR(t *testing.T) {
 	if a.trial != nil {
 		t.Fatal("stale trial after navigation")
 	}
-	if validManualTimeout("bad") || validManualTimeout("-10m") || validManualTimeout("0m") || !validManualTimeout("1m30s") {
+	if validManualTimeout("bad") || validManualTimeout("-10m") || !validManualTimeout("0s") || !validManualTimeout("1m30s") {
 		t.Fatal("timeout validation")
 	}
 }

@@ -211,6 +211,11 @@ func (e *Engine) rebuildInventory(stale bool, failed bool) {
 	inv.InventoryVersion = fmt.Sprintf("%s.%d", d.instance, d.sequence)
 	inv.Login = login
 	d.inventory = inv
+	for k, pr := range e.prs {
+		if ra := pr.running; ra != nil && ra.target == nil && !e.monitorsReplies(k.FullName()) {
+			ra.pendingRevoked = true
+		}
+	}
 }
 
 func (e *Engine) inventorySnapshot(views []*PRView) WatchInventory {

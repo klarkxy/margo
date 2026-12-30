@@ -119,7 +119,7 @@ func runService(ctx context.Context, logw io.Writer, predecessor string, newGitH
 		defer ghStateMu.RUnlock()
 		return activeGitHubCfg
 	}
-	loadRuntimeConfig, configFile, loadForPost := configLoadersWithGitHub(cfg, startupRevision, logw, getActiveGitHubCfg)
+	loadRuntimeConfig, configFile, loadForPost, loadForAutoPost := configLoadersWithGitHub(cfg, startupRevision, logw, getActiveGitHubCfg)
 	openReposByOwner := func() (map[string][]string, error) {
 		grouped := map[string][]string{}
 		for _, key := range book.Keys() {
@@ -162,7 +162,7 @@ func runService(ctx context.Context, logw io.Writer, predecessor string, newGitH
 		Watcher:  w,
 		Executor: executor,
 		Publisher: &engine.RunnerPublisher{
-			GitHub: github, GitHubFunc: getGitHub, NewGitHub: newGitHub, Book: book, LoadForPost: loadForPost,
+			GitHub: github, GitHubFunc: getGitHub, NewGitHub: newGitHub, Book: book, LoadForPost: loadForPost, LoadForAutoPost: loadForAutoPost,
 			CanWriteReview: w.CanWriteReview, WriteReviewAvailable: w.WriteReviewAvailable, Logf: logf,
 		},
 		LoadConfig:   loadRuntimeConfig,
@@ -472,10 +472,11 @@ func writeFileSync(path string, data []byte) error {
 }
 
 func configLoaders(startup store.Config, startupRevision string, logw io.Writer) (func() (store.Config, error), *api.ConfigFile, func() (store.Config, error)) {
-	return configLoadersWithGitHub(startup, startupRevision, logw, func() store.GitHubConfig { return startup.GitHub })
+	runtime, file, strict, _ := configLoadersWithGitHub(startup, startupRevision, logw, func() store.GitHubConfig { return startup.GitHub })
+	return runtime, file, strict
 }
 
-func configLoadersWithGitHub(startup store.Config, startupRevision string, logw io.Writer, activeGitHub func() store.GitHubConfig) (func() (store.Config, error), *api.ConfigFile, func() (store.Config, error)) {
+func configLoadersWithGitHub(startup store.Config, startupRevision string, logw io.Writer, activeGitHub func() store.GitHubConfig) (func() (store.Config, error), *api.ConfigFile, func() (store.Config, error), func() (store.Config, string, error)) {
 	var mu sync.Mutex
 	lastGood := startup
 	lastGoodRevision := startupRevision
@@ -572,5 +573,21 @@ func configLoadersWithGitHub(startup store.Config, startupRevision string, logw 
 	loader := func(strict bool) func() (store.Config, error) {
 		return func() (store.Config, error) { cfg, _, err := load(strict); return cfg, err }
 	}
-	return loader(false), file, loader(true)
+	loadForAutoPost := func() (store.Config, string, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		_, _, err := read()
+		if err != nil {
+			return store.Config{}, "", err
+		}
+		cfg := lastGood
+		diskUser := cfg.GitHub.User
+		if activeGitHub != nil {
+			cfg.GitHub = activeGitHub()
+		} else {
+			cfg.GitHub = startup.GitHub
+		}
+		return cfg, diskUser, nil
+	}
+	return loader(false), file, loader(true), loadForAutoPost
 }
