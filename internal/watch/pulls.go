@@ -418,8 +418,9 @@ func (w *Watcher) Scope(cfg store.Config, repo string) policy.RepoScope {
 		(w.vanishedPrivate[key] || !w.vanishedUnknown[key].IsZero()) {
 		hold = true
 	}
+	explicit := ResolveRepoScope(cfg, repo, RepoFacts{}).ScopeReason == "explicit_include"
 	return policy.RepoScope{
-		AutoHoldReason: w.autoHoldLocked(key),
+		AutoHoldReason: w.autoHoldForExplicitLocked(key, explicit),
 		Watched:        w.configuredWatchRepoLocked(cfg, repo),
 		Blocked:        status.Blocked,
 		Hold:           hold,
