@@ -222,22 +222,37 @@ func (app *App) workerStreamDialog() {
 						return ""
 					}).Style(fillW).Selectable()
 				})
-				ui.Show(func() bool { return viewMemo.Get().err != nil }, func() {
-					ui.Dynamic(func() {
+				ui.Show(func() bool { return viewMemo.Get().reconnecting > 0 }, func() {
+					ui.DynamicOn(func() string {
 						v := viewMemo.Get()
-						if v.err == nil {
+						if v.reconnecting <= 0 {
+							return ""
+						}
+						return app.Tf("stream.reconnecting", v.reconnecting, maxWorkerReconnects)
+					}, func(msg string) {
+						if msg == "" {
 							return
 						}
-						message, action := app.T("stream.interrupted"), app.T("common.retry")
-						switch {
-						case missingEndpoint(v.err):
-							message, action = app.T("stream.expired"), ""
-						case errors.Is(v.err, errStreamChanged), deniedRead(v.err):
-							message, action = app.T("pr.changed"), ""
-						}
-						worker := v.worker
-						banner(toneWarning, message, action, func() {
-							app.openWorkerStream(feed.pr, worker)
+						banner(toneInfo, msg, "", nil)
+					})
+				}, func() {
+					ui.Show(func() bool { return viewMemo.Get().err != nil }, func() {
+						ui.Dynamic(func() {
+							v := viewMemo.Get()
+							if v.err == nil {
+								return
+							}
+							message, action := app.T("stream.interrupted"), app.T("common.retry")
+							switch {
+							case missingEndpoint(v.err):
+								message, action = app.T("stream.expired"), ""
+							case errors.Is(v.err, errStreamChanged), deniedRead(v.err):
+								message, action = app.T("pr.changed"), ""
+							}
+							worker := v.worker
+							banner(toneWarning, message, action, func() {
+								app.openWorkerStream(feed.pr, worker)
+							})
 						})
 					})
 				})
