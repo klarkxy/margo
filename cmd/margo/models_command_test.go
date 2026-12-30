@@ -273,8 +273,11 @@ func TestModelsModelFlagUpdatesConcreteSettingsWithoutChangingDefault(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ms, key := store.LookupModelSettings(loaded.Models, "first/m1", "m1"); key == "" || ms.Protocol != store.ProtocolAnthropic || ms.Effort != "medium" || ms.MaxConcurrency != 16 {
-		t.Fatalf("LookupModelSettings after qualified update = (%+v, %q), models=%+v", ms, key, loaded.Models)
+	if loaded.Models["first/m1"] != (store.ModelSettings{MaxConcurrency: 16}) {
+		t.Fatalf("persisted qualified override = %+v, want only MaxConcurrency=16", loaded.Models["first/m1"])
+	}
+	if ms := store.ResolveModelSettings(loaded, "first/m1"); ms.Protocol != store.ProtocolAnthropic || ms.Effort != "medium" || ms.MaxConcurrency != 16 {
+		t.Fatalf("ResolveModelSettings after qualified update = %+v, models=%+v", ms, loaded.Models)
 	}
 	if got := store.ModelConcurrency(loaded, "first/m1"); got != 16 {
 		t.Fatalf("ModelConcurrency = %d, want 16", got)
@@ -288,6 +291,9 @@ func TestModelsModelFlagUpdatesConcreteSettingsWithoutChangingDefault(t *testing
 	loaded, err = store.LoadConfig()
 	if code != 0 || stderr != "" || err != nil || loaded.Models["m1"] != cfg.Models["m1"] || store.ModelConcurrency(loaded, "first/m1") != 0 {
 		t.Fatalf("clear without inherited limit: exit %d, stderr %q, models %+v, err %v", code, stderr, loaded.Models, err)
+	}
+	if _, ok := loaded.Models["first/m1"]; ok {
+		t.Fatalf("cleared qualified override still persisted: %+v", loaded.Models)
 	}
 
 	// Migrating //vendor/x to vendor/x would also limit second/vendor/x.
@@ -495,6 +501,86 @@ func TestListToolModelsDoesNotHideSnapshotOnlyToolCallFalse(t *testing.T) {
 	}
 	if models[0].ToolCall == nil || *models[0].ToolCall || models[0].ToolCallSource != llm.MetadataSourceSnapshot {
 		t.Fatalf("expected snapshot metadata preserved on qwen-long: %+v", models[0])
+	}
+}
+
+func TestModelsConcurrencyDoesNotFreezeInheritedAliases(t *testing.T) {
+	isolateModelsTest(t)
+	cfg, err := store.LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Models = map[string]store.ModelSettings{
+		"vendor/m":   {Effort: "low"},
+		"//vendor/m": {Effort: "high"},
+	}
+	if err := store.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if code := runModels([]string{"--model", "first/vendor/m", "--max-concurrency", "2"}); code != 0 {
+		t.Fatalf("set concurrency exit %d", code)
+	}
+	loaded, err := store.LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := loaded.Models["first/vendor/m"]; got != (store.ModelSettings{MaxConcurrency: 2}) {
+		t.Fatalf("persisted first/vendor/m = %+v, want only MaxConcurrency=2", got)
+	}
+	if ms := store.ResolveModelSettings(loaded, "first/vendor/m"); ms.Effort != "high" || ms.MaxConcurrency != 2 {
+		t.Fatalf("resolved = %+v, want Effort=high MaxConcurrency=2", ms)
+	}
+	if code := runModels([]string{"--model", "first/vendor/m", "--max-concurrency", "0"}); code != 0 {
+		t.Fatalf("clear concurrency exit %d", code)
+	}
+	loaded, err = store.LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := loaded.Models["first/vendor/m"]; ok {
+		t.Fatalf("cleared entry lingered: %+v", loaded.Models)
+	}
+	if ms := store.ResolveModelSettings(loaded, "first/vendor/m"); ms.Effort != "high" || ms.MaxConcurrency != 0 {
+		t.Fatalf("resolved after clear = %+v, want Effort=high MaxConcurrency=0", ms)
+	}
+}
+
+func TestModelsSingleProviderDoubleSlashRepeatedConcurrency(t *testing.T) {
+	isolateModelsTest(t)
+	cfg, err := store.LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Providers = cfg.Providers[:1]
+	cfg.Models = nil
+	if err := store.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if code := runModels([]string{"--model", "//vendor/m", "--protocol", store.ProtocolAnthropic, "--max-concurrency", "5"}); code != 0 {
+		t.Fatalf("initial set exit %d", code)
+	}
+	if code := runModels([]string{"--model", "//vendor/m", "--max-concurrency", "2"}); code != 0 {
+		t.Fatalf("update concurrency exit %d", code)
+	}
+	loaded, err := store.LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := store.ModelConcurrency(loaded, "first/vendor/m"); got != 2 {
+		t.Fatalf("ModelConcurrency after update = %d, want 2 (models=%+v)", got, loaded.Models)
+	}
+	if code := runModels([]string{"--model", "//vendor/m", "--max-concurrency", "0"}); code != 0 {
+		t.Fatalf("clear concurrency exit %d", code)
+	}
+	loaded, err = store.LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := store.ModelConcurrency(loaded, "first/vendor/m"); got != 0 {
+		t.Fatalf("ModelConcurrency after clear = %d, want 0 (models=%+v)", got, loaded.Models)
+	}
+	if ms := store.ResolveModelSettings(loaded, "first/vendor/m"); ms.Protocol != store.ProtocolAnthropic {
+		t.Fatalf("Protocol lost after clear: %+v (models=%+v)", ms, loaded.Models)
 	}
 }
 

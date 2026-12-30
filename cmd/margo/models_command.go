@@ -200,21 +200,13 @@ func applyConcreteModelSettings(cfg *store.Config, model, protocol string, effor
 	// edit of that key may change it, including when clearing an override.
 	settingsKey := model
 	ms, exists := cfg.Models[model]
-	fallback, hasFallback := cfg.Models[bare]
+	_, hasFallback := cfg.Models[bare]
 	clearing := maxConcurrency != nil && *maxConcurrency == 0
-	if !clearing && !bareCollides && bare != model {
-		switch {
-		case isDoubleSlash && exists && !hasFallback && len(cfg.Providers) == 1:
-			// Migrating a legacy //ID to a bare ID is safe only with one provider.
-			settingsKey = bare
-			delete(cfg.Models, model)
-		case !exists && hasFallback:
-			// LookupModelSettings reads these fields together. Keep the current
-			// defaults visible when adding a more specific override.
-			ms.Protocol = fallback.Protocol
-			ms.Effort = fallback.Effort
-			ms.IdleTimeout = fallback.IdleTimeout
-		}
+	if !clearing && !bareCollides && bare != model &&
+		isDoubleSlash && exists && !hasFallback && len(cfg.Providers) == 1 {
+		// Migrating a legacy //ID to a bare ID is safe only with one provider.
+		settingsKey = bare
+		delete(cfg.Models, model)
 	}
 	if strings.EqualFold(protocol, "auto") {
 		ms.Protocol = ""
@@ -230,11 +222,14 @@ func applyConcreteModelSettings(cfg *store.Config, model, protocol string, effor
 		}
 	}
 	if maxConcurrency != nil {
-		// A new //ID limit belongs to the first provider's worker bucket.
+		// A new //ID limit belongs to the first provider's worker bucket, and
+		// if canon already carries a concurrency limit, keep updating canon
+		// instead of writing a shadowed limit onto bare after migration.
 		// Keep explicitly stored //ID overrides addressable for removal.
-		if isDoubleSlash && !bareCollides && settingsKey == model && model != canon && ms.MaxConcurrency == 0 {
-			if protocol != "" || effort != nil {
-				putModelSettings(cfg, model, ms)
+		canonHasLimit := model != canon && cfg.Models[canon].MaxConcurrency > 0
+		if isDoubleSlash && !bareCollides && model != canon && ((settingsKey == model && ms.MaxConcurrency == 0) || canonHasLimit) {
+			if settingsKey != canon {
+				putModelSettings(cfg, settingsKey, ms)
 			}
 			settingsKey = canon
 			ms = cfg.Models[canon]

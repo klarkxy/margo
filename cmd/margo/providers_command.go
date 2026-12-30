@@ -136,25 +136,25 @@ func runProvidersList(args []string, stdout, stderr io.Writer) int {
 	}
 	if len(entries) == 0 {
 		fmt.Fprintln(stdout, "no providers configured (run: margo providers add <name> --url <https://...> --key-stdin, or --preset <deepseek|openai|anthropic|gemini>)")
-		return 0
-	}
-	for _, e := range entries {
-		name := e.Name
-		if name == "" {
-			name = "(default)"
+	} else {
+		for _, e := range entries {
+			name := e.Name
+			if name == "" {
+				name = "(default)"
+			}
+			defMark := " "
+			if e.Default {
+				defMark = "*"
+			}
+			fmt.Fprintf(stdout, "%s %-14s  protocol=%-16s  key=%-18s  url=%s\n", defMark, name, e.Protocol, e.KeySource, e.BaseURL)
 		}
-		defMark := " "
-		if e.Default {
-			defMark = "*"
+		legend := helpText{
+			"The first provider handles unqualified model IDs.",
+			"未指定供应商的模型 ID 使用第一家供应商。",
+			"プロバイダー名を省略したモデル ID には先頭のプロバイダーを使用します。",
 		}
-		fmt.Fprintf(stdout, "%s %-14s  protocol=%-16s  key=%-18s  url=%s\n", defMark, name, e.Protocol, e.KeySource, e.BaseURL)
+		fmt.Fprintln(stdout, legend[cliHelpLanguage()])
 	}
-	legend := helpText{
-		"The first provider handles unqualified model IDs.",
-		"未指定供应商的模型 ID 使用第一家供应商。",
-		"プロバイダー名を省略したモデル ID には先頭のプロバイダーを使用します。",
-	}
-	fmt.Fprintln(stdout, legend[cliHelpLanguage()])
 	if cfg.Model != "" {
 		label := helpText{"default review model", "默认审查模型", "既定のレビューモデル"}
 		fmt.Fprintf(stdout, "%s: %s\n", label[cliHelpLanguage()], cfg.Model)

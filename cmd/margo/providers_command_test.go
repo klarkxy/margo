@@ -224,3 +224,21 @@ func TestProvidersPresetAdd(t *testing.T) {
 		t.Fatalf("preset provider = %#v", cfg.Providers)
 	}
 }
+
+func TestProvidersListEmptyShowsDefaultReviewModel(t *testing.T) {
+	t.Setenv("MARGO_UI_LANG", "en")
+	t.Cleanup(store.SetConfigDirForTest(t.TempDir()))
+	secret.UseMemoryForTest(t)
+
+	if err := store.SaveConfig(store.Config{Model: "m1"}); err != nil {
+		t.Fatal(err)
+	}
+	var out, stderr bytes.Buffer
+	if code := runProvidersIO([]string{"list"}, nil, &out, &stderr); code != 0 {
+		t.Fatalf("providers list exit %d: %s", code, stderr.String())
+	}
+	got := out.String()
+	if !strings.Contains(got, "no providers configured") || !strings.Contains(got, "default review model: m1") || strings.Contains(got, "unqualified") {
+		t.Fatalf("unexpected empty providers list output:\n%s", got)
+	}
+}
