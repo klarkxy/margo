@@ -473,7 +473,9 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			}
 		}
 		reqMsgCount := len(req.Messages)
+		streamObserver, _ := cfg.Observer.(StreamObserver)
 		reply, retryUsage, err := callWithRetries(ctx, streamClient, req, streamOptions{
+			observer: streamObserver, remainingTime: cfg.RemainingTime,
 			canFailover: cfg.CanFailover, first: fireFirstResp, event: onStreamEvent, retry: onStreamRetry,
 			failedUsage: onFailedUsage, logger: cfg.Logger, totalDrops: &stats.StreamDrops,
 			maxConsecutiveDrops: cfg.MaxConsecutiveStreamDrops, degradedEffortCap: &degradedEffortCap,

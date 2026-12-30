@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/rand/v2"
 	"net/http"
 	"strings"
@@ -95,7 +96,15 @@ func isEmptyOrTruncatedStreamDrop(ctx context.Context, err error, attemptUsage l
 	return false
 }
 
+// ErrActiveBudgetExhausted reports that the caller's active time budget
+// expired before a retry could start, even if the cancellation callback has
+// not run yet. It wraps context.DeadlineExceeded so callers checking for
+// deadline exhaustion continue to match it.
+var ErrActiveBudgetExhausted = fmt.Errorf("active time budget exhausted: %w", context.DeadlineExceeded)
+
 type streamOptions struct {
+	observer            StreamObserver
+	remainingTime       func() (remaining, total time.Duration, ok bool)
 	keepEffort          bool
 	canFailover         func() bool
 	first               func()
@@ -106,6 +115,25 @@ type streamOptions struct {
 	totalDrops          *int
 	maxConsecutiveDrops int
 	degradedEffortCap   *string
+}
+
+func (opts streamOptions) activeBudgetFits(delay time.Duration) bool {
+	if opts.remainingTime != nil {
+		if remaining, _, ok := opts.remainingTime(); ok && remaining <= delay {
+			return false
+		}
+	}
+	return true
+}
+
+// Never turn a wait that would exhaust the parent or active budget into
+// another potentially billable request.
+func (opts streamOptions) retryFitsBudget(ctx context.Context, delay time.Duration) bool {
+	if !opts.activeBudgetFits(delay) {
+		return false
+	}
+	deadline, ok := ctx.Deadline()
+	return !ok || time.Until(deadline) > delay
 }
 
 // The stream reader enforces output inactivity. Active streams and replays
@@ -122,13 +150,22 @@ func callWithRetries(ctx context.Context, client Streamer, req llm.Request, opts
 	var last error
 	var failedUsage llm.Usage
 	var failedTime time.Duration
+	var metrics StreamMetrics
+	if opts.observer != nil {
+		defer func() {
+			if metrics != (StreamMetrics{}) {
+				opts.observer.OnStreamMetrics(metrics)
+			}
+		}()
+	}
 	for attempt := 0; attempt < 4; attempt++ {
-		observe := opts.event
-		info := retryInfo{start: time.Now(), attempt: attempt + 1}
-		if opts.retry != nil {
-			observe = info.observe(observe)
+		// The backoff timer and cancellation can become ready together.
+		if err := ctx.Err(); err != nil {
+			return streamReply{}, failedUsage, err
 		}
-		reply, err := consumeStream(ctx, client, req, opts.first, observe)
+		metrics.Retries = attempt
+		info := retryInfo{start: time.Now(), attempt: attempt + 1}
+		reply, err := consumeStream(ctx, client, req, opts.first, info.observe(opts.event))
 		// A terminal frame may arrive concurrently with the deadline.
 		// Account for its usage but never append a late answer to history.
 		if err == nil {
@@ -152,6 +189,21 @@ func callWithRetries(ctx context.Context, client Streamer, req llm.Request, opts
 		info.elapsed = time.Since(info.start)
 		failedTime += info.elapsed
 		last = err
+		var idleErr *llm.StreamIdleError
+		var phase *StreamIdleMetrics
+		afterOutput := !info.firstOutput.IsZero()
+		if errors.As(err, &idleErr) {
+			afterOutput = afterOutput || idleErr.AfterOutput
+			switch {
+			case idleErr.BeforeHeaders:
+				phase = &metrics.IdleBeforeHeaders
+			case !afterOutput:
+				phase = &metrics.IdleBeforeOutput
+			default:
+				phase = &metrics.IdleAfterOutput
+			}
+			phase.Count++
+		}
 		if ctx.Err() != nil {
 			if errors.Is(err, ctx.Err()) {
 				return streamReply{}, failedUsage, err
@@ -165,13 +217,18 @@ func callWithRetries(ctx context.Context, client Streamer, req llm.Request, opts
 			idle = 2 * time.Minute
 		}
 		slow := attempt >= 1 && failedTime >= idle
+		// Silence alone says nothing about reasoning effort. Preserve the
+		// request and its cache prefix, without granting another attempt.
+		// A wrapped rejection or a truncated stream keeps its own retry policy.
+		silent := idleErr != nil && !afterOutput && reply.usage == (llm.Usage{}) &&
+			!errors.As(err, new(*llm.HTTPError)) && !errors.As(err, new(*llm.StreamClosedError))
 		if isEmptyOrTruncatedStreamDrop(ctx, err, reply.usage) {
 			drops++
 			if opts.totalDrops != nil {
 				*opts.totalDrops++
 			}
 			nextEffort := req.Effort
-			if !opts.keepEffort {
+			if !silent && !opts.keepEffort {
 				nextEffort = stepDownEffort(req.Effort)
 			}
 			log(opts.logger, "stream_drop", map[string]any{
@@ -203,6 +260,13 @@ func callWithRetries(ctx context.Context, client Streamer, req llm.Request, opts
 		if !ok {
 			return streamReply{}, failedUsage, err
 		}
+		originalDelay := delay
+		if attempt == 0 && silent && info.elapsed >= idle &&
+			(opts.canFailover == nil || !opts.canFailover()) && opts.retryFitsBudget(ctx, originalDelay) {
+			// Spread simultaneous timeouts over the latter half of the
+			// already sampled delay, without extending the retry window.
+			delay = delay/2 + retryJitter(delay/2)
+		}
 		if flash, ok := client.(*flashRecovery); ok {
 			flash.observeInput(req, reply.usage)
 			if limitErr := flash.boundOutput(&req, failedUsage.Total()); limitErr != nil {
@@ -213,12 +277,36 @@ func callWithRetries(ctx context.Context, client Streamer, req llm.Request, opts
 			info.delay = delay
 			opts.retry(last, info)
 		}
+		// Synchronous retry notifications can consume the margin that made
+		// a shorter backoff safe. Keep the original sample, including jitter.
+		if delay < originalDelay && !opts.retryFitsBudget(ctx, originalDelay) {
+			log(opts.logger, "stream_retry_rescheduled", map[string]any{
+				"attempt": info.attempt, "previous_delay_ms": delay.Milliseconds(),
+				"delay_ms": originalDelay.Milliseconds(),
+			})
+			delay = originalDelay
+		}
+		start := time.Now()
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return streamReply{}, failedUsage, ctx.Err()
 		case <-timer.C:
+		}
+		wait := time.Since(start).Milliseconds()
+		metrics.RetryWaitMs += wait
+		if phase != nil {
+			phase.RetryWaitMs += wait
+		}
+		// The budget timer may be due while its cancellation callback is
+		// still pending. Do not issue a replay in that gap.
+		if silent && ctx.Err() == nil {
+			if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= 0 {
+				return streamReply{}, failedUsage, context.DeadlineExceeded
+			}
+			if !opts.activeBudgetFits(0) {
+				return streamReply{}, failedUsage, ErrActiveBudgetExhausted
+			}
 		}
 	}
 	return streamReply{}, failedUsage, last

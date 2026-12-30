@@ -360,6 +360,7 @@ func (e *StreamBreakerError) Unwrap() error {
 type StreamIdleError struct {
 	Idle          time.Duration
 	BeforeHeaders bool
+	AfterOutput   bool // Includes generated content buffered before a public event.
 }
 
 func (e *StreamIdleError) Error() string {

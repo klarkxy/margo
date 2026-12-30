@@ -221,10 +221,19 @@ func (e *reviewTimeoutError) Unwrap() error { return ErrReviewTimeout }
 // returned it. A cancellation that came from the caller keeps its original
 // error, even when the budget timer fired at the same moment.
 func timeoutError(ctx context.Context, err error, timeout time.Duration) error {
-	if err == nil || !errors.Is(err, context.Canceled) || !errors.Is(context.Cause(ctx), ErrReviewTimeout) {
-		return err
+	if err == nil {
+		return nil
 	}
 	budget, _ := ctx.Value(budgetKey{}).(*timeBudget)
+	if budget != nil && errors.Is(err, agent.ErrActiveBudgetExhausted) {
+		if budget.parent.Err() != nil {
+			return err
+		}
+		return &reviewTimeoutError{timeout: budget.limit(timeout)}
+	}
+	if !errors.Is(err, context.Canceled) || !errors.Is(context.Cause(ctx), ErrReviewTimeout) {
+		return err
+	}
 	if budget != nil && budget.parent.Err() != nil {
 		return err
 	}
