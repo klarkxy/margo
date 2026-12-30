@@ -433,7 +433,7 @@ func init() {
 		"rule.orderHint": {"从上到下匹配。仅覆盖配置的规则继续匹配，首个审查或跳过动作决定结果。", "Rules run in order. Overrides continue matching until the first review or skip decision.", "上から順に適用し、設定の上書き後も最初のレビューまたはスキップまで照合します。"},
 		"rule.any":       {"任意 PR", "Any PR", "すべての PR"},
 
-		"rule.matchesRest": {"匹配所有剩余 PR", "Matches all remaining PRs", "残りすべての PR に一致"},
+		"rule.matchesRest": {"未设置匹配条件（匹配任意 PR）", "No match conditions (matches any PR)", "一致条件なし（すべての PR に一致）"},
 		"rule.inherit":     {"继承", "Inherit", "継承"},
 		"rule.postHint":    {"优先使用匹配规则中最先指定的值，再看单仓设置和全局设置。可用 PR 试算查看结果。", "The first matching rule that sets this value takes precedence, followed by the repository and global settings. Check a PR to see the result.", "一致したルールで最初に指定された値、リポジトリ設定、全体設定の順で決まります。PR で結果を確認できます。"},
 
