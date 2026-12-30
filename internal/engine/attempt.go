@@ -759,8 +759,12 @@ func (e *Engine) startAutoPost(pr *prState, attemptID, draftID, head string, tri
 					publication.RetryAt = e.clock.Now().Add(time.Minute)
 				}
 				e.queueDeferred(pr, attemptID, draftID, head, trigger, publication)
-			case refused != nil:
+			case refused != nil && publication.ReviewID == 0 && publication.HTMLURL == "":
 				e.settleAutoPost(pr, attemptID, draftID, head, trigger, *refused, publication)
+			case head != "" && strings.EqualFold(e.book.CanceledHead(key), head) &&
+				publication.Status != "posted" && publication.ReviewID == 0 && publication.HTMLURL == "" &&
+				!publication.Reconcile && !e.hasPublishIntent(draftID):
+				e.settleAutoPost(pr, attemptID, draftID, head, trigger, autoPostGate{reason: policy.Reason(ReasonCanceledHead)}, publication)
 			default:
 				e.recordPublication(pr, attemptID, draftID, publication)
 				if publication.Status == "skipped" {
@@ -777,4 +781,12 @@ func (e *Engine) startAutoPost(pr *prState, attemptID, draftID, head string, tri
 			e.decideAndDispatch([]state.PRKey{key})
 		})
 	}()
+}
+
+func (e *Engine) hasPublishIntent(draftID string) bool {
+	if draftID == "" || e.book == nil {
+		return false
+	}
+	d, err := e.book.LoadDraft(draftID)
+	return err == nil && d.PublishIntent != nil
 }
