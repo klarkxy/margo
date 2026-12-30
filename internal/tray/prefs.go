@@ -12,10 +12,11 @@ import (
 // Prefs are the preferences of this computer's window, kept apart from the
 // service configuration.
 type Prefs struct {
-	Language      string        `json:"language,omitempty"`
-	Theme         string        `json:"theme"`
-	Notifications *bool         `json:"notifications,omitempty"`
-	Setup         SetupProgress `json:"setup,omitzero"`
+	Removed       map[string]map[string]removedPR `json:"removed_prs,omitempty"`
+	Language      string                          `json:"language,omitempty"`
+	Theme         string                          `json:"theme"`
+	Notifications *bool                           `json:"notifications,omitempty"`
+	Setup         SetupProgress                   `json:"setup,omitzero"`
 }
 
 // SetupProgress records only local onboarding decisions.
@@ -128,18 +129,18 @@ type prefsBinding struct {
 	save func(Prefs) error
 }
 
-func (b *prefsBinding) update(change func(*Prefs)) {
+func (b *prefsBinding) update(change func(*Prefs)) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.load == nil || b.save == nil {
-		return
+		return nil
 	}
 	next, err := b.load()
 	if err != nil {
-		return
+		return err
 	}
 	change(&next)
-	_ = b.save(next)
+	return b.save(next)
 }
 
 // BindPrefsFile loads preferences from path and saves edits back to it.
@@ -168,12 +169,20 @@ func (a *App) BindPrefs(load func() (Prefs, error), save func(Prefs) error) {
 	a.theme = prefs.ThemeMode()
 	a.setup.hidden = prefs.Setup.Hidden
 	a.mu.Lock()
+	a.removed = prefs.Removed
 	a.uiLang = prefs.Language
 	if a.uiLang != "" {
 		a.lang = normalizeLanguage(a.uiLang)
 	}
 	a.notifyOn = prefs.Notifications != nil && *prefs.Notifications
+	if a.last != nil {
+		a.last = a.last.withRemoved(a.removed)
+		a.summary = summarize(a.last)
+	}
 	a.mu.Unlock()
+	if a.snap != nil {
+		a.snap = a.snap.withRemoved(a.removed)
+	}
 }
 
 // setThemeMode changes and persists the theme preference. UI thread.

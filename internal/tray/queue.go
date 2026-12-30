@@ -147,7 +147,7 @@ func (s *Snapshot) queueStats() queueStats {
 		waitingCounts: make(map[waitBucket]int, len(waitBuckets)),
 	}
 	for _, it := range s.Items {
-		if it.Historical {
+		if it.Historical || s.isRemoved(it) {
 			continue
 		}
 		if needsDecision(it) {
@@ -215,6 +215,9 @@ func (a *App) scopeCounts() []scopeCount {
 	q := normalizePRQuery(a.prs.query)
 	counts := map[queueScope]int{}
 	for _, it := range a.snap.Items {
+		if a.snap.isRemoved(it) {
+			continue
+		}
 		if matchesPRQuery(it, q) {
 			counts[queueFor(it)]++
 		}
@@ -224,6 +227,17 @@ func (a *App) scopeCounts() []scopeCount {
 		out = append(out, scopeCount{scope, counts[scope]})
 	}
 	return out
+}
+
+func (a *App) filteredRemovedCount() int {
+	q := normalizePRQuery(a.prs.query)
+	count := 0
+	for _, it := range a.removedItems() {
+		if matchesPRQuery(it, q) {
+			count++
+		}
+	}
+	return count
 }
 
 // scopeLabel names a state and, when the counts are current, its size.
@@ -244,6 +258,9 @@ func (a *App) filteredWaitCounts() map[waitBucket]int {
 	q := normalizePRQuery(a.prs.query)
 	counts := make(map[waitBucket]int, len(waitBuckets))
 	for _, it := range a.snap.Items {
+		if a.snap.isRemoved(it) {
+			continue
+		}
 		if matchesPRQuery(it, q) && queueFor(it) == queueWaiting {
 			counts[waitBucketFor(it)]++
 		}
@@ -365,6 +382,11 @@ func (a *App) statusMenu(rows *ui.Memo[[]PRItem], compact func() bool) {
 				item(a.waitBucketLabel(c), a.T(string(c.bucket)), c.count, p.wait == c.bucket, func() { a.toggleWaitBucket(c.bucket) })
 			}
 		}
+		if len(a.removedItems()) > 0 || p.scope == queueRemoved {
+			c := scopeCount{scope: queueRemoved, count: a.filteredRemovedCount()}
+			menu.Separator().Style(fillW, s.Height(1), s.Background(colDivider), s.Margin(sp1, 0))
+			item(a.scopeLabel(c), a.T(string(queueRemoved)), c.count, p.scope == queueRemoved, func() { a.toggleScope(queueRemoved) })
+		}
 	}, ui.Placement{Align: s.End})
 }
 
@@ -407,6 +429,9 @@ func (a *App) rowTime(it PRItem) string {
 }
 
 func (a *App) itemStatusChip(it PRItem) (string, tone) {
+	if it.Historical && it.Kind == "" && a.snap.isRemoved(it) {
+		return a.T("queue.removed"), toneNeutral
+	}
 	if it.Historical {
 		return a.T(kindKey(it.Kind)), kindTone(it.Kind)
 	}

@@ -32,7 +32,7 @@ func (s *Snapshot) autoFollow() followSummary {
 		return out
 	}
 	for _, it := range s.Items {
-		if it.Historical || needsDecision(it) {
+		if it.Historical || s.isRemoved(it) || needsDecision(it) {
 			continue
 		}
 		switch it.Kind {
