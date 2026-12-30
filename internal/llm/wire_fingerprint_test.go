@@ -390,6 +390,21 @@ func TestWireFingerprintAnthropicMovingBreakpointAndControls(t *testing.T) {
 	if !drift24.Comparable || !drift24.PrefixChanged || drift24.PrefixDriftScope != "system_tools" {
 		t.Fatalf("expected system_tools prefix drift, got %+v", drift24)
 	}
+
+	// Dropping an earlier pinned cache_control breakpoint while keeping only
+	// the trailing breakpoint must flip ControlHash ("cache_control") without
+	// claiming the request was unchanged.
+	bodyWithPinned := []byte(`{"model":"acme/claude-sonnet","max_tokens":16384,"system":[{"type":"text","text":"sys","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":[{"type":"text","text":"l1"},{"type":"text","text":"l2","cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":[{"type":"text","text":"a1"}]},{"role":"user","content":[{"type":"text","text":"u2","cache_control":{"type":"ephemeral"}}]}]}`)
+	bodyDroppedPinned := []byte(`{"model":"acme/claude-sonnet","max_tokens":16384,"system":[{"type":"text","text":"sys","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":[{"type":"text","text":"l1"},{"type":"text","text":"l2"}]},{"role":"assistant","content":[{"type":"text","text":"a1"}]},{"role":"user","content":[{"type":"text","text":"u2","cache_control":{"type":"ephemeral"}}]}]}`)
+	fpPinned, ok1 := ComputeWireFingerprint(ProtocolAnthropic, bodyWithPinned)
+	fpDropped, ok2 := ComputeWireFingerprint(ProtocolAnthropic, bodyDroppedPinned)
+	if !ok1 || !ok2 {
+		t.Fatalf("expected valid Anthropic fingerprints: ok1=%v ok2=%v", ok1, ok2)
+	}
+	driftPinned := fpDropped.ComparePrev(fpPinned)
+	if !driftPinned.Comparable || driftPinned.PrefixChanged || !driftPinned.ControlChanged || !slices.Contains(driftPinned.ControlDiff, "cache_control") {
+		t.Fatalf("expected cache_control drift when pinned prefix breakpoint disappears, got %+v", driftPinned)
+	}
 }
 
 func TestWireFingerprintTruncationDetection(t *testing.T) {

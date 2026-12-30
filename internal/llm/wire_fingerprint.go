@@ -46,6 +46,8 @@ type WireControlSummary struct {
 	Include            string
 	SystemCacheControl bool
 	MsgCacheControl    bool
+	MsgTrailingCache   bool
+	MsgPinnedCacheHash string
 }
 
 // WireDrift summarizes whether the wire prefix or wire control plane changed
@@ -178,7 +180,10 @@ func diffWireControls(prev, cur WireControlSummary) []string {
 	if prev.Include != cur.Include {
 		diff = append(diff, "include")
 	}
-	if prev.SystemCacheControl != cur.SystemCacheControl || prev.MsgCacheControl != cur.MsgCacheControl {
+	if prev.SystemCacheControl != cur.SystemCacheControl ||
+		prev.MsgCacheControl != cur.MsgCacheControl ||
+		prev.MsgTrailingCache != cur.MsgTrailingCache ||
+		prev.MsgPinnedCacheHash != cur.MsgPinnedCacheHash {
 		diff = append(diff, "cache_control")
 	}
 	return diff
@@ -240,12 +245,22 @@ func ComputeWireFingerprint(protocol string, body []byte) (WireFingerprint, bool
 			var arr []json.RawMessage
 			if json.Unmarshal(rawMsgs, &arr) == nil {
 				items = make([][]byte, 0, len(arr))
-				for _, msg := range arr {
-					stripped, hasCache := stripAnthropicMessageCacheControl(msg)
-					if hasCache {
+				var pinned []string
+				lastMsgIdx := len(arr) - 1
+				for msgIdx, msg := range arr {
+					stripped, cacheBlocks, lastBlockIdx := stripAnthropicMessageCacheControl(msg)
+					for _, blkIdx := range cacheBlocks {
 						controls.MsgCacheControl = true
+						if msgIdx == lastMsgIdx && blkIdx == lastBlockIdx {
+							controls.MsgTrailingCache = true
+						} else {
+							pinned = append(pinned, strconv.Itoa(msgIdx)+":"+strconv.Itoa(blkIdx))
+						}
 					}
 					items = append(items, stripped)
+				}
+				if len(pinned) > 0 {
+					controls.MsgPinnedCacheHash = hashOpaqueValue("margo.wire.antcc.v1", strings.Join(pinned, ","))
 				}
 			}
 		}
@@ -344,6 +359,8 @@ func hashWireControls(c WireControlSummary) string {
 	writeHashSegment(h, []byte(c.Include))
 	writeHashSegment(h, []byte(strconv.FormatBool(c.SystemCacheControl)))
 	writeHashSegment(h, []byte(strconv.FormatBool(c.MsgCacheControl)))
+	writeHashSegment(h, []byte(strconv.FormatBool(c.MsgTrailingCache)))
+	writeHashSegment(h, []byte(c.MsgPinnedCacheHash))
 	var sum [sha256.Size]byte
 	h.Sum(sum[:0])
 	return truncateHash(sum)
@@ -571,24 +588,27 @@ func stripAnthropicSystemCacheControl(raw []byte) ([]byte, bool) {
 
 // stripAnthropicMessageCacheControl removes ephemeral cache_control markers
 // from content blocks within an Anthropic wire message while canonicalizing
-// block object keys. This ensures normal multi-turn advancement of the trailing
-// cache_control breakpoint does not look like a prefix mutation, while any
-// actual content, thinking, or tool_use change still flips the hash.
-func stripAnthropicMessageCacheControl(raw json.RawMessage) ([]byte, bool) {
+// block object keys. It returns the canonical message bytes, the indices of
+// content blocks that carried cache_control, and the index of the final block
+// in this message so the caller can distinguish normal trailing-breakpoint
+// advancement from pinned prefix-breakpoint changes.
+func stripAnthropicMessageCacheControl(raw json.RawMessage) ([]byte, []int, int) {
 	trimmed := bytes.TrimSpace(raw)
 	var msg map[string]json.RawMessage
 	if json.Unmarshal(trimmed, &msg) != nil || msg == nil {
-		return trimmed, false
+		return trimmed, nil, -1
 	}
-	hasCache := false
+	var cacheBlocks []int
+	lastBlockIdx := -1
 	if rawContent, ok := msg["content"]; ok {
 		var blocks []json.RawMessage
 		if json.Unmarshal(bytes.TrimSpace(rawContent), &blocks) == nil {
+			lastBlockIdx = len(blocks) - 1
 			cleaned := make([]json.RawMessage, len(blocks))
 			for i, blk := range blocks {
 				c, found := stripCacheControlObject(blk)
 				if found {
-					hasCache = true
+					cacheBlocks = append(cacheBlocks, i)
 				}
 				cleaned[i] = c
 			}
@@ -599,9 +619,9 @@ func stripAnthropicMessageCacheControl(raw json.RawMessage) ([]byte, bool) {
 	}
 	encoded, err := marshalJSONNoEscapeHTML(msg)
 	if err != nil {
-		return trimmed, hasCache
+		return trimmed, cacheBlocks, lastBlockIdx
 	}
-	return encoded, hasCache
+	return encoded, cacheBlocks, lastBlockIdx
 }
 
 func stripCacheControlObject(raw json.RawMessage) (json.RawMessage, bool) {

@@ -1735,9 +1735,12 @@ func runDirectionReviewersWithCheckpoint(
 		reviewed = opts.Input.Diff.Reviewed()
 	}
 	progress(fmt.Sprintf("directions %d/%d", done, len(directions)))
-	// Bound concurrent large initial reviewer prefills per review (covering
-	// both gate != nil and the warm-Planner gate == nil path) while keeping
-	// small reviews (<=2 live directions) and small prompts zero-overhead.
+	// Bound concurrent large initial reviewer prefills on the home endpoint
+	// per review (covering both gate != nil and the warm-Planner gate == nil
+	// path) while keeping small reviews (<=2 live directions) and small prompts
+	// zero-overhead. Prompt size is intentionally estimated against the home
+	// endpoint history because spilled overflow workers release the home
+	// prefill permit once assigned to an overflow endpoint.
 	var prefill *prefillGate
 	var prefillBaseTokens int
 	var prefillHomeHistory []llm.Message
@@ -1936,6 +1939,9 @@ func runDirectionReviewersWithCheckpoint(
 						}
 					}
 					if slot.spilled {
+						// Spilled workers do not prefill the home endpoint (mirroring
+						// launchGate.handoff above) and are bounded by the overflow
+						// endpoint's own WorkerPool limit.
 						releasePrefill()
 					}
 					reports[i].Model = ""

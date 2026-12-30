@@ -23,9 +23,11 @@ const (
 
 func noopPrefillRelease() {}
 
-// prefillGate bounds concurrent large initial prompt prefills across sibling
-// reviewers within a review without limiting generation concurrency once a
-// reviewer begins streaming.
+// prefillGate bounds concurrent large initial prompt prefills targeting the
+// home endpoint across sibling reviewers within a review without limiting
+// post-prefill generation concurrency. Reviewers that spill to an overflow
+// endpoint release their home prefill permit immediately upon spill (mirroring
+// launchGate.handoff) since overflow endpoints have separate WorkerPool limits.
 //
 // Deadlock invariant: callers MUST acquire prefillGate AFTER launchGate and
 // BEFORE acquiring a WorkerPool slot so waiting prefillers never hold worker
