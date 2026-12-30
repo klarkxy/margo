@@ -2,11 +2,14 @@ package perf
 
 import (
 	"context"
+	"io"
 	"os/exec"
 	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/klarkxy/margo/internal/proc"
 )
 
 type jobKey struct{}
@@ -140,21 +143,21 @@ func subprocDone(j *Job, cmd *exec.Cmd) {
 
 func Run(ctx context.Context, cmd *exec.Cmd) error {
 	j := subprocStart(ctx)
-	err := cmd.Run()
+	err := proc.Run(ctx, cmd)
 	subprocDone(j, cmd)
 	return err
 }
 
 func Output(ctx context.Context, cmd *exec.Cmd) ([]byte, error) {
 	j := subprocStart(ctx)
-	out, err := cmd.Output()
+	out, err := proc.Output(ctx, cmd)
 	subprocDone(j, cmd)
 	return out, err
 }
 
 func CombinedOutput(ctx context.Context, cmd *exec.Cmd) ([]byte, error) {
 	j := subprocStart(ctx)
-	out, err := cmd.CombinedOutput()
+	out, err := proc.CombinedOutput(ctx, cmd)
 	subprocDone(j, cmd)
 	return out, err
 }
@@ -167,6 +170,21 @@ func Start(ctx context.Context, cmd *exec.Cmd) (done func(), err error) {
 	}
 	var once sync.Once
 	return func() {
+		once.Do(func() {
+			subprocDone(j, cmd)
+		})
+	}, nil
+}
+
+func StartStdoutPipe(ctx context.Context, cmd *exec.Cmd) (mp *proc.ManagedProcess, stdout io.ReadCloser, done func(), err error) {
+	j := subprocStart(ctx)
+	mp, stdout, err = proc.StartStdoutPipe(ctx, cmd)
+	if err != nil {
+		subprocDone(j, nil)
+		return nil, nil, nil, err
+	}
+	var once sync.Once
+	return mp, stdout, func() {
 		once.Do(func() {
 			subprocDone(j, cmd)
 		})

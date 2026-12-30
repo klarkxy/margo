@@ -15,6 +15,7 @@ import (
 	"github.com/klarkxy/margo/internal/codefs"
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/gitx"
+	"github.com/klarkxy/margo/internal/perf"
 	"github.com/klarkxy/margo/internal/repopath"
 )
 
@@ -513,17 +514,19 @@ func batchReadBlobHeaders(ctx context.Context, dir, rev string, paths []string, 
 		stdin.WriteByte('\n')
 	}
 	cmd.Stdin = &stdin
-	stdoutPipe, err := cmd.StdoutPipe()
+	mp, stdoutPipe, done, err := perf.StartStdoutPipe(ctx, cmd)
 	if err != nil {
 		return out
 	}
-	if err := cmd.Start(); err != nil {
-		return out
-	}
+	defer done()
 	parsed := make(map[string][]byte, len(batchPaths))
 	r := bufio.NewReader(stdoutPipe)
 	parseOK := true
 	for _, p := range batchPaths {
+		if ctx.Err() != nil {
+			parseOK = false
+			break
+		}
 		header, err := r.ReadString('\n')
 		if err != nil {
 			parseOK = false
@@ -563,8 +566,13 @@ func batchReadBlobHeaders(ctx context.Context, dir, rev string, paths []string, 
 			parsed[p] = buf
 		}
 	}
-	_, _ = io.Copy(io.Discard, r)
-	if err := cmd.Wait(); err != nil || !parseOK {
+	if !parseOK || ctx.Err() != nil {
+		_ = mp.Terminate()
+		_ = stdoutPipe.Close()
+		_ = mp.Wait()
+		return out
+	}
+	if err := mp.Wait(); err != nil {
 		return out
 	}
 	for p, buf := range parsed {
