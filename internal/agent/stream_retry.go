@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/rand/v2"
 	"net/http"
 	"strings"
@@ -95,9 +96,16 @@ func isEmptyOrTruncatedStreamDrop(ctx context.Context, err error, attemptUsage l
 	return false
 }
 
+// ErrActiveBudgetExhausted reports that the caller's active time budget
+// expired before a retry could start, even if the cancellation callback has
+// not run yet. It wraps context.DeadlineExceeded so callers checking for
+// deadline exhaustion continue to match it.
+var ErrActiveBudgetExhausted = fmt.Errorf("active time budget exhausted: %w", context.DeadlineExceeded)
+
 type streamOptions struct {
 	observer            StreamObserver
 	remainingTime       func() (remaining, total time.Duration, ok bool)
+	keepEffort          bool
 	canFailover         func() bool
 	first               func()
 	event               func(llm.Event)
@@ -109,13 +117,20 @@ type streamOptions struct {
 	degradedEffortCap   *string
 }
 
-// Never turn a wait that would exhaust the parent or active budget into
-// another potentially billable request.
-func (opts streamOptions) retryFitsBudget(ctx context.Context, delay time.Duration) bool {
+func (opts streamOptions) activeBudgetFits(delay time.Duration) bool {
 	if opts.remainingTime != nil {
 		if remaining, _, ok := opts.remainingTime(); ok && remaining <= delay {
 			return false
 		}
+	}
+	return true
+}
+
+// Never turn a wait that would exhaust the parent or active budget into
+// another potentially billable request.
+func (opts streamOptions) retryFitsBudget(ctx context.Context, delay time.Duration) bool {
+	if !opts.activeBudgetFits(delay) {
+		return false
 	}
 	deadline, ok := ctx.Deadline()
 	return !ok || time.Until(deadline) > delay
@@ -213,7 +228,7 @@ func callWithRetries(ctx context.Context, client Streamer, req llm.Request, opts
 				*opts.totalDrops++
 			}
 			nextEffort := req.Effort
-			if !silent {
+			if !silent && !opts.keepEffort {
 				nextEffort = stepDownEffort(req.Effort)
 			}
 			log(opts.logger, "stream_drop", map[string]any{
@@ -285,8 +300,13 @@ func callWithRetries(ctx context.Context, client Streamer, req llm.Request, opts
 		}
 		// The budget timer may be due while its cancellation callback is
 		// still pending. Do not issue a replay in that gap.
-		if silent && ctx.Err() == nil && !opts.retryFitsBudget(ctx, 0) {
-			return streamReply{}, failedUsage, context.DeadlineExceeded
+		if silent && ctx.Err() == nil {
+			if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= 0 {
+				return streamReply{}, failedUsage, context.DeadlineExceeded
+			}
+			if !opts.activeBudgetFits(0) {
+				return streamReply{}, failedUsage, ErrActiveBudgetExhausted
+			}
 		}
 	}
 	return streamReply{}, failedUsage, last
