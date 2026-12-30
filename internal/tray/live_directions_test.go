@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/review"
 )
@@ -363,6 +364,59 @@ func TestLiveDirectionStateAndReplayIdentity(t *testing.T) {
 	}
 	if liveRows("two", []review.LiveDirection{d}, workers)[0].key == rows[0].key {
 		t.Fatal("expanded state crossed attempts")
+	}
+}
+
+func TestLiveDirectionExpiredLegacyReplayDoesNotHijackReusedID(t *testing.T) {
+	a, tt := newWindow(t, sampleClient())
+	showSampleDirections(a)
+	attemptID := a.snap.Live.PRs[0].AttemptID
+	a.snap.Live.PRs = nil
+	a.snap.Live.Workers = []review.LiveWorker{{
+		ID:        attemptID + ":reviewer-d1",
+		AttemptID: attemptID,
+		PR:        sampleStreamPR,
+		Name:      "reviewer-d1",
+		Kind:      "reviewer",
+		Label:     "Old direction",
+		State:     review.WorkerFailed,
+		Error:     "old model failed",
+		StartedAt: time.Unix(100, 0),
+	}}
+	syncFrame(a, tt)
+	click(t, tt, "Old direction")
+	if a.prs.detail == nil || a.prs.detail.liveReplay == "" {
+		t.Fatal("expected standalone legacy replay to be selected")
+	}
+	// Replay expires, then a new pass reuses the same worker ID with a new
+	// StartedAt and plan row.
+	a.snap.Live.Workers = nil
+	syncFrame(a, tt)
+	if a.prs.detail.liveReplay != "" || a.prs.detail.liveRow != "" {
+		t.Fatalf("expired standalone replay remained selected: row=%q replay=%q", a.prs.detail.liveRow, a.prs.detail.liveReplay)
+	}
+	a.snap.Live.PRs = []api.LivePR{{
+		AttemptID: attemptID,
+		PR:        sampleStreamPR,
+		Directions: []review.LiveDirection{{
+			WorkerName: "reviewer-d1",
+			Label:      "New direction",
+			Focus:      "Brand new focus text",
+		}},
+	}}
+	a.snap.Live.Workers = []review.LiveWorker{{
+		ID:        attemptID + ":reviewer-d1",
+		AttemptID: attemptID,
+		PR:        sampleStreamPR,
+		Name:      "reviewer-d1",
+		Kind:      "reviewer",
+		Label:     "New direction",
+		State:     review.WorkerRunning,
+		StartedAt: time.Unix(250, 0),
+	}}
+	syncFrame(a, tt)
+	if tt.HasText("Brand new focus text") || a.prs.detail.liveRow != "" {
+		t.Fatalf("reused worker ID hijacked selection: row=%q", a.prs.detail.liveRow)
 	}
 }
 

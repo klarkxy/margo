@@ -1,6 +1,8 @@
 package tray
 
 import (
+	"time"
+
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
@@ -42,6 +44,7 @@ type prDetails struct {
 	dropped                                map[string]bool
 	opened                                 map[string]*bool
 	liveRow, liveReplay                    string
+	liveReplayStarted                      time.Time
 	liveGroup                              string
 }
 
