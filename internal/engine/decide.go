@@ -32,7 +32,11 @@ func (e *Engine) reloadConfig() {
 	cfg.Providers = slices.Clone(cfg.Providers)
 	changed := !e.haveConfig || !reflect.DeepEqual(cfg, e.cfg)
 	if changed {
+		tuning := hadConfig && samePendingReviewPolicy(previous, cfg)
 		for _, pr := range e.prs {
+			if ra := pr.running; tuning && ra != nil && ra.target == nil && !ra.pendingRevoked && ra.pendingScope == e.scopeRevision {
+				ra.pendingScope = e.scopeRevision + 1
+			}
 			pr.cancelChecks()
 			pr.cancelDetail()
 		}
