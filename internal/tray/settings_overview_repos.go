@@ -27,7 +27,27 @@ func (a *App) watchModeLabel(mode string) string {
 }
 
 func (a *App) discoveryFields(owners *[]string, forks *bool) {
-	a.tokensField("repo.owners", owners, nil)
+	label := a.T("repo.owners")
+	ownersSig := bindStrings(a, owners)
+	var batchBefore *configEdit
+	fieldRow(label, a.T("field.enter"), func() {
+		ui.TokenField(ownersSig, []string(nil)).Label(label).Key("repo.owners").Style(grow1).OnChange(func() {
+			if batchBefore == nil {
+				batchBefore = a.currentEdit()
+				a.post(func() {
+					before := batchBefore
+					batchBefore = nil
+					if before != nil && !a.matchesEdit(before) {
+						a.applyConfigEdits()
+					} else {
+						a.bump()
+					}
+				})
+			}
+			*owners = slices.Clone(ownersSig.Peek())
+			a.bump()
+		})
+	})
 	forksSig := bindSignal(a, forks)
 	cuiChoice.Check(a.T("repo.forks"), forksSig).
 		Disabled(func() bool { a.watch(); return !a.snap.Status.Workbench }).
@@ -106,11 +126,15 @@ func (a *App) settingsWatchRepos() {
 		ui.Show(func() bool {
 			a.watch()
 			ids := store.RepoIndices(*cfg, repo)
-			return len(ids) > 1 || len(ids) > 0 && !store.ValidRepoName(repo)
+			return len(ids) > 1 || len(ids) == 1 && !store.ValidRepoName(cfg.Repos[ids[0]].Name)
 		}, func() { a.repoConflicts(repo) }, func() {
-			if !store.ValidRepoName(repo) {
+			ui.Show(func() bool {
+				a.watch()
+				ids := store.RepoIndices(*cfg, repo)
+				return len(ids) == 0 && !store.ValidRepoName(repo)
+			}, func() {
 				ui.Text(a.T("repo.invalid")).Style(fillW, s.TextColor(colDangerInk))
-			}
+			})
 		})
 	})
 	for _, m := range modes[1:] {
@@ -142,6 +166,9 @@ func (a *App) repoConflicts(name string) {
 				dangerButton(a.T("common.remove"), func() {
 					if i < len(cfg.Repos) && store.EqualRepoConfig(cfg.Repos[i], r) {
 						cfg.Repos = slices.Delete(cfg.Repos, i, i+1)
+						if rem := store.RepoIndices(*cfg, name); len(rem) == 1 && store.ValidRepoName(cfg.Repos[rem[0]].Name) {
+							a.repos.name = cfg.Repos[rem[0]].Name
+						}
 						a.applyConfigEdits()
 					}
 				})

@@ -240,7 +240,7 @@ func (a *App) storeRepo(r store.RepoConfig) {
 	if len(ids) > 1 {
 		return
 	}
-	if r.EffectiveWatchMode() == "" && !r.HasReviewOverrides() && store.FindRepo(a.cfg.base, r.Name) == nil {
+	if !r.Watch && r.EffectiveWatchMode() == "" && !r.HasReviewOverrides() {
 		if len(ids) == 1 {
 			cfg.Repos = slices.Delete(cfg.Repos, ids[0], ids[0]+1)
 			if len(cfg.Repos) == 0 && a.cfg.base.Repos == nil {
