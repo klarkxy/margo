@@ -1,10 +1,20 @@
 package tray
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/egoist/mygo/ui"
+	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/policy"
+	"github.com/klarkxy/margo/internal/state"
+	"github.com/klarkxy/margo/internal/store"
 )
 
 func TestDraftOpensWithFindingsVisible(t *testing.T) {
@@ -73,4 +83,270 @@ func TestModelFailurePutsRetryBeforeModels(t *testing.T) {
 	if !okRetry || !okModels || !okLink || retry.X >= models.X || models.X >= link.X {
 		t.Fatalf("unexpected model failure button order: retry=%+v models=%+v link=%+v", retry, models, link)
 	}
+}
+
+func BenchmarkPRDetailBump(b *testing.B) {
+	sevs := []finding.Severity{finding.SeverityCritical, finding.SeverityError, finding.SeverityWarning}
+	for _, nFindings := range []int{0, 10, 30, 50} {
+		b.Run(fmt.Sprintf("findings=%d", nFindings), func(b *testing.B) {
+			f := sampleClient()
+			draft := f.full["draft-chat-7"]
+			draft.Findings = make([]finding.Finding, 0, nFindings)
+			for i := range nFindings {
+				draft.Findings = append(draft.Findings, finding.Finding{
+					ID:        fmt.Sprintf("f-%d", i),
+					Kind:      finding.KindBug,
+					Path:      fmt.Sprintf("internal/pkg/file_%d.go", i),
+					StartLine: 10 + i,
+					Severity:  sevs[i%len(sevs)],
+					Title:     fmt.Sprintf("Race condition in handler %d", i),
+					Scenario:  fmt.Sprintf("When two goroutines invoke `Handle(%d)` concurrently, the shared map is mutated without synchronization.", i),
+					Example:   fmt.Sprintf("```go\nstate[%d] = nextValue // concurrent map write\n```", i),
+					Fix:       "Guard map reads and writes with `mu.Lock()` or use a copy-on-write snapshot.",
+				})
+			}
+			f.full["draft-chat-7"] = draft
+			now := time.Now()
+			attempts := make([]engine.AttemptView, 0, 20)
+			for i := range 20 {
+				attempts = append(attempts, engine.AttemptView{
+					ID:         fmt.Sprintf("att-%d", i),
+					Head:       "abc1234",
+					Model:      "gateway/model",
+					Trigger:    policy.TriggerWatch,
+					Outcome:    state.OutcomeSucceeded,
+					StartedAt:  now.Add(-time.Duration(i+1) * time.Minute),
+					FinishedAt: now.Add(-time.Duration(i+1)*time.Minute + 20*time.Second),
+					Usage:      &state.Usage{UncachedInput: 1000, CacheRead: 4000, Output: 500},
+				})
+			}
+			f.attempts["example/chat#7"] = attempts
+
+			a := newTestApp(f)
+			tt := openTester(b, a.View, 1180, 760, ui.TesterOptions{})
+			a.OpenNotification(EventDraftReady{Repo: "example/chat", Number: 7})
+			for range 200 {
+				a.SyncUI()
+				tt.Frame()
+				if a.prs.detail != nil && !a.prs.detail.fetching && !a.prs.detail.loading {
+					break
+				}
+				time.Sleep(time.Millisecond)
+			}
+			if a.prs.detail == nil || a.prs.detail.fetching || a.prs.detail.loading {
+				b.Fatal("PR detail did not finish loading")
+			}
+			settleFrames(tt)
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				a.bump()
+				tt.Frame()
+			}
+		})
+	}
+}
+
+func TestPRDetailUnrelatedBumpsSkipConclusionAndTimeline(t *testing.T) {
+	var mdCalls atomic.Int64
+	origRenderMD := renderMD
+	renderMD = func(text string) {
+		mdCalls.Add(1)
+		origRenderMD(text)
+	}
+	t.Cleanup(func() { renderMD = origRenderMD })
+
+	f := sampleClient()
+	draft := f.full["draft-chat-7"]
+	draft.Findings = []finding.Finding{
+		{
+			ID:        "f-crit",
+			Kind:      finding.KindBug,
+			Path:      "internal/stream/chat.go",
+			StartLine: 42,
+			Severity:  finding.SeverityCritical,
+			Title:     "Nil dereference on reconnect",
+			Scenario:  "Calling `Send()` before reconnect finishes panics.",
+			Example:   "```go\nconn.Send(msg)\n```",
+			Fix:       "Check `conn != nil` before writing.",
+		},
+	}
+	f.full["draft-chat-7"] = draft
+
+	a, tt := newWindow(t, f)
+	a.OpenNotification(EventDraftReady{Repo: "example/chat", Number: 7})
+	group := a.T("severity.critical") + "   1"
+	framesUntil(t, tt, func() bool {
+		return a.prs.detail != nil && !a.prs.detail.fetching && !a.prs.detail.loading && tt.HasText(group)
+	})
+	settleFrames(tt)
+
+	if mdCalls.Load() == 0 {
+		t.Fatal("expected initial draft render to invoke renderMD")
+	}
+	d := a.prs.detail
+	draftRev := d.draftRev
+	timelineRev := d.timelineRev
+	mdCalls.Store(0)
+
+	// 1. Toggling a finding checkbox updates exclusions without rebuilding conclusion Markdown.
+	click(t, tt, a.T("pr.include"))
+	settleFrames(tt)
+	if !d.dropped["f-crit"] || !a.prs.exclusions["draft-chat-7"]["f-crit"] {
+		t.Fatalf("finding checkbox toggle did not persist exclusion: dropped=%v exclusions=%v", d.dropped, a.prs.exclusions)
+	}
+	if got := mdCalls.Load(); got != 0 {
+		t.Fatalf("toggling finding checkbox re-invoked renderMD %d times", got)
+	}
+	if d.draftRev != draftRev || d.timelineRev != timelineRev {
+		t.Fatalf("toggling finding checkbox advanced revisions: draftRev=%d->%d timelineRev=%d->%d",
+			draftRev, d.draftRev, timelineRev, d.timelineRev)
+	}
+
+	// 2. Typing in the PR search bar does not re-render conclusion Markdown.
+	if err := tt.Focus(a.T("pr.search")); err != nil {
+		t.Fatalf("focus search input: %v", err)
+	}
+	tt.Type("chat")
+	settleFrames(tt)
+	if a.prs.query != "chat" {
+		t.Fatalf("search query = %q, want %q", a.prs.query, "chat")
+	}
+	if got := mdCalls.Load(); got != 0 {
+		t.Fatalf("typing in PR search bar re-invoked renderMD %d times", got)
+	}
+
+	// 3. Folding and reopening a severity group does not trigger a global bump or rebuild conclusion.
+	click(t, tt, group)
+	settleFrames(tt)
+	if *d.opened["severity-critical"] {
+		t.Fatal("severity group did not fold")
+	}
+	if got := mdCalls.Load(); got != 0 {
+		t.Fatalf("folding severity group re-invoked renderMD %d times", got)
+	}
+
+	// 4. Unrelated SyncUI ticks (90 ms worker stream redraws, unchanged 3s polls) skip renderMD.
+	for range 5 {
+		syncFrame(a, tt)
+	}
+	if got := mdCalls.Load(); got != 0 {
+		t.Fatalf("unrelated SyncUI ticks re-invoked renderMD %d times", got)
+	}
+	if *d.opened["severity-critical"] {
+		t.Fatal("unrelated SyncUI ticks reopened folded severity group")
+	}
+}
+
+type detailTransitionClient struct {
+	*fakeClient
+	failDraft atomic.Bool
+	older     []engine.AttemptView
+}
+
+func (c *detailTransitionClient) DraftPreview(ctx context.Context, id string, drop []string) (store.Draft, string, error) {
+	if c.failDraft.Load() {
+		return store.Draft{}, "", errors.New("temporary draft read error")
+	}
+	return c.fakeClient.DraftPreview(ctx, id, drop)
+}
+
+func (c *detailTransitionClient) Timeline(ctx context.Context, key state.PRKey, before string) (api.Timeline, error) {
+	if before == "cursor-older" {
+		return api.BuildTimeline(nil, c.older, 40), nil
+	}
+	tl, err := c.fakeClient.Timeline(ctx, key, before)
+	if err == nil && len(c.older) > 0 {
+		tl.Before = "cursor-older"
+	}
+	return tl, err
+}
+
+func TestPRDetailStateTransitionsUpdateSections(t *testing.T) {
+	var mdCalls atomic.Int64
+	origRenderMD := renderMD
+	renderMD = func(text string) {
+		mdCalls.Add(1)
+		origRenderMD(text)
+	}
+	t.Cleanup(func() { renderMD = origRenderMD })
+
+	f := sampleClient()
+	now := time.Now()
+	tc := &detailTransitionClient{
+		fakeClient: f,
+		older: []engine.AttemptView{
+			{
+				ID:         "att-older-page",
+				Head:       "old1234",
+				Model:      "older-page-model",
+				Trigger:    policy.TriggerWatch,
+				Outcome:    state.OutcomeSucceeded,
+				StartedAt:  now.Add(-2 * time.Hour),
+				FinishedAt: now.Add(-2*time.Hour + 15*time.Second),
+			},
+		},
+	}
+	tc.failDraft.Store(true)
+
+	a := newTestApp(f)
+	a.drain()
+	a.client = tc
+	tt := openTester(t, a.View, 1180, 1400, ui.TesterOptions{})
+	a.OpenNotification(EventDraftReady{Repo: "example/chat", Number: 7})
+
+	// 1. Failed draft load shows error banner; clicking retry loads draft and increments draftRev.
+	framesUntil(t, tt, func() bool {
+		return a.prs.detail != nil && !a.prs.detail.fetching && a.prs.detail.draftErr != nil && tt.HasText(a.T("common.retry"))
+	})
+	settleFrames(tt)
+	failedDraftRev := a.prs.detail.draftRev
+
+	tc.failDraft.Store(false)
+	click(t, tt, a.T("common.retry"))
+	framesUntil(t, tt, func() bool {
+		return a.prs.detail != nil && !a.prs.detail.fetching && a.prs.detail.draftErr == nil && tt.HasText(a.T("pr.include"))
+	})
+	settleFrames(tt)
+	if a.prs.detail.draftRev <= failedDraftRev {
+		t.Fatalf("draftRev did not advance after retry: %d <= %d", a.prs.detail.draftRev, failedDraftRev)
+	}
+
+	// 2. Loading older timeline pages updates timeline without re-invoking conclusion renderMD.
+	mdCalls.Store(0)
+	prevTimelineRev := a.prs.detail.timelineRev
+	click(t, tt, a.T("pr.history"))
+	framesUntil(t, tt, func() bool {
+		return tt.HasText("older-page-model")
+	})
+	settleFrames(tt)
+	if a.prs.detail.timelineRev <= prevTimelineRev {
+		t.Fatalf("timelineRev did not advance after loading older page: %d <= %d", a.prs.detail.timelineRev, prevTimelineRev)
+	}
+	if got := mdCalls.Load(); got != 0 {
+		t.Fatalf("loading older timeline page re-invoked conclusion renderMD %d times", got)
+	}
+
+	// 3. Updating draft publication/takeover state updates header and conclusion immediately.
+	for i := range a.snap.Items {
+		if a.snap.Items[i].Key == "example/chat#7" && a.snap.Items[i].Draft != nil {
+			ds := *a.snap.Items[i].Draft
+			ds.PublishStatus = engine.PublicationDeferred
+			ds.CanTakeOver = true
+			ds.TakeoverSupported = true
+			a.snap.Items[i].Draft = &ds
+		}
+	}
+	syncFrame(a, tt)
+	if !tt.HasText(a.T("pr.takeover")) {
+		t.Fatalf("expected takeover button after deferred publication update: %q", tt.Texts())
+	}
+
+	// 4. Switching PRs renders the newly selected PR immediately.
+	a.openPR("acme/web-app", 4616)
+	framesUntil(t, tt, func() bool {
+		return a.prs.selected == "acme/web-app#4616" && tt.HasText("acme/web-app#4616")
+	})
+	settleFrames(tt)
 }

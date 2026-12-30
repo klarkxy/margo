@@ -179,9 +179,16 @@ func (app *App) directionRows(d *prDetails, attempt string, plan []review.LiveDi
 			}
 		}
 		if len(rows) > 0 {
-			app.collapsible(key, app.Tf(name, len(rows)), open, func() {
-				ui.Column().Style(fillW).Children(func() { draw(rows, key) })
+			sig := app.disclosureSignal(open)
+			ui.Watch(sig.Get, func(v, prev bool) {
+				if v != prev {
+					*open = v
+					app.bump()
+				}
 			})
+			ui.Collapsible(app.Tf(name, len(rows)), sig, func() {
+				ui.Column().Style(fillW).Children(func() { draw(rows, key) })
+			}).Key(key).Style(fillW)
 		}
 	}
 	ui.Column().Style(fillW).Children(func() {

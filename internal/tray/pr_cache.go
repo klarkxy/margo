@@ -23,10 +23,19 @@ type prCacheClient interface {
 // Entries live with one PR detail and its timeline revision. The empty key
 // covers all recorded attempts, independently of the timeline cursor.
 type prCacheState struct {
-	key               state.PRKey
-	epoch, generation uint64
-	entries           map[string]*prCacheEntry
-	unsupported       bool
+	key                    state.PRKey
+	epoch, generation      uint64
+	summaryRev, attemptRev uint64
+	entries                map[string]*prCacheEntry
+	unsupported            bool
+}
+
+func (c *prCacheState) bump(id string) {
+	if id == "" {
+		c.summaryRev++
+	} else {
+		c.attemptRev++
+	}
 }
 
 type prCacheEntry struct {
@@ -67,19 +76,23 @@ func (a *App) loadPRCache(d *prDetails, id string) *prCacheEntry {
 		}
 		if !a.snap.Online || a.snap.accountPending || !c.matches(a.snap) || !sameLogin(a.identity(), d.account) {
 			delete(c.entries, id)
+			c.bump(id)
 			return
 		}
 		entry.loading = false
 		var apiErr *api.Error
 		if id == "" && errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound {
 			c.unsupported = true
+			c.bump(id)
 			return
 		}
 		if err != nil || !strings.EqualFold(result.PR, d.key) || result.AttemptID != id {
 			entry.failed = true
+			c.bump(id)
 			return
 		}
 		entry.detail = result
+		c.bump(id)
 	}))
 	return entry
 }
@@ -244,6 +257,7 @@ func (a *App) cacheCounts(d *prDetails, id string, v api.PRCacheDetail, entry *p
 	} else if entry != nil && entry.failed {
 		actionButton(a.T("prcache.retry"), func() {
 			delete(d.cache.entries, id)
+			d.cache.bump(id)
 			a.bump()
 		})
 	}
