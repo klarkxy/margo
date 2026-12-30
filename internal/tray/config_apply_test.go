@@ -230,17 +230,29 @@ func TestInlineEditDoesNotAutoSaveManualOrPreviousAccountDraft(t *testing.T) {
 				// Simulate an assistant proposal or rule form draft in cfg.work.
 				a.cfg.work.Concurrency = 3
 				a.cfg.work.Timeout = "25m"
+				a.cfg.manualDraft = true
 			} else {
 				// Previous account had an unapplied inline edit, then account epoch changed.
 				a.changeSetting(func() { a.cfg.work.Timeout = "30m" })
-				a.drain()
-				f.saveErr = errors.New("offline")
-				a.cfg.work.Timeout = "31m"
-				a.applyConfigEdits()
 				settle(t, a, func() bool { return !a.isBusy("config.save") })
+				f.mu.Lock()
+				f.saveErr = errors.New("offline")
+				f.mu.Unlock()
+				a.changeSetting(func() { a.cfg.work.Timeout = "31m" })
+				settle(t, a, func() bool { return !a.isBusy("config.save") })
+				f.mu.Lock()
 				f.saveErr = nil
+				f.mu.Unlock()
+				a.mu.Lock()
 				a.snap.accountEpoch++
+				if a.last != nil {
+					a.last.accountEpoch = a.snap.accountEpoch
+				}
+				a.mu.Unlock()
 				a.resetAccountUI("reviewer-b")
+			}
+			if !a.configReady() {
+				t.Fatalf("%s: expected configReady before inline toggle", mode)
 			}
 			beforeCalls := 0
 			f.mu.Lock()
@@ -419,6 +431,18 @@ func TestFormDialogSurvivesUnrelatedInFlightInlineSave(t *testing.T) {
 		t.Fatalf("unrelated inline save closed provider dialog: edit=%v name=%q rev=%q cfgRev=%q",
 			a.models.provider.edit, a.models.provider.draft.Name, a.models.provider.rev, a.cfg.revision)
 	}
+	// Scope-affecting inline save must NOT advance rule preview revision.
+	a.repos.rule.showPreview = true
+	a.repos.rule.rev = a.cfg.revision
+	prevBase := a.cfg.base
+	nextCfg := cloneConfig(prevBase)
+	nextCfg.Watch.IncludeForks = !prevBase.Watch.IncludeForks
+	prevRev := a.cfg.revision
+	a.cfg.revision = prevRev + "+1"
+	a.advanceUnchangedFormRevisions(prevRev, prevBase, nextCfg)
+	if a.repos.rule.rev == a.cfg.revision {
+		t.Fatal("scope-affecting inline save should not advance rule preview revision")
+	}
 }
 
 type staleEpochClient struct {
@@ -465,6 +489,47 @@ func TestOldEpochSaveFailureDoesNotDropNewEpochQueuedEdit(t *testing.T) {
 	settle(t, a, func() bool { return !a.isBusy("config.save") })
 	if a.cfg.dirty() || !a.cfg.base.Logs.Debug {
 		t.Fatalf("old epoch completion dropped new epoch edit: dirty=%v debug=%v err=%q", a.cfg.dirty(), a.cfg.base.Logs.Debug, a.cfg.saveErr)
+	}
+}
+
+func TestOldEpochSaveSuccessDoesNotDropNewEpochQueuedEdit(t *testing.T) {
+	f := sampleClient()
+	a := newTestApp(f)
+	a.drain()
+	c := &orderedConfigClient{fakeClient: f, start: make(chan store.Config, 4), release: make(chan struct{})}
+	a.client = c
+
+	a.changeSetting(func() { a.cfg.work.Timeout = "12m" })
+	<-c.start
+
+	// Reconnect into a new account epoch while old save is still in flight.
+	a.mu.Lock()
+	a.snap.accountEpoch++
+	if a.last != nil {
+		a.last.accountEpoch = a.snap.accountEpoch
+	}
+	a.mu.Unlock()
+	a.resetAccountUI("reviewer")
+	a.cfg.discard()
+	a.changeSetting(func() { a.cfg.work.Logs.Debug = true })
+	if a.cfg.queued == nil {
+		t.Fatal("expected new-epoch edit to queue while old save is busy")
+	}
+
+	// Old save succeeds (storing pendingSave); queued new-epoch edit must stay preserved.
+	close(c.release)
+	settle(t, a, func() bool { return !a.isBusy("config.save") })
+	if a.cfg.pendingSave == nil || a.cfg.queued == nil {
+		t.Fatalf("expected pendingSave and preserved queued edit, got pendingSave=%v queued=%v", a.cfg.pendingSave, a.cfg.queued)
+	}
+	// Next poll reconciles pendingSave and flushes the queued new-epoch edit.
+	if _, err := a.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	a.drain()
+	settle(t, a, func() bool { return !a.isBusy("config.save") })
+	if a.cfg.dirty() || !a.cfg.base.Logs.Debug {
+		t.Fatalf("new-epoch edit not flushed after pendingSave reconciled: dirty=%v debug=%v err=%q", a.cfg.dirty(), a.cfg.base.Logs.Debug, a.cfg.saveErr)
 	}
 }
 

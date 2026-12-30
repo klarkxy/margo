@@ -85,7 +85,8 @@ func (a *App) advanceUnchangedFormRevisions(prevRev string, prevBase, next store
 	if e := &a.repos.rule; e.rev == prevRev &&
 		reflect.DeepEqual(prevBase.Routes, next.Routes) &&
 		reflect.DeepEqual(prevBase.People, next.People) &&
-		reflect.DeepEqual(prevBase.Pools, next.Pools) {
+		reflect.DeepEqual(prevBase.Pools, next.Pools) &&
+		(!e.showPreview || !affectsScope(prevBase, next)) {
 		e.rev = nextRev
 	}
 }

@@ -126,7 +126,13 @@ func (a *App) settingInput(input *ui.TextInputElement, change func()) {
 	})
 	input.OnSubmit(finish).OnFocusLeave(finish).OnChange(func() {
 		if edit == nil || a.cfg.typing != edit {
-			edit = a.currentEdit()
+			if prev := a.cfg.typing; prev != nil && prev != edit && prev.epoch == a.snap.accountEpoch {
+				// Another input was unmounted before its deferred cleanup ran;
+				// inherit its pre-edit snapshot so auto-apply is preserved.
+				edit = prev
+			} else {
+				edit = a.currentEdit()
+			}
 			a.cfg.typing = edit
 		}
 		change()
@@ -175,11 +181,11 @@ func (a *App) flushConfigEdits() {
 		d.queued = nil
 		return
 	}
-	if d.confirm != nil || d.pendingSave != nil || d.manualDraft || d.pendingRevert {
+	if d.confirm != nil || d.manualDraft || d.pendingRevert {
 		d.queued = nil
 		return
 	}
-	if a.isBusy("config.save") || a.isBusy("config.preview") {
+	if d.pendingSave != nil || a.isBusy("config.save") || a.isBusy("config.preview") {
 		return
 	}
 	if !a.matchesEdit(edit) {
