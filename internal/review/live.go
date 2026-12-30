@@ -52,6 +52,7 @@ type LiveStreamPacket struct {
 }
 
 type LiveWorker struct {
+	PassID       uint64      `json:"pass_id,omitempty"`
 	ID           string      `json:"id"`
 	AttemptID    string      `json:"attempt_id"`
 	PR           string      `json:"pr"`
@@ -291,6 +292,9 @@ func (t *LiveTracker) StartWorker(attemptID, pr, name, kind, label, homeModel st
 		},
 		activeTools: map[string]string{},
 		subs:        map[uint64]chan LiveStreamPacket{},
+	}
+	if plan := t.plans[attemptID]; kind == "reviewer" && len(plan) > 0 {
+		rec.meta.PassID = plan[0].PassID
 	}
 	rec.addEntryLocked(LiveStreamEntry{
 		At:   now,

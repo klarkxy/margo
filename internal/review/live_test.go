@@ -45,6 +45,34 @@ func TestLiveDirectionsSurviveWorkerEviction(t *testing.T) {
 	}
 }
 
+func TestLiveDirectionPassSurvivesWorkerEviction(t *testing.T) {
+	tracker := NewLiveTracker()
+	now := time.Now()
+	tracker.now = func() time.Time { return now }
+	seen := map[uint64]bool{}
+	for pass := range 3 {
+		clearPlan := tracker.trackDirections("run", []Direction{{Name: "scope"}})
+		d := tracker.Directions("run")[0]
+		if d.PassID == 0 || seen[d.PassID] {
+			t.Fatalf("pass %d reused a plan identity: %+v", pass, d)
+		}
+		seen[d.PassID] = true
+		w := tracker.StartWorker("run", "acme/app#1", d.WorkerName, "reviewer", d.Label, "example/model")
+		w.Finish(nil)
+		meta, _, _, _, ok := tracker.Subscribe(w.id)
+		if !ok || meta.PassID != d.PassID || pass == 0 && meta.ID != "run:reviewer-d1" {
+			t.Fatalf("pass %d worker = %+v, plan = %+v", pass, meta, d)
+		}
+		clearPlan()
+		if pass == 1 {
+			now = now.Add(2 * time.Minute)
+			if len(tracker.Snapshot()) != 0 {
+				t.Fatal("replays did not expire")
+			}
+		}
+	}
+}
+
 func TestWorkerPoolSnapshotReportsBucketsAndWaiters(t *testing.T) {
 	pool := NewWorkerPool(3)
 	pool.SetPolicy(

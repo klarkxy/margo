@@ -16,10 +16,15 @@ import (
 func (a *App) dialogButtons(open *bool, label string, enabled func() bool, danger bool, onConfirm func()) {
 	ui.Row().Style(fillW, s.Justify(s.End), s.Align(s.Center), s.Gap(sp2), s.Margin(sp2, 0, 0, 0)).Children(func() {
 		ghostButton(a.T("common.cancel"), func() {
+			a.models.pickerCommit = nil
+			a.models.pickerBlocked = false
 			*open = false
 			a.bump()
 		})
 		doConfirm := func() {
+			if !a.commitActiveModelPicker() {
+				return
+			}
 			*open = false
 			if onConfirm != nil {
 				onConfirm()
@@ -51,8 +56,7 @@ func (a *App) modal(title string, open *bool, content func()) {
 	}, content)
 }
 
-// formDialog mounts a responsive dialog (up to 610 DIP wide) with scrollable
-// body and CrychicUI Cancel / Save action buttons.
+// formDialog keeps the actions visible while longer forms scroll.
 func (a *App) formDialog(title string, open *bool, body func(), accept string, valid func() bool, save func()) {
 	openSig := bindSignal(a, open)
 	ui.Watch(openSig.Get, func(v, prev bool) {
@@ -73,9 +77,9 @@ func (a *App) formDialog(title string, open *bool, body func(), accept string, v
 				ui.Column().Style(fillW, s.Gap(sp1), s.Padding(0, sp2, sp2, 0)).Children(body)
 			}).Style(
 				fillW,
-				s.MaxHeight(func() s.Length { return s.Px(min(540, max(200, size.Get().Height-190))) }),
+				s.MaxHeight(func() s.Length { return s.Px(min(580, max(200, size.Get().Height-156))) }),
 			)
-			a.dialogButtons(open, accept, valid, false, save)
+			a.dialogButtons(open, accept, valid, false, func() { a.changeSetting(save) })
 		})
 	})
 }
@@ -114,8 +118,7 @@ func selectChoice(a *App, label string, value *string, choices []choice) ui.Elem
 	selSig := bindValue(a, func() string { return labelFor(*value) })
 	return cuiChoice.Dropdown(label, labels, selSig).Style(grow1, s.MaxWidth(320)).OnChange(func() {
 		if i := slices.Index(labels, selSig.Peek()); i >= 0 {
-			*value = choices[i].value
-			a.bump()
+			a.changeSetting(func() { *value = choices[i].value })
 		}
 	})
 }
@@ -145,8 +148,7 @@ func (a *App) tokensField(key string, value *[]string, options []string) {
 	sig := bindStrings(a, value)
 	fieldRow(label, a.T("field.enter"), func() {
 		ui.TokenField(sig, options).Label(label).Key(key).Style(grow1).OnChange(func() {
-			*value = slices.Clone(sig.Peek())
-			a.bump()
+			a.changeSetting(func() { *value = slices.Clone(sig.Peek()) })
 		})
 	})
 }
@@ -164,18 +166,20 @@ func (a *App) budgetField(key string, value *int64, inherited int64) {
 	}
 	sig := bindValue(a, format)
 	fieldRow(a.T("field.tokens"), "", func() {
-		ui.TextInput(sig).Placeholder(a.Tf("common.defaultV", placeholder)).
-			Key(key).Label(a.T("field.tokens")).Style(grow1, s.MaxWidth(260)).
-			OnChange(func() {
-				txt := strings.TrimSpace(sig.Peek())
-				if txt == "" {
-					*value = 0
-					a.bump()
-				} else if n, err := strconv.ParseInt(txt, 10, 64); err == nil && n >= 0 {
-					*value = n
-					a.bump()
-				}
-			})
+		input := ui.TextInput(sig).Placeholder(a.Tf("common.defaultV", placeholder))
+		input.Key(key).Label(a.T("field.tokens")).Style(grow1, s.MaxWidth(260))
+		a.settingInput(input, func() {
+			txt := strings.TrimSpace(sig.Peek())
+			if txt == "" {
+				*value = 0
+				a.bump()
+			} else if n, err := strconv.ParseInt(txt, 10, 64); err == nil && n >= 0 {
+				*value = n
+				a.bump()
+			} else {
+				sig.Set(format())
+			}
+		})
 		resetMark(a, func() bool { a.watch(); return *value != 0 }, func() {
 			*value = 0
 			a.bump()
@@ -214,12 +218,17 @@ func init() {
 		"field.tokens":    {"每日 Token 预算", "Daily token budget", "一日のトークン予算"},
 		"field.enter":     {"输入一项后按回车确认", "Press Enter to add each item", "入力後 Enter で追加"},
 		"field.timeout":   {"审查时限", "Review time limit", "レビュー制限時間"},
-		"field.idle":      {"空闲超时", "Idle timeout", "アイドル時間"},
-		"field.lines":     {"变更行数上限", "Changed line limit", "変更行数の上限"},
-		"field.globs":     {"生成文件模式", "Generated file patterns", "生成ファイルのパターン"},
-		"field.auto":      {"自动发布", "Auto-publish", "自動公開"},
-		"field.duration":  {"使用时长格式，例如 30s、10m 或 1h", "Use a duration such as 30s, 10m or 1h", "30s、10m、1h などの時間を入力"},
-		"field.model":     {"审查模型", "Review model", "レビューモデル"},
+
+		"field.autoTime":      {"自动分配", "Automatic", "自動配分"},
+		"field.noReviewLimit": {"无单独审查时限", "No separate review limit", "レビュー単独の制限なし"},
+		"field.timeoutHelp":   {"可填 30m 等时长。后台审查默认使用准备后剩余时间的 80%。填 0s 可取消审查阶段的时限，任务总时限仍然有效。", "Enter a duration such as 30m. Background reviews default to 80% of the time left after preparation. Use 0s to remove the review limit. The job deadline still applies.", "30m などの時間を指定します。バックグラウンドでは準備後の残り時間の 80% をレビューに割り当てます。0s でレビュー単独の制限を解除してもジョブ全体の制限は残ります。"},
+
+		"field.idle":     {"空闲超时", "Idle timeout", "アイドル時間"},
+		"field.lines":    {"变更行数上限", "Changed line limit", "変更行数の上限"},
+		"field.globs":    {"生成文件模式", "Generated file patterns", "生成ファイルのパターン"},
+		"field.auto":     {"自动发布", "Auto-publish", "自動公開"},
+		"field.duration": {"使用时长格式，例如 30s、10m 或 1h", "Use a duration such as 30s, 10m or 1h", "30s、10m、1h などの時間を入力"},
+		"field.model":    {"审查模型", "Review model", "レビューモデル"},
 	})
 }
 

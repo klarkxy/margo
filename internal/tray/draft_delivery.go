@@ -12,6 +12,7 @@ import (
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/repopath"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
@@ -106,6 +107,11 @@ func (a *App) findingChoice(it PRItem, d *prDetails, f finding.Finding) {
 	})
 }
 
+func matchesDraftAttempt(st *store.DraftSummary, at *engine.AttemptView) bool {
+	return at != nil && at.DraftID == st.ID &&
+		(at.Head == "" || st.HeadSHA == "" || strings.EqualFold(at.Head, st.HeadSHA))
+}
+
 // Summary fields take priority. Older servers expose the retry time only on
 // the attempt. Never use a different draft's latest publication for this row.
 func draftPublication(it PRItem, d *prDetails) state.Publication {
@@ -115,7 +121,7 @@ func draftPublication(it PRItem, d *prDetails) state.Publication {
 	}
 	pub := state.Publication{Status: st.PublishStatus, Reason: st.PublishReason, RetryAt: st.PublishRetryAt}
 	match := func(at *engine.AttemptView) bool {
-		if at == nil || at.DraftID != st.ID || at.Publish == nil || at.Head != "" && st.HeadSHA != "" && !strings.EqualFold(at.Head, st.HeadSHA) {
+		if !matchesDraftAttempt(st, at) || at.Publish == nil {
 			return false
 		}
 		if pub.Status == "" {
@@ -136,6 +142,62 @@ func draftPublication(it PRItem, d *prDetails) state.Publication {
 		}
 	}
 	return pub
+}
+
+// A manual trigger on the summary alone does not rule out CLI opt-in.
+// The attempt omits all-default params, but always preserves FollowAutoPost.
+func manualDraftOnly(it PRItem, d *prDetails) bool {
+	st := it.Draft
+	if it.Kind != kindDraft || it.Historical || st == nil || st.ID == "" ||
+		st.Trigger != "" && st.Trigger != string(policy.TriggerManual) {
+		return false
+	}
+	var manual, optedIn bool
+	check := func(at *engine.AttemptView) {
+		if matchesDraftAttempt(st, at) {
+			manual = manual || at.Trigger == policy.TriggerManual
+			optedIn = optedIn || at.Params != nil && at.Params.FollowAutoPost
+		}
+	}
+	check(it.View.Last)
+	if cur := it.View.Current; cur != nil {
+		check(cur.Latest)
+	}
+	if d != nil {
+		for _, e := range d.timeline.Events {
+			check(e.Attempt)
+		}
+	}
+	return manual && !optedIn
+}
+
+func (a *App) draftStatusChip(it PRItem) (string, tone) {
+	st := it.Draft
+	if st == nil {
+		return a.T("delivery.draft"), toneAccent
+	}
+	pub := draftPublication(it, nil)
+	switch {
+	case st.HasPublishIntent || pub.Reconcile:
+		return a.T("queue.unconfirmed"), toneAccent
+	case pub.Status == "failed":
+		return a.T("delivery.postFailed"), toneDanger
+	case pub.Status == engine.PublicationDeferred:
+		return a.T("delivery.postDeferred"), toneInfo
+	case pub.Status == "skipped" && pub.Reason == engine.ReasonDraftIncomplete:
+		return a.T("delivery.incompleteHold"), toneWarning
+	case pub.Status == "skipped":
+		return a.T("delivery.postSkipped"), toneNeutral
+	case st.PendingRecheckCount > 0:
+		return a.T("delivery.recheck.pending"), toneWarning
+	case st.Incomplete || st.Coverage.IsIncomplete() ||
+		st.CoverageStatus == store.CoveragePartial || st.CoverageStatus == store.CoverageFailed:
+		return a.T("delivery.incomplete"), toneWarning
+	case pub.Status == "" && manualDraftOnly(it, nil):
+		return a.T("delivery.draftOnly"), toneAccent
+	default:
+		return a.T("delivery.draft"), toneAccent
+	}
 }
 
 func (a *App) publishReason(code string) string {
@@ -221,6 +283,8 @@ func (a *App) publicationStatus(it PRItem, d *prDetails) {
 			line += " · " + plan
 		}
 		muted(line).Style(fillW).Selectable()
+	case pub.Status == "" && manualDraftOnly(it, d):
+		muted(a.T("delivery.manualReason")).Style(fillW).Selectable()
 	}
 }
 

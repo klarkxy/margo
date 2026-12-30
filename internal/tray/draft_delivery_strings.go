@@ -2,6 +2,14 @@ package tray
 
 func init() {
 	register(map[string]msg{
+		"delivery.draft":                         {"草稿", "Draft", "下書き"},
+		"delivery.draftOnly":                     {"仅草稿", "Draft only", "下書きのみ"},
+		"delivery.manualReason":                  {"本次手动审查只生成草稿，不自动发布。", "This manual review was set to create a draft without posting it.", "今回の手動レビューは下書きのみを作成し、自動公開しません。"},
+		"delivery.incomplete":                    {"审查不完整", "Incomplete review", "レビュー未完了"},
+		"delivery.incompleteHold":                {"不完整 · 停发", "Incomplete · Skipped", "未完了・公開見送り"},
+		"delivery.postDeferred":                  {"自动发布延后", "Auto-post deferred", "自動公開を延期"},
+		"delivery.postSkipped":                   {"跳过自动发布", "Auto-post skipped", "自動公開をスキップ"},
+		"delivery.postFailed":                    {"发布失败", "Post failed", "公開失敗"},
 		"notify.partial":                         {"%s 仅发布了部分行内评论，最终结论未发送。", "Only some inline comments were posted for %s. The final verdict was not sent.", "%s の行内コメントは一部のみ公開され、最終判定は未送信です。"},
 		"delivery.partialLabel":                  {"部分发布", "Partially posted", "一部公開"},
 		"delivery.partial":                       {"仅部分行内评论已发布。最终结论未发送，复核决定未生效。", "Only some inline comments were posted. The final verdict was not sent and recheck decisions were not applied.", "一部の行内コメントのみ公開されました。最終判定は未送信で、再確認の結果は反映されていません。"},

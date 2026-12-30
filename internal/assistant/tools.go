@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"unicode/utf8"
@@ -14,15 +15,22 @@ import (
 
 const maxToolOutputBytes = 16 * 1024
 
+var (
+	// ErrNotCommitted marks a canceled backend operation that never reached commit.
+	ErrNotCommitted = errors.New("operation canceled before commit")
+)
+
 type toolOutcome struct {
-	Suggestion *QueueSuggestion
-	Summary    string
-	Changes    []FieldChange
-	Output     string
-	IsError    bool
-	Confirm    *ConfirmInfo
-	Pending    *pendingAction
-	Mutated    bool // true when service state/config changed so clients should refresh
+	Suggestion       *QueueSuggestion
+	Summary          string
+	Changes          []FieldChange
+	Output           string
+	IsError          bool
+	Err              error
+	OutcomeUncertain bool
+	Confirm          *ConfirmInfo
+	Pending          *pendingAction
+	Mutated          bool // true when service state/config changed so clients should refresh
 }
 
 func toolDefs() []llm.ToolDef {
@@ -50,7 +58,7 @@ func toolDefs() []llm.ToolDef {
 				"worker_concurrency":{"type":"integer","minimum":0,"description":"Maximum concurrent review workers (0 for automatic)."},
 				"process_priority":{"type":"string","enum":["low","normal"],"description":"Background process priority."},
 				"max_lines":{"type":"integer","minimum":0,"description":"Maximum changed lines per PR (0 for unlimited)."},
-				"timeout":{"type":"string","description":"Per-review timeout duration, e.g. 30m (empty/cleared for unlimited)."},
+				"timeout":{"type":"string","description":"Per-review time limit, e.g. 30m. Clearing restores automatic timing (background reviews use 80% of the time remaining after preparation). Use 0s for no separate review limit. The job deadline still applies."},
 				"idle_timeout":{"type":"string","description":"Model stream idle timeout duration, e.g. 2m."},
 				"inline_min_severity":{"type":"string","enum":["critical","error","warning","info"],"description":"Minimum severity posted as inline PR comments."},
 				"conservative_filter":{"type":"boolean","description":"Enable conservative secondary filtering."},
@@ -62,8 +70,8 @@ func toolDefs() []llm.ToolDef {
 				"watch_wait_for_checks":{"type":"boolean","description":"Wait for GitHub CI checks before starting automatic reviews."},
 				"watch_followup":{"type":"boolean","description":"Enable follow-up reviews on PR comments/updates."},
 				"watch_auto_post":{"type":"boolean","description":"Enable or disable global automatic posting to GitHub."},
-				"limit_per_hour":{"type":"integer","minimum":0,"description":"Max automatic reviews started per hour (0 for default/unlimited)."},
-				"limit_per_day":{"type":"integer","minimum":0,"description":"Max automatic reviews started per 24 hours."},
+				"limit_per_hour":{"type":"integer","minimum":0,"description":"Max automatic reviews started per hour (0 restores the default of 3)."},
+				"limit_per_day":{"type":"integer","minimum":0,"description":"Max automatic reviews started per 24 hours (0 restores the default of 20)."},
 				"limit_tokens_per_day":{"type":"integer","minimum":0,"description":"Daily token budget across automatic reviews (0 for unlimited)."},
 				"labels":{"type":"object","properties":{
 					"approved":{"type":"string"},
@@ -145,12 +153,12 @@ func toolDefs() []llm.ToolDef {
 			`{"type":"object","properties":{
 				"upsert_pool":{"type":"object","properties":{
 					"name":{"type":"string","description":"Pool name without @ prefix."},
-					"models":{"type":"array","items":{"type":"string"},"description":"Ordered provider/model entries."},
-					"strategy":{"type":"string","enum":["failover","round_robin"]},
+					"models":{"type":"array","items":{"type":"string"},"description":"Ordered provider/model entries. Required for new pools. Omit to keep existing members."},
+					"strategy":{"type":"string","enum":["","failover","round_robin"]},
 					"overflow":{"type":"boolean"},
 					"effort":{"type":"string","enum":["","low","medium","high"]},
 					"idle_timeout":{"type":"string"}
-				},"required":["name","models"]},
+				},"required":["name"]},
 				"delete_pool":{"type":"string","description":"Pool name to remove (without @). Requires confirmation."},
 				"upsert_model_settings":{"type":"object","properties":{
 					"model":{"type":"string","description":"Model reference (provider/model or model ID)."},
@@ -254,6 +262,7 @@ func errOutcome(err error) toolOutcome {
 		Summary: msg,
 		Output:  marshalToolJSON(map[string]any{"error": msg}),
 		IsError: true,
+		Err:     err,
 	}
 }
 
@@ -457,21 +466,28 @@ func (s *toolSession) toolManageQueue(ctx context.Context, raw json.RawMessage) 
 		}
 		return toolOutcome{Summary: "Review in workbench", Suggestion: &intent, Output: marshalToolJSON(map[string]any{"status": "suggested", "executed": false, "action": in.Action})}
 	}
+	queueErrOutcome := func(err error) toolOutcome {
+		out := errOutcome(err)
+		if ctx.Err() != nil && errors.Is(err, ctx.Err()) && !errors.Is(err, ErrNotCommitted) {
+			out.OutcomeUncertain = true
+		}
+		return out
+	}
 	switch in.Action {
 	case "pause_watch":
 		if err := s.backend.SetPaused(ctx, true); err != nil {
-			return errOutcome(err)
+			return queueErrOutcome(err)
 		}
 		return toolOutcome{Summary: "Paused automatic watching", Output: `{"status":"paused"}`, Mutated: true}
 	case "resume_watch":
 		if err := s.backend.SetPaused(ctx, false); err != nil {
-			return errOutcome(err)
+			return queueErrOutcome(err)
 		}
 		return toolOutcome{Summary: "Resumed automatic watching", Output: `{"status":"resumed"}`, Mutated: true}
 	case "request_review":
 		key, id, err := s.backend.RequestReview(ctx, in.PR, params)
 		if err != nil {
-			return errOutcome(err)
+			return queueErrOutcome(err)
 		}
 		return toolOutcome{
 			Summary: "Queued review for " + key,
@@ -481,7 +497,7 @@ func (s *toolSession) toolManageQueue(ctx context.Context, raw json.RawMessage) 
 	case "retry_review":
 		key, id, err := s.backend.RetryReview(ctx, in.PR, params)
 		if err != nil {
-			return errOutcome(err)
+			return queueErrOutcome(err)
 		}
 		return toolOutcome{
 			Summary: "Retried review for " + key,
@@ -491,12 +507,12 @@ func (s *toolSession) toolManageQueue(ctx context.Context, raw json.RawMessage) 
 	case "batch_retry_failed":
 		res, err := s.backend.BatchRetryFailed(ctx, strings.TrimSpace(in.Repo))
 		if err != nil {
-			return errOutcome(err)
+			return queueErrOutcome(err)
 		}
 		return toolOutcome{Summary: "Started batch retry for failed PRs", Output: marshalToolJSON(res), Mutated: true}
 	case "cancel_review":
 		if err := s.backend.CancelReview(ctx, in.PR); err != nil {
-			return errOutcome(err)
+			return queueErrOutcome(err)
 		}
 		return toolOutcome{
 			Summary: "Canceled review for " + in.PR,
@@ -506,7 +522,7 @@ func (s *toolSession) toolManageQueue(ctx context.Context, raw json.RawMessage) 
 	case "refresh_watch":
 		res, err := s.backend.RefreshWatch(ctx)
 		if err != nil {
-			return errOutcome(err)
+			return queueErrOutcome(err)
 		}
 		return toolOutcome{Summary: "Requested repository scan", Output: marshalToolJSON(res), Mutated: true}
 	default:
@@ -534,25 +550,7 @@ func (s *toolSession) toolManageDraft(ctx context.Context, msgID, toolID string,
 			return errOutcome(err)
 		}
 		confirmID := newID("cfm")
-		details := []string{
-			"PR: " + prep.PR,
-			"Account: @" + prep.ExpectedLogin,
-			fmt.Sprintf("Findings: %d (%d inline comment(s))", prep.FindingsCount, prep.InlineCount),
-		}
-		if prep.Incomplete {
-			details = append(details, "Warning: this review draft is incomplete.")
-		}
-		if prep.BodyPreview != "" {
-			details = append(details, prep.BodyPreview)
-		}
-		info := &ConfirmInfo{
-			ID:      confirmID,
-			Action:  ConfirmActionPostDraft,
-			Title:   "Confirm publishing review to GitHub",
-			Summary: fmt.Sprintf("Publish draft %s to %s as @%s.", prep.DraftID, prep.PR, prep.ExpectedLogin),
-			Details: details,
-			Danger:  false,
-		}
+		info := postDraftConfirmInfo(confirmID, prep)
 		return toolOutcome{
 			Summary: "Awaiting confirmation to publish " + prep.PR,
 			Output:  marshalToolJSON(map[string]any{"status": "pending_confirmation", "confirm_id": confirmID, "pr": prep.PR, "account": prep.ExpectedLogin, "findings": prep.FindingsCount}),
@@ -571,14 +569,7 @@ func (s *toolSession) toolManageDraft(ctx context.Context, msgID, toolID string,
 			return errOutcome(err)
 		}
 		confirmID := newID("cfm")
-		info := &ConfirmInfo{
-			ID:      confirmID,
-			Action:  ConfirmActionDiscardDraft,
-			Title:   "Confirm discarding review draft",
-			Summary: fmt.Sprintf("Discard draft %s for %s.", prep.DraftID, prep.PR),
-			Details: []string{"PR: " + prep.PR, "Draft: " + prep.DraftID},
-			Danger:  true,
-		}
+		info := discardDraftConfirmInfo(confirmID, prep)
 		return toolOutcome{
 			Summary: "Awaiting confirmation to discard draft " + prep.DraftID,
 			Output:  marshalToolJSON(map[string]any{"status": "pending_confirmation", "confirm_id": confirmID, "pr": prep.PR, "draft_id": prep.DraftID}),
@@ -608,14 +599,7 @@ func (s *toolSession) toolAcceptInvitation(ctx context.Context, msgID, toolID st
 		return errOutcome(err)
 	}
 	confirmID := newID("cfm")
-	info := &ConfirmInfo{
-		ID:      confirmID,
-		Action:  ConfirmActionAcceptInvite,
-		Title:   "Confirm accepting repository invitation",
-		Summary: fmt.Sprintf("Accept GitHub invitation to %s as @%s.", prep.Repo, prep.ExpectedLogin),
-		Details: []string{"Repository: " + prep.Repo, "Account: @" + prep.ExpectedLogin},
-		Danger:  false,
-	}
+	info := acceptInvitationConfirmInfo(confirmID, prep)
 	return toolOutcome{
 		Summary: "Awaiting confirmation to accept invitation for " + prep.Repo,
 		Output:  marshalToolJSON(map[string]any{"status": "pending_confirmation", "confirm_id": confirmID, "repo": prep.Repo, "account": prep.ExpectedLogin}),
@@ -627,5 +611,49 @@ func (s *toolSession) toolAcceptInvitation(ctx context.Context, msgID, toolID st
 			Action:     ConfirmActionAcceptInvite,
 			Invitation: prep,
 		},
+	}
+}
+
+func postDraftConfirmInfo(confirmID string, prep *PreparedPost) *ConfirmInfo {
+	details := []string{
+		"PR: " + prep.PR,
+		"Account: @" + prep.ExpectedLogin,
+		fmt.Sprintf("Findings: %d (%d inline comment(s))", prep.FindingsCount, prep.InlineCount),
+	}
+	if prep.Incomplete {
+		details = append(details, "Warning: this review draft is incomplete.")
+	}
+	if prep.BodyPreview != "" {
+		details = append(details, prep.BodyPreview)
+	}
+	return &ConfirmInfo{
+		ID:      confirmID,
+		Action:  ConfirmActionPostDraft,
+		Title:   "Confirm publishing review to GitHub",
+		Summary: fmt.Sprintf("Publish draft %s to %s as @%s.", prep.DraftID, prep.PR, prep.ExpectedLogin),
+		Details: details,
+		Danger:  false,
+	}
+}
+
+func discardDraftConfirmInfo(confirmID string, prep *PreparedDiscard) *ConfirmInfo {
+	return &ConfirmInfo{
+		ID:      confirmID,
+		Action:  ConfirmActionDiscardDraft,
+		Title:   "Confirm discarding review draft",
+		Summary: fmt.Sprintf("Discard draft %s for %s.", prep.DraftID, prep.PR),
+		Details: []string{"PR: " + prep.PR, "Draft: " + prep.DraftID},
+		Danger:  true,
+	}
+}
+
+func acceptInvitationConfirmInfo(confirmID string, prep *PreparedInvitation) *ConfirmInfo {
+	return &ConfirmInfo{
+		ID:      confirmID,
+		Action:  ConfirmActionAcceptInvite,
+		Title:   "Confirm accepting repository invitation",
+		Summary: fmt.Sprintf("Accept GitHub invitation to %s as @%s.", prep.Repo, prep.ExpectedLogin),
+		Details: []string{"Repository: " + prep.Repo, "Account: @" + prep.ExpectedLogin},
+		Danger:  false,
 	}
 }

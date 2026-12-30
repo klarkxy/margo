@@ -1,6 +1,8 @@
 package tray
 
 import (
+	"time"
+
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
@@ -43,8 +45,9 @@ type prDetails struct {
 	draft                                  store.Draft
 	dropped                                map[string]bool
 	opened                                 map[string]*bool
-	liveRow                                string
-	liveFolded                             bool
+	liveRow, liveReplay                    string
+	liveReplayStarted                      time.Time
+	liveGroup                              string
 }
 
 func (d *prDetails) expanded(key string) *bool { return d.disclosure(key, false) }

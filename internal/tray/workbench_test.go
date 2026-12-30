@@ -269,8 +269,8 @@ func TestRepositorySummaryAndAssistantHandoff(t *testing.T) {
 	if !tt.HasText(a.T("repo.mode")) || !tt.HasText(a.T("repo.adjustOne")) {
 		t.Fatalf("missing repo detail: %q", tt.Texts())
 	}
-	if a.cfg.dirty() {
-		t.Fatal("opening a repository changed the draft")
+	if a.cfg.dirty() || tt.HasExactText(a.T("repo.owners")) || tt.HasExactText(a.T("repo.forks")) {
+		t.Fatal("opening a repository changed the draft or mounted the scope editor")
 	}
 	click(t, tt, a.T("repo.adjustOne"))
 	if a.page != string(PageRepos) || !a.assistant.drawer || a.assistant.focus.Repo != "Acme/Web-App" || !strings.Contains(a.assistant.input, "Acme/Web-App") {
@@ -283,6 +283,7 @@ func TestRepositorySummaryAndAssistantHandoff(t *testing.T) {
 
 func TestRepositoryAndRuleInteraction(t *testing.T) {
 	client := sampleClient()
+	client.config.Config.Watch.AutoPost = false
 	app, tester := newWindow(t, client)
 	showScope(app, queueRunning)
 	syncFrame(app, tester)
@@ -293,7 +294,15 @@ func TestRepositoryAndRuleInteraction(t *testing.T) {
 		t.Fatalf("lost repository filter or kept an old queue filter: %s %s", app.prs.scope, app.prs.query)
 	}
 	click(t, tester, app.T("nav.repos"))
+	click(t, tester, app.T("rule.test"))
+	if !tester.HasExactText(app.T("rule.run")) || tester.HasExactText(app.T("rule.add")) || tester.HasExactText(app.T("rule.addPerson")) {
+		t.Fatal("repository rule testing must remain separate from editing")
+	}
 	click(t, tester, app.T("repo.rules"))
+	settleFrames(tester)
+	if app.page != string(PageSettings) || !app.settings.expanded["rules"] || !tester.HasExactText(app.T("rule.addPerson")) {
+		t.Fatal("rules link did not open the shared settings row")
+	}
 	click(t, tester, app.T("rule.add"))
 	if !app.repos.rule.edit {
 		t.Fatal("no rule editor")
@@ -301,12 +310,9 @@ func TestRepositoryAndRuleInteraction(t *testing.T) {
 	app.repos.rule.draft.Name = "review changes"
 	syncFrame(app, tester)
 	click(t, tester, app.T("common.done"))
-	if len(app.cfg.work.Routes) != 2 || !app.cfg.dirty() {
-		t.Fatal("rule not in draft")
-	}
-	click(t, tester, app.T("common.discard"))
-	if app.cfg.dirty() || len(app.cfg.work.Routes) != 1 || client.called("save config") {
-		t.Fatal("discard lost the original configuration or saved without confirmation")
+	waitForApplied(t, app, tester)
+	if app.cfg.dirty() || len(app.cfg.base.Routes) != 2 || !client.called("save config") {
+		t.Fatal("confirmed rule did not apply")
 	}
 }
 
@@ -333,7 +339,7 @@ func TestGroupedSettingsAndLocalTheme(t *testing.T) {
 	a, tt := newWindow(t, f)
 	defer a.stopAssistantStream()
 	click(t, tt, a.T("nav.settings"))
-	if !tt.HasText(a.T("set.models")) || !tt.HasText(a.T("set.github")) || !tt.HasText(a.T("set.search")) {
+	if !tt.HasText(a.T("overview.model")) || !tt.HasText(a.T("overview.post")) || !tt.HasText(a.T("set.search")) {
 		t.Fatalf("settings missing core sections: %q", tt.Texts())
 	}
 	if tt.HasText(a.T("field.plan")) || tt.HasText(a.T("field.timeout")) || tt.HasText(a.T("field.globs")) {
@@ -389,8 +395,12 @@ func TestReviewerIntervalRejectsInvalidText(t *testing.T) {
 	if a.cfg.work.ReviewerTurns.Interval != 7 {
 		t.Fatalf("valid edit failed: %q", tt.TextInputState().Text)
 	}
-	a.saveConfig()
-	settle(t, a, func() bool { return !a.isBusy("config.save") })
+	if f.called("save config") {
+		t.Fatal("saved an unfinished interval")
+	}
+	tt.Key(0, ui.KeyTab)
+	tt.Frame()
+	waitForApplied(t, a, tt)
 	if a.cfg.base.ReviewerTurns.Interval != 7 || !f.called("save config") {
 		t.Fatal("interval not saved")
 	}

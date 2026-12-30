@@ -42,10 +42,10 @@ func TestModelPoolAndProviderActions(t *testing.T) {
 	if !slices.Equal(a.cfg.work.Pools["rotation"].Models, []string{"deepseek/deepseek-reasoner"}) {
 		t.Fatal("pool not added", a.cfg.work.Pools)
 	}
-	if a.cfg.base.Pools["rotation"].Models != nil {
-		t.Fatal("edit changed base")
+	waitForApplied(t, a, tt)
+	if a.cfg.dirty() || !slices.Equal(a.cfg.base.Pools["rotation"].Models, []string{"deepseek/deepseek-reasoner"}) {
+		t.Fatal("confirmed pool did not apply")
 	}
-	click(t, tt, a.T("common.discard"))
 	a.jumpSettings("models")
 	syncFrame(a, tt)
 	if tt.HasText(a.T("model.test")) {
@@ -98,24 +98,42 @@ func TestDraftExclusionsSurviveNavigation(t *testing.T) {
 	}
 }
 
-func TestPoolAndDefaultModelDeferredSave(t *testing.T) {
-	f := sampleClient()
-	a, tt := newWindow(t, f)
-	a.jumpSettings("models")
-	syncFrame(a, tt)
-	tt.Frame()
-	a.cfg.work.Model = "deepseek/deepseek-chat"
-	syncFrame(a, tt)
-	if !a.cfg.dirty() {
-		t.Fatal("expected dirty draft after changing default model")
-	}
-	if f.called("save config") {
-		t.Fatal("editing saved configuration immediately")
-	}
-	click(t, tt, a.T("common.save"))
-	framesUntil(t, tt, func() bool { return !a.isBusy("config.save") })
-	if !f.called("save config") || a.cfg.dirty() {
-		t.Fatalf("save did not persist: %s", a.cfg.saveErr)
+func TestDefaultModelSelectionAppliesWithoutSave(t *testing.T) {
+	for _, how := range []string{"keyboard", "mouse"} {
+		t.Run(how, func(t *testing.T) {
+			f := sampleClient()
+			a, tt := newWindow(t, f)
+			a.jumpSettings("models")
+			syncFrame(a, tt)
+			settleFrames(tt)
+			label := a.T("field.model")
+			option := f.config.Config.Pools["daily"].Models[0]
+			click(t, tt, label)
+			tt.Type("chat")
+			tt.Frame()
+			if f.called("save config") || a.cfg.dirty() {
+				t.Fatal("typing a filter changed the default")
+			}
+			if how == "keyboard" {
+				tt.Key(0, ui.KeyEnter)
+				tt.Frame()
+			} else {
+				click(t, tt, option)
+			}
+			if !tt.Focused(label) || a.cfg.work.Model != option {
+				t.Fatalf("choice was not applied in the focused field: got %q, want %q", a.cfg.work.Model, option)
+			}
+			waitForApplied(t, a, tt)
+			if !f.called("save config") || a.cfg.dirty() || a.cfg.base.Model != option {
+				t.Fatalf("save did not persist: %s", a.cfg.saveErr)
+			}
+			tt.Key(0, ui.KeyTab)
+			tt.Frame()
+			waitForApplied(t, a, tt)
+			if a.cfg.revision != "rev-1+1" {
+				t.Fatalf("blur duplicated the write: %q", a.cfg.revision)
+			}
+		})
 	}
 }
 

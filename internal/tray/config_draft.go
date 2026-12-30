@@ -10,27 +10,30 @@ import (
 	"time"
 
 	cuiChoice "github.com/ELY-Open-Source/CrychicUI/choice"
-	"github.com/ELY-Open-Source/CrychicUI/kit"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/store"
 )
 
-// configDraft is the one editing model for service configuration: every page
-// edits work, and a single bar at the bottom of the window saves or discards
-// all pending edits together.
+// configDraft keeps in-progress input separate from the last accepted state.
 type configDraft struct {
-	loaded      bool
-	base        store.Config // as last read or saved
-	work        store.Config // edited copy
-	revision    string
-	remoteRev   string // a newer revision seen while edits were pending
-	saveErr     string
-	savedAt     time.Time
-	confirm     *saveProposal
-	pendingSave *configReceipt
-	keyCleanup  keyCleanupNotice
+	typing, queued *configEdit
+	inlineEdit     *configEdit
+	previewRevert  *store.Config
+	manualDraft    bool // work contains edits that require explicit Save (assistant/trial/dialog/prior-account)
+	pendingRevert  bool // work reverted an in-flight write before an external revision arrived
+	writing        bool
+	loaded         bool
+	base           store.Config // as last read or saved
+	work           store.Config // edited copy
+	revision       string
+	remoteRev      string // a newer revision seen while edits were pending
+	saveErr        string
+	savedAt        time.Time
+	confirm        *saveProposal
+	pendingSave    *configReceipt
+	keyCleanup     keyCleanupNotice
 }
 
 func cloneConfig(cfg store.Config) store.Config {
@@ -59,17 +62,25 @@ func (d *configDraft) sync(s *Snapshot) {
 			d.acceptSave(s.Config, receipt)
 			return
 		}
-		if s.FetchedAt.Before(receipt.completed) {
+		if !s.FetchedAt.After(receipt.completed) {
 			return
+		}
+		if !receipt.stop && !reflect.DeepEqual(cloneConfig(d.work), receipt.proposed) && !reflect.DeepEqual(cloneConfig(d.work), cloneConfig(s.Config.Config)) {
+			d.pendingRevert = true
+			d.manualDraft = true
 		}
 		d.pendingSave = nil
 	}
-	if !d.loaded || (!d.dirty() && rev != d.revision) {
+	if !d.loaded || (!d.writing && !d.dirty() && rev != d.revision) {
 		d.base = cloneConfig(s.Config.Config)
 		d.work = cloneConfig(s.Config.Config)
 		d.revision = rev
 		d.remoteRev = ""
 		d.saveErr = ""
+		d.inlineEdit = nil
+		d.previewRevert = nil
+		d.manualDraft = false
+		d.pendingRevert = false
 		d.loaded = true
 		return
 	}
@@ -81,10 +92,13 @@ func (d *configDraft) sync(s *Snapshot) {
 }
 
 func (d *configDraft) dirty() bool {
-	return d.loaded && !reflect.DeepEqual(d.base, d.work)
+	return d.loaded && (d.pendingRevert || !reflect.DeepEqual(d.base, d.work))
 }
 
 func (d *configDraft) discard() {
+	d.typing, d.queued, d.inlineEdit = nil, nil, nil
+	d.previewRevert = nil
+	d.manualDraft, d.pendingRevert = false, false
 	d.pendingSave = nil
 	d.work = cloneConfig(d.base)
 	d.confirm = nil
@@ -108,38 +122,24 @@ func (a *App) configErrorText(err error) string {
 	return firstLine(errText(err))
 }
 
-// saveBar shows pending configuration edits at the bottom of the window.
+// Ordinary edits apply on commit. Only failures need persistent controls.
 func (a *App) saveBar() {
 	a.keyCleanupBar()
 	ui.Show(func() bool {
 		a.watch()
-		return a.cfg.dirty()
+		d := &a.cfg
+		return d.dirty() && (d.saveErr != "" || d.remoteRev != "") && !a.isBusy("config.save") && !a.isBusy("config.preview")
 	}, func() {
 		d := &a.cfg
-		bar := ui.Row().Style(fillW, s.Gap(sp2), s.Padding(sp2, sp5), s.Align(s.Center),
-			s.Background(s.Palette.Surface), s.BorderWidth(1, 0, 0, 0), s.BorderColor(s.Palette.Border))
-		kit.Arrive(bar, kit.From{Y: 16, Fade: 1}, 0).Children(func() {
-			ui.Text(func() string {
-				a.watch()
-				switch {
-				case d.saveErr != "":
-					return d.saveErr
-				case d.remoteRev != "":
-					return a.T("cfg.remoteChanged")
-				default:
-					return a.Tf("cfg.changes", d.changes())
-				}
-			}).Style(s.FontSize(fsBody), grow1, s.MaxLines(2), s.TextColor(func() s.Color {
-				a.watch()
-				switch {
-				case d.saveErr != "":
-					return colDangerInk
-				case d.remoteRev != "":
-					return s.Palette.Warning
-				default:
-					return s.Palette.Text
-				}
-			}))
+		reason := func() string {
+			a.watch()
+			if d.remoteRev != "" {
+				return a.T("cfg.remoteChanged")
+			}
+			return d.saveErr
+		}
+		ui.Row().Style(fillW, s.Gap(sp2), s.Padding(sp2, sp5), s.Align(s.Center)).Children(func() {
+			ui.Text(reason).Tooltip(reason).Style(s.FontSize(fsBody), grow1, s.MaxLines(2), s.TextColor(colDangerInk)).Selectable()
 			ui.Show(func() bool { a.watch(); return a.snap.Status.RulePreviews }, func() {
 				ghostButton(a.T("trial.bar"), a.inspectDraft).Disabled(func() bool { a.watch(); return !a.configReady() })
 			})
@@ -152,11 +152,11 @@ func (a *App) saveBar() {
 				a.watch()
 				return a.isBusy("config.save")
 			})
-			primaryButton(a.T("common.save"), func() {
-				a.saveConfig()
-			}).Disabled(func() bool {
-				a.watch()
-				return !a.configReady() || a.isBusy("config.preview")
+			ui.Show(func() bool { a.watch(); return d.remoteRev == "" }, func() {
+				actionButton(a.T("common.retry"), a.applyConfigEdits).Disabled(func() bool {
+					a.watch()
+					return !a.configReady()
+				})
 			})
 		})
 	})
@@ -185,7 +185,7 @@ func fieldRow(label, help string, control func()) {
 // resetMark is a small CrychicUI icon button that clears an override.
 func resetMark(a *App, show func() bool, clear func()) {
 	ui.Show(show, func() {
-		plainIcon(a.T("common.reset"), "rotate-ccw", clear).Tooltip(a.T("common.reset"))
+		plainIcon(a.T("common.reset"), "rotate-ccw", func() { a.changeSetting(clear) }).Tooltip(a.T("common.reset"))
 	})
 }
 
@@ -197,8 +197,9 @@ func optText(a *App, key, label, help string, value *string, inherited string) {
 	}
 	sig := bindSignal(a, value)
 	fieldRow(label, help, func() {
-		ui.TextInput(sig).Placeholder(placeholder).Key(key).Label(label).
-			Style(grow1, s.MaxWidth(360)).OnChange(func() {
+		input := ui.TextInput(sig).Placeholder(placeholder)
+		input.Key(key).Label(label).Style(grow1, s.MaxWidth(360))
+		a.settingInput(input, func() {
 			*value = sig.Peek()
 			a.bump()
 		})
@@ -223,8 +224,9 @@ func optInt(a *App, key, label, help, unit string, value *int, inherited string)
 	}
 	sig := bindValue(a, format)
 	fieldRow(label, help, func() {
-		ui.TextInput(sig).Placeholder(placeholder).Key(key).Label(label).
-			Style(s.Width(140)).OnChange(func() {
+		input := ui.TextInput(sig).Placeholder(placeholder)
+		input.Key(key).Label(label).Style(s.Width(140))
+		a.settingInput(input, func() {
 			text := strings.TrimSpace(sig.Peek())
 			if text == "" {
 				*value = 0
@@ -277,7 +279,11 @@ func optBool(a *App, label, help string, value **bool, inherited bool) {
 	if inherited {
 		inh = a.T("common.on")
 	}
-	labels := []string{a.Tf("common.defaultV", inh), a.T("common.on"), a.T("common.off")}
+	optBoolLabel(a, label, help, value, a.Tf("common.defaultV", inh))
+}
+
+func optBoolLabel(a *App, label, help string, value **bool, inheritLabel string) {
+	labels := []string{inheritLabel, a.T("common.on"), a.T("common.off")}
 	current := func() string {
 		if *value == nil {
 			return labels[0]
@@ -290,17 +296,18 @@ func optBool(a *App, label, help string, value **bool, inherited bool) {
 	segSig := bindValue(a, current)
 	fieldRow(label, help, func() {
 		cuiChoice.Segments(label, labels, segSig).OnChange(func() {
-			switch segSig.Peek() {
-			case labels[0]:
-				*value = nil
-			case labels[1]:
-				v := true
-				*value = &v
-			default:
-				v := false
-				*value = &v
-			}
-			a.bump()
+			a.changeSetting(func() {
+				switch segSig.Peek() {
+				case labels[0]:
+					*value = nil
+				case labels[1]:
+					v := true
+					*value = &v
+				default:
+					v := false
+					*value = &v
+				}
+			})
 		})
 	})
 }
@@ -308,7 +315,8 @@ func optBool(a *App, label, help string, value **bool, inherited bool) {
 func init() {
 	register(map[string]msg{
 		"cfg.unsaved":       {"有未保存的更改", "You have unsaved changes", "未保存の変更があります"},
-		"cfg.remoteChanged": {"配置已在别处修改，保存前请先放弃本地更改并重新编辑", "The configuration changed elsewhere; discard and edit again before saving", "設定が別の場所で変更されました。破棄してから編集し直してください"},
-		"cfg.conflict":      {"配置已在别处修改，请放弃更改后重试", "The configuration changed elsewhere; discard your changes and try again", "設定が別の場所で変更されました。変更を破棄して再試行してください"},
+		"cfg.remoteChanged": {"设置已在别处更改。保留了本地输入，放弃后可载入最新设置。", "Settings changed elsewhere. Discard local edits to load the latest settings.", "別の場所で設定が変更されました。手元の編集を破棄すると最新の設定を読み込みます。"},
+		"cfg.conflict":      {"设置版本有变化，未覆盖其他更改。请重新载入。", "Settings changed elsewhere. Reload to see the latest version.", "設定が変更されたため上書きしていません。再読み込みしてください。"},
+		"cfg.notApplied":    {"设置暂未生效。已保留输入，可在服务就绪后重试。", "Settings have not been applied. Retry when the service is ready.", "入力を保持しています。サービスの準備が整ったら再試行してください。"},
 	})
 }

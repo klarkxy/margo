@@ -41,6 +41,7 @@ func waitTrial(t *testing.T, a *App, tt *ui.Tester) *reviewTrial {
 
 func TestGuidedRetryBranches(t *testing.T) {
 	f := sampleGuidedClient()
+	f.config.Config.Watch.AutoPost = false
 	a, tt := newWindow(t, f)
 	framesUntil(t, tt, func() bool { return tt.HasText(a.Tf("trial.timeouts", 2)) })
 	click(t, tt, a.T("trial.tune"))
@@ -69,18 +70,20 @@ func TestGuidedRetryBranches(t *testing.T) {
 	waitTrial(t, a, tt)
 	check("15m", "20m", "15m")
 	click(t, tt, a.T("guide.take"))
-	if !a.cfg.dirty() || a.cfg.work.Routes[0].Timeout != "15m" || a.cfg.work.Repos[0].Timeout != "20m" || f.called("save config") {
-		t.Fatal("rule not staged")
+	waitForApplied(t, a, tt)
+	if a.cfg.dirty() || a.cfg.base.Routes[0].Timeout != "15m" || a.cfg.base.Repos[0].Timeout != "20m" || !f.called("save config") {
+		t.Fatal("rule not applied")
 	}
-	click(t, tt, a.T("trial.bar"))
+	click(t, tt, a.T("common.more"))
+	click(t, tt, a.T("trial.effective"))
 	v = waitTrial(t, a, tt)
-	if v.mode != trialInspect || settingOf(v.effects[0].Before, "timeout").Value != "10m0s" {
+	if v.mode != trialInspect || settingOf(v.effects[0].Before, "timeout").Value != "15m0s" {
 		t.Fatalf("bad saved comparison: %q", tt.Texts())
 	}
 	click(t, tt, a.T("trial.once"))
 	waitTrial(t, a, tt)
 	click(t, tt, a.T("trial.checkRetry"))
-	if !a.prs.manual.open || a.prs.manual.params.Timeout != "15m" || a.prs.manual.params.FollowAutoPost || a.prs.manual.retryID != "att-fail" {
+	if !a.prs.manual.open || a.prs.manual.params.Timeout != "20m" || a.prs.manual.params.FollowAutoPost || a.prs.manual.retryID != "att-fail" {
 		t.Fatalf("retry %+v", a.prs.manual)
 	}
 	if a.cfg.work.Routes[0].Timeout != "15m" || f.called("retry acme/web-app#4616 att-fail aaa111 reviewer") {
@@ -233,7 +236,6 @@ func TestGuidedProposalDoesNotOverwriteEdits(t *testing.T) {
 			if a.cfg.work.Language != "ja" || a.cfg.work.Concurrency != 3 || !a.cfg.work.Watch.AutoPost {
 				t.Fatal("failed to retain user changes")
 			}
-			click(t, tt, a.T("common.save"))
 			framesUntil(t, tt, func() bool { return a.cfg.confirm != nil })
 			if f.called("save config") {
 				t.Fatal("bypassed auto-post confirmation")
@@ -295,7 +297,6 @@ func TestWorkbenchShotsGuided(t *testing.T) {
 			a = newTestApp(f)
 			a.drain()
 			a.jumpSettings("schedule")
-			a.settings.section = 3
 			a.askAt(assistant.Focus{Area: "settings", Section: "schedule"}, "")
 			tt, done = newScopedTester(t, a.View, dim.w, dim.h, ui.TesterOptions{Dark: dark})
 			framesUntil(t, tt, func() bool { return a.assistant.snap.Proposal != nil })

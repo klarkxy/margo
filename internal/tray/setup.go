@@ -96,7 +96,7 @@ func (a *App) openSetupDestination() {
 }
 
 func (a *App) setupView() {
-	cfg := &a.cfg.work
+	groups := a.sections()
 	st := &a.setup
 
 	stepsMemo := ui.NewMemo(func() [2]bool {
@@ -154,13 +154,15 @@ func (a *App) setupView() {
 					a.watch()
 					return !stepsMemo.Get()[idx] && !st.skip[idx]
 				}, func() {
-					switch idx {
-					case 0:
-						a.githubConnect()
-					case 1:
-						a.providersView()
-						a.modelField("setup-model", a.T("set.defaultModel"), &cfg.Model, "")
-						a.poolsView()
+					// Mount the same editors as Settings. Setup is an alternative
+					// host, never a second copy of the form or its bindings.
+					for _, group := range groups {
+						if group.id == key {
+							for _, field := range group.fields {
+								ui.Column().Key(key + "-" + field.keys).Style(fillW).Children(field.view)
+							}
+							break
+						}
 					}
 				})
 			})
@@ -202,7 +204,7 @@ func init() {
 		"setup.welcome":  {"开始使用 Margo", "Set up Margo", "Margo の初期設定"},
 		"setup.github":   {"连接 GitHub 账号", "Connect GitHub", "GitHub に接続"},
 		"setup.models":   {"配置网关与默认模型", "Set up provider & default model", "プロバイダーと既定モデルを設定"},
-		"setup.nextHint": {"在「仓库」选择监控范围、测试规则，在「设置」调整审查强度和额度。也可以请助手帮你配置。", "Choose repositories and test rules in Repositories. Adjust intensity and limits in Settings or ask the assistant for help.", "「リポジトリ」で監視範囲とルールを確認し、「設定」で強度や上限を調整できます。アシスタントにも依頼できます。"},
+		"setup.nextHint": {"在「设置」选择监控范围、试算规则，也可以请助手帮你配置。", "Choose repositories and preview rules in Settings, or ask the assistant for help.", "「設定」で監視範囲やルールを確認できます。アシスタントにも相談できます。"},
 		"setup.later":    {"稍后设置", "Set up later", "後で設定"},
 		"setup.skip":     {"跳过", "Skip", "スキップ"},
 		"setup.continue": {"继续设置", "Continue setup", "設定を続ける"},
