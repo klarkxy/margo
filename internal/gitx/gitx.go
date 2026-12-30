@@ -114,16 +114,19 @@ func IsTransient(err error) bool {
 
 // Classify the original stderr, never the command line or a wrapped error.
 // A timeout or HTTP rejection can also end with a disconnect diagnostic.
+// Strip remote URLs before matching so repository names like timeout-utils or
+// certificate-service do not skew transfer classification.
 var (
 	transferInterrupted = regexp.MustCompile(`\bcurl 56\b|\bssl_error_syscall\b|connection (?:was )?reset|(?:ssl|tls).*unexpected eof|tls connection was non-properly terminated`)
 	deferToPolicy       = regexp.MustCompile(`\bcurl (?:22|28)\b|timed out|time-?out|operation too slow|certificate|(?:http(?:/[\d.]+)?|returned error:)\s*[45]\d\d\b|rate limit|too many requests|retry-after`)
+	remoteURLPattern    = regexp.MustCompile(`(?:https?|ssh|git)://[^\s'"]+|[a-z0-9._-]+@[a-z0-9._-]+:[^\s'"]+`)
 )
 
 func WrapNetworkError(err error, stderr string) error {
 	if !IsTransientOutput(stderr) {
 		return err
 	}
-	s := strings.ToLower(stderr)
+	s := remoteURLPattern.ReplaceAllString(strings.ToLower(stderr), " ")
 	return &TransientError{Err: err, Interrupted: transferInterrupted.MatchString(s) && !deferToPolicy.MatchString(s)}
 }
 
