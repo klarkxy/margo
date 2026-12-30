@@ -1,12 +1,15 @@
 package engine
 
 import (
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/policy"
+	"github.com/klarkxy/margo/internal/review"
+	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 	"github.com/klarkxy/margo/internal/watch"
@@ -20,12 +23,25 @@ func TestProviderCooldownKeepsHealthyPoolMembersAvailable(t *testing.T) {
 	first := breakerKeyFor(cfg, "up/one")
 	second := breakerKeyFor(cfg, "up/two")
 	failures := map[string]error{first: &llm.HTTPError{StatusCode: 429, RetryAfter: 6 * time.Minute}}
-	if due := current.providerRetryTime(policy.ErrClassProviderTransient, first, failures, now); !due.IsZero() {
+	if due := current.providerRetryTime(policy.ErrClassProviderTransient, first, failures, nil, nil, now); !due.IsZero() {
 		t.Fatalf("healthy candidate delayed until %v", due)
 	}
 	failures[second] = &llm.HTTPError{StatusCode: 503, RetryAfter: 3 * time.Minute}
-	if due := current.providerRetryTime(policy.ErrClassProviderTransient, first, failures, now); !due.Equal(now.Add(3 * time.Minute)) {
+	if due := current.providerRetryTime(policy.ErrClassProviderTransient, first, failures, nil, nil, now); !due.Equal(now.Add(3 * time.Minute)) {
 		t.Fatalf("expected earliest reset, got %v", due)
+	}
+	// Sequential failover: earlier candidate error arrives via failoverLimits, terminal candidate via failures.
+	failover := map[string]error{first: &llm.HTTPError{StatusCode: 503, RetryAfter: 5 * time.Minute}}
+	finalOnly := map[string]error{second: &llm.HTTPError{StatusCode: 503, RetryAfter: 3 * time.Minute}}
+	if due := current.providerRetryTime(policy.ErrClassProviderTransient, second, finalOnly, failover, nil, now); !due.Equal(now.Add(3 * time.Minute)) {
+		t.Fatalf("sequential failover lost Retry-After: got %v", due)
+	}
+	// Breaker-skipped candidate: first candidate already cooled down in breaker, second returned 503 Retry-After.
+	breakers := policy.NewBreakerSet()
+	breakers.RecordRateLimit(first, now, 4*time.Minute)
+	finalLater := map[string]error{second: &llm.HTTPError{StatusCode: 503, RetryAfter: 6 * time.Minute}}
+	if due := current.providerRetryTime(policy.ErrClassProviderTransient, second, finalLater, nil, breakers, now); !due.Equal(now.Add(4 * time.Minute)) {
+		t.Fatalf("breaker-skipped candidate ignored: got %v", due)
 	}
 }
 
@@ -229,5 +245,100 @@ func TestBatchRetrySurvivesRestartDuringStreamCooldown(t *testing.T) {
 			reopened.advance(time.Minute)
 			reopened.expectNoStart()
 		})
+	}
+}
+
+func TestStoppedRunningBatchPreservesClosedStateAndPartialDraft(t *testing.T) {
+	t.Run("closed PR", func(t *testing.T) {
+		queue := newPrepareQueue(t, nil, false)
+		queue.online.Store(true)
+		commit := seedBatch(t, queue.harness, 1)
+		if _, err := queue.engine.CommitBatchRetry(queue.ctx, commit); err != nil {
+			t.Fatal(err)
+		}
+		first := queue.awaitStarted()
+		if _, err := queue.engine.StopBatchRetry(queue.ctx, commit.BatchID); err != nil {
+			t.Fatal(err)
+		}
+		queue.finishAndWait(first.ID, ExecResult{
+			Err:      runner.ErrRefused,
+			ClosedPR: &gh.PR{BaseRepo: first.PR.FullName(), Number: first.PR.Number, State: "closed"},
+		})
+		queue.barrier()
+		if got := queue.engine.Snapshot().PRs[0].State; got != "closed" {
+			t.Fatalf("stopped batch dropped verified closed PR state: %q", got)
+		}
+	})
+
+	t.Run("partial draft on stop", func(t *testing.T) {
+		queue := newPrepareQueue(t, nil, false)
+		queue.online.Store(true)
+		commit := seedBatch(t, queue.harness, 1)
+		if _, err := queue.engine.CommitBatchRetry(queue.ctx, commit); err != nil {
+			t.Fatal(err)
+		}
+		first := queue.awaitStarted()
+		if _, err := queue.engine.StopBatchRetry(queue.ctx, commit.BatchID); err != nil {
+			t.Fatal(err)
+		}
+		partial := draftFor("o", "bad", first.PR.Number, first.Head)
+		view := queue.finishAndWait(first.ID, ExecResult{
+			Draft:       partial,
+			retryIfTime: &review.IncompleteRetryableError{FailedAgents: []string{"d2"}, Cause: errors.New("turn limit")},
+		})
+		if view.Outcome != state.OutcomeSucceeded || view.DraftID == "" || view.Publish == nil || view.Publish.Reason != ReasonDraftIncomplete {
+			t.Fatalf("stopped batch discarded completed partial draft: %+v", view)
+		}
+	})
+}
+
+func TestBlockedRepoDoesNotMaskFinishedBatchItem(t *testing.T) {
+	queue := newPrepareQueue(t, nil, false)
+	queue.online.Store(true)
+	commit := seedBatch(t, queue.harness, 1)
+	if _, err := queue.engine.CommitBatchRetry(queue.ctx, commit); err != nil {
+		t.Fatal(err)
+	}
+	first := queue.awaitStarted()
+	if err := queue.engine.call(queue.ctx, func() error {
+		queue.watcher.scopes["o/bad"] = policy.RepoScope{Watched: true, Blocked: true}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	queue.finishAndWait(first.ID, ExecResult{Err: &llm.HTTPError{StatusCode: 400}})
+	queue.barrier()
+	status, err := queue.engine.BatchRetryProgress(queue.ctx, commit.BatchID)
+	if err != nil || !status.Done || status.Items[0].Status != "finished" || status.Items[0].Reason != state.OutcomeFailed {
+		t.Fatalf("blocked repo masked terminal batch failure: %+v err=%v", status, err)
+	}
+}
+
+func TestCLIRetryCancelBeforeFirstDiscovery(t *testing.T) {
+	h := newHarness(t)
+	h.engine.initialLogin = "me"
+	h.watcher.scopes["o/r"] = policy.RepoScope{Blocked: true}
+	key := state.NewPRKey("o", "r", 7)
+	req := state.Request{
+		ID:             newRequestID(h.clock.Now()),
+		Account:        "me",
+		RetryAttemptID: "prev-attempt",
+		Head:           "abc",
+		Via:            ViaCLIRetry,
+		RequestedAt:    h.clock.Now(),
+	}
+	if err := h.book.SetRequest(key, req); err != nil {
+		t.Fatal(err)
+	}
+	h.engine.pr(key)
+	h.start()
+	defer h.stop()
+	h.barrier()
+	progress, err := h.engine.ReviewRequest(h.ctx, req.ID)
+	if err != nil || progress.State != "queued" || progress.Target == nil {
+		t.Fatalf("queued cli_retry lost cancel target before discovery: %+v err=%v", progress, err)
+	}
+	if err := h.engine.CancelTarget(h.ctx, key, *progress.Target); err != nil {
+		t.Fatalf("cancel queued cli_retry before discovery failed: %v", err)
 	}
 }

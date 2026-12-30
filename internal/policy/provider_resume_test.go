@@ -76,4 +76,35 @@ func TestProviderRetryTimeAndTransportDeadline(t *testing.T) {
 	if due := ProviderRetryTime(ClassifyError(rejected), rejected, 0, testNow); !due.IsZero() {
 		t.Fatal("terminal rejection scheduled", due)
 	}
+	joined := errors.Join(&llm.StreamBreakerError{Drops: 3}, &llm.HTTPError{StatusCode: 503, RetryAfter: 9 * time.Minute})
+	if due := ProviderRetryTime(ClassifyError(joined), joined, 0, testNow); !due.Equal(testNow.Add(9 * time.Minute)) {
+		t.Fatalf("stream breaker ignored longer 503 Retry-After: got %v", due)
+	}
+}
+
+func TestWatchHonorsExplicitRetryNotBeforeAfterReopen(t *testing.T) {
+	in := baseInput()
+	in.Pull.HeadSeenAt = in.Now.Add(-time.Minute)
+	in.Settings.Debounce = 10 * time.Second
+	cooldown := in.Now.Add(5 * time.Minute)
+	in.Attempts = []AttemptSummary{{
+		ID:             "manual-stream",
+		Head:           in.Pull.HeadSHA,
+		Trigger:        TriggerManual,
+		Outcome:        state.OutcomeFailed,
+		ErrorClass:     ErrClassProviderStreamBreaker,
+		StartedAt:      in.Now.Add(-2 * time.Minute),
+		FinishedAt:     in.Now.Add(-time.Minute),
+		RetryNotBefore: cooldown,
+	}}
+	in.LastFinishedID = "manual-stream"
+	wait := Decide(in)
+	if wait.Action != ActionWait || wait.Reason != ReasonRetryBackoff || !wait.At.Equal(cooldown) || wait.Retry != 0 || wait.FailedAttemptID != "manual-stream" {
+		t.Fatalf("watch bypassed manual RetryNotBefore: %+v", wait)
+	}
+	ready := in
+	ready.Now = cooldown
+	if run := Decide(ready); run.Action != ActionRun || run.Trigger != TriggerWatch || run.Retry != 0 {
+		t.Fatalf("watch did not run after RetryNotBefore expired: %+v", run)
+	}
 }

@@ -2,34 +2,58 @@ package policy
 
 import (
 	"strings"
+	"time"
 
 	"github.com/klarkxy/margo/internal/state"
+	"github.com/klarkxy/margo/internal/store"
 )
+
+func matchBatchContinuation(all []AttemptSummary, request *state.Request, lastFinishedID string, settings store.WatchSettings) (attempts []AttemptSummary, last AttemptSummary, handoff bool, limit time.Duration, pending bool) {
+	if request == nil || request.Via != string(TriggerBatchRetry) {
+		return nil, AttemptSummary{}, false, 0, false
+	}
+	if request.BatchAttemptID == lastFinishedID {
+		return nil, AttemptSummary{}, false, 0, true
+	}
+	var found bool
+	for _, attempt := range all {
+		if attempt.Trigger == TriggerBatchRetry && attempt.RequestID == request.ID && strings.EqualFold(attempt.Head, request.Head) {
+			attempts = append(attempts, attempt)
+			if attempt.ID == lastFinishedID {
+				last, found = attempt, true
+			}
+		}
+	}
+	if !found || last.UserCanceled {
+		return nil, AttemptSummary{}, false, 0, false
+	}
+	handoff = last.Outcome == state.OutcomeInterrupted && last.ErrorClass == ErrClassHandoff
+	if !handoff && (last.Outcome != state.OutcomeFailed || last.Retry >= EffectiveMaxRetries(settings) || !last.resumableModelFailure()) {
+		return nil, AttemptSummary{}, false, 0, false
+	}
+	var exhausted bool
+	limit, exhausted = retryTimeLimit(attempts, settings.JobTimeout)
+	if exhausted {
+		return nil, AttemptSummary{}, false, 0, false
+	}
+	return attempts, last, handoff, limit, true
+}
+
+// BatchAttemptPending reports whether request still has an initial run,
+// handoff continuation, or resumable model retry remaining, independent of
+// transient repository access blocks.
+func BatchAttemptPending(attempts []AttemptSummary, request *state.Request, lastFinishedID string, settings store.WatchSettings) bool {
+	_, _, _, _, pending := matchBatchContinuation(attempts, request, lastFinishedID, settings)
+	return pending
+}
 
 func pendingBatch(in Input, initial Decision) (Decision, bool) {
 	request := in.Request
 	if request.BatchAttemptID == in.LastFinishedID {
 		return batchRetry(in, initial), true
 	}
-	var attempts []AttemptSummary
-	for _, attempt := range in.Attempts {
-		if attempt.Trigger == TriggerBatchRetry && attempt.RequestID == request.ID && strings.EqualFold(attempt.Head, request.Head) {
-			attempts = append(attempts, attempt)
-		}
-	}
-	if len(attempts) == 0 {
-		return initial, false
-	}
-	last := attempts[len(attempts)-1]
-	if last.ID != in.LastFinishedID || last.UserCanceled {
-		return initial, false
-	}
-	handoff := last.Outcome == state.OutcomeInterrupted && last.ErrorClass == ErrClassHandoff
-	if !handoff && (last.Outcome != state.OutcomeFailed || last.Retry >= EffectiveMaxRetries(in.Settings) || !last.resumableModelFailure()) {
-		return initial, false
-	}
-	limit, exhausted := retryTimeLimit(attempts, in.Settings.JobTimeout)
-	if exhausted {
+	attempts, last, handoff, limit, ok := matchBatchContinuation(in.Attempts, request, in.LastFinishedID, in.Settings)
+	if !ok {
 		return initial, false
 	}
 	decision := batchRetry(in, initial)
@@ -39,6 +63,9 @@ func pendingBatch(in Input, initial Decision) (Decision, bool) {
 	decision.RetryTimeLimit = limit
 	decision.Retry = last.Retry
 	if handoff {
+		if last.Retry > 0 {
+			decision.FailedAttemptID = latestFailureID(attempts)
+		}
 		return decision, true
 	}
 	decision.Retry++

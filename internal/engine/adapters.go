@@ -118,6 +118,22 @@ func (x RunnerExecutor) prepare(ctx context.Context, cfg store.Config, a Attempt
 		CanWriteReview:   x.CanWriteReview,
 	}
 	x.bindEndpoints(&deps)
+	var failoverMu sync.Mutex
+	var failoverLimits map[string]error
+	prevFailover := deps.OnFailover
+	deps.OnFailover = func(name string, err error) {
+		if err != nil {
+			failoverMu.Lock()
+			if failoverLimits == nil {
+				failoverLimits = map[string]error{}
+			}
+			failoverLimits[name] = errors.Join(failoverLimits[name], err)
+			failoverMu.Unlock()
+		}
+		if prevFailover != nil {
+			prevFailover(name, err)
+		}
+	}
 	checks := replyChecks{client: deps.GitHub, attempt: a, closed: map[int64]bool{}, rejected: map[state.RecheckKey]bool{}, excluded: map[int64]bool{}}
 	req := runner.PRRequest{
 		Owner: a.PR.Owner, Repo: a.PR.Repo, Number: a.PR.Number,
@@ -136,6 +152,7 @@ func (x RunnerExecutor) prepare(ctx context.Context, cfg store.Config, a Attempt
 	result, err := runner.PreparePRReview(perf.WithJob(ctx, pj), deps, req)
 	out := ExecResult{
 		endpointLimits: result.Review.EndpointLimits(),
+		failoverLimits: failoverLimits,
 		closedRequests: checks.closed,
 		rejected:       checks.rejected,
 		Language:       result.Language,

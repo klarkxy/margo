@@ -230,7 +230,10 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	// suppress publication of the completed draft.
 	if !ra.awaitingHandoff && result.retryIfTime != nil && result.Err == nil {
 		spent := ra.attempt.JobTimeout > 0 && now.Sub(ra.startedAt) >= ra.attempt.JobTimeout
-		if (!spent && !errors.Is(ra.causeCtx.Err(), context.DeadlineExceeded)) || ra.cause != "" || result.Draft == nil {
+		noFollowUp := spent || errors.Is(ra.causeCtx.Err(), context.DeadlineExceeded) ||
+			ra.attempt.Retry >= policy.EffectiveMaxRetries(e.settings) ||
+			ra.stopAfterHold && ra.attempt.Trigger == policy.TriggerBatchRetry
+		if !noFollowUp || ra.cause != "" || result.Draft == nil {
 			result.Err = result.retryIfTime
 			result.Draft = nil
 		}
@@ -425,7 +428,8 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	endpoint, failures := ra.endpointFailures(result, outcome)
 	if outcome == state.OutcomeFailed && ra.target == nil && !ra.stopAfterHold && ra.attempt.Retry < policy.EffectiveMaxRetries(e.settings) &&
 		!errors.Is(result.Err, context.Canceled) && !errors.Is(result.Err, runner.ErrRefused) && !errors.Is(result.Err, runner.ErrUsage) {
-		ev.RetryNotBefore = ra.providerRetryTime(errClass, endpoint, failures, now)
+		failoverFailures := ra.groupEndpointErrors(result.failoverLimits)
+		ev.RetryNotBefore = ra.providerRetryTime(errClass, endpoint, failures, failoverFailures, e.breakers, now)
 	}
 	if err := e.store.AppendAttempt(ev); err != nil {
 		e.logf("finish attempt %s: %v", id, err)
@@ -537,9 +541,10 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		Outcome: outcome, UserCanceled: userCanceled, ErrorClass: errClass,
 		StartedAt: ra.startedAt, FinishedAt: now, JobTimeout: ra.attempt.JobTimeout,
 	})
-	if errClass == stoppedHeldClass || !e.recoveryFailed && ra.stopAfterHold && ra.attempt.Trigger == policy.TriggerBatchRetry && outcome != state.OutcomeSucceeded {
+	if errClass == stoppedHeldClass {
+		// Retain the interrupted batch in policy history so it cannot seed a watch.
 		if err := e.clearBatchRequest(key, ra.attempt.RequestID); err != nil {
-			e.logf("clear stopped batch request %s: %v", key, err)
+			e.logf("clear stopped held batch request %s: %v", key, err)
 			e.armBatchTimer()
 		}
 		e.decideAndDispatch(nil)
@@ -548,6 +553,12 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	if e.recoveryFailed {
 		e.publishSnapshot("recovery_failed")
 		return
+	}
+	if ra.stopAfterHold && ra.attempt.Trigger == policy.TriggerBatchRetry && outcome != state.OutcomeSucceeded {
+		if err := e.clearBatchRequest(key, ra.attempt.RequestID); err != nil {
+			e.logf("clear stopped batch request %s: %v", key, err)
+			e.armBatchTimer()
+		}
 	}
 	if verifiedClosed {
 		_ = e.closePull(key)
@@ -637,6 +648,20 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	}
 }
 
+func (ra *runningAttempt) groupEndpointErrors(errs map[string]error) map[string]error {
+	if len(errs) == 0 {
+		return nil
+	}
+	// Aggregate aliases before either resetting or tripping a breaker. The
+	// journal, draft and checkpoint retain the original selection.
+	grouped := make(map[string]error, len(errs))
+	for name, cause := range errs {
+		key := breakerKeyFor(ra.endpointConfig, name)
+		grouped[key] = errors.Join(grouped[key], cause)
+	}
+	return grouped
+}
+
 func (ra *runningAttempt) endpointFailures(result ExecResult, outcome string) (string, map[string]error) {
 	selection := strings.TrimSpace(result.Model)
 	if selection == "" {
@@ -650,22 +675,15 @@ func (ra *runningAttempt) endpointFailures(result ExecResult, outcome string) (s
 	case state.OutcomeFailed, state.OutcomeTimedOut:
 		failures = review.EndpointFailuresWithLimits(result.Err, selection, result.endpointLimits)
 	}
-	if len(failures) == 0 {
-		return endpoint, nil
-	}
-	// Aggregate aliases before either resetting or tripping a breaker. The
-	// journal, draft and checkpoint retain the original selection.
-	grouped := make(map[string]error, len(failures))
-	for name, cause := range failures {
-		key := breakerKeyFor(ra.endpointConfig, name)
-		grouped[key] = errors.Join(grouped[key], cause)
-	}
-	return endpoint, grouped
+	return endpoint, ra.groupEndpointErrors(failures)
 }
 
-func (ra *runningAttempt) providerRetryTime(class policy.ErrorClass, endpoint string, failures map[string]error, now time.Time) time.Time {
-	if class != policy.ErrClassProviderTransient || !store.IsPoolSyntax(ra.selection) {
+func (ra *runningAttempt) providerRetryTime(class policy.ErrorClass, endpoint string, failures, failoverFailures map[string]error, breakers *policy.BreakerSet, now time.Time) time.Time {
+	if !store.IsPoolSyntax(ra.selection) {
 		return policy.ProviderRetryTime(class, failures[endpoint], ra.attempt.Retry, now)
+	}
+	if class != policy.ErrClassProviderTransient && class != policy.ErrClassProviderStreamBreaker {
+		return time.Time{}
 	}
 	candidates, _, _, err := store.ExpandModelCandidates(ra.endpointConfig, ra.selection)
 	if err != nil {
@@ -674,7 +692,16 @@ func (ra *runningAttempt) providerRetryTime(class policy.ErrorClass, endpoint st
 	var first time.Time
 	for _, name := range candidates {
 		key := breakerKeyFor(ra.endpointConfig, name)
-		due := policy.ProviderRetryTime(class, failures[key], ra.attempt.Retry, now)
+		candErr := errors.Join(failures[key], failoverFailures[key])
+		var due time.Time
+		if candErr != nil {
+			due = policy.ProviderRetryTime(policy.ClassifyError(candErr), candErr, ra.attempt.Retry, now)
+		}
+		if breakers != nil {
+			if openUntil := breakers.OpenUntil(key, now); openUntil.After(due) {
+				due = openUntil
+			}
+		}
 		if due.IsZero() {
 			return time.Time{}
 		}

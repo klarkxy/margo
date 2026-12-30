@@ -300,7 +300,7 @@ func (e *Engine) inspectBatch(b *retryBatch, recordMissing bool) BatchProgress {
 				continue
 			}
 			if !b.Stopped && claimed && pr != nil && !pr.decision.ClearRequest &&
-				(pr.decision.Action != policy.ActionRun || pr.decision.RequestID == i.RequestID) {
+				(pr.decision.RequestID == i.RequestID || pr.decision.Action == policy.ActionWait && policy.BatchAttemptPending(pr.summaries, request, e.batchBasis(pr), e.settings)) {
 				if pr.decision.RequestID == i.RequestID && pr.decision.Retry > 0 {
 					i.Retry, i.RetryLimit = pr.decision.Retry, policy.EffectiveMaxRetries(e.settings)
 				}

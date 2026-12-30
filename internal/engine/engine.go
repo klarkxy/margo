@@ -74,6 +74,7 @@ type Progress struct{ Stage, Head string }
 type ExecResult struct {
 	retryIfTime    *review.IncompleteRetryableError
 	endpointLimits map[string]error
+	failoverLimits map[string]error
 	rejected       map[state.RecheckKey]bool
 	closedRequests map[int64]bool
 	RecheckInput   []followup.Recheck

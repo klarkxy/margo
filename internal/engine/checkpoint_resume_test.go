@@ -531,7 +531,7 @@ func testRunnerCheckpointResume(t *testing.T, mode checkpointResumeMode) {
 		failD2 = false
 		mu.Unlock()
 		if restart {
-			// Ordinary backoff (30s) must not fire before the persisted 120s Retry-After.
+			// Ordinary backoff (policy.Backoff(1) = 1m) must not fire before the persisted 120s Retry-After.
 			clock.Advance(policy.Backoff(1) + time.Second)
 			if err := eng.call(t.Context(), func() error { return nil }); err != nil {
 				t.Fatal(err)

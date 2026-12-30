@@ -60,8 +60,14 @@ func (e *Engine) matchesCancel(k state.PRKey, t ReviewTarget, head string) bool 
 	if t.Account != "" && e.me != "" && e.retryLogin() == "" {
 		return false
 	}
-	if account := confirmedReviewAccount(req); account != "" && !strings.EqualFold(account, e.requestLogin(req)) {
-		return false
+	if req != nil {
+		retryAccount := req.RetryAccount
+		if req.Via == string(policy.TriggerBatchRetry) {
+			retryAccount = req.BatchAccount
+		}
+		if retryAccount != "" && !strings.EqualFold(retryAccount, e.retryLogin()) {
+			return false
+		}
 	}
 	running := pr.running
 	if running == nil {

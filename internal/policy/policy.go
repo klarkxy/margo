@@ -702,8 +702,14 @@ func Decide(in Input) Decision {
 		if a.Outcome != state.OutcomeFailed && a.Outcome != state.OutcomeTimedOut {
 			continue
 		}
+		var due time.Time
 		if delay := longFailureDelay(a); delay > 0 {
-			due := a.FinishedAt.Add(delay)
+			due = a.FinishedAt.Add(delay)
+		}
+		if a.RetryNotBefore.After(due) {
+			due = a.RetryNotBefore
+		}
+		if !due.IsZero() {
 			waitUntil(due, ReasonRetryBackoff)
 			if !watchSeq.retryPending && d.Reason == ReasonRetryBackoff && d.At.Equal(due) {
 				d.FailedAttemptID = a.ID

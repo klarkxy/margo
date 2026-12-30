@@ -130,6 +130,34 @@ func TestBatchRetryTransientModelFailure(t *testing.T) {
 	}
 }
 
+func TestBatchContinuationOutOfOrderReplayAndHandoffAfterRetry(t *testing.T) {
+	in := baseInput()
+	in.Request = &state.Request{ID: "req", Via: string(TriggerBatchRetry), Head: "abc123", BatchAccount: in.Me, BatchAttemptID: "watch"}
+	// Out-of-order replay: B finished before A, while LastFinishedID (start order) is B.
+	in.LastFinishedID = "b"
+	in.Attempts = []AttemptSummary{
+		{ID: "b", Trigger: TriggerBatchRetry, Head: "abc123", RequestID: "req", Retry: 1, Outcome: state.OutcomeFailed, ErrorClass: ErrClassProviderTransient, StartedAt: in.Now.Add(-2 * time.Minute), FinishedAt: in.Now},
+		{ID: "a", Trigger: TriggerBatchRetry, Head: "abc123", RequestID: "req", Retry: 0, Outcome: state.OutcomeFailed, ErrorClass: ErrClassProviderTransient, StartedAt: in.Now.Add(-5 * time.Minute), FinishedAt: in.Now.Add(-3 * time.Minute)},
+	}
+	wait := Decide(in)
+	if wait.Action != ActionWait || wait.ClearRequest || wait.Reason != ReasonRetryBackoff || wait.Retry != 2 || wait.FailedAttemptID != "b" {
+		t.Fatalf("out-of-order replay lost batch continuation: %+v", wait)
+	}
+
+	// Handoff during retry 1 while waiting on quota preserves FailedAttemptID.
+	in.Settings.PerHour = 2
+	in.WatchStarts = []time.Time{in.Now.Add(-10 * time.Minute), in.Now.Add(-5 * time.Minute)}
+	in.LastFinishedID = "c"
+	in.Attempts = []AttemptSummary{
+		{ID: "a", Trigger: TriggerBatchRetry, Head: "abc123", RequestID: "req", Retry: 0, Outcome: state.OutcomeFailed, ErrorClass: ErrClassProviderTransient, StartedAt: in.Now.Add(-10 * time.Minute), FinishedAt: in.Now.Add(-9 * time.Minute)},
+		{ID: "c", Trigger: TriggerBatchRetry, Head: "abc123", RequestID: "req", Retry: 1, Outcome: state.OutcomeInterrupted, ErrorClass: ErrClassHandoff, StartedAt: in.Now.Add(-5 * time.Minute), FinishedAt: in.Now.Add(-time.Minute)},
+	}
+	quota := Decide(in)
+	if quota.Action != ActionWait || quota.ClearRequest || quota.Reason != ReasonQuotaHour || quota.Retry != 1 || quota.FailedAttemptID != "a" {
+		t.Fatalf("handoff after retry lost FailedAttemptID: %+v", quota)
+	}
+}
+
 func TestHandoffBatchKeepsIdentityAheadOfDueWatch(t *testing.T) {
 	in := baseInput()
 	req := state.Request{ID: "batch-request", Via: string(TriggerBatchRetry), Head: in.Pull.HeadSHA, BatchAccount: in.Me,

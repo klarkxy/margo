@@ -8,19 +8,22 @@ import (
 )
 
 func ProviderRetryTime(class ErrorClass, err error, retry int, at time.Time) time.Time {
+	var due time.Time
 	switch class {
 	case ErrClassProviderStreamBreaker:
-		return at.Add(time.Duration(1+min(2, max(0, retry))) * 5 * time.Minute)
+		due = at.Add(time.Duration(1+min(2, max(0, retry))) * 5 * time.Minute)
 	case ErrClassProviderTransient:
-		limits := endpointLimits(err, at, DefaultRateLimitCooldown)
-		if limits.retryUntil.After(limits.rateUntil) && limits.retryUntil.After(at) {
-			return limits.retryUntil
-		}
-		if limits.rateUntil.After(at) {
-			return limits.rateUntil
-		}
+	default:
+		return time.Time{}
 	}
-	return time.Time{}
+	limits := endpointLimits(err, at, DefaultRateLimitCooldown)
+	if limits.retryUntil.After(due) && limits.retryUntil.After(at) {
+		due = limits.retryUntil
+	}
+	if limits.rateUntil.After(due) && limits.rateUntil.After(at) {
+		due = limits.rateUntil
+	}
+	return due
 }
 
 func (last AttemptSummary) resumableModelFailure() bool {
