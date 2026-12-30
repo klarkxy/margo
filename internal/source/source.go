@@ -1381,10 +1381,24 @@ func batchReadBlobs(ctx context.Context, dir, rev string, paths []string) ([]Rul
 
 	rules, consumed, parseErr := readBatchBlobs(batch, paths)
 	if parseErr != nil {
+		if errors.Is(parseErr, io.EOF) || errors.Is(parseErr, io.ErrUnexpectedEOF) {
+			if closeErr := batch.Close(); closeErr != nil {
+				if stderr := batch.Stderr(); stderr != "" {
+					return rules, consumed, fmt.Errorf("%w: %s", closeErr, stderr)
+				}
+				return rules, consumed, closeErr
+			}
+			if stderr := batch.Stderr(); stderr != "" {
+				return rules, consumed, fmt.Errorf("%w: %s", parseErr, stderr)
+			}
+		}
 		_ = batch.Abort()
 		return rules, consumed, parseErr
 	}
 	if err := batch.Close(); err != nil {
+		if stderr := batch.Stderr(); stderr != "" {
+			return rules, consumed, fmt.Errorf("%w: %s", err, stderr)
+		}
 		return rules, consumed, err
 	}
 	return rules, consumed, nil
@@ -1415,7 +1429,7 @@ func readBatchBlobs(batch *gitx.BatchReader, paths []string) ([]RuleFile, int, e
 			return rules, i, fmt.Errorf("short cat-file payload for %s: %w", p, err)
 		}
 		if err := batch.FinishEntry(); err != nil {
-			return rules, i, fmt.Errorf("missing cat-file trailing newline for %s", p)
+			return rules, i, fmt.Errorf("missing cat-file trailing newline for %s: %w", p, err)
 		}
 		if entry.Type == "blob" {
 			rules = append(rules, RuleFile{Path: p, Content: string(buf)})

@@ -2,6 +2,9 @@ package source
 
 import (
 	"bytes"
+	"context"
+	"errors"
+	"os/exec"
 	"strings"
 	"testing"
 )
@@ -60,4 +63,21 @@ func TestParseBatchBlobs(t *testing.T) {
 			t.Fatalf("got rules=%+v consumed=%d, want empty/0", rules, consumed)
 		}
 	})
+}
+
+func TestBatchReadBlobsEarlyExitPreservesDiagnostics(t *testing.T) {
+	rules, consumed, err := batchReadBlobs(context.Background(), t.TempDir(), "HEAD", []string{"AGENTS.md"})
+	if err == nil {
+		t.Fatalf("expected error when running cat-file outside a git repository")
+	}
+	if consumed != 0 || len(rules) != 0 {
+		t.Fatalf("got rules=%+v consumed=%d, want empty/0", rules, consumed)
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("expected wrapped *exec.ExitError, got %T: %v", err, err)
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "not a git repository") {
+		t.Fatalf("expected git stderr in error, got: %v", err)
+	}
 }
