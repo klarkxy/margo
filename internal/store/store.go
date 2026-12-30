@@ -789,7 +789,7 @@ func readConfigRevision(lastGood *Config, persistMigration bool) (Config, string
 			cfg = DefaultConfig()
 			cfg.Routes = nil
 			parsed = &configOnDisk{Config: &cfg}
-			err = json.Unmarshal(currentData, parsed)
+			err = unmarshalConfigJSON(currentData, parsed)
 		}
 		if err != nil {
 			return invalid(fmt.Errorf("%w: migrate %s: %w", ErrInvalidConfig, path, err))
@@ -807,7 +807,7 @@ func readConfigRevision(lastGood *Config, persistMigration bool) (Config, string
 			cfg = DefaultConfig()
 			cfg.Routes = nil
 			parsed = &configOnDisk{Config: &cfg}
-			err = json.Unmarshal(currentData, parsed)
+			err = unmarshalConfigJSON(currentData, parsed)
 		}
 		if err != nil {
 			return invalid(fmt.Errorf("%w: migrate rules %s: %w", ErrInvalidConfig, path, err))
@@ -921,7 +921,11 @@ func migrateLegacyModelSelections(data []byte, providers []ProviderConfig) ([]by
 				} else {
 					legacy, _ := previous.(map[string]any)
 					for key, value := range legacy {
-						if current[key] == nil || current[key] == "" {
+						if ck, cval, ok := foldedMapKey(current, key); ok {
+							if cval == nil || cval == "" {
+								current[ck] = value
+							}
+						} else {
 							current[key] = value
 						}
 					}
@@ -951,7 +955,7 @@ func migrateLegacyModelSelections(data []byte, providers []ProviderConfig) ([]by
 			}
 		}
 	}
-	file["model_selections_migrated"] = true
+	setFoldedMapKey(file, "model_selections_migrated", true)
 	return encodeConfigData(file)
 }
 

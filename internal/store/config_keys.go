@@ -12,6 +12,48 @@ import (
 
 var errDuplicateConfigKey = errors.New("duplicate config key")
 
+// DuplicateConfigKeyError reports a repeated JSON object key in config.json.
+type DuplicateConfigKeyError struct {
+	Path string
+}
+
+func (e *DuplicateConfigKeyError) Error() string {
+	return fmt.Sprintf("%s at %s", errDuplicateConfigKey, e.Path)
+}
+
+func (e *DuplicateConfigKeyError) Is(target error) bool {
+	return target == errDuplicateConfigKey
+}
+
+func foldedMapKey(m map[string]any, canonical string) (string, any, bool) {
+	if val, ok := m[canonical]; ok {
+		return canonical, val, true
+	}
+	for k, val := range m {
+		if strings.EqualFold(k, canonical) {
+			return k, val, true
+		}
+	}
+	return "", nil, false
+}
+
+func setFoldedMapKey(m map[string]any, canonical string, val any) {
+	for k := range m {
+		if k != canonical && strings.EqualFold(k, canonical) {
+			delete(m, k)
+		}
+	}
+	m[canonical] = val
+}
+
+func deleteFoldedMapKey(m map[string]any, canonical string) {
+	for k := range m {
+		if strings.EqualFold(k, canonical) {
+			delete(m, k)
+		}
+	}
+}
+
 // unmarshalConfigJSON checks keys before decoding can merge or replace them.
 func unmarshalConfigJSON(data []byte, dst any) error {
 	if err := validateConfigKeys(data); err != nil {
@@ -63,7 +105,7 @@ func checkConfigKeys(dec *json.Decoder, t reflect.Type, path []string) error {
 			}
 			childPath := append(path, part)
 			if seen[name] {
-				return fmt.Errorf("%w at %s", errDuplicateConfigKey, strings.TrimPrefix(strings.Join(childPath, ""), "."))
+				return &DuplicateConfigKeyError{Path: strings.TrimPrefix(strings.Join(childPath, ""), ".")}
 			}
 			seen[name] = true
 			if mapElem != nil {

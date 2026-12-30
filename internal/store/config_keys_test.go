@@ -94,3 +94,57 @@ func TestConfigSyntaxErrorStillRepairable(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestMigrationUpdatesCaseVariantKeysWithoutCreatingDuplicates(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "rules migrated uppercase variant",
+			raw:  `{"RULES_MIGRATED":false,"WATCH":{"OWNERS":["acme"]},"REPOS":[{"NAME":"acme/app","WATCH_MODE":"include"}]}`,
+		},
+		{
+			name: "model selections migrated uppercase variant",
+			raw:  `{"MODEL_SELECTIONS_MIGRATED":false,"model":"gateway/model"}`,
+		},
+		{
+			name: "model override merge folds struct fields",
+			raw:  `{"models":{"gateway/m":{"effort":"low","IDLE_TIMEOUT":"1m"},"//gateway/m":{"EFFORT":"high"}}}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Cleanup(SetConfigDirForTest(dir))
+			path := filepath.Join(dir, "config.json")
+			if err := os.WriteFile(path, []byte(tc.raw), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			first, rev1, err := LoadConfigRevision()
+			if err != nil {
+				t.Fatalf("first LoadConfigRevision failed: %v", err)
+			}
+			second, rev2, err := LoadConfigRevision()
+			if err != nil {
+				t.Fatalf("second LoadConfigRevision failed: %v", err)
+			}
+			if rev1 != rev2 || first.Model != second.Model {
+				t.Fatalf("reload mismatch: rev %q vs %q, model %q vs %q", rev1, rev2, first.Model, second.Model)
+			}
+		})
+	}
+}
+
+func TestDuplicateKeyTakesPrecedenceOverUnknownKeyOnTypedSave(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(SetConfigDirForTest(dir))
+	path := filepath.Join(dir, "config.json")
+	raw := []byte(`{"future_setting":1,"model":"gateway/secret-one","MODEL":"gateway/secret-two"}`)
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := SaveConfig(DefaultConfig())
+	if !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), "duplicate") || !strings.Contains(err.Error(), "model") || strings.Contains(err.Error(), "unrecognized") || strings.Contains(err.Error(), "secret") {
+		t.Fatalf("expected duplicate-key ErrInvalidConfig ahead of unknown-key check, got %v", err)
+	}
+}
