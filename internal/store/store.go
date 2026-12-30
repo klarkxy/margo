@@ -371,83 +371,6 @@ func EffectiveWorkerConcurrency(cfg Config) int {
 	return DefaultWorkerConcurrency
 }
 
-// ModelConcurrency returns the configured per-model concurrent worker cap,
-// or 0 when the model has no per-model rate limit (bounded only by the global worker limit).
-func ModelConcurrency(cfg Config, selection string) int {
-	if len(cfg.Models) > 0 {
-		canon := CanonicalModelEndpoint(cfg, selection)
-		bare := bareModelIDForSettings(canon, cfg.Providers)
-		for _, key := range []string{selection, canon, bare} {
-			if key == "" {
-				continue
-			}
-			if ms, ok := cfg.Models[key]; ok && ms.MaxConcurrency > 0 {
-				return ms.MaxConcurrency
-			}
-		}
-	}
-	return 0
-}
-
-// LookupModelLimits resolves explicit per-model context_window and max_output
-// overrides field-by-field across the original selection, canonical endpoint,
-// and safe bare model ID (skipping bare keys that resolve to another configured
-// provider).
-func LookupModelLimits(cfg Config, selection, bareModelID string) (contextWindow, maxOutput int) {
-	if len(cfg.Models) == 0 {
-		return 0, 0
-	}
-	canon := CanonicalModelEndpoint(cfg, selection)
-	keys := make([]string, 0, 3)
-	addKey := func(k string) {
-		if k == "" || slices.Contains(keys, k) {
-			return
-		}
-		keys = append(keys, k)
-	}
-	addKey(selection)
-	addKey(canon)
-	if bareModelID != "" && bareModelID != selection {
-		collides := ValidateModelSelection(cfg, bareModelID) == nil && CanonicalModelEndpoint(cfg, bareModelID) != canon
-		if !collides {
-			addKey(bareModelID)
-		}
-	}
-	for _, key := range keys {
-		ms, ok := cfg.Models[key]
-		if !ok {
-			continue
-		}
-		if contextWindow <= 0 && ms.ContextWindow > 0 {
-			contextWindow = ms.ContextWindow
-		}
-		if maxOutput <= 0 && ms.MaxOutput > 0 {
-			maxOutput = ms.MaxOutput
-		}
-		if contextWindow > 0 && maxOutput > 0 {
-			break
-		}
-	}
-	return contextWindow, maxOutput
-}
-
-func LookupModelSettings(models map[string]ModelSettings, selection, bareModelID string) (ModelSettings, string) {
-	if len(models) == 0 {
-		return ModelSettings{}, ""
-	}
-	if selection != "" {
-		if ms, ok := models[selection]; ok {
-			return ms, selection
-		}
-	}
-	if bareModelID != "" && bareModelID != selection {
-		if ms, ok := models[bareModelID]; ok {
-			return ms, bareModelID
-		}
-	}
-	return ModelSettings{}, ""
-}
-
 type FSConfig struct {
 	Backend string         `json:"backend,omitempty"`
 	LayerFS layerfs.Config `json:"layerfs,omitzero"`
@@ -771,7 +694,7 @@ func readConfigRevision(lastGood *Config) (Config, string, error) {
 		return invalid(fmt.Errorf("%w: parse %s: %w", ErrInvalidConfig, path, err))
 	}
 	parsed := &configOnDisk{Config: &cfg}
-	if err := json.Unmarshal(data, &parsed); err != nil {
+	if err := unmarshalConfigJSON(data, &parsed); err != nil {
 		return invalid(fmt.Errorf("%w: parse %s: %w", ErrInvalidConfig, path, err))
 	}
 	if parsed == nil {
@@ -780,13 +703,13 @@ func readConfigRevision(lastGood *Config) (Config, string, error) {
 	currentData := data
 	if version == 0 && !parsed.ModelSelectionsMigrated {
 		var m []byte
-		m, err = migrateLegacyModelSelections(currentData, cfg.Providers)
+		m, err = migrateLegacyModelSelectionsWithPrevious(currentData, cfg.Providers, lastGood)
 		if err == nil && m != nil {
 			currentData = m
 			cfg = DefaultConfig()
 			cfg.Routes = nil
 			parsed = &configOnDisk{Config: &cfg}
-			err = json.Unmarshal(currentData, parsed)
+			err = unmarshalConfigJSON(currentData, parsed)
 		}
 		if err != nil {
 			return invalid(fmt.Errorf("%w: migrate %s: %w", ErrInvalidConfig, path, err))
@@ -800,7 +723,7 @@ func readConfigRevision(lastGood *Config) (Config, string, error) {
 			cfg = DefaultConfig()
 			cfg.Routes = nil
 			parsed = &configOnDisk{Config: &cfg}
-			err = json.Unmarshal(currentData, parsed)
+			err = unmarshalConfigJSON(currentData, parsed)
 		}
 		if err != nil {
 			return invalid(fmt.Errorf("%w: migrate rules %s: %w", ErrInvalidConfig, path, err))
@@ -861,7 +784,27 @@ func normalizeLegacyDeepSeekProviders(providers []ProviderConfig) []ProviderConf
 	return providers
 }
 
+func resolveLegacyModelSelection(model string, providers []ProviderConfig) (string, bool) {
+	if IsPoolSyntax(model) {
+		return model, false
+	}
+	prefix, id, qualified := strings.Cut(model, "/")
+	if !qualified || prefix == "" || id == "" {
+		return model, false
+	}
+	for _, provider := range providers {
+		if prefix == provider.Name {
+			return model, true
+		}
+	}
+	return "//" + model, true
+}
+
 func migrateLegacyModelSelections(data []byte, providers []ProviderConfig) ([]byte, error) {
+	return migrateLegacyModelSelectionsWithPrevious(data, providers, nil)
+}
+
+func migrateLegacyModelSelectionsWithPrevious(data []byte, providers []ProviderConfig, previous *Config) ([]byte, error) {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()
 	var file map[string]any
@@ -869,52 +812,170 @@ func migrateLegacyModelSelections(data []byte, providers []ProviderConfig) ([]by
 		return nil, err
 	}
 	found := false
-	migrateSelection := func(model string) string {
-		if IsPoolSyntax(model) {
-			return model
-		}
-		prefix, id, qualified := strings.Cut(model, "/")
-		if !qualified || prefix == "" || id == "" {
-			return model
+	migrateSelection := func(slot, model, prevModel string) (string, error) {
+		next, qualified := resolveLegacyModelSelection(model, providers)
+		if !qualified {
+			return model, nil
 		}
 		found = true
-		for _, provider := range providers {
-			if prefix == provider.Name {
-				return model
+		if previous != nil && prevModel != "" {
+			prev, _ := resolveLegacyModelSelection(model, previous.Providers)
+			if prev == prevModel && prev != next {
+				return "", fmt.Errorf("ambiguous legacy model %q at %s after provider change (was %q, now resolves to %q); save config or update the model reference explicitly", model, slot, prev, next)
 			}
 		}
-		return "//" + model
+		return next, nil
 	}
-	migrate := func(entry map[string]any) {
+	lookupString := func(entry map[string]any, name string) string {
+		for key, value := range entry {
+			if strings.EqualFold(key, name) {
+				if s, ok := value.(string); ok {
+					return s
+				}
+			}
+		}
+		return ""
+	}
+	prevRepoModel := func(i int, entry map[string]any) string {
+		if previous == nil {
+			return ""
+		}
+		name := lookupString(entry, "name")
+		if key := RepoKey(name); key != "" {
+			for _, old := range previous.Repos {
+				if RepoKey(old.Name) == key {
+					return old.Model
+				}
+			}
+			return ""
+		}
+		if i < len(previous.Repos) && RepoKey(previous.Repos[i].Name) == "" {
+			return previous.Repos[i].Model
+		}
+		return ""
+	}
+	prevPersonModel := func(i int, entry map[string]any) string {
+		if previous == nil {
+			return ""
+		}
+		login := strings.TrimSpace(lookupString(entry, "login"))
+		if login != "" {
+			for _, old := range previous.People {
+				if strings.EqualFold(strings.TrimSpace(old.Login), login) {
+					return old.Model
+				}
+			}
+			return ""
+		}
+		if i < len(previous.People) && strings.TrimSpace(previous.People[i].Login) == "" {
+			return previous.People[i].Model
+		}
+		return ""
+	}
+	prevRouteModel := func(i int, entry map[string]any) string {
+		if previous == nil {
+			return ""
+		}
+		name := strings.TrimSpace(lookupString(entry, "name"))
+		if name != "" {
+			for _, old := range previous.Routes {
+				if strings.EqualFold(strings.TrimSpace(old.Name), name) {
+					return old.Model
+				}
+			}
+			return ""
+		}
+		if i < len(previous.Routes) && strings.TrimSpace(previous.Routes[i].Name) == "" {
+			return previous.Routes[i].Model
+		}
+		return ""
+	}
+	migrate := func(entry map[string]any, slot, prevModel string) error {
 		for key, value := range entry {
 			if model, ok := value.(string); ok && strings.EqualFold(key, "model") {
-				entry[key] = migrateSelection(model)
+				next, err := migrateSelection(slot, model, prevModel)
+				if err != nil {
+					return err
+				}
+				entry[key] = next
 			}
 		}
+		return nil
 	}
-	migrate(file)
-	for key, value := range file {
+	topPrevModel := ""
+	if previous != nil {
+		topPrevModel = previous.Model
+	}
+	if err := migrate(file, "model", topPrevModel); err != nil {
+		return nil, err
+	}
+	keys := make([]string, 0, len(file))
+	for key := range file {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	for _, key := range keys {
+		value := file[key]
 		switch strings.ToLower(key) {
-		case "repos", "people", "routes":
+		case "repos":
 			entries, _ := value.([]any)
-			for _, entry := range entries {
+			for i, entry := range entries {
 				object, _ := entry.(map[string]any)
-				migrate(object)
+				if err := migrate(object, fmt.Sprintf("repos[%d].model", i), prevRepoModel(i, object)); err != nil {
+					return nil, err
+				}
+			}
+		case "people":
+			entries, _ := value.([]any)
+			for i, entry := range entries {
+				object, _ := entry.(map[string]any)
+				if err := migrate(object, fmt.Sprintf("people[%d].model", i), prevPersonModel(i, object)); err != nil {
+					return nil, err
+				}
+			}
+		case "routes":
+			entries, _ := value.([]any)
+			for i, entry := range entries {
+				object, _ := entry.(map[string]any)
+				if err := migrate(object, fmt.Sprintf("routes[%d].model", i), prevRouteModel(i, object)); err != nil {
+					return nil, err
+				}
 			}
 		case "models":
 			models, _ := value.(map[string]any)
-			for oldID, previous := range models {
-				newID := migrateSelection(oldID)
+			oldIDs := make([]string, 0, len(models))
+			for oldID := range models {
+				oldIDs = append(oldIDs, oldID)
+			}
+			slices.Sort(oldIDs)
+			for _, oldID := range oldIDs {
+				previousVal := models[oldID]
+				prevKey := ""
+				if previous != nil {
+					if prev, ok := resolveLegacyModelSelection(oldID, previous.Providers); ok {
+						if _, existed := previous.Models[prev]; existed {
+							prevKey = prev
+						}
+					}
+				}
+				newID, err := migrateSelection(fmt.Sprintf("models[%q]", oldID), oldID, prevKey)
+				if err != nil {
+					return nil, err
+				}
 				if newID == oldID {
 					continue
 				}
 				current, _ := models[newID].(map[string]any)
 				if current == nil {
-					models[newID] = previous
+					models[newID] = previousVal
 				} else {
-					legacy, _ := previous.(map[string]any)
+					legacy, _ := previousVal.(map[string]any)
 					for key, value := range legacy {
-						if current[key] == nil || current[key] == "" {
+						if ck, cval, ok := foldedMapKey(current, key); ok {
+							if cval == nil || cval == "" {
+								current[ck] = value
+							}
+						} else {
 							current[key] = value
 						}
 					}
@@ -944,7 +1005,7 @@ func migrateLegacyModelSelections(data []byte, providers []ProviderConfig) ([]by
 			}
 		}
 	}
-	file["model_selections_migrated"] = true
+	setFoldedMapKey(file, "model_selections_migrated", true)
 	return encodeConfigData(file)
 }
 
@@ -1074,6 +1135,10 @@ func writeConfigData(path string, data []byte, revision string, typedOverwrite b
 		return "", err
 	}
 	defer lock.Unlock()
+	target, info, err := configDestination(path)
+	if err != nil {
+		return "", err
+	}
 	if typedOverwrite {
 		raw, current, err := readConfigData(path)
 		if err != nil {
@@ -1085,7 +1150,11 @@ func writeConfigData(path string, data []byte, revision string, typedOverwrite b
 		if current != MissingConfigRevision {
 			// Typed writes cannot round-trip fields from a newer or custom config.
 			// Leave those bytes untouched instead of silently dropping them.
-			if unknown, err := UnknownConfigKeys(raw); err == nil && len(unknown) != 0 {
+			unknown, err := UnknownConfigKeys(raw)
+			if errors.Is(err, errDuplicateConfigKey) {
+				return "", fmt.Errorf("%w: %w; correct config.json before saving", ErrInvalidConfig, err)
+			}
+			if err == nil && len(unknown) != 0 {
 				const maxPaths = 5
 				paths := make([]string, 0, min(len(unknown), maxPaths))
 				for _, key := range unknown[:min(len(unknown), maxPaths)] {
@@ -1097,16 +1166,15 @@ func writeConfigData(path string, data []byte, revision string, typedOverwrite b
 				}
 				return "", fmt.Errorf("%w: refusing to overwrite unrecognized config fields %s%s; run margo config validate and correct the file, or use a version that supports these fields", ErrInvalidConfig, strings.Join(paths, ", "), more)
 			}
-			if err := backupLegacyConfig(path, raw, current); err != nil {
+			if err := backupLegacyConfig(path, target, raw, current); err != nil {
+				return "", err
+			}
+			if err := verifyConfigReplacement(path, target, current); err != nil {
 				return "", err
 			}
 		}
 		// Also protect unconditional typed writes from an external edit after validation.
 		revision = current
-	}
-	target, info, err := configDestination(path)
-	if err != nil {
-		return "", err
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(target), "config-*.tmp")
 	if err != nil {

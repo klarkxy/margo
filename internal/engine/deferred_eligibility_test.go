@@ -118,7 +118,7 @@ func TestDeferredAutoPostRestoresConfiguredAccountAcrossRestart(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("deferred publication with configured account was not resumed after restart")
 	}
-	h.barrier()
+	h.waitPubsIdle()
 	v, _ := h.engine.Attempt(id)
 	if v.Publish == nil || v.Publish.Status != "posted" {
 		t.Fatalf("publication after restart = %+v, want posted", v.Publish)
@@ -159,7 +159,7 @@ func TestDeferredAutoPostKeepsAccountAcrossRestart(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("a deferred publication with a matching account was not resumed")
 	}
-	h.barrier()
+	h.waitPubsIdle()
 	v, _ := h.engine.Attempt(id)
 	if v.Publish == nil || v.Publish.Status != "posted" {
 		t.Fatalf("publication after restart = %+v, want posted", v.Publish)

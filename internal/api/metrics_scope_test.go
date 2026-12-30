@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"errors"
 	"math"
 	"strings"
@@ -9,14 +10,119 @@ import (
 
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
 
 func metricAttempt(id, outcome, model string, started, finished time.Time, usage *state.Usage) engine.AttemptView {
 	return engine.AttemptView{
-		ID: id, PR: "o/r#1", Head: "h", Trigger: "watch", Model: model,
+		ID: id, PR: "acme/app#1", Head: "h", Trigger: "watch", Model: model,
 		StartedAt: started, FinishedAt: finished, Outcome: outcome, Usage: usage,
+	}
+}
+
+func TestAttemptViewCanceled(t *testing.T) {
+	var nilAttempt *engine.AttemptView
+	if nilAttempt.Canceled() {
+		t.Fatal("nil AttemptView should not be canceled")
+	}
+	cases := []struct {
+		name    string
+		attempt engine.AttemptView
+		want    bool
+	}{
+		{"stopped", engine.AttemptView{Outcome: state.OutcomeStopped}, true},
+		{"failed canceled class", engine.AttemptView{Outcome: state.OutcomeFailed, ErrorClass: policy.ErrClassCanceled}, true},
+		{"failed transient class", engine.AttemptView{Outcome: state.OutcomeFailed, ErrorClass: policy.ErrClassProviderTransient}, false},
+		{"failed empty class", engine.AttemptView{Outcome: state.OutcomeFailed}, false},
+		{"timed out canceled class", engine.AttemptView{Outcome: state.OutcomeTimedOut, ErrorClass: policy.ErrClassCanceled}, false},
+		{"interrupted", engine.AttemptView{Outcome: state.OutcomeInterrupted}, false},
+		{"superseded", engine.AttemptView{Outcome: state.OutcomeSuperseded}, false},
+		{"succeeded", engine.AttemptView{Outcome: state.OutcomeSucceeded}, false},
+		{"running", engine.AttemptView{}, false},
+	}
+	for _, tc := range cases {
+		if got := tc.attempt.Canceled(); got != tc.want {
+			t.Errorf("%s: Canceled() = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestRetryMetricsDistinguishRecoveryFromCancellation(t *testing.T) {
+	now := time.Date(2026, 12, 24, 13, 0, 0, 0, time.UTC)
+	failure := metricAttempt("failed", state.OutcomeFailed, "gateway/model", now, now, nil)
+	failure.ErrorClass = policy.ErrClassProviderTransient
+	retry := metricAttempt("second", state.OutcomeFailed, "gateway/model", now, now, nil)
+	retry.Retry = 1
+	success := metricAttempt("recovered", state.OutcomeSucceeded, "gateway/model", now, now, nil)
+	success.Retry = 2
+	canceled := metricAttempt("legacy", state.OutcomeFailed, "gateway/model", now, now, &state.Usage{Output: 27})
+	canceled.ErrorClass, canceled.Retry = policy.ErrClassCanceled, 1
+	canceledNoUsage := metricAttempt("legacy-empty", state.OutcomeFailed, "gateway/model", now, now, nil)
+	canceledNoUsage.ErrorClass, canceledNoUsage.Retry = policy.ErrClassCanceled, 1
+	waiting := metricAttempt("running", "", "gateway/model", now, time.Time{}, nil)
+	waiting.Retry = 1
+
+	metrics := buildMetricsForWindow(
+		[]engine.AttemptView{failure, retry, success, canceled, canceledNoUsage, waiting},
+		nil, nil, nil, MetricsRangeToday, now.Add(-time.Minute), now,
+	)
+	if metrics.RetryJobs != 2 || metrics.RetrySucceeded != 1 || metrics.DoneJobs != 1 || metrics.ErrorJobs != 2 ||
+		metrics.CanceledJobs != 2 || metrics.RunningJobs != 1 || math.Abs(metrics.SuccessRate-1.0/3.0) > 1e-9 ||
+		metrics.Usage.Output != 27 || len(metrics.ByModel) != 1 || metrics.ByModel[0].Errors != 2 || metrics.ByModel[0].Runs != 4 ||
+		len(metrics.ByRepo) != 1 || metrics.ByRepo[0].Errors != 2 || metrics.ByRepo[0].Runs != 4 {
+		t.Fatalf("wrong retry attribution: %+v", metrics)
+	}
+	if len(metrics.Recent) != 4 || metrics.Recent[3].AttemptID != "legacy" || metrics.Recent[3].Status != "canceled" {
+		t.Fatalf("unexpected recent metrics: %+v", metrics.Recent)
+	}
+
+	raw, err := json.Marshal(metrics)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"retry_jobs":2`) || !strings.Contains(string(raw), `"retry_succeeded":1`) {
+		t.Fatalf("missing retry fields in JSON: %s", raw)
+	}
+	zeroRaw, err := json.Marshal(buildMetrics(nil, nil, nil, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(zeroRaw), `"retry_jobs"`) || strings.Contains(string(zeroRaw), `"retry_succeeded"`) {
+		t.Fatalf("expected zero retry fields to omit in JSON: %s", zeroRaw)
+	}
+
+	var reviews int
+	var tokens int64
+	for _, bucket := range metrics.Trend {
+		reviews += bucket.Reviews
+		tokens += bucket.Tokens
+	}
+	if reviews != 3 || tokens != 27 {
+		t.Fatalf("unexpected trend buckets (reviews=%d, tokens=%d): %v", reviews, tokens, metrics.Trend)
+	}
+
+	view := engine.PRView{Current: &engine.RunStatus{State: "failed", Reason: string(policy.ReasonFailed), LastFailure: &canceled}}
+	if status := DescribePull(view, nil); status.State != "skipped" || status.Reason != string(policy.ReasonCanceled) || status.Attention != "" {
+		t.Fatalf("canceled without draft: %+v", status)
+	}
+	if status := DescribePull(view, &store.DraftSummary{ID: "unpublished", Status: store.DraftOpen}); status.State != "draft" || status.Attention != "draft" || status.Reason != string(policy.ReasonCanceled) {
+		t.Fatalf("canceled with open draft: %+v", status)
+	}
+	if status := DescribePull(view, &store.DraftSummary{ID: "posted", Status: store.DraftPosted}); status.State != "skipped" || status.Attention != "" || status.Reason != string(policy.ReasonCanceled) {
+		t.Fatalf("canceled with posted draft: %+v", status)
+	}
+
+	interrupted := metricAttempt("budget", state.OutcomeInterrupted, "gateway/model", now, now, nil)
+	exhaustedView := engine.PRView{Current: &engine.RunStatus{
+		State:       "failed",
+		Reason:      "retry_time_exhausted",
+		LastFailure: &canceled,
+		Latest:      &interrupted,
+	}}
+	if status := DescribePull(exhaustedView, nil); status.State != "failed" || status.Attention != "failed" || status.Reason != "retry_time_exhausted" {
+		t.Fatalf("interrupted budget exhaustion masked by older canceled attempt: %+v", status)
 	}
 }
 

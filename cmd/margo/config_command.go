@@ -75,13 +75,21 @@ func runConfigValidate(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
+	var dupKeyErr *store.DuplicateConfigKeyError
 	unknown, unknownErr := store.UnknownConfigKeys(data)
 	if unknownErr != nil {
-		problems = append(problems, problem{Path: "", Message: fmt.Sprintf("invalid JSON: %v", unknownErr)})
+		if errors.As(unknownErr, &dupKeyErr) {
+			problems = append(problems, problem{Path: dupKeyErr.Path, Message: dupKeyErr.Error()})
+		} else {
+			problems = append(problems, problem{Path: "", Message: fmt.Sprintf("invalid JSON: %v", unknownErr)})
+		}
 	}
 	cfg, err := store.LoadConfig()
 	if err != nil {
-		problems = append(problems, problem{Path: "", Message: err.Error()})
+		var loadDupErr *store.DuplicateConfigKeyError
+		if !(dupKeyErr != nil && errors.As(err, &loadDupErr) && loadDupErr.Path == dupKeyErr.Path) {
+			problems = append(problems, problem{Path: "", Message: err.Error()})
+		}
 	} else if err := store.ValidateModelTransition(store.Config{}, cfg); err != nil {
 		problems = append(problems, problem{Path: "", Message: err.Error()})
 	}

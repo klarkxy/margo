@@ -23,6 +23,7 @@ const (
 	handoffWarmPlannerHitRate     = 0.80
 	handoffMaxPlannerDuration     = 90 * time.Second
 	handoffWarmPlannerMaxDuration = 3 * time.Minute
+	handoffMinNonReasoningExtra   = 16_384
 	handoffMaxNonReasoningExtra   = 32_768
 )
 
@@ -34,6 +35,17 @@ func handoffSurveyTokenCap(contextWindow int) int {
 		return max(handoffSlimSurveyTokens, min(handoffLargeWindowSurveyCap, contextWindow*45/100))
 	}
 	return handoffSlimSurveyTokens
+}
+
+// handoffSlimFanoutCap scales the aggregate survey*workerCount slimming
+// ceiling with large context windows in proportion to handoffSurveyTokenCap,
+// avoiding premature fanout slimming on large-window models.
+func handoffSlimFanoutCap(contextWindow int) int {
+	if contextWindow > handoffLargeWindowThreshold {
+		surveyCap := handoffSurveyTokenCap(contextWindow)
+		return max(handoffSlimFanoutTokens, int(int64(surveyCap)*handoffSlimFanoutTokens/handoffSlimSurveyTokens))
+	}
+	return handoffSlimFanoutTokens
 }
 
 func handoffTargetTokensFor(contextWindow int) int {
@@ -90,7 +102,7 @@ func shouldSlimSurveyHistory(opts Options, survey agent.Result, ep Endpoint, wor
 	if estTokens > handoffSurveyTokenCap(ep.ContextWindow) {
 		return true
 	}
-	if workerCount > 1 && estTokens*workerCount > handoffSlimFanoutTokens {
+	if workerCount > 1 && estTokens*workerCount > handoffSlimFanoutCap(ep.ContextWindow) {
 		return true
 	}
 	if ep.ContextWindow > 0 && estTokens > int(float64(ep.ContextWindow)*0.45) {
@@ -109,7 +121,9 @@ type plannerCache struct {
 
 func (opts Options) surveyCache(warm bool, stats agent.Stats, usage llm.Usage) plannerCache {
 	p := plannerCache{warm: warm}
-	if warm && stats.Turns == 1 && stats.StreamDrops == 0 && usage.CacheHitRate() >= handoffWarmPlannerHitRate {
+	if warm && stats.Turns >= 1 && stats.StreamDrops == 0 && !stats.Failed &&
+		stats.StopReason != agent.StopReasonContextWindow &&
+		usage.CacheRead > 0 && usage.CacheHitRate() >= handoffMinPlannerHitRate {
 		p.verifiedInput = usage.CacheRead + usage.UncachedInput + usage.CacheWrite
 	}
 	return p
@@ -144,15 +158,17 @@ func estimateNonReasoningMessagesTokens(msgs []llm.Message) int {
 
 // Avoid rewriting a large warm prefix for negligible savings. Count only
 // non-reasoning tokens in the removable part of the transcript so normal
-// cached reasoning never triggers slimming, while huge uncited tool dumps
-// still compact.
+// cached reasoning never triggers slimming, and apply a floor so concise
+// summaries do not discard modest warm tool history, while huge uncited
+// tool dumps still compact.
 func worthKeepingSurvey(raw, compact []llm.Message) bool {
 	if len(raw) < 2 || len(compact) < 2 {
 		return false
 	}
 	short := estimateNonReasoningMessagesTokens(compact[1:])
 	extra := max(0, estimateNonReasoningMessagesTokens(raw[1:])-short)
-	return extra <= min(handoffMaxNonReasoningExtra, short)
+	allow := min(handoffMaxNonReasoningExtra, max(handoffMinNonReasoningExtra, short))
+	return extra <= allow
 }
 
 // The agent treats its inherited history as frozen. Share it across workers
@@ -184,9 +200,9 @@ func directionHistory(opts Options, common CommonPrompts, survey agent.Result, w
 		compact[key] = history
 		return history
 	}
-	// Only relax the aggregate fan-out threshold when single-turn Planner
-	// measured a warm prefix hit. Keep all per-worker window and transcript
-	// limits, including the observed input size.
+	// Only relax the aggregate fan-out threshold when Planner measured a
+	// warm prefix hit. Keep all per-worker window and transcript limits,
+	// including the observed input size.
 	if planner.warm && planner.verifiedInput > 0 {
 		capTokens := handoffSurveyTokenCap(home.ContextWindow)
 		limit := capTokens

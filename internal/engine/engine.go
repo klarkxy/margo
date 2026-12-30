@@ -149,6 +149,8 @@ type runningAttempt struct {
 	target          *targetJob
 	lane            *review.PoolLane
 	version         pullVersion
+	pendingScope    uint64 // Only for the pending-reply read after review directions finish.
+	pendingRevoked  bool
 	attempt         Attempt
 	cancel          context.CancelFunc
 	startedAt       time.Time

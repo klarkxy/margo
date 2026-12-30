@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/klarkxy/margo/internal/engine"
@@ -249,33 +250,40 @@ func TestTrendUsesAllAttemptsBeyondRecentLimit(t *testing.T) {
 }
 
 func TestTimelineETagCaching(t *testing.T) {
-	f := newAPIFixtureOpts(t, enginetest.Options{NoAutoStart: true}, stubRepoInfo{})
-	at := time.Now().Add(-time.Hour)
+	synctest.Test(t, checkTimelineETagCaching)
+}
+
+func checkTimelineETagCaching(t *testing.T) {
+	h := enginetest.New(t, enginetest.Options{NoAutoStart: true})
+	at := h.Clock.Now().Add(-time.Hour)
 	for j := range 2 {
 		id := fmt.Sprintf("attempt-%04d", j)
 		for _, e := range []state.AttemptEvent{
 			{Ev: state.EvStarted, ID: id, At: at, PR: "o/r#4", Head: "rev", Trigger: "watch"},
 			{Ev: state.EvFinished, ID: id, At: at.Add(time.Second), Outcome: state.OutcomeSucceeded},
 		} {
-			if err := f.harness.Store.AppendAttempt(e); err != nil {
+			if err := h.Store.AppendAttempt(e); err != nil {
 				t.Fatal(err)
 			}
 		}
 		at = at.Add(time.Minute)
 	}
-	f.harness.Start()
-	f.harness.Barrier()
+	h.Start()
+	// An actor barrier can run before the initial poll and worker pool
+	// notifications publish their snapshots. Drain both before reading the ETag.
+	synctest.Wait()
 
+	handler := NewServer(Backend{Engine: h.Engine})
+	handler.addr, handler.token = "127.0.0.1:0", "test"
 	get := func(path, ifNoneMatch string) *httptest.ResponseRecorder {
 		t.Helper()
-		req := httptest.NewRequest("GET", "http://"+f.addr+path, nil)
-		req.Host = f.addr
-		req.Header.Set("Authorization", "Bearer "+f.token)
+		req := httptest.NewRequest("GET", "http://"+handler.addr+path, nil)
+		req.Header.Set("Authorization", "Bearer "+handler.token)
 		if ifNoneMatch != "" {
 			req.Header.Set("If-None-Match", ifNoneMatch)
 		}
 		w := httptest.NewRecorder()
-		f.handler().ServeHTTP(w, req)
+		handler.ServeHTTP(w, req)
 		return w
 	}
 
@@ -318,10 +326,11 @@ func TestTimelineETagCaching(t *testing.T) {
 
 	// Advance snap.Version by requesting a review on o/r#4; old ETag now returns 200 with updated timeline.
 	key := state.NewPRKey("o", "r", 4)
-	if _, err := f.harness.Engine.Request(t.Context(), key, state.ReviewParams{}, "api"); err != nil {
+	if _, err := h.Engine.Request(t.Context(), key, state.ReviewParams{}, "api"); err != nil {
 		t.Fatal(err)
 	}
-	f.harness.Barrier()
+	started := h.AwaitStarted()
+	defer h.Executor.Finish(started.ID, engine.ExecResult{})
 
 	w2 := get(path, etag1)
 	if w2.Code != http.StatusOK {
