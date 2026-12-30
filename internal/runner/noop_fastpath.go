@@ -6,7 +6,6 @@ import (
 	"path"
 	"slices"
 	"strings"
-	"sync"
 
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/source"
@@ -116,35 +115,13 @@ func IsFastNoOpSync(ctx context.Context, client *gh.Client, owner, repo string, 
 		return false
 	}
 
-	// Run the remaining independent compares concurrently (1 RTT) so preflight
-	// stays well inside the freshness window.
-	needBaseDelta := !strings.EqualFold(baseline.BaseSHA, pr.BaseSHA)
-	var (
-		prev, delta, baseDelta          gh.CompareResult
-		prevErr, deltaErr, baseDeltaErr error
-		wg                              sync.WaitGroup
-	)
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		prev, prevErr = client.CompareCommits(ctx, owner, repo, baseline.BaseSHA, baseline.HeadSHA)
-	}()
-	go func() {
-		defer wg.Done()
-		delta, deltaErr = client.CompareCommits(ctx, owner, repo, baseline.HeadSHA, pr.HeadSHA)
-	}()
-	if needBaseDelta {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			baseDelta, baseDeltaErr = client.CompareCommits(ctx, owner, repo, baseline.BaseSHA, pr.BaseSHA)
-		}()
-	}
-	wg.Wait()
-	if ctx.Err() != nil || prevErr != nil || deltaErr != nil || baseDeltaErr != nil {
+	// Run remaining compares sequentially so real diffs fail fast without
+	// queuing multiple simultaneous waiters behind the shared GitHub read
+	// scheduler.
+	prev, err := client.CompareCommits(ctx, owner, repo, baseline.BaseSHA, baseline.HeadSHA)
+	if err != nil {
 		return false
 	}
-
 	if prev.BehindBy != 0 || !strings.EqualFold(prev.MergeBaseSHA, baseline.BaseSHA) ||
 		len(prev.Files) != len(curr.Files) || len(prev.Files) >= fastNoOpMaxCompareFiles {
 		return false
@@ -153,17 +130,14 @@ func IsFastNoOpSync(ctx context.Context, client *gh.Client, owner, repo string, 
 		return false
 	}
 
+	delta, err := client.CompareCommits(ctx, owner, repo, baseline.HeadSHA, pr.HeadSHA)
+	if err != nil || ctx.Err() != nil {
+		return false
+	}
 	if delta.Status != "ahead" || delta.BehindBy != 0 ||
 		!strings.EqualFold(delta.MergeBaseSHA, baseline.HeadSHA) ||
 		len(delta.Files) >= fastNoOpMaxCompareFiles {
 		return false
-	}
-	if needBaseDelta {
-		if baseDelta.Status != "ahead" || baseDelta.BehindBy != 0 ||
-			!strings.EqualFold(baseDelta.MergeBaseSHA, baseline.BaseSHA) ||
-			len(baseDelta.Files) >= fastNoOpMaxCompareFiles {
-			return false
-		}
 	}
 
 	prPaths := make(map[string]bool, len(curr.Files)*2)
@@ -181,7 +155,17 @@ func IsFastNoOpSync(ctx context.Context, client *gh.Client, owner, repo string, 
 			return false
 		}
 	}
-	if needBaseDelta {
+
+	if !strings.EqualFold(baseline.BaseSHA, pr.BaseSHA) {
+		baseDelta, err := client.CompareCommits(ctx, owner, repo, baseline.BaseSHA, pr.BaseSHA)
+		if err != nil || ctx.Err() != nil {
+			return false
+		}
+		if baseDelta.Status != "ahead" || baseDelta.BehindBy != 0 ||
+			!strings.EqualFold(baseDelta.MergeBaseSHA, baseline.BaseSHA) ||
+			len(baseDelta.Files) >= fastNoOpMaxCompareFiles {
+			return false
+		}
 		for _, f := range baseDelta.Files {
 			if prPaths[f.Filename] || (f.PreviousFilename != "" && prPaths[f.PreviousFilename]) {
 				return false

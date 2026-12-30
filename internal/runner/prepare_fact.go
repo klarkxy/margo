@@ -78,8 +78,13 @@ func fastNoOpAlreadyChecked(ctx context.Context, client *gh.Client, req PRReques
 }
 
 func preparePR(ctx context.Context, client *gh.Client, req PRRequest, now time.Time) (gh.PR, error) {
+	pr, _, err := preparePRWithTime(ctx, client, req, now)
+	return pr, err
+}
+
+func preparePRWithTime(ctx context.Context, client *gh.Client, req PRRequest, now time.Time) (gh.PR, time.Time, error) {
 	if err := ctx.Err(); err != nil {
-		return gh.PR{}, err
+		return gh.PR{}, time.Time{}, err
 	}
 	if fact, ok := ctx.Value(prepareFactKey{}).(prepareFact); ok {
 		host, id := client.ReadIdentity()
@@ -87,8 +92,9 @@ func preparePR(ctx context.Context, client *gh.Client, req PRRequest, now time.T
 		if host != "" && host == fact.host && id == fact.identity && PreparePRFresh(fact.started, now) &&
 			pr.Matches(req.Owner, req.Repo, req.Number) && pr.State == "open" && pr.HeadSHA != "" &&
 			(req.ExpectedHead == "" || strings.EqualFold(req.ExpectedHead, pr.HeadSHA)) {
-			return pr, nil
+			return pr, fact.started, nil
 		}
 	}
-	return client.GetPR(ctx, req.Owner, req.Repo, req.Number)
+	pr, err := client.GetPR(ctx, req.Owner, req.Repo, req.Number)
+	return pr, time.Now(), err
 }

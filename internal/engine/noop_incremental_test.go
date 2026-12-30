@@ -435,20 +435,24 @@ func TestEnginePreflightNoOpGuards(t *testing.T) {
 		h.releasePoll()
 		h.advance(2 * time.Millisecond)
 
+		settled := false
 		deadline := time.Now().Add(5 * time.Second)
 		for time.Now().Before(deadline) {
 			if detailCalls.Load() > 0 {
-				var idle bool
 				for _, pv := range h.engine.Snapshot().PRs {
 					if pv.Key == k && pv.Action == policy.ActionIdle && pv.Reason == policy.ReasonLockedNoAccess {
-						idle = true
+						settled = true
+						break
 					}
 				}
-				if idle {
+				if settled {
 					break
 				}
 			}
 			time.Sleep(2 * time.Millisecond)
+		}
+		if !settled {
+			t.Fatalf("timed out waiting for locked PR to settle as ReasonLockedNoAccess; detailCalls=%d", detailCalls.Load())
 		}
 		h.expectNoStart()
 		if h.book.CoveredHeads(k)[h2] {
@@ -522,12 +526,17 @@ func TestEnginePreflightNoOpGuards(t *testing.T) {
 		h.advance(2 * time.Millisecond)
 
 		// Wait for the initial preflight failure to be recorded.
+		failedRecorded := false
 		deadline := time.Now().Add(5 * time.Second)
 		for time.Now().Before(deadline) {
-			if len(h.engine.PRAttempts(k, "", 10)) > 0 {
+			if attempts := h.engine.PRAttempts(k, "", 10); len(attempts) > 0 && attempts[0].Outcome == state.OutcomeFailed {
+				failedRecorded = true
 				break
 			}
 			time.Sleep(2 * time.Millisecond)
+		}
+		if !failedRecorded {
+			t.Fatalf("timed out waiting for initial preflight failure attempt; attempts=%+v", h.engine.PRAttempts(k, "", 10))
 		}
 		// Advance past read cooldown and retry backoff so retry preflight runs.
 		h.advance(10 * time.Minute)
@@ -601,6 +610,31 @@ func TestEnginePreflightNoOpGuards(t *testing.T) {
 		if got := compareCalls.Load(); got != 1 {
 			t.Fatalf("compareCalls = %d, want 1", got)
 		}
-		h.finishAndWait(att.ID, ExecResult{Draft: draftFor("acme", "app", 1, h2)})
+		checkedMarker, err := callActor(h.engine, h.ctx, func() (string, error) {
+			pr := h.engine.prs[k]
+			if pr == nil {
+				return "", nil
+			}
+			return pr.fastNoOpCheckedHead + "|" + pr.fastNoOpCheckedBaseline, nil
+		})
+		if err != nil {
+			t.Fatalf("inspect checked markers: %v", err)
+		}
+		wantMarker := h2 + "|" + baseline.ID
+		if checkedMarker != wantMarker {
+			t.Fatalf("checked markers = %q, want %q", checkedMarker, wantMarker)
+		}
+		// Finish with a transient error so a retry preflight runs on h2;
+		// the recorded marker must prevent a second CompareCommits call.
+		h.finishAndWait(att.ID, ExecResult{Err: &gh.APIError{Status: http.StatusServiceUnavailable, Message: "transient"}})
+		h.advance(10 * time.Minute)
+		retryAtt := h.awaitStarted()
+		if retryAtt.Trigger != policy.TriggerWatch || retryAtt.Head != h2 || retryAtt.Retry != 1 {
+			t.Fatalf("retry attempt = %+v, want retry 1 on %s", retryAtt, h2)
+		}
+		if got := compareCalls.Load(); got != 1 {
+			t.Fatalf("compareCalls after retry preflight = %d, want 1 (marker should skip duplicate compare)", got)
+		}
+		h.finishAndWait(retryAtt.ID, ExecResult{Draft: draftFor("acme", "app", 1, h2)})
 	})
 }
