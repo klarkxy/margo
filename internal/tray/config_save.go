@@ -40,9 +40,12 @@ func (d *configDraft) acceptSave(saved api.ConfigSnapshot, receipt *configReceip
 		if d.queued != nil {
 			d.queued.work.DisableAllAutoPost()
 		}
-		if d.rollback != nil {
-			d.rollback.work.DisableAllAutoPost()
+		if d.typing != nil {
+			d.typing.work.DisableAllAutoPost()
 		}
+		// An emergency stop closes any prior confirmation batch while keeping
+		// unrelated scope edits (e.g. IncludeForks) intact for later batches.
+		d.rollback = nil
 	} else if reflect.DeepEqual(cloneConfig(d.work), receipt.proposed) {
 		d.work = cloneConfig(saved.Config)
 	}
@@ -52,6 +55,45 @@ func (d *configDraft) acceptSave(saved api.ConfigSnapshot, receipt *configReceip
 	if !d.dirty() {
 		d.reconfirm = false
 		d.rollback = nil
+		d.manualDraft = false
+		d.pendingRevert = false
+	}
+}
+
+// advanceUnchangedFormRevisions keeps revision-pinned complex dialogs open
+// across an in-flight inline save when that save did not modify the data those
+// forms depend on. External revisions still trigger the stale-form watchers.
+func (a *App) advanceUnchangedFormRevisions(prevRev string, prevBase, next store.Config) {
+	a.advanceFormRevisions(prevRev, prevBase, next, false)
+}
+
+func (a *App) advanceFormRevisions(prevRev string, prevBase, next store.Config, stop bool) {
+	if prevRev == "" || prevRev == a.cfg.revision {
+		return
+	}
+	nextRev := a.cfg.revision
+	if g := &a.models.provider; g.rev == prevRev && reflect.DeepEqual(prevBase.Providers, next.Providers) {
+		g.rev = nextRev
+	}
+	if m := &a.models; m.rev == prevRev &&
+		reflect.DeepEqual(prevBase.Providers, next.Providers) &&
+		reflect.DeepEqual(prevBase.Pools, next.Pools) &&
+		reflect.DeepEqual(prevBase.Models, next.Models) {
+		m.rev = nextRev
+	}
+	if p := &a.repos; p.editorRev == prevRev &&
+		reflect.DeepEqual(prevBase.Repos, next.Repos) &&
+		slices.Equal(prevBase.Watch.Owners, next.Watch.Owners) &&
+		prevBase.Watch.IncludeForks == next.Watch.IncludeForks {
+		p.editorRev = nextRev
+	}
+	if e := &a.repos.rule; e.rev == prevRev &&
+		reflect.DeepEqual(prevBase.Routes, next.Routes) &&
+		reflect.DeepEqual(prevBase.People, next.People) &&
+		reflect.DeepEqual(prevBase.Pools, next.Pools) &&
+		(!e.showPreview || !affectsScope(prevBase, next)) &&
+		!(stop && e.edit && e.draft.AutoPost != nil && *e.draft.AutoPost) {
+		e.rev = nextRev
 	}
 }
 
@@ -102,7 +144,7 @@ func (a *App) saveConfig() {
 		return
 	}
 	epoch := a.snap.accountEpoch
-	a.runAction("config.preview", func(ctx context.Context) error {
+	a.query("config.preview", func(ctx context.Context) error {
 		var err error
 		p.preview, err = a.client.PreviewWatch(ctx, p.config, p.revision)
 		return err
@@ -133,11 +175,23 @@ func (a *App) saveConfig() {
 			return
 		}
 		a.commitConfig(p, false)
-	}, false)
+	})
 }
 
 func (a *App) proposalCurrent(p *saveProposal) bool {
 	return a.configReady() && a.cfg.revision == p.revision && p.identity == a.identity() && reflect.DeepEqual(cloneConfig(a.cfg.work), p.config)
+}
+
+func restoreScope(dst *store.Config, src store.Config) {
+	saved := cloneConfig(src)
+	dst.GitHub.User = saved.GitHub.User
+	dst.Watch.Owners = saved.Watch.Owners
+	dst.Watch.IncludeForks = saved.Watch.IncludeForks
+	dst.Watch.AutoPost = saved.Watch.AutoPost
+	dst.Watch.Authors = saved.Watch.Authors
+	dst.Watch.Who = saved.Watch.Who
+	dst.Repos = saved.Repos
+	dst.Routes = saved.Routes
 }
 
 func (a *App) confirmConfig() {
@@ -152,11 +206,14 @@ func (a *App) confirmConfig() {
 			d.confirm = nil
 			if a.proposalCurrent(p) {
 				if before := d.rollback; before != nil && before.epoch == a.snap.accountEpoch {
-					d.work = cloneConfig(before.work)
+					restoreScope(&d.work, before.work)
 				}
 				d.rollback = nil
 				if d.dirty() {
 					d.saveErr = a.T("cfg.notApplied")
+				} else {
+					d.saveErr = ""
+					d.manualDraft = false
 				}
 			}
 			a.bump()
@@ -301,9 +358,12 @@ func (a *App) commitConfig(p saveProposal, stop bool) {
 				d.sync(a.snap)
 			}
 		} else {
-			a.advanceEditors(p, saved)
+			prevRev, prevBase := d.revision, d.base
 			d.keyCleanup.record(d.base, saved)
 			d.acceptSave(saved, receipt)
+			if reflect.DeepEqual(p.config, cloneConfig(saved.Config)) {
+				a.advanceFormRevisions(prevRev, prevBase, saved.Config, stop)
+			}
 			next := *a.snap
 			next.Config = saved
 			a.snap = &next

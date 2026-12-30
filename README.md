@@ -81,9 +81,11 @@ Put the built binary on `PATH` (or invoke `./margo` / `.\margo.exe`). Run `margo
 
 ## Desktop review window (optional)
 
-`margo-tray` uses the local HTTP API. Start with **PRs** to see what needs attention, follow a running review or preview the exact GitHub comment before publishing. Use **Repositories** to edit discovery and test rules, **Usage** for trends and **Settings** to connect accounts and models. The CLI and automation work independently.
+`margo-tray` connects to the service through the local HTTP API. Use the same build for both. In **PR reviews**, handle pending decisions and preview the GitHub review before posting. **Repositories** shows the current watch status, lets you request a scan and holds per-repository review overrides. **Usage** shows trends. The CLI and automation work independently.
 
-Use the same build for the tray and service. Service changes share a draft across pages. Saving a change that can expand automatic posting asks for confirmation. **Stop all now** turns off automatic posting immediately and keeps other edits in the draft. Forks stay excluded from owner discovery unless you opt in with `watch.include_forks`.
+In **Settings**, expand **Watch scope** for owner discovery and individual repository monitoring, and **Which PRs** for rules and author settings. Discovery excludes forks unless you enable `watch.include_forks`. You can open several rows at once. Edits apply automatically when you finish a field or confirm a dialog. Assistant proposals stay in preview until you select **Apply changes**.
+
+The switch in **Publishing** changes only the default. Explicit repository and rule overrides still apply. To turn off automatic posting everywhere and clear all opt-ins, choose **Stop all now**. Expanding automatic posting requires a verified GitHub account and your confirmation.
 
 On Linux, the desktop app needs a graphical session and GTK 3; for a tray icon, install an AppIndicator library such as `libayatana-appindicator3-1` on Debian/Ubuntu. Run the build commands below from a Margo source checkout root (if you installed the CLI via `go install`, run `git clone https://github.com/klarkxy/margo.git && cd margo` first):
 
@@ -101,7 +103,7 @@ go build -o margo-tray ./cmd/margo-tray
 ./margo-tray
 ```
 
-Place both binaries in the same directory and run `margo gui` to open the window. Choose **Active** (or filter by **Reviewing**) and select a PR to see its review directions and each worker's live output. Closing the window hides it. The tray menu lets you quit and either stop the service or keep it running. Use `margo serve stop` to stop the service from a terminal.
+Place both binaries in the same directory and run `margo gui` to open the window. Under **Active**, select a running PR and expand a task in **Live progress** to see its focus, files, reported usage and available worker stream. Closing the window hides it. The tray menu lets you quit and either stop the service or keep it running. Use `margo serve stop` to stop the service from a terminal.
 
 ## Offline model metadata snapshot
 

@@ -223,22 +223,37 @@ func (app *App) workerStreamDialog() {
 						return ""
 					}).Style(fillW).Selectable()
 				})
-				ui.Show(func() bool { return viewMemo.Get().err != nil }, func() {
-					ui.Dynamic(func() {
+				ui.Show(func() bool { return viewMemo.Get().reconnecting > 0 }, func() {
+					ui.DynamicOn(func() string {
 						v := viewMemo.Get()
-						if v.err == nil {
+						if v.reconnecting <= 0 {
+							return ""
+						}
+						return app.Tf("stream.reconnecting", v.reconnecting, maxWorkerReconnects)
+					}, func(msg string) {
+						if msg == "" {
 							return
 						}
-						message, action := app.T("stream.interrupted"), app.T("common.retry")
-						switch {
-						case missingEndpoint(v.err):
-							message, action = app.T("stream.expired"), ""
-						case errors.Is(v.err, errStreamChanged), deniedRead(v.err):
-							message, action = app.T("pr.changed"), ""
-						}
-						worker := v.worker
-						banner(toneWarning, message, action, func() {
-							app.openWorkerStream(feed.pr, worker)
+						banner(toneInfo, msg, "", nil)
+					})
+				}, func() {
+					ui.Show(func() bool { return viewMemo.Get().err != nil }, func() {
+						ui.Dynamic(func() {
+							v := viewMemo.Get()
+							if v.err == nil {
+								return
+							}
+							message, action := app.T("stream.interrupted"), app.T("common.retry")
+							switch {
+							case missingEndpoint(v.err):
+								message, action = app.T("stream.expired"), ""
+							case errors.Is(v.err, errStreamChanged), deniedRead(v.err):
+								message, action = app.T("pr.changed"), ""
+							}
+							worker := v.worker
+							banner(toneWarning, message, action, func() {
+								app.openWorkerStream(feed.pr, worker)
+							})
 						})
 					})
 				})
@@ -324,9 +339,16 @@ func (app *App) workerUsage(usage llm.Usage) {
 }
 
 func (app *App) workerPicker(pr string, viewMemo *ui.Memo[streamSnapshot]) {
-	computeChoices := func(worker review.LiveWorker) ([]review.LiveWorker, []string, string) {
+	type workerMenu struct {
+		workers  []review.LiveWorker
+		choices  []string
+		selected string
+	}
+	menu := ui.NewMemoFunc(func() workerMenu {
+		app.watch()
+		worker := viewMemo.Get().worker
 		workers := app.attemptWorkers(pr, worker.AttemptID)
-		if !slices.ContainsFunc(workers, func(item review.LiveWorker) bool { return item.ID == worker.ID }) {
+		if !slices.ContainsFunc(workers, func(item review.LiveWorker) bool { return sameLiveWorker(item, worker) }) {
 			workers = append(workers, worker)
 		}
 		var choices []string
@@ -337,35 +359,41 @@ func (app *App) workerPicker(pr string, viewMemo *ui.Memo[streamSnapshot]) {
 				label = fmt.Sprintf("%s (%d)", label, index+1)
 			}
 			choices = append(choices, label)
-			if item.ID == worker.ID {
+			if sameLiveWorker(item, worker) {
 				selected = label
 			}
 		}
 		if selected == "" && len(choices) > 0 {
 			selected = choices[0]
 		}
-		return workers, choices, selected
-	}
+		return workerMenu{workers, choices, selected}
+	}, func(a, b workerMenu) bool {
+		return a.selected == b.selected && slices.Equal(a.choices, b.choices) && slices.EqualFunc(a.workers, b.workers, sameLiveWorker)
+	})
 
-	ui.DynamicOn(func() string {
-		app.watch()
-		_, choices, selected := computeChoices(viewMemo.Get().worker)
-		return selected + "\x00" + strings.Join(choices, "\x01")
-	}, func(_ string) {
-		worker := viewMemo.Peek().worker
-		workers, choices, selected := computeChoices(worker)
-		if len(choices) == 0 {
+	ui.Dynamic(func() {
+		m := menu.Get()
+		if len(m.choices) == 0 {
 			return
 		}
-		selSig := ui.NewSignal(selected)
-		cuiChoice.Dropdown(app.T("stream.switch"), choices, selSig).
+		selSig := ui.NewSignal(m.selected)
+		cuiChoice.Dropdown(app.T("stream.switch"), m.choices, selSig).
 			Key("switch-worker").
-			Tooltip(selected).
-			Disabled(len(choices) < 2).
+			Tooltip(m.selected).
+			Disabled(len(m.choices) < 2).
 			Style(grow1).
 			OnChange(func() {
-				if index := slices.Index(choices, selSig.Peek()); index >= 0 && workers[index].ID != worker.ID {
-					app.openWorkerStream(pr, workers[index])
+				// Resolve the displayed label before consulting the latest order.
+				index := slices.Index(m.choices, selSig.Peek())
+				if index < 0 || selSig.Peek() == m.selected {
+					return
+				}
+				target := m.workers[index]
+				for _, w := range app.attemptWorkers(pr, target.AttemptID) {
+					if sameLiveWorker(w, target) {
+						app.openWorkerStream(pr, w)
+						return
+					}
 				}
 			})
 	})

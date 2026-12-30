@@ -148,17 +148,28 @@ func TestCheckpointOmitsOnlyInjectedWrapUp(t *testing.T) {
 	ch <- WrapUpHint{Cause: "peer_wrapup", Text: hint}
 	cfg := RunConfig{Model: "m", MaxTurns: 10, Tools: []Tool{stubSearchTool{name: "grep", readOnly: true}},
 		WrapUpSignal: ch, SearchCheckpointAfter: 1}
-	var saved TurnCheckpoint
-	cfg.OnCheckpoint = func(cp TurnCheckpoint) { saved = cp }
+	var snapshots []TurnCheckpoint
+	cfg.OnCheckpoint = func(cp TurnCheckpoint) { snapshots = append(snapshots, cp) }
 	client := &fakeStreamer{responses: [][]llm.Event{toolEvents("grep", "{}"), toolEvents("grep", "{}"), textEvents("done", "stop")}}
 	res, err := Run(t.Context(), client, cfg, []llm.Part{{Text: hint, Cache: true}})
-	if err != nil || saved.CompletedTurns != 2 || saved.ToolCalls["grep"] != 2 || !saved.SearchCheckpointFired || saved.SearchCheckpointRounds != 1 {
+	if err != nil || len(snapshots) != 2 {
+		t.Fatalf("lost useful turns: snapshots=%d err=%v", len(snapshots), err)
+	}
+	// Turn 1 checkpoint is captured before Turn 1's uncommitted trailing soft signal.
+	turn1 := snapshots[0]
+	if turn1.CompletedTurns != 1 || countTextOccurrences(turn1.Messages, hint) != 1 || len(turn1.Messages[2].Parts) != 2 {
+		t.Fatalf("turn 1 checkpoint included uncommitted trailing signal: %+v", turn1)
+	}
+	// Turn 2 checkpoint preserves Turn 1's already-sent historical hint so
+	// resuming at Turn 3 keeps a byte-identical cached prefix.
+	saved := snapshots[1]
+	if saved.CompletedTurns != 2 || saved.ToolCalls["grep"] != 2 || !saved.SearchCheckpointFired || saved.SearchCheckpointRounds != 1 {
 		t.Fatalf("lost useful turns: %+v %v", saved, err)
 	}
-	if countTextOccurrences(res.Messages, hint) != 2 || countTextOccurrences(saved.Messages, hint) != 1 ||
+	if countTextOccurrences(res.Messages, hint) != 2 || countTextOccurrences(saved.Messages, hint) != 2 ||
 		countTextOccurrences(saved.Messages, DefaultSearchCheckpointPrompt) != 1 || len(saved.CacheMarks) != 1 ||
-		len(saved.Messages[2].Parts) != 2 || len(saved.Messages[4].Parts) != 1 {
-		t.Fatal("copied a soft signal, changed a live message, or lost search state")
+		len(saved.Messages[2].Parts) != 3 || len(saved.Messages[4].Parts) != 1 {
+		t.Fatal("mutated historical prefix, changed a live message, or lost search state")
 	}
 	raw, err := json.Marshal(saved)
 	if err != nil {
@@ -172,7 +183,7 @@ func TestCheckpointOmitsOnlyInjectedWrapUp(t *testing.T) {
 	retry := &fakeStreamer{responses: [][]llm.Event{toolEvents("grep", "{}"), textEvents("done", "stop")}}
 	res, err = Run(t.Context(), retry, cfg, []llm.Part{{Text: "task"}})
 	if err != nil || res.Stats.Turns != 4 || res.Stats.ToolCalls["grep"] != 3 ||
-		countTextOccurrences(res.Messages, DefaultSearchCheckpointPrompt) != 1 || countTextOccurrences(res.Messages, hint) != 1 {
+		countTextOccurrences(res.Messages, DefaultSearchCheckpointPrompt) != 1 || countTextOccurrences(res.Messages, hint) != 2 {
 		t.Fatalf("retry lost counters or replayed a signal: %+v %v", res.Stats, err)
 	}
 }

@@ -99,15 +99,16 @@ func (s *fantasyHTTPState) abort() {
 // per-client header and credential isolation, redirect policy, pre-header idle
 // timeout, bounded error-body reads, 401 auth callbacks, and error typing.
 type fantasyHTTPClient struct {
-	client    *Client
-	protocol  string
-	apiKey    string
-	userAgent string
-	sessionID string
-	idle      time.Duration
-	state     *fantasyHTTPState
-	wrapBody  fantasyBodyWrapFunc
-	lastErr   error
+	client         *Client
+	protocol       string
+	apiKey         string
+	userAgent      string
+	sessionID      string
+	anthropicBetas []string
+	idle           time.Duration
+	state          *fantasyHTTPState
+	wrapBody       fantasyBodyWrapFunc
+	lastErr        error
 }
 
 func (d *fantasyHTTPClient) Do(req *http.Request) (*http.Response, error) {
@@ -136,6 +137,11 @@ func (d *fantasyHTTPClient) Do(req *http.Request) (*http.Response, error) {
 	}
 	if d.protocol == ProtocolAnthropic {
 		headers.Set("anthropic-version", "2023-06-01")
+		for _, beta := range d.anthropicBetas {
+			if trimmed := strings.TrimSpace(beta); trimmed != "" {
+				headers.Add("anthropic-beta", trimmed)
+			}
+		}
 	}
 	out.Header = headers
 
@@ -296,6 +302,7 @@ func runFantasyStream(ctx context.Context, stream fantasy.StreamResponse, idle t
 		defer timer.Stop()
 
 		snapshots := make(map[int]reasoningSnapshot)
+		afterOutput := false
 		terminated := false
 		emit := func(ev Event, err error) bool {
 			if err != nil {
@@ -304,12 +311,12 @@ func runFantasyStream(ctx context.Context, stream fantasy.StreamResponse, idle t
 				yield(Event{}, err)
 				return false
 			}
-			if ev.Kind == eventBufferedOutput {
+			if ev.Kind == eventBufferedOutput || streamProgress(ev, snapshots) {
+				afterOutput = true
 				timer.Reset(idle)
-				return true
 			}
-			if streamProgress(ev, snapshots) {
-				timer.Reset(idle)
+			if ev.Kind == eventBufferedOutput {
+				return true
 			}
 			if ev.Kind == eventReasoningSummaryDelta {
 				ev.Kind = EventReasoningDelta
@@ -349,7 +356,7 @@ func runFantasyStream(ctx context.Context, stream fantasy.StreamResponse, idle t
 					yield(Event{}, err)
 					return
 				}
-				yield(Event{}, &StreamIdleError{Idle: idle})
+				yield(Event{}, &StreamIdleError{Idle: idle, AfterOutput: afterOutput})
 				return
 			case part, ok := <-parts:
 				if err := ctx.Err(); err != nil {

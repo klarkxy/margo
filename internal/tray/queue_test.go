@@ -35,33 +35,48 @@ func scopeButton(a *App, scope queueScope) string {
 	return string(scope)
 }
 
-func TestScopesNarrowTheChosenView(t *testing.T) {
+func pickStatus(t *testing.T, tt *ui.Tester, a *App, label string) {
+	t.Helper()
+	trigger, ok := tt.AccessByRole(ui.RoleMenuButton, a.T("queue.filter"))
+	if !ok {
+		t.Fatalf("missing status menu: %q", tt.Texts())
+	}
+	tt.ClickAt(trigger.Bounds.Center())
+	tt.Frame()
+	settleFrames(tt)
+	item, ok := tt.AccessByRole(ui.RoleMenuItemCheckBox, label)
+	if !ok || item.Offscreen {
+		t.Fatalf("missing status %s: %q", label, tt.Texts())
+	}
+	tt.ClickAt(item.Bounds.Center())
+	tt.Frame()
+	settleFrames(tt)
+}
+
+func TestStatusReplacesShortcut(t *testing.T) {
 	a, tt := newWindow(t, sampleClient())
 	if rows := a.visiblePRs(); len(rows) != 2 {
 		t.Fatalf("a routine rule skip should not require action: %d", len(rows))
 	}
 	a.prs.history.rows = []PRItem{{Kind: kindFailed, Key: "past/review#2", Historical: true}}
-	for _, view := range []struct {
-		label  string
-		filter int
-		scopes map[queueScope]int
-	}{
-		{"pr.attention", prFilterAttention, map[queueScope]int{queueFailed: 1, queueDraft: 1}},
-		{"pr.active", prFilterActive, map[queueScope]int{queueRunning: 1, queueWaiting: 2}},
-		{"pr.all", prFilterAll, map[queueScope]int{queueWaiting: 2, queueRunning: 1, queueFailed: 1, queueDraft: 1, queueDone: 1, queueSkipped: 1}},
-	} {
-		click(t, tt, a.T(view.label))
-		if a.prs.filter != view.filter || a.prs.scope != "" {
-			t.Fatalf("%s kept scope %q", view.label, a.prs.scope)
+	for filter, label := range []string{"pr.attention", "pr.active", "pr.all"} {
+		click(t, tt, a.T(label))
+		if a.prs.filter != filter || a.prs.scope != "" {
+			t.Fatalf("%s kept scope %q", label, a.prs.scope)
 		}
-		if got := a.scopeCounts(); len(got) != len(view.scopes) {
-			t.Fatalf("%s offers %v", view.label, got)
-		}
-		for scope, count := range view.scopes {
-			click(t, tt, scopeButton(a, scope))
+		for _, scope := range queueScopes {
+			count := 1
+			if scope == queueWaiting {
+				count = 2
+			}
+			name := scopeButton(a, scope)
+			if _, duplicated := tt.AccessByRole(ui.RoleToggleButton, name); duplicated {
+				t.Fatalf("duplicate status row: %s", name)
+			}
+			pickStatus(t, tt, a, name)
 			rows := a.visiblePRs()
-			if a.prs.scope != scope || a.prs.filter != view.filter || len(rows) != count {
-				t.Fatalf("%s/%s: scope=%q count=%d", view.label, scope, a.prs.scope, len(rows))
+			if a.prs.scope != scope || len(rows) != count {
+				t.Fatalf("%s/%s: scope=%q count=%d", label, scope, a.prs.scope, len(rows))
 			}
 			for _, row := range rows {
 				if row.Historical || queueFor(row) != scope {
@@ -74,7 +89,7 @@ func TestScopesNarrowTheChosenView(t *testing.T) {
 		}
 	}
 	scope := a.prs.scope
-	click(t, tt, scopeButton(a, scope))
+	pickStatus(t, tt, a, scopeButton(a, scope))
 	if a.prs.scope != "" || a.prs.filter != prFilterAll {
 		t.Fatal("choosing the active scope again did not clear it")
 	}
@@ -99,7 +114,7 @@ func TestEmptiedScopeCanBeCleared(t *testing.T) {
 	s.Items = nil
 	a.snap = &s
 	syncFrame(a, tt)
-	click(t, tt, a.T(string(queueRunning))+" 0")
+	pickStatus(t, tt, a, a.T(string(queueRunning))+" 0")
 	if a.prs.scope != "" {
 		t.Fatal("an emptied scope trapped the list")
 	}
@@ -110,35 +125,34 @@ func TestScopeCountsMatchActiveQuery(t *testing.T) {
 	click(t, tt, a.T("pr.all"))
 	a.prs.query = "acme/web-app"
 	syncFrame(a, tt)
-	want := []scopeCount{{queueWaiting, 2}, {queueFailed, 1}}
+	want := []scopeCount{{queueRunning, 0}, {queueWaiting, 2}, {queueFailed, 1}, {queueDraft, 0}, {queueDone, 0}, {queueSkipped, 0}}
 	got := a.scopeCounts()
-	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+	if !slices.Equal(got, want) {
 		t.Fatalf("scope counts under query = %v, want %v", got, want)
 	}
-	click(t, tt, scopeButton(a, queueWaiting))
+	pickStatus(t, tt, a, scopeButton(a, queueWaiting))
 	if rows := a.visiblePRs(); a.prs.scope != queueWaiting || len(rows) != 2 {
 		t.Fatalf("waiting scope under query: scope=%q rows=%d", a.prs.scope, len(rows))
 	}
-	click(t, tt, scopeButton(a, queueFailed))
+	pickStatus(t, tt, a, scopeButton(a, queueFailed))
 	if rows := a.visiblePRs(); a.prs.scope != queueFailed || len(rows) != 1 || rows[0].Key != "acme/web-app#4616" {
 		t.Fatalf("failed scope under query: scope=%q rows=%v", a.prs.scope, rows)
 	}
-	// When the query excludes every item in the active scope, the chip stays
-	// visible at count 0 so the user can clear it.
+	// An empty selection can still be cleared from the menu.
 	a.prs.query = "example/core"
 	syncFrame(a, tt)
 	if rows := a.visiblePRs(); len(rows) != 0 {
 		t.Fatalf("expected 0 visible rows under mismatched query+scope, got %d", len(rows))
 	}
-	click(t, tt, a.T(string(queueFailed))+" 0")
+	pickStatus(t, tt, a, a.T(string(queueFailed))+" 0")
 	if a.prs.scope != "" {
 		t.Fatalf("active scope did not clear at count 0: %q", a.prs.scope)
 	}
 	if rows := a.visiblePRs(); len(rows) != 1 || rows[0].Key != "example/core#414" {
 		t.Fatalf("clearing scope under query showed unexpected rows: %v", rows)
 	}
-	if scopes := a.scopeCounts(); len(scopes) != 0 {
-		t.Fatalf("single matching state should hide scope bar when unscoped, got %v", scopes)
+	if scopes := a.scopeCounts(); len(scopes) != len(queueScopes) || scopes[0].count != 1 {
+		t.Fatalf("menu lost states under search: %v", scopes)
 	}
 }
 
@@ -801,7 +815,7 @@ func TestWaitBreakdownFilteringAndClearing(t *testing.T) {
 	f.drafts = nil
 	a, tt := newWindow(t, f)
 
-	// Switch to Active: both scopeBar and waitBar should show the breakdown immediately.
+	// The active shortcut should not add another row of controls.
 	click(t, tt, a.T("pr.active"))
 	if a.prs.filter != prFilterActive || a.prs.scope != "" || a.prs.wait != "" {
 		t.Fatalf("unexpected active state: filter=%d scope=%q wait=%q", a.prs.filter, a.prs.scope, a.prs.wait)
@@ -822,16 +836,16 @@ func TestWaitBreakdownFilteringAndClearing(t *testing.T) {
 			t.Errorf("bucket[%d] = %v, want %v", i, gotBuckets[i], wantBuckets[i])
 		}
 	}
-	if !tt.HasText(a.Tf("queue.wait.headingCount", 10)) {
-		t.Fatalf("missing waiting breakdown heading in %q", tt.Texts())
+	if tt.HasText(a.T("queue.wait.heading")) {
+		t.Fatalf("waiting breakdown leaked out of menu in %q", tt.Texts())
 	}
 	if !tt.HasText(a.Tf("queue.wait.sidebar", 10, 2)) {
 		t.Fatalf("missing sidebar waiting summary in %q", tt.Texts())
 	}
 
-	// Click each waiting sub-bucket pill and verify filtered rows + selected PR sync.
+	// Choosing a waiting reason also synchronizes the selected PR.
 	for _, want := range wantBuckets {
-		click(t, tt, waitBucketButton(a, want.bucket))
+		pickStatus(t, tt, a, waitBucketButton(a, want.bucket))
 		rows := a.visiblePRs()
 		if a.prs.scope != queueWaiting || a.prs.wait != want.bucket || len(rows) != want.count {
 			t.Fatalf("%s: scope=%q wait=%q rows=%d want=%d", want.bucket, a.prs.scope, a.prs.wait, len(rows), want.count)
@@ -847,19 +861,19 @@ func TestWaitBreakdownFilteringAndClearing(t *testing.T) {
 	}
 
 	// Clicking the active sub-bucket clears wait while keeping scope=queueWaiting.
-	click(t, tt, waitBucketButton(a, waitOther))
+	pickStatus(t, tt, a, waitBucketButton(a, waitOther))
 	if a.prs.scope != queueWaiting || a.prs.wait != "" || len(a.visiblePRs()) != 10 {
 		t.Fatalf("clearing active sub-bucket failed: scope=%q wait=%q rows=%d", a.prs.scope, a.prs.wait, len(a.visiblePRs()))
 	}
 
-	// Select Ready, then apply a query that empties Ready -> chip stays at count 0 and can be cleared.
-	click(t, tt, waitBucketButton(a, waitReady))
+	// Keep an empty waiting reason available for clearing after a search.
+	pickStatus(t, tt, a, waitBucketButton(a, waitReady))
 	a.prs.query = "parser"
 	syncFrame(a, tt)
 	if len(a.visiblePRs()) != 0 {
 		t.Fatalf("expected 0 rows for mismatched query+waitBucket, got %d", len(a.visiblePRs()))
 	}
-	click(t, tt, a.T(string(waitReady))+" 0")
+	pickStatus(t, tt, a, a.T(string(waitReady))+" 0")
 	if a.prs.wait != "" || len(a.visiblePRs()) != 1 || a.visiblePRs()[0].Key != "acme/web-app#15" {
 		t.Fatalf("clearing emptied sub-bucket failed: wait=%q rows=%v", a.prs.wait, a.visiblePRs())
 	}
@@ -867,18 +881,19 @@ func TestWaitBreakdownFilteringAndClearing(t *testing.T) {
 	// Switching top-level filter clears both scope and wait.
 	a.prs.query = ""
 	syncFrame(a, tt)
-	click(t, tt, waitBucketButton(a, waitCIFailed))
+	pickStatus(t, tt, a, waitBucketButton(a, waitCIFailed))
 	click(t, tt, a.T("pr.all"))
 	if a.prs.scope != "" || a.prs.wait != "" {
 		t.Fatalf("filter change did not clear wait sub-bucket: scope=%q wait=%q", a.prs.scope, a.prs.wait)
 	}
-	// On unscoped All, waitBar is hidden until Waiting scope is selected.
-	if got := a.waitBucketCounts(); len(got) != 0 {
-		t.Fatalf("unscoped All should not show waitBar, got %v", got)
+	// Waiting reasons are directly available from All as well.
+	pickStatus(t, tt, a, waitBucketButton(a, waitReady))
+	if a.prs.wait != waitReady || len(a.visiblePRs()) != 2 {
+		t.Fatal("waiting reason hidden under All")
 	}
-	click(t, tt, scopeButton(a, queueWaiting))
-	if len(a.waitBucketCounts()) != len(wantBuckets) {
-		t.Fatalf("All + queueWaiting should show waitBar, got %v", a.waitBucketCounts())
+	pickStatus(t, tt, a, scopeButton(a, queueWaiting))
+	if a.prs.wait != "" || a.prs.scope != queueWaiting || len(a.visiblePRs()) != 10 {
+		t.Fatal("waiting selection did not clear its reason")
 	}
 
 	// Tooltip includes waiting breakdown across all three languages.
@@ -1126,5 +1141,32 @@ func TestPastedPRURLMatchesScopeAndWaitCounts(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestStatusMenuHidesStaleCountAndClosesOnUpdate(t *testing.T) {
+	f := sampleClient()
+	a := newTestApp(f)
+	a.prs.scope = queueWaiting
+	a.prs.filterChosen = true
+	tt := openTester(t, a.View, 1168, 720, ui.TesterOptions{})
+	// When snapshot is current, trigger includes count.
+	wantWithCount := a.scopeLabel(scopeCount{queueWaiting, len(a.visiblePRs())})
+	if !tt.HasText(wantWithCount) {
+		t.Fatalf("expected trigger with count %q, got %v", wantWithCount, tt.Texts())
+	}
+	// Open status menu and simulate a poll that invalidates snapshot freshness.
+	click(t, tt, a.T("queue.filter"))
+	if !tt.HasText(a.T("queue.wait.heading")) {
+		t.Fatalf("expected status menu popup to open: %v", tt.Texts())
+	}
+	a.snap.Online = false
+	syncFrame(a, tt)
+	if tt.HasText(a.T("queue.wait.heading")) {
+		t.Fatalf("status menu stayed open after snapshot changed: %v", tt.Texts())
+	}
+	// Trigger must omit count when workbench snapshot is not current.
+	if tt.HasText(wantWithCount) || !tt.HasText(a.T(string(queueWaiting))) {
+		t.Fatalf("stale trigger still showed count %q: %v", wantWithCount, tt.Texts())
 	}
 }

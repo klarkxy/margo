@@ -18,6 +18,7 @@ import (
 
 type providerForm struct {
 	edit, remove, keyOpen, removeKey, test bool
+	prefer                                 bool
 	rev                                    string
 	index                                  int
 	draft                                  store.ProviderConfig
@@ -100,6 +101,9 @@ func (a *App) providerRow(p store.ProviderConfig, index int, menu *ui.Signal[boo
 	).Children(func() {
 		ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Center)).Children(func() {
 			ui.Text(name).Style(s.FontWeight(s.Semibold), grow1, s.SingleLine(true))
+			if index == 0 && len(a.cfg.work.Providers) > 1 {
+				chip(a.T("model.preferred"), toneInfo)
+			}
 			if !saved {
 				chip(a.T("model.saveFirst"), toneWarning)
 			} else if status.KeySource == "" || status.KeySource == "none" {
@@ -108,6 +112,13 @@ func (a *App) providerRow(p store.ProviderConfig, index int, menu *ui.Signal[boo
 				chip(status.KeySource, toneSuccess)
 			}
 			other := []secondaryAction{{label: a.T("common.edit"), disabled: busy, run: func() { a.editProvider(index) }}}
+			// An unnamed provider is only legal in position zero.
+			if index > 0 && a.cfg.work.Providers[0].Name != "" {
+				other = append(other, secondaryAction{label: a.T("model.prefer"), disabled: busy || !saved, run: func() {
+					*g = providerForm{prefer: true, name: p.Name, index: index, rev: a.cfg.revision}
+					a.bump()
+				}})
+			}
 			if saved {
 				keyAction := func() {
 					*g = providerForm{keyOpen: true, name: p.Name, rev: a.cfg.revision}
@@ -121,8 +132,11 @@ func (a *App) providerRow(p store.ProviderConfig, index int, menu *ui.Signal[boo
 				actionButton(a.T("model.fetch"), func() { a.fetchModels(p.Name) }).Disabled(busy)
 				other = append(other, secondaryAction{label: a.T("model.test"), disabled: busy, run: func() {
 					*g = providerForm{test: true, name: p.Name, rev: a.cfg.revision}
-					if rows := m.catalog[p.Name]; len(rows) > 0 {
-						g.model = rows[0].ID
+					for _, model := range m.catalog[p.Name] {
+						if !model.ProviderRejectsTools() {
+							g.model = model.ID
+							break
+						}
 					}
 					a.bump()
 				}})
@@ -151,6 +165,116 @@ func (a *App) editProvider(index int) {
 	}
 	a.models.provider = g
 	a.bump()
+}
+
+func activeModelSelections(cfg store.Config) []string {
+	names := []string{cfg.Model}
+	for _, p := range cfg.Pools {
+		names = append(names, p.Models...)
+	}
+	for _, r := range cfg.Repos {
+		names = append(names, r.Model)
+	}
+	for _, r := range cfg.Routes {
+		names = append(names, r.Model)
+	}
+	for _, p := range cfg.People {
+		names = append(names, p.Model)
+	}
+	return names
+}
+
+// Removing a provider can also change the first provider. In particular,
+// a sole unnamed provider interprets vendor/id as an upstream ID. Never
+// let adding or removing a named provider silently reinterpret that ID.
+func (a *App) providerChangeIssue(providers []store.ProviderConfig) string {
+	before := a.cfg.work
+	after := before
+	after.Providers = providers
+	if store.ValidateProviders(providers) != nil {
+		return "model.badProvider"
+	}
+	rejected := a.rejectedModels()
+	for _, ref := range activeModelSelections(before) {
+		if ref == "" || store.IsPoolSyntax(ref) || store.ValidateModelSelection(before, ref) != nil {
+			continue
+		}
+		if len(providers) == 0 || store.ValidateModelSelection(after, ref) != nil {
+			return "model.providerInUse"
+		}
+		next := store.CanonicalModelEndpoint(after, ref)
+		if next != store.CanonicalModelEndpoint(before, ref) {
+			if name, _, _ := store.ParseModelSelection(ref); name != "" {
+				return "model.providerInUse"
+			}
+			if rejected[next] {
+				return "model.noTools"
+			}
+		}
+	}
+	// Group per-model settings by their post-change endpoint; block if two
+	// previously distinct endpoints would collapse into one (even if each
+	// already had aliases). Allow removing a provider that is only referenced
+	// by unused per-model settings, unless it would silently reinterpret onto
+	// an unnamed provider.
+	groups := make(map[string]string, len(before.Models))
+	for key := range before.Models {
+		if key == "" || store.IsPoolSyntax(key) || store.ValidateModelSelection(before, key) != nil {
+			continue
+		}
+		if len(providers) == 0 || store.ValidateModelSelection(after, key) != nil {
+			continue
+		}
+		beforeEP := store.CanonicalModelEndpoint(before, key)
+		afterEP := store.CanonicalModelEndpoint(after, key)
+		if afterEP != beforeEP {
+			if name, _, _ := store.ParseModelSelection(key); name != "" {
+				return "model.providerInUse"
+			}
+		}
+		if prev, ok := groups[afterEP]; ok && prev != beforeEP {
+			return "model.providerConflict"
+		}
+		groups[afterEP] = beforeEP
+	}
+	for _, pool := range before.Pools {
+		seen := make(map[string]bool, len(pool.Models))
+		for _, member := range pool.Models {
+			endpoint := store.CanonicalModelEndpoint(after, member)
+			if endpoint == "" {
+				continue
+			}
+			if seen[endpoint] {
+				return "model.providerConflict"
+			}
+			seen[endpoint] = true
+		}
+	}
+	return ""
+}
+
+func (a *App) applyProviderOrder(remove bool) {
+	g := &a.models.provider
+	cfg := &a.cfg.work
+	if g.rev != a.cfg.revision || a.cfg.remoteRev != "" || g.index < 0 || g.index >= len(cfg.Providers) || cfg.Providers[g.index].Name != g.name {
+		return
+	}
+	providers := slices.Clone(cfg.Providers)
+	if remove {
+		providers = slices.Delete(providers, g.index, g.index+1)
+	} else {
+		moveItem(providers, g.index, 0)
+	}
+	if issue := a.providerChangeIssue(providers); issue != "" {
+		a.toast(a.T(issue))
+		return
+	}
+	a.changeSetting(func() {
+		cfg.Providers = providers
+		if remove {
+			delete(a.models.catalog, g.name)
+		}
+	})
 }
 
 type catalogRead struct {
@@ -265,8 +389,26 @@ func (a *App) testProvider() {
 			a.toastErr(err)
 			return
 		}
-		if g.name == name && g.test && rev == a.cfg.revision && generation == a.snap.generation && a.snap.Online {
+		if g.name == name && g.test && rev == a.cfg.revision && generation == a.snap.generation && a.snap.Online && a.providerMatches(name) {
+			// The service still recommends a protocol when every check
+			// fails. Match the CLI's separate system and tool requirements.
+			if !slices.ContainsFunc(results, func(r store.DoctorResult) bool {
+				return r.Protocol == selected && r.SystemOK && r.ToolsOK
+			}) {
+				selected = ""
+			}
 			g.results, g.selected, g.testedModel = results, selected, model
+			// A successful probe makes a manually entered ID available in
+			// the normal picker. It never changes the configured selection.
+			if selected != "" {
+				if a.models.catalog == nil {
+					a.models.catalog = map[string][]llm.ProviderModel{}
+				}
+				rows := a.models.catalog[name]
+				if !slices.ContainsFunc(rows, func(m llm.ProviderModel) bool { return m.ID == model }) {
+					a.models.catalog[name] = append(rows, llm.ProviderModel{ID: model})
+				}
+			}
 		}
 	})
 }
@@ -277,7 +419,7 @@ func (a *App) providerDialogs() {
 
 	ui.Watch(func() bool {
 		a.watch()
-		return (g.edit || g.remove || g.keyOpen || g.removeKey || g.test) && g.rev != a.cfg.revision
+		return (g.edit || g.remove || g.prefer || g.keyOpen || g.removeKey || g.test) && g.rev != a.cfg.revision
 	}, func(stale, _ bool) {
 		if stale {
 			*g = providerForm{}
@@ -299,6 +441,12 @@ func (a *App) providerDialogs() {
 			}
 		}
 		return p.Validate() == nil
+	}
+	addIssue := func() string {
+		if g.index < 0 && len(cfg.Providers) == 1 && cfg.Providers[0].Name == "" && valid() {
+			return a.providerChangeIssue(append(slices.Clone(cfg.Providers), *p))
+		}
+		return ""
 	}
 
 	a.formDialog(a.T("model.providers"), &g.edit, func() {
@@ -322,10 +470,15 @@ func (a *App) providerDialogs() {
 		}, func() {
 			ui.Text(a.T("model.badProvider")).Style(s.TextColor(colDangerInk), fillW)
 		})
-		ui.Show(func() bool { a.watch(); return g.index < 0 }, func() {
-			muted(a.T("model.nextKey")).Style(fillW)
+		ui.Dynamic(func() {
+			a.watch()
+			if issue := addIssue(); issue != "" {
+				ui.Text(a.T(issue)).Style(fillW, s.TextColor(colDangerInk))
+			} else if g.index < 0 {
+				muted(a.T("model.nextKey")).Style(fillW)
+			}
 		})
-	}, a.T("common.done"), valid, func() {
+	}, a.T("common.done"), func() bool { return valid() && addIssue() == "" }, func() {
 		if g.index < 0 {
 			cfg.Providers = append(cfg.Providers, *p)
 		} else if g.index < len(cfg.Providers) {
@@ -336,18 +489,28 @@ func (a *App) providerDialogs() {
 
 	confirmDynamic(
 		a,
+		&g.prefer,
+		func() string { return a.T("model.prefer") },
+		func() string { return a.Tf("model.preferImpact", g.name) },
+		func() string { return a.T("common.confirm") },
+		func() bool { return false },
+		func() { a.applyProviderOrder(false) },
+	)
+
+	confirmDynamic(
+		a,
 		&g.remove,
 		func() string { return a.T("common.remove") },
-		func() string { return a.Tf("model.remove", fallback(g.name, a.T("common.default"))) },
+		func() string {
+			message := a.Tf("model.remove", fallback(g.name, a.T("common.default")))
+			if g.index == 0 && len(cfg.Providers) > 1 {
+				message += "\n" + a.Tf("model.preferImpact", cfg.Providers[1].Name)
+			}
+			return message
+		},
 		func() string { return a.T("common.remove") },
 		func() bool { return true },
-		func() {
-			if g.index >= 0 && g.index < len(cfg.Providers) && cfg.Providers[g.index].Name == g.name {
-				cfg.Providers = slices.Delete(cfg.Providers, g.index, g.index+1)
-				a.applyConfigEdits()
-				delete(a.models.catalog, g.name)
-			}
-		},
+		func() { a.applyProviderOrder(true) },
 	)
 
 	keyOpenSig := bindSignal(a, &g.keyOpen)
@@ -427,14 +590,16 @@ func (a *App) providerDialogs() {
 				a.watch()
 				return a.T("model.test") + "   " + fallback(g.name, a.T("common.default"))
 			}).Style(s.FontWeight(s.Bold))
-			ui.Combobox(testModelSig, func() []string {
+			modelInput(testModelSig, func() []string {
 				a.watch()
 				var models []string
 				for _, model := range a.models.catalog[g.name] {
-					models = append(models, model.ID)
+					if !model.ProviderRejectsTools() {
+						models = append(models, model.ID)
+					}
 				}
 				return models
-			}).Placeholder("model-id").Label(a.T("pr.model")).Style(fillW).OnChange(func() {
+			}).Placeholder(a.T("model.upstreamID")).Label(a.T("pr.model")).Style(fillW).OnChange(func() {
 				g.model = testModelSig.Peek()
 				a.bump()
 			})
@@ -467,6 +632,10 @@ func (a *App) providerDialogs() {
 						}
 						if g.selected == "" {
 							ui.Text(a.T("model.testFailed")).Style(s.TextColor(colDangerInk))
+						} else if issue := concreteModelIssue(*cfg, modelRef(g.name, g.testedModel), a.rejectedModels()); issue != "" {
+							ui.Text(a.T(issue)).Style(fillW, s.TextColor(colDangerInk))
+						} else {
+							muted(a.T("model.testPassed")).Style(fillW)
 						}
 					})
 				})
@@ -475,17 +644,6 @@ func (a *App) providerDialogs() {
 				actionButton(a.T("common.close"), func() {
 					g.test = false
 					a.bump()
-				})
-				ui.Show(func() bool {
-					a.watch()
-					return g.selected != "" && g.testedModel == strings.TrimSpace(g.model)
-				}, func() {
-					actionButton(a.T("model.choose"), func() {
-						cfg.Model = modelRef(g.name, g.testedModel)
-						a.applyConfigEdits()
-						g.test = false
-						a.bump()
-					})
 				})
 				primaryButton(a.T("model.run"), func() {
 					a.testProvider()
@@ -500,33 +658,39 @@ func (a *App) providerDialogs() {
 
 func init() {
 	register(map[string]msg{
-		"model.providers":      {"供应商", "Providers", "プロバイダー"},
-		"model.emptyProviders": {"尚未配置供应商，请先添加一个供应商或网关。", "No providers configured yet. Add a provider to get started.", "プロバイダーが未設定です。プロバイダーを追加してください。"},
-		"model.name":           {"名称", "Name", "名前"},
-		"model.new":            {"添加供应商", "Add provider", "プロバイダーを追加"},
-		"model.url":            {"服务地址", "Base URL", "ベース URL"},
-		"model.protocol":       {"协议", "Protocol", "プロトコル"},
-		"model.env":            {"密钥环境变量名", "API key variable", "キーの環境変数名"},
-		"model.key":            {"密钥", "API key", "API キー"},
-		"model.noKey":          {"未配置密钥", "No API key", "キー未設定"},
-		"model.saveFirst":      {"待保存", "Unsaved", "未保存"},
-		"model.nextKey":        {"保存配置后，可以在供应商旁设置系统密钥、获取模型或测试连接。", "Save the configuration to set a key, fetch models or test the provider.", "設定を保存するとキーの設定やモデルの取得、接続のテストができます。"},
-		"model.keyHint":        {"密钥立即写入系统凭据库，不写入配置文件。", "Keys are saved immediately in the system credential store.", "キーはシステムの資格情報に直接保存されます。"},
-		"model.keyError":       {"密钥操作失败，请检查系统凭据库", "Check the system credential store and try again", "資格情報を確認して再試行してください"},
-		"model.removeKey":      {"移除已存密钥", "Remove saved key", "保存済みキーを削除"},
-		"model.askKey":         {"立即移除 %s 的系统凭据？", "Remove the saved key for %s now?", "%s の保存済みキーを削除しますか？"},
-		"model.changeUrl":      {"保存后，此供应商的现有密钥将用于新地址，请核对目标。", "This provider’s saved key will be used at the new URL. Verify the destination.", "保存後は新しい URL に現在のキーを使用します。送信先を確認してください。"},
-		"model.badProvider":    {"请检查名称是否重复以及服务地址是否有效", "Check provider name and URL", "名前と URL を確認してください"},
-		"model.remove":         {"保存配置时将移除 %s。保存成功后，会尝试清理该供应商在系统凭据库中的密钥。", "Saving removes %s. Once saved, Margo will try to delete its key from the OS credential store.", "設定を保存すると %s が削除されます。保存後に OS の資格情報からキーの削除を試みます。"},
-		"model.test":           {"测试连接", "Test provider", "接続テスト"},
-		"model.fetch":          {"获取模型", "Fetch models", "モデルを取得"},
-		"model.count":          {"%d 个模型", "%d models", "モデル %d 件"},
-		"model.cost":           {"测试会向供应商发送请求，可能产生费用。", "Testing sends requests to this provider and may incur charges.", "テストはプロバイダーにリクエストを送信します。料金が発生する場合があります。"},
-		"model.run":            {"开始测试", "Run test", "テスト開始"},
-		"model.choose":         {"设为默认模型", "Use as default", "既定に設定"},
-		"model.testFailed":     {"未找到可用的协议", "No usable protocol", "利用可能なプロトコルなし"},
-		"model.system":         {"系统指令", "System", "システム"},
-		"model.tools":          {"工具调用", "Tools", "ツール"},
-		"model.cache":          {"缓存", "Cache", "キャッシュ"},
+		"model.providers":        {"供应商", "Providers", "プロバイダー"},
+		"model.emptyProviders":   {"尚未配置供应商，请先添加一个供应商或网关。", "No providers configured yet. Add a provider to get started.", "プロバイダーが未設定です。プロバイダーを追加してください。"},
+		"model.name":             {"名称", "Name", "名前"},
+		"model.new":              {"添加供应商", "Add provider", "プロバイダーを追加"},
+		"model.url":              {"服务地址", "Base URL", "ベース URL"},
+		"model.protocol":         {"协议", "Protocol", "プロトコル"},
+		"model.env":              {"密钥环境变量名", "API key variable", "キーの環境変数名"},
+		"model.key":              {"密钥", "API key", "API キー"},
+		"model.noKey":            {"未配置密钥", "No API key", "キー未設定"},
+		"model.saveFirst":        {"待生效", "Pending", "適用待ち"},
+		"model.nextKey":          {"添加后可设置密钥、获取模型或测试连接。", "After adding the provider, you can set a key, fetch models or test the connection.", "追加後にキーの設定、モデルの取得、接続テストができます。"},
+		"model.keyHint":          {"密钥立即写入系统凭据库，不写入配置文件。", "Keys are saved immediately in the system credential store.", "キーはシステムの資格情報に直接保存されます。"},
+		"model.keyError":         {"密钥操作失败，请检查系统凭据库", "Check the system credential store and try again", "資格情報を確認して再試行してください"},
+		"model.removeKey":        {"移除已存密钥", "Remove saved key", "保存済みキーを削除"},
+		"model.askKey":           {"立即移除 %s 的系统凭据？", "Remove the saved key for %s now?", "%s の保存済みキーを削除しますか？"},
+		"model.changeUrl":        {"此供应商的现有密钥将用于新地址，请核对目标。", "This provider’s saved key will be used at the new URL. Verify the destination.", "新しい URL に現在のキーを使用します。送信先を確認してください。"},
+		"model.badProvider":      {"请检查名称是否重复以及服务地址是否有效", "Check provider name and URL", "名前と URL を確認してください"},
+		"model.remove":           {"移除供应商 %s？生效后将尝试清理其系统凭据库中的密钥。", "Remove %s? Once applied, Margo will try to delete its key from the OS credential store.", "%s を削除しますか？適用後に OS の資格情報からキーの削除を試みます。"},
+		"model.test":             {"测试连接", "Test provider", "接続テスト"},
+		"model.fetch":            {"获取模型", "Fetch models", "モデルを取得"},
+		"model.count":            {"%d 个模型", "%d models", "モデル %d 件"},
+		"model.cost":             {"测试会向供应商发送请求，可能产生费用。", "Testing sends requests to this provider and may incur charges.", "テストはプロバイダーにリクエストを送信します。料金が発生する場合があります。"},
+		"model.run":              {"开始测试", "Run test", "テスト開始"},
+		"model.upstreamID":       {"供应商模型 ID", "Provider model ID", "プロバイダーのモデル ID"},
+		"model.testPassed":       {"测试通过，可在模型选择器中选择。", "Test passed. The model is available in the model picker.", "テストに成功しました。モデル一覧から選択できます。"},
+		"model.preferred":        {"首选", "Preferred", "優先"},
+		"model.prefer":           {"设为首选供应商", "Make preferred", "優先プロバイダーに設定"},
+		"model.preferImpact":     {"%s 将成为首选供应商。未指定供应商的模型（包括 // 开头的模型）将把审查内容发送给它。", "%s will become the preferred provider. Models without a provider name, including IDs starting with //, will send review content there.", "%s が優先プロバイダーになります。プロバイダー名を省略したモデル（// で始まるものを含む）のレビュー内容はこの送信先に送られます。"},
+		"model.providerInUse":    {"请先调整受影响的模型引用。首选供应商的模型名含 / 时请在前面加 //。", "Update the affected model references first. For IDs with / on the preferred provider, prefix them with //.", "先に関連するモデルの指定を変更してください。優先プロバイダーで / を含む名前には先頭に // を付けてください。"},
+		"model.providerConflict": {"切换后会出现重复的单模型设置或模型池成员，请先调整。", "Resolve duplicate settings or pool members before switching providers.", "切り替え後に重複するモデル設定またはプール内のモデルを先に調整してください。"},
+		"model.testFailed":       {"未找到可用的协议", "No usable protocol", "利用可能なプロトコルなし"},
+		"model.system":           {"系统指令", "System", "システム"},
+		"model.tools":            {"工具调用", "Tools", "ツール"},
+		"model.cache":            {"缓存", "Cache", "キャッシュ"},
 	})
 }

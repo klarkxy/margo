@@ -8,10 +8,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/source"
+	"github.com/klarkxy/margo/internal/store"
 )
 
 func TestReviewSessionScopedToChange(t *testing.T) {
@@ -174,5 +176,266 @@ func TestRunSurveyAndDirectionsPreserveByteIdenticalL0ToL2Prefixes(t *testing.T)
 	}
 	if !sawGoDir || !sawSQLDir {
 		t.Fatalf("expected direction-specific Go and SQL checklists: sawGoDir=%v sawSQLDir=%v", sawGoDir, sawSQLDir)
+	}
+}
+
+func TestEffortScopedStageAlignmentAcrossProtocols(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		protocol  string
+		model     string
+		intensity string
+		explicit  string
+		want      map[reviewStage]string
+	}{
+		{
+			name:      "responses default medium aligns survey and planner",
+			protocol:  llm.ProtocolOpenAIResponses,
+			model:     "gpt-5",
+			intensity: store.IntensityLight,
+			want: map[reviewStage]string{
+				stageSurvey:             "medium",
+				stagePlanner:            "medium",
+				stageReviewer:           "medium",
+				stageRecheck:            "medium",
+				stageConservativeFilter: "medium",
+			},
+		},
+		{
+			name:      "responses heavy aligns all stages to high",
+			protocol:  llm.ProtocolOpenAIResponses,
+			model:     "gpt-5",
+			intensity: store.IntensityHeavy,
+			want: map[reviewStage]string{
+				stageSurvey:             "high",
+				stagePlanner:            "high",
+				stageReviewer:           "high",
+				stageRecheck:            "high",
+				stageConservativeFilter: "high",
+			},
+		},
+		{
+			name:      "anthropic heavy aligns all stages to high",
+			protocol:  llm.ProtocolAnthropic,
+			model:     "claude-sonnet-4-5",
+			intensity: store.IntensityHeavy,
+			want: map[reviewStage]string{
+				stageSurvey:             "high",
+				stagePlanner:            "high",
+				stageReviewer:           "high",
+				stageRecheck:            "high",
+				stageConservativeFilter: "high",
+			},
+		},
+		{
+			name:      "anthropic explicit high preserved on filter",
+			protocol:  llm.ProtocolAnthropic,
+			model:     "claude-sonnet-4-5",
+			intensity: store.IntensityLight,
+			explicit:  "high",
+			want: map[reviewStage]string{
+				stageSurvey:             "high",
+				stagePlanner:            "high",
+				stageReviewer:           "high",
+				stageRecheck:            "high",
+				stageConservativeFilter: "high",
+			},
+		},
+		{
+			name:      "openai chat keeps stage-tiered efforts",
+			protocol:  llm.ProtocolOpenAIChat,
+			model:     "gateway/model",
+			intensity: store.IntensityHeavy,
+			want: map[reviewStage]string{
+				stageSurvey:             "low",
+				stagePlanner:            "medium",
+				stageReviewer:           "high",
+				stageRecheck:            "high",
+				stageConservativeFilter: "low",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &llm.Client{Provider: llm.Provider{Name: "provider", Protocol: tc.protocol}}
+			opts := Options{Client: client, Model: tc.model, Effort: tc.explicit, Intensity: tc.intensity}
+			for _, stage := range []reviewStage{stageSurvey, stagePlanner, stageReviewer, stageRecheck} {
+				if got := opts.stageEffort(tc.explicit, stage); got != tc.want[stage] {
+					t.Errorf("stageEffort(%s) = %q, want %q", stage, got, tc.want[stage])
+				}
+			}
+			slot := agentSlot{Endpoint: opts.homeEndpoint()}
+			if got := opts.filterEffort(slot); got != tc.want[stageConservativeFilter] {
+				t.Errorf("filterEffort() = %q, want %q", got, tc.want[stageConservativeFilter])
+			}
+		})
+	}
+}
+
+type heavyGateCheckStreamer struct {
+	d1Started       chan struct{}
+	d1Release       chan struct{}
+	d2Started       chan struct{}
+	dirCount        atomic.Int32
+	d2BeforeD1      atomic.Bool
+	dropPlannerOnce atomic.Bool
+}
+
+func (s *heavyGateCheckStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
+	return func(yield func(llm.Event, error) bool) {
+		task := req.Messages[len(req.Messages)-1].Parts
+		text := task[len(task)-1].Text
+		switch {
+		case strings.Contains(text, "plan the review"):
+			if s.dropPlannerOnce.CompareAndSwap(true, false) {
+				yield(llm.Event{Kind: llm.EventDone, StopReason: "stop"}, nil)
+				return
+			}
+			events := terminalEvents("", `{"directions":[{"name":"a","focus":"a","questions":["a?"]},{"name":"b","focus":"b","questions":["b?"]}]}`)
+			events[1].Usage.CacheRead = 1000
+			for _, ev := range events {
+				if !yield(ev, nil) {
+					return
+				}
+			}
+		case strings.Contains(text, "review direction"):
+			if s.dirCount.Add(1) == 1 {
+				close(s.d1Started)
+				select {
+				case <-s.d1Release:
+				case <-ctx.Done():
+					yield(llm.Event{}, ctx.Err())
+					return
+				}
+			} else {
+				select {
+				case <-s.d1Release:
+				default:
+					s.d2BeforeD1.Store(true)
+				}
+				close(s.d2Started)
+			}
+			for _, ev := range terminalEvents("", `{"findings":[]}`) {
+				if !yield(ev, nil) {
+					return
+				}
+			}
+		default:
+			events := terminalEvents("", "survey summary")
+			events[1].Usage.CacheRead = 1000
+			for _, ev := range events {
+				if !yield(ev, nil) {
+					return
+				}
+			}
+		}
+	}
+}
+
+func TestHeavyIntensityPlannerReviewerEffortMismatchKeepsLaunchGate(t *testing.T) {
+	st := &heavyGateCheckStreamer{
+		d1Started: make(chan struct{}),
+		d1Release: make(chan struct{}),
+		d2Started: make(chan struct{}),
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	type runOutcome struct {
+		res Result
+		err error
+	}
+	done := make(chan runOutcome, 1)
+	go func() {
+		res, err := Run(ctx, Options{
+			Input:       surveyTestInput(t),
+			Client:      st,
+			Model:       "gateway/model",
+			Plan:        "survey",
+			Intensity:   store.IntensityHeavy,
+			Concurrency: 2,
+		})
+		done <- runOutcome{res, err}
+	}()
+	select {
+	case <-st.d1Started:
+	case out := <-done:
+		t.Fatalf("Run exited before d1 started: err=%v failures=%+v", out.err, out.res.Failures)
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for d1")
+	}
+	select {
+	case <-st.d2Started:
+		t.Fatal("d2 started concurrently despite planner(medium) != reviewer(high) effort mismatch")
+	case <-time.After(40 * time.Millisecond):
+	}
+	close(st.d1Release)
+	out := <-done
+	if out.err != nil || len(out.res.Failures) != 0 || len(out.res.IncompleteDirections) != 0 {
+		t.Fatalf("Run failed: err=%v failures=%+v incomplete=%v", out.err, out.res.Failures, out.res.IncompleteDirections)
+	}
+	select {
+	case <-st.d2Started:
+	default:
+		t.Fatal("d2 never started after d1 released launchGate")
+	}
+	if got := st.dirCount.Load(); got != 2 {
+		t.Fatalf("dirCount = %d, want 2", got)
+	}
+	if st.d2BeforeD1.Load() {
+		t.Fatal("d2 bypassed launchGate before d1 emitted first response")
+	}
+}
+
+func TestPlannerStreamDropOnNonEffortScopedKeepsLaunchGate(t *testing.T) {
+	st := &heavyGateCheckStreamer{
+		d1Started: make(chan struct{}),
+		d1Release: make(chan struct{}),
+		d2Started: make(chan struct{}),
+	}
+	st.dropPlannerOnce.Store(true)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	type runOutcome struct {
+		res Result
+		err error
+	}
+	done := make(chan runOutcome, 1)
+	go func() {
+		res, err := Run(ctx, Options{
+			Input:       surveyTestInput(t),
+			Client:      st,
+			Model:       "gateway/model",
+			Plan:        "survey",
+			Intensity:   store.IntensityLight, // configured planner=medium, reviewer=medium, but drop steps planner down
+			Concurrency: 2,
+		})
+		done <- runOutcome{res, err}
+	}()
+	select {
+	case <-st.d1Started:
+	case out := <-done:
+		t.Fatalf("Run exited before d1 started: err=%v failures=%+v", out.err, out.res.Failures)
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for d1")
+	}
+	select {
+	case <-st.d2Started:
+		t.Fatal("d2 started concurrently despite planner stream drop stepping down effort")
+	case <-time.After(40 * time.Millisecond):
+	}
+	close(st.d1Release)
+	out := <-done
+	if out.err != nil || len(out.res.Failures) != 0 || len(out.res.IncompleteDirections) != 0 {
+		t.Fatalf("Run failed: err=%v failures=%+v incomplete=%v", out.err, out.res.Failures, out.res.IncompleteDirections)
+	}
+	select {
+	case <-st.d2Started:
+	default:
+		t.Fatal("d2 never started after d1 released launchGate")
+	}
+	if got := st.dirCount.Load(); got != 2 {
+		t.Fatalf("dirCount = %d, want 2", got)
+	}
+	if st.d2BeforeD1.Load() {
+		t.Fatal("d2 bypassed launchGate before d1 emitted first response")
 	}
 }

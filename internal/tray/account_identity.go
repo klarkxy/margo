@@ -90,7 +90,7 @@ func (s *Snapshot) forgetInventory() {
 
 func (s *Snapshot) forgetPulls() {
 	// inbox also synthesizes rows from unpaired drafts.
-	s.PRs, s.Drafts, s.Items, s.PRsStale = nil, nil, nil, true
+	s.PRs, s.Drafts, s.Items, s.PRsStale, s.removed = nil, nil, nil, true, nil
 	// A live read can finish alongside pulls from a previous account.
 	s.Live, s.LiveLoaded, s.LiveErr = api.LiveSnapshot{}, false, nil
 }
@@ -215,6 +215,9 @@ func (a *App) resetAccountUI(login string) {
 	a.cfg.typing, a.cfg.queued = nil, nil
 	a.cfg.rollback = nil
 	a.cfg.reconfirm = a.cfg.dirty()
+	if a.cfg.dirty() {
+		a.cfg.manualDraft = true
+	}
 	a.settings.github = accountForm{}
 }
 

@@ -1291,16 +1291,8 @@ func NewServer(b Backend) *Handler {
 			writeError(w, err)
 			return
 		}
-		if (h.onGitHubChanged != nil || h.newGitHub != nil) && next.AnyAutoPostEnabled() {
-			cur := h.currentGitHub()
-			prevUser := strings.TrimSpace(previous.GitHub.User)
-			if cur != nil {
-				prevUser = strings.TrimSpace(cur.User)
-			}
-			nextUser := strings.TrimSpace(next.GitHub.User)
-			if !strings.EqualFold(prevUser, nextUser) || (cur == nil && nextUser != "") {
-				next.DisableAllAutoPost()
-			}
+		if (h.onGitHubChanged != nil || h.newGitHub != nil) && h.githubAccountChanges(previous.GitHub.User, next.GitHub.User) {
+			next.DisableAllAutoPost()
 		}
 		revision, cleanup, err := h.providerCleanup.save(configFile, next, update.Revision)
 		if err != nil {

@@ -196,10 +196,15 @@ const (
 	resumeAfterFailure checkpointResumeMode = iota
 	resumeAfterHandoff
 	resumeDuringFlashReplay
+	resumeAfterRetryAfterRestart
 )
 
 func TestEngineRunnerExecutorResumesCheckpointAcrossRetryWithDeltaUsage(t *testing.T) {
 	testRunnerCheckpointResume(t, resumeAfterFailure)
+}
+
+func TestEngineRunnerExecutorResumesCheckpointAfterRestartDuringRetryAfter(t *testing.T) {
+	testRunnerCheckpointResume(t, resumeAfterRetryAfterRestart)
 }
 
 func TestEngineRunnerExecutorResumesCheckpointAcrossHandoffWithDeltaUsage(t *testing.T) {
@@ -212,7 +217,8 @@ func TestEngineRunnerExecutorHandoffDuringFlashReplay(t *testing.T) {
 
 func testRunnerCheckpointResume(t *testing.T, mode checkpointResumeMode) {
 	t.Helper()
-	handoff, flash := mode != resumeAfterFailure, mode == resumeDuringFlashReplay
+	flash, restart := mode == resumeDuringFlashReplay, mode == resumeAfterRetryAfterRestart
+	handoff := mode == resumeAfterHandoff || flash
 	t.Setenv("GIT_ALLOW_PROTOCOL", "file")
 	store.IsolateUserDirsForTest(t)
 	t.Cleanup(store.SetConfigDirForTest(t.TempDir()))
@@ -476,10 +482,67 @@ func testRunnerCheckpointResume(t *testing.T, mode checkpointResumeMode) {
 		start(eng)
 	} else {
 		saved = waitForD1Checkpoint(t, checkpointDir)
+		nextAt := clock.Now().Add(2 * time.Minute)
+		if current := eng.Snapshot().PRs[0].Current; current == nil || !current.NextAt.Equal(nextAt) {
+			t.Fatalf("503 Retry-After cooldown not scheduled: %+v", current)
+		}
+		if restart {
+			request = eng.Book().Request(key)
+			if request == nil || request.ID == "" {
+				t.Fatal("lost pending request")
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			if err := eng.BeginHandoff(ctx); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-done:
+			case <-ctx.Done():
+				t.Fatal("service did not stop during backoff")
+			}
+			eng, clock = openEngine()
+			start(eng)
+			if err := eng.call(ctx, func() error { return nil }); err != nil {
+				t.Fatal(err)
+			}
+			if resumed := eng.Book().Request(key); resumed == nil || resumed.ID != request.ID {
+				t.Fatal("request replaced during restart")
+			}
+			deadline := time.Now().Add(15 * time.Second)
+			var resumedView *PRView
+			for time.Now().Before(deadline) {
+				for _, pv := range eng.Snapshot().PRs {
+					if pv.Key == key && pv.Action == policy.ActionWait && pv.Reason == policy.ReasonRetryBackoff {
+						resumedView = pv
+						break
+					}
+				}
+				if resumedView != nil {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if resumedView == nil || !resumedView.At.Equal(nextAt) {
+				t.Fatalf("persisted Retry-After cooldown lost on restart: %+v", resumedView)
+			}
+		}
 		mu.Lock()
 		failD2 = false
 		mu.Unlock()
-		clock.Advance(policy.Backoff(1) + time.Second)
+		if restart {
+			// Ordinary backoff (policy.Backoff(1) = 1m) must not fire before the persisted 120s Retry-After.
+			clock.Advance(policy.Backoff(1) + time.Second)
+			if err := eng.call(t.Context(), func() error { return nil }); err != nil {
+				t.Fatal(err)
+			}
+			for _, pv := range eng.Snapshot().PRs {
+				if pv.Key == key && (pv.Running != nil || pv.Last != nil && pv.Last.ID != att0.ID) {
+					t.Fatalf("retry fired before persisted Retry-After cooldown: %+v", pv)
+				}
+			}
+		}
+		clock.Advance(nextAt.Sub(clock.Now()))
 	}
 
 	att1 := waitForCheckpointAttempt(t, eng, key, att0.ID)
@@ -490,7 +553,7 @@ func testRunnerCheckpointResume(t *testing.T, mode checkpointResumeMode) {
 	if att1.Usage == nil || *att1.Usage != nextUsage {
 		t.Fatalf("attempt 1 delta usage = %+v, want %+v", att1.Usage, nextUsage)
 	}
-	if handoff {
+	if handoff || restart {
 		// The public receipt and both durable starts must identify the same request.
 		p, err := eng.ReviewRequest(t.Context(), request.ID)
 		if err != nil || p.State != "finished" || p.Account != request.Account || p.Attempt == nil ||
@@ -538,7 +601,7 @@ func testRunnerCheckpointResume(t *testing.T, mode checkpointResumeMode) {
 	if !paths["pkg/f1.go"] || !paths["pkg/f2.go"] {
 		t.Fatalf("missing restored or resumed finding: %+v", savedDraft.Findings)
 	}
-	if handoff {
+	if handoff || restart {
 		return
 	}
 

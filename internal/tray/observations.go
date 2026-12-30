@@ -32,7 +32,7 @@ func (s *Snapshot) autoFollow() followSummary {
 		return out
 	}
 	for _, it := range s.Items {
-		if it.Historical || needsDecision(it) {
+		if it.Historical || s.isRemoved(it) || needsDecision(it) {
 			continue
 		}
 		switch it.Kind {
@@ -153,11 +153,20 @@ func (a *App) usageObservations() {
 			return
 		}
 		m := snap.Metrics
+		o := m.Observations
 		headline := a.usageHeadline(m)
 		if headline == "" {
-			return
+			switch {
+			case o.Timeouts > 0:
+				headline = a.Tf("insight.timeout", o.Timeouts)
+			case m.ErrorJobs > 0 && o.ReportedFailures > 0:
+				headline = a.Tf("insight.errors", m.ErrorJobs, o.Timeouts, o.ReportedFailures, reportedTokens(o.FailedTokens, true))
+			case m.MissingUsageJobs > 0:
+				headline = a.Tf("usage.missing", m.MissingUsageJobs)
+			default:
+				return
+			}
 		}
-		o := m.Observations
 		ui.Column().Style(fillW, s.Gap(sp2), s.Padding(sp1, 0), s.BorderWidth(1, 0, 0, 0), s.BorderColor(colDivider)).Children(func() {
 			ui.Row().Style(fillW, s.Align(s.Center), s.Gap(sp2)).Children(func() {
 				ui.Text(headline).Tooltip(headline).Style(grow1, s.MaxLines(2), s.TextColor(colAccentInk), s.FontWeight(s.Semibold))

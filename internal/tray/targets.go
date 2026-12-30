@@ -18,6 +18,7 @@ import (
 func (a *App) invalidateTargets() {
 	a.trial = nil
 	a.targetEpoch++
+	a.prs.removal = removalDialog{}
 	a.repos.invite = false
 	if a.prs.manual.retryID != "" {
 		a.prs.manual = manualForm{}
@@ -74,7 +75,7 @@ func (a *App) retryTarget(it PRItem) (engine.ReviewTarget, bool) {
 	v := it.View
 	if !a.snap.Status.TargetedActions || !a.canAct() || a.isBusy("github.action") ||
 		a.snap.AuthErr != nil || a.snap.Auth.IdentityError != "" || a.identity() == "" ||
-		it.Attention != attnFailed || it.Historical || v.State != "open" || v.Head == "" ||
+		it.Attention != attnFailed || it.Historical || a.snap.isRemoved(it) || v.State != "open" || v.Head == "" ||
 		v.Request != nil || v.Running != nil || v.Publishing || at == nil || at.ID == "" ||
 		v.Last == nil || v.Last.ID == "" || !strings.EqualFold(at.Head, v.Head) || at.ErrorClass == policy.ErrClassTooLarge {
 		return engine.ReviewTarget{}, false
@@ -111,7 +112,7 @@ func (a *App) submitReview(m manualForm, repo string, num int) {
 	m.params.Timeout = strings.TrimSpace(m.params.Timeout)
 	m.params.FollowAutoPost = false
 	if !validManualTimeout(m.params.Timeout) {
-		a.toast(a.T("trial.invalid"))
+		a.toast(a.T("pr.timeoutInvalid"))
 		return
 	}
 	if !a.canAct() || m.retryID != "" && !a.retryCurrent(m, repo, num) {

@@ -69,7 +69,7 @@ func metricTrend(attempts []engine.AttemptView, since, until time.Time) []Metric
 			continue
 		}
 		b := &out[index(ts)]
-		if class := outcomeClass(a.Outcome); class == "done" || class == "error" {
+		if class := outcomeClass(a); class == "done" || class == "error" {
 			b.Reviews++
 		}
 		if a.Usage != nil {

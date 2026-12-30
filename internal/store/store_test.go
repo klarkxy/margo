@@ -267,8 +267,14 @@ func TestLoadConfigMigratesLegacyGrokSelectionUnlessAutoProviderExists(t *testin
 				t.Fatalf("model overrides after loading: %#v", got.Models)
 			}
 			saved, err := os.ReadFile(path)
-			if err != nil || revision != configRevision(saved) || revision == configRevision(data) {
-				t.Fatalf("migration did not return persisted revision: %v", err)
+			if err != nil || revision != configRevision(data) || string(saved) != string(data) {
+				t.Fatalf("read changed the file or its revision: %v", err)
+			}
+			// Exercise the actual transformed bytes when simulating an
+			// external edit to a previously migrated provider list.
+			saved, err = migrateLegacyModelSelections(data, cfg.Providers)
+			if err != nil {
+				t.Fatal(err)
 			}
 			if !strings.Contains(string(saved), `"future_setting": 12345678901234567890`) {
 				t.Fatal("migration lost or modified an unrelated config field")
@@ -290,6 +296,150 @@ func TestLoadConfigMigratesLegacyGrokSelectionUnlessAutoProviderExists(t *testin
 			}
 		})
 	}
+}
+
+func TestReloadRejectsProviderChangeReinterpretingLegacyModelReferences(t *testing.T) {
+	type slotCase struct {
+		name         string
+		initial      string
+		updated      string
+		wantSlot     string
+		wantFallback func(Config) string
+		wantVal      string
+	}
+	const (
+		relayOnly     = `[{"name":"relay","base_url":"https://relay.example/v1"}]`
+		relayAndVend  = `[{"name":"relay","base_url":"https://relay.example/v1"},{"name":"vendor","base_url":"https://vendor.example/v1"}]`
+		vendorAndRel  = `[{"name":"vendor","base_url":"https://vendor.example/v1"},{"name":"relay","base_url":"https://relay.example/v1"}]`
+		relayAndOther = `[{"name":"relay","base_url":"https://relay.example/v1"},{"name":"other","base_url":"https://other.example/v1"}]`
+	)
+	cases := []slotCase{
+		{
+			name:         "add matching provider for top-level model",
+			initial:      `{"model":"vendor/model","providers":` + relayOnly + `}`,
+			updated:      `{"model":"vendor/model","providers":` + relayAndVend + `}`,
+			wantSlot:     "model",
+			wantFallback: func(c Config) string { return c.Model },
+			wantVal:      "//vendor/model",
+		},
+		{
+			name:         "remove matching provider for top-level model",
+			initial:      `{"model":"vendor/model","providers":` + vendorAndRel + `}`,
+			updated:      `{"model":"vendor/model","providers":` + relayOnly + `}`,
+			wantSlot:     "model",
+			wantFallback: func(c Config) string { return c.Model },
+			wantVal:      "vendor/model",
+		},
+		{
+			name:         "add matching provider for repo model",
+			initial:      `{"model":"gpt-5","providers":` + relayOnly + `,"repos":[{"name":"acme/app","model":"vendor/model"}]}`,
+			updated:      `{"model":"gpt-5","providers":` + relayAndVend + `,"repos":[{"name":"acme/app","model":"vendor/model"}]}`,
+			wantSlot:     "repos[0].model",
+			wantFallback: func(c Config) string { return c.Repos[0].Model },
+			wantVal:      "//vendor/model",
+		},
+		{
+			name:         "add matching provider for person model",
+			initial:      `{"model":"gpt-5","providers":` + relayOnly + `,"people":[{"login":"alice","model":"vendor/model"}]}`,
+			updated:      `{"model":"gpt-5","providers":` + relayAndVend + `,"people":[{"login":"alice","model":"vendor/model"}]}`,
+			wantSlot:     "people[0].model",
+			wantFallback: func(c Config) string { return c.People[0].Model },
+			wantVal:      "//vendor/model",
+		},
+		{
+			name:         "add matching provider for route model",
+			initial:      `{"model":"gpt-5","providers":` + relayOnly + `,"routes":[{"name":"r1","repos":["acme/*"],"action":"review","model":"vendor/model"}]}`,
+			updated:      `{"model":"gpt-5","providers":` + relayAndVend + `,"routes":[{"name":"r1","repos":["acme/*"],"action":"review","model":"vendor/model"}]}`,
+			wantSlot:     "routes[0].model",
+			wantFallback: func(c Config) string { return c.Routes[0].Model },
+			wantVal:      "//vendor/model",
+		},
+		{
+			name:         "add matching provider for models override key",
+			initial:      `{"model":"gpt-5","providers":` + relayOnly + `,"models":{"vendor/model":{"effort":"high"}}}`,
+			updated:      `{"model":"gpt-5","providers":` + relayAndVend + `,"models":{"vendor/model":{"effort":"high"}}}`,
+			wantSlot:     `models["vendor/model"]`,
+			wantFallback: func(c Config) string { return c.Models["//vendor/model"].Effort },
+			wantVal:      "high",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Cleanup(SetConfigDirForTest(dir))
+			path := filepath.Join(dir, "config.json")
+			if err := os.WriteFile(path, []byte(tc.initial), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			first, rev1, err := LoadConfigRevision()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := tc.wantFallback(first); got != tc.wantVal {
+				t.Fatalf("initial value = %q, want %q", got, tc.wantVal)
+			}
+			// Disk file must remain untouched in legacy format.
+			raw, err := os.ReadFile(path)
+			if err != nil || string(raw) != tc.initial || rev1 != configRevision([]byte(tc.initial)) {
+				t.Fatalf("initial read modified disk file or revision: %v", err)
+			}
+			if err := os.WriteFile(path, []byte(tc.updated), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			reloaded, _, err := LoadConfigRevisionWithFallback(first)
+			if !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), tc.wantSlot) {
+				t.Fatalf("reload err = %v, want ErrInvalidConfig mentioning %s", err, tc.wantSlot)
+			}
+			if got := tc.wantFallback(reloaded); got != tc.wantVal {
+				t.Fatalf("fallback value = %q, want %q", got, tc.wantVal)
+			}
+		})
+	}
+
+	t.Run("unrelated provider addition and explicit escape succeed", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Cleanup(SetConfigDirForTest(dir))
+		path := filepath.Join(dir, "config.json")
+		initial := `{"model":"vendor/model","providers":` + relayOnly + `,"models":{"vendor/model":{"effort":"high"}}}`
+		if err := os.WriteFile(path, []byte(initial), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		first, rev, err := LoadConfigRevision()
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Adding an unrelated provider keeps the same legacy interpretation.
+		unrelated := `{"model":"vendor/model","providers":` + relayAndOther + `,"models":{"vendor/model":{"effort":"high"}}}`
+		if err := os.WriteFile(path, []byte(unrelated), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		second, rev, err := LoadConfigRevisionWithFallback(first)
+		if err != nil {
+			t.Fatalf("unrelated provider edit failed: %v", err)
+		}
+		if second.Model != "//vendor/model" || second.Models["//vendor/model"].Effort != "high" {
+			t.Fatalf("unexpected config after unrelated provider edit: %+v", second)
+		}
+		// Explicit save persists migration marker and escaped references, allowing provider "vendor" to be added safely.
+		if _, err := SaveConfigAtRevision(second, rev); err != nil {
+			t.Fatalf("explicit save failed: %v", err)
+		}
+		saved, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		addedVendor := strings.Replace(string(saved), `"name": "other"`, `"name": "vendor"`, 1)
+		if err := os.WriteFile(path, []byte(addedVendor), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		third, _, err := LoadConfigRevisionWithFallback(second)
+		if err != nil {
+			t.Fatalf("reload after explicit save failed: %v", err)
+		}
+		if third.Model != "//vendor/model" || third.Models["//vendor/model"].Effort != "high" {
+			t.Fatalf("unexpected config after explicit save and provider edit: %+v", third)
+		}
+	})
 }
 
 func TestLoadConfigMergesLegacyGrokOverrides(t *testing.T) {
@@ -359,12 +509,12 @@ func TestLoadConfigMigratesLegacyModelSelections(t *testing.T) {
 		t.Fatalf("incorrect migrated override keys: %+v", cfg.Models)
 	}
 	saved, err := os.ReadFile(path)
-	if err != nil || revision != configRevision(saved) || !strings.Contains(string(saved), `"model_selections_migrated": true`) {
-		t.Fatalf("generalized migration did not persist its marker: %v", err)
+	if err != nil || revision != configRevision(data) || string(saved) != string(data) {
+		t.Fatalf("loading legacy model selections changed the file: %v", err)
 	}
 }
 
-func TestModelSelectionMigrationPersistsNormalizedDeepSeekProtocol(t *testing.T) {
+func TestModelSelectionMigrationPreservesUnknownFields(t *testing.T) {
 	dir := t.TempDir()
 	t.Cleanup(SetConfigDirForTest(dir))
 	path := filepath.Join(dir, "config.json")
@@ -383,11 +533,19 @@ func TestModelSelectionMigrationPersistsNormalizedDeepSeekProtocol(t *testing.T)
 		t.Fatalf("unexpected migrated config: %+v, %v", cfg, err)
 	}
 	saved, err := os.ReadFile(path)
-	if err != nil || revision != configRevision(saved) ||
+	if err != nil || revision != configRevision(data) || string(saved) != string(data) {
+		t.Fatalf("loading changed the file: %v", err)
+	}
+	var original Config
+	if err := json.Unmarshal(data, &original); err != nil {
+		t.Fatal(err)
+	}
+	saved, err = migrateLegacyModelSelections(data, original.Providers)
+	if err != nil ||
 		!strings.Contains(string(saved), `"protocol": "openai-chat"`) ||
 		!strings.Contains(string(saved), `"protocol": "anthropic"`) ||
 		!strings.Contains(string(saved), `"future_setting": true`) {
-		t.Fatalf("migration did not persist normalized protocol while preserving other provider fields: %v", err)
+		t.Fatalf("migration did not normalize protocol while preserving other provider fields: %v", err)
 	}
 }
 

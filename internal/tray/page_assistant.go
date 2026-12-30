@@ -58,7 +58,7 @@ func (a *App) stopAssistantStream() {
 
 func (a *App) ensureAssistantStream() {
 	as := &a.assistant
-	want := !a.exiting && a.snap.Online && a.snap.Status.Assistant && (Page(a.page) == PageAssistant || as.drawer || as.snap.Running || a.snap.Status.AssistantRunning || a.snap.Status.AssistantPending)
+	want := !a.exiting && a.snap.Online && a.snap.Status.Assistant && (Page(a.page) == PageAssistant || as.drawer || as.snap.Running || as.snap.Proposal != nil || a.assistantHasPendingConfirm() || a.snap.Status.AssistantRunning || a.snap.Status.AssistantPending)
 	if !want {
 		if as.streamActive {
 			a.stopAssistantStream()
@@ -171,6 +171,7 @@ func (a *App) sendAssistant(text string) {
 	if text == "" || !a.assistantReady() {
 		return
 	}
+	focus := a.assistant.focus
 	a.assistant.input = ""
 	a.assistant.streamErr = ""
 	a.assistant.stickToBottom = true
@@ -183,7 +184,13 @@ func (a *App) sendAssistant(text string) {
 		return err
 	}, func(err error) {
 		if err != nil {
-			a.suggestAssistant(text)
+			as := &a.assistant
+			if as.focus == focus && strings.TrimSpace(as.input) == "" {
+				as.input = text
+			} else {
+				as.suggestion = text
+				as.suggestionFocus = focus
+			}
 			a.toastErr(err)
 			return
 		}
@@ -264,7 +271,13 @@ func (a *App) setAssistantModel(model string) {
 			a.toastErr(err)
 			return
 		}
-		a.assistant.snap = snap
+		if a.assistant.loaded {
+			// Preserve newer SSE state (e.g. a resolved proposal) when a model change ack arrives late.
+			a.assistant.snap.Model = snap.Model
+		} else {
+			a.assistant.snap = snap
+			a.assistant.loaded = true
+		}
 	})
 }
 

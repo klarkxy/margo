@@ -48,6 +48,9 @@ func (a *App) currentFocus() assistant.Focus {
 	case PageUsage:
 		return assistant.Focus{Area: "usage", Window: metricWindows[clampFilter(a.usage.rangeIdx, len(metricWindows))]}
 	case PageSettings:
+		if strings.TrimSpace(a.settings.search) != "" {
+			return assistant.Focus{Area: "settings"}
+		}
 		groups := a.sections()
 		return assistant.Focus{Area: "settings", Section: groups[clampFilter(a.settings.section, len(groups))].id}
 	case PagePRs:
@@ -96,6 +99,12 @@ func (a *App) focusLabel(f assistant.Focus) string {
 		return a.T("nav.usage")
 	case f.Area == "settings":
 		key := "set." + f.Section
+		for _, g := range a.sections() {
+			if g.id == f.Section && g.title != "" {
+				key = g.title
+				break
+			}
+		}
 		if _, ok := catalog[key]; ok {
 			return a.T("nav.settings") + "  ·  " + a.T(key)
 		}

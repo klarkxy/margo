@@ -62,6 +62,10 @@ func (r ReviewState) NeedsDecision(v engine.PRView) bool {
 	return true
 }
 
+func canceledRun(c *engine.RunStatus) bool {
+	return c != nil && c.LastFailure.Canceled() && (c.Latest == nil || c.Latest.ID == c.LastFailure.ID || c.Latest.Canceled())
+}
+
 // DescribePull is also used when a newer draft snapshot arrives independently
 // of the pull list. A publication receipt must be reconciled even after a push.
 func DescribePull(v engine.PRView, d *store.DraftSummary) ReviewState {
@@ -85,6 +89,11 @@ func DescribePull(v engine.PRView, d *store.DraftSummary) ReviewState {
 		r.State = "closed"
 	case st == "publish":
 		r.State, r.Attention = "failed", "publish"
+	case st == "failed" && canceledRun(v.Current):
+		r.Reason = string(policy.ReasonCanceled)
+		if d != nil && d.Status == store.DraftOpen {
+			r.State, r.Attention = "draft", "draft"
+		}
 	case st == "failed":
 		r.State, r.Attention = "failed", "failed"
 	case d != nil && d.Status == store.DraftOpen:
@@ -296,6 +305,7 @@ func ruleScope(in RuleTest, snap *engine.Snapshot) (store.ExplainScope, error) {
 	return scope, nil
 }
 func (h *Handler) registerWorkbench() {
+	h.mux.HandleFunc("GET /api/pulls/{owner}/{repo}/{number}/cache", h.prCache)
 	h.mux.HandleFunc("POST /api/rules/compare", h.compareRules)
 	h.mux.HandleFunc("POST /api/rules/test", func(w http.ResponseWriter, r *http.Request) {
 		in := decodeWatch[RuleTest](w, r)

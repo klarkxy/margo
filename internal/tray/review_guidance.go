@@ -129,6 +129,7 @@ var settingLabels = map[string]string{
 	"timeout": "field.timeout", "idle_timeout": "field.idle", "max_lines": "field.lines", "inline_min_severity": "field.threshold",
 	"concurrency": "set.concurrent", "worker_concurrency": "set.workers", "process_priority": "set.priority", "watch.debounce": "set.debounce",
 	"watch.interval": "set.interval", "watch.job_timeout": "set.jobTimeout", "watch.max_retries": "set.retries", "watch.wait_for_checks": "set.ci",
+	"watch.owners": "repo.owners", "watch.include_forks": "repo.forks",
 	"watch.followup": "set.follow", "watch.limits.per_hour": "service.hourStarts", "watch.limits.per_day": "service.dayStarts",
 	"watch.limits.tokens_per_day": "field.tokens", "repo.tokens_per_day": "field.tokens", "repo.watch_mode": "repo.mode",
 	"name": "rule.name", "action": "rule.action", "auto_post": "field.auto", "repos": "rule.repos", "authors": "rule.authors", "who": "rule.who",
@@ -145,54 +146,89 @@ func (a *App) settingName(k string) string {
 		}
 	}
 	if repo, ok := strings.CutPrefix(k, "repo:"); ok {
+		if name, field, hasField := strings.Cut(repo, "|"); hasField {
+			return name + " · " + a.settingName(field)
+		}
 		return repo
 	}
 	return k
 }
 
-func (a *App) settingValue(st store.EffectiveSetting) string {
-	if st.Key == "model" && st.Value != "(unconfigured)" || st.Key == "name" || st.Key == "review.rule" && st.Value != "(none)" && st.Value != "(unknown)" {
-		return fallback(st.Value, "—")
+func settingValueKey(key string) string {
+	if repo, ok := strings.CutPrefix(key, "repo:"); ok {
+		if _, field, hasField := strings.Cut(repo, "|"); hasField {
+			return field
+		}
 	}
+	if strings.HasPrefix(key, "routes[") {
+		if _, field, ok := strings.Cut(key, "]."); ok {
+			return field
+		}
+	}
+	return key
+}
+
+func (a *App) settingValue(st store.EffectiveSetting) string {
+	key := settingValueKey(st.Key)
 	switch st.Value {
-	case "include":
-		return a.T("repo.always")
-	case "exclude":
-		return a.T("repo.excluded")
-	case "unconfigured":
-		return a.T("trial.notWatched")
-	case "config_conflict":
+	case "":
+		return "—"
+	case "(none)":
+		return a.T("common.none")
+	case "(unconfigured)":
 		return a.T("common.unknown")
-	case "follow", "owner":
-		return a.T("repo.follow")
+	}
+	if key == "model" || key == "name" || key == "repos" || key == "authors" || key == "who" || key == "generated_globs" || key == "watch.owners" ||
+		key == "review.rule" && st.Value != "(unknown)" {
+		return st.Value
+	}
+	if key == "watch" || key == "watch_mode" || key == "repo.watch_mode" {
+		switch st.Value {
+		case "include":
+			return a.T("repo.always")
+		case "exclude":
+			return a.T("repo.excluded")
+		case "unconfigured":
+			return a.T("trial.notWatched")
+		case "config_conflict":
+			return a.T("common.unknown")
+		case "follow", "owner":
+			return a.T("repo.follow")
+		}
 	}
 	switch st.Value {
 	case "unknown", "(unknown)":
 		return a.T("common.unknown")
 	case "no limit", "unlimited":
+		if st.Key == "timeout" {
+			if st.Source == "default" {
+				return a.T("field.autoTime")
+			}
+			return a.T("field.noReviewLimit")
+		}
 		return a.T("service.unlimited")
 	case "false":
 		return a.T("common.off")
 	case "true":
 		return a.T("common.on")
-	case "review":
-		return a.T("rule.review")
-	case "skip":
-		return a.T("rule.skip")
-	case "(none)":
-		return a.T("common.none")
-	case "(unconfigured)":
-		return a.T("common.unknown")
-	case "":
-		return "—"
 	}
-	if st.Key == "timeout" || st.Key == "idle_timeout" || st.Key == "watch.job_timeout" {
+	if key == "action" || key == "review.decision" {
+		switch st.Value {
+		case "review":
+			return a.T("rule.review")
+		case "skip":
+			return a.T("rule.skip")
+		}
+	}
+	switch key {
+	case "timeout", "idle_timeout", "watch.job_timeout", "watch.debounce", "watch.interval":
 		if d, err := time.ParseDuration(st.Value); err == nil {
 			return compactDuration(d)
 		}
-	}
-	if _, ok := catalog["opt."+st.Value]; ok {
-		return a.T("opt." + st.Value)
+	case "effort", "intensity", "plan", "language", "inline_min_severity", "process_priority", "watch.followup", "fs.backend":
+		if _, ok := catalog["opt."+st.Value]; ok {
+			return a.T("opt." + st.Value)
+		}
 	}
 	return st.Value
 }

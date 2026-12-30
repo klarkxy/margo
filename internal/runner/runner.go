@@ -271,22 +271,16 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	if d.Ledger == nil {
 		return out, fmt.Errorf("runner ledger is nil")
 	}
+	if !validGitHubName(req.Owner) || !validGitHubName(req.Repo) {
+		return out, fmt.Errorf("invalid GitHub owner or repo name %q", req.Owner+"/"+req.Repo)
+	}
 	if d.Tracker != nil {
 		d.Tracker.Stage("prepare")
 	}
 	stderr := writerOrDiscard(d.Stderr)
-	repoDir, remote, err := resolveRepoAndRemote(ctx, d.Config, req.Owner, req.Repo)
-	if err != nil {
-		return out, err
-	}
-	if remote == "" {
-		remote, err = MatchingRemote(ctx, repoDir, req.Owner, req.Repo)
-		if err != nil {
-			return out, err
-		}
-	}
 	client := d.GitHub
 	if client == nil {
+		var err error
 		client, err = d.newGitHub(ctx)
 		if err != nil {
 			return out, err
@@ -305,7 +299,7 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 		}
 		req.ExpectedHead = head
 	}
-	pr, err := preparePR(ctx, client, req, time.Now())
+	pr, prFetchedAt, err := preparePRWithTime(ctx, client, req, time.Now())
 	if err != nil {
 		// Access failures can conceal a PR. Transport errors and throttling
 		// (including secondary limits reported as 403) use normal retry policy.
@@ -453,6 +447,66 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 		if err != nil {
 			return out, err
 		}
+		if req.SkipNoOp && !req.Full && len(req.Pending) == 0 && len(priorRows) == 0 &&
+			CanTryFastNoOpSync(baseline, baselineOK, rows) &&
+			!fastNoOpAlreadyChecked(ctx, client, req, pr.HeadSHA, baseline.ID) &&
+			IsFastNoOpSync(ctx, client, req.Owner, req.Repo, pr, baseline) {
+			fmt.Fprintf(stderr, "incremental review: 0 changed PR files and no recheck work (verified without git fetch); skipping no-op review\n")
+			out.SkippedNoOp = true
+			return out, nil
+		}
+	}
+	repoDir, remote, err := resolveRepoAndRemote(ctx, d.Config, req.Owner, req.Repo)
+	if err != nil {
+		return out, err
+	}
+	if remote == "" {
+		remote, err = MatchingRemote(ctx, repoDir, req.Owner, req.Repo)
+		if err != nil {
+			return out, err
+		}
+	}
+	// If repository setup took long enough to expire the PR detail (for example,
+	// a first-time clone), re-verify the live PR before git fetch so head
+	// changes return ErrRefused with the updated Pull.
+	if !PreparePRFresh(prFetchedAt, time.Now()) {
+		refreshed, refreshErr := client.GetPR(ctx, req.Owner, req.Repo, req.Number)
+		if refreshErr != nil {
+			var apiErr *gh.APIError
+			if errors.As(refreshErr, &apiErr) && !apiErr.RateLimited {
+				switch apiErr.Status {
+				case 401, 403:
+					out.PRUnverified = true
+				case 404, 410:
+					out.PRUnverified = true
+					return out, refusedErrorf("PR %s/%s#%d not found on GitHub (HTTP %d)", req.Owner, req.Repo, req.Number, apiErr.Status)
+				}
+			}
+			return out, refreshErr
+		}
+		if !refreshed.Matches(req.Owner, req.Repo, req.Number) || (refreshed.State == "open" && refreshed.HeadSHA == "") {
+			out.PRUnverified = true
+			return out, refusedErrorf("cannot verify PR %s/%s#%d", req.Owner, req.Repo, req.Number)
+		}
+		if d.Tracker != nil && refreshed.HeadSHA != "" {
+			d.Tracker.Head(refreshed.HeadSHA)
+		}
+		if refreshed.State != "open" {
+			if refreshed.State == "closed" {
+				out.ClosedPR = &refreshed
+			} else {
+				out.PRUnverified = true
+			}
+			return out, refusedErrorf("PR %s/%s#%d is %s; only open PRs can be reviewed", req.Owner, req.Repo, req.Number, refreshed.State)
+		}
+		refreshedPull := refreshed.Pull()
+		out.Pull = &refreshedPull
+		if req.ExpectedHead != "" && !strings.EqualFold(req.ExpectedHead, refreshed.HeadSHA) {
+			return out, refusedErrorf("PR %s/%s#%d head changed from %s to %s", req.Owner, req.Repo, req.Number, req.ExpectedHead, refreshed.HeadSHA)
+		}
+		pr = refreshed
+		prRef.Title, prRef.Body, prRef.Author = pr.Title, pr.Body, pr.Author
+		newHead = baselineOK && !strings.EqualFold(pr.HeadSHA, baseline.HeadSHA)
 	}
 	var discussionOnce sync.Once
 	var discussionReadFailed bool
@@ -789,7 +843,10 @@ var markPublishRateLimited = func(l Ledger, id, token, publishID string) error {
 }
 
 var claimRenewInterval = time.Minute
-var markPostedRetryDelay = 200 * time.Millisecond
+var (
+	markPostedRetryDelay = 200 * time.Millisecond
+	resolutionReplyDelay = time.Second
+)
 
 func startClaimRenewal(ledger Ledger, id, token string) func() {
 	done := make(chan struct{})
@@ -908,6 +965,7 @@ func syncReviewLabels(ctx context.Context, client *gh.Client, labels store.Label
 	managed := []string{labels.Approved, labels.ChangesRequested, labels.NeedsDecision, labels.ReReview}
 	removed := map[string]bool{}
 	ok := true
+	rateLimited := false
 	for _, name := range managed {
 		if name == "" || name == target || removed[name] || !currentSet[name] {
 			continue
@@ -916,9 +974,17 @@ func syncReviewLabels(ctx context.Context, client *gh.Client, labels store.Label
 		if err := client.RemoveIssueLabel(ctx, draft.Owner, draft.Repo, draft.Number, name); err != nil {
 			warn("could not remove label %q: %v", name, err)
 			ok = ok && permanentWriteError(err)
+			var apiErr *gh.APIError
+			if errors.As(err, &apiErr) && apiErr.RateLimited {
+				rateLimited = true
+				break
+			}
 			continue
 		}
 		delete(currentSet, name)
+	}
+	if rateLimited {
+		return false
 	}
 	var add []string
 	queued := map[string]bool{}
@@ -1898,8 +1964,9 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 		}
 		effectsCtx := ctx
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			grace := resolutionEffectsGrace(len(resolutionCommentIDs))
 			var cancel context.CancelFunc
-			effectsCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			effectsCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), grace)
 			defer cancel()
 		}
 		saveEffects := func(complete bool) error {
@@ -1933,6 +2000,14 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 	return result, nil
 }
 
+func resolutionEffectsGrace(pendingReplies int) time.Duration {
+	grace := 15 * time.Second
+	if pendingReplies > 1 && resolutionReplyDelay > 0 {
+		grace += time.Duration(pendingReplies-1) * resolutionReplyDelay
+	}
+	return min(grace, 2*time.Minute)
+}
+
 func finishResolutionReplies(ctx context.Context, client *gh.Client, draft store.Draft, publishID string, publisher int64, pending map[string]int64, replies map[int64]int64, save func() error, permanentWriteError func(error) bool, warn func(string, ...any)) error {
 	if len(pending) == 0 {
 		return nil
@@ -1953,6 +2028,7 @@ func finishResolutionReplies(ctx context.Context, client *gh.Client, draft store
 			return nil
 		}
 	}
+	postedAny := false
 	for _, recheck := range draft.Rechecks {
 		commentID := pending[recheck.ID]
 		if recheck.ExecutionFailed || recheck.Status != finding.RecheckResolved || commentID == 0 {
@@ -1969,6 +2045,17 @@ func finishResolutionReplies(ctx context.Context, client *gh.Client, draft store
 			replies[matched] = commentID
 		}
 		if !found && !resolvedThreads[commentID] {
+			if postedAny && resolutionReplyDelay > 0 {
+				timer := time.NewTimer(resolutionReplyDelay)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					warn("stopped remaining resolution replies: %v", ctx.Err())
+					return nil
+				case <-timer.C:
+				}
+			}
+			postedAny = true
 			id, err := client.ReplyToComment(ctx, draft.Owner, draft.Repo, draft.Number, commentID, marked)
 			if err == nil && id > 0 {
 				replies[id] = commentID
@@ -1978,6 +2065,13 @@ func finishResolutionReplies(ctx context.Context, client *gh.Client, draft store
 			}
 			if err != nil {
 				warn("could not reply to finding %s: %v", recheck.ID, err)
+				var apiErr *gh.APIError
+				if errors.As(err, &apiErr) && apiErr.RateLimited {
+					break
+				}
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					break
+				}
 				if !permanentWriteError(err) {
 					continue
 				}

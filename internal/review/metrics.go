@@ -77,6 +77,8 @@ type AgentMetrics struct {
 	GrepTotal            int         `json:"grep_total"`
 	SameAgentRereadFiles int         `json:"same_agent_reread_files"`
 	DedupHits            int         `json:"dedup_hits"`
+
+	Stream agent.StreamMetrics `json:"stream,omitzero"`
 }
 
 // SeverityCounts breaks down kept findings by canonical severity.
@@ -404,6 +406,7 @@ type AgentMetricsCollector struct {
 	turn1CacheHitRate float64
 	promptReuse       promptReuseTracker
 	cacheDrops        []CacheDrop
+	stream            agent.StreamMetrics
 
 	prevReportedPrompt int
 	prevTimestamp      time.Time
@@ -427,6 +430,16 @@ type AgentMetricsCollector struct {
 }
 
 var _ agent.Observer = (*AgentMetricsCollector)(nil)
+var _ agent.StreamObserver = (*AgentMetricsCollector)(nil)
+
+func (a *AgentMetricsCollector) OnStreamMetrics(m agent.StreamMetrics) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	a.stream.Add(m)
+	a.mu.Unlock()
+}
 
 func (a *AgentMetricsCollector) updateMeta(meta AgentMeta) {
 	a.mu.Lock()
@@ -687,6 +700,7 @@ func (a *AgentMetricsCollector) snapshot() agentSnapshot {
 			Turn1CacheHitRate:    a.turn1CacheHitRate,
 			PromptReuse:          a.promptReuse.metrics,
 			CacheDrops:           drops,
+			Stream:               a.stream,
 			QueuedMs:             durationToMs(a.queuedWait),
 			TTFTMs:               durationToMs(a.ttft),
 			ActiveMs:             durationToMs(activeDur),

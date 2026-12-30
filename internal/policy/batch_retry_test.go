@@ -52,7 +52,7 @@ func TestBatchRetryLimits(t *testing.T) {
 }
 
 func TestBatchRetryTerminal(t *testing.T) {
-	for _, class := range []ErrorClass{ErrClassGitHubTransient, ErrClassProviderTransient, ErrClassUnverified} {
+	for _, class := range []ErrorClass{ErrClassGitHubTransient, ErrClassProviderRejected, ErrClassProviderQuota, ErrClassUnverified, ErrClassCanceled} {
 		in := baseInput()
 		in.Attempts = []AttemptSummary{{ID: "watch", Head: "abc123", Trigger: TriggerWatch, Retry: MaxRetries, Outcome: state.OutcomeFailed, ErrorClass: ErrClassGitHubTransient}, {ID: "batch", Head: "ABC123", Trigger: TriggerBatchRetry, RequestID: "req", Outcome: state.OutcomeFailed, ErrorClass: class}}
 		in.LastFinishedID = "batch"
@@ -72,6 +72,91 @@ func TestBatchRetryTerminal(t *testing.T) {
 		if d := Decide(in); d.Trigger != TriggerWatch || d.Action != ActionRun || d.Retry != 0 {
 			t.Fatal(d)
 		}
+	}
+}
+
+func TestBatchRetryTransientModelFailure(t *testing.T) {
+	in := baseInput()
+	in.Settings.JobTimeout = 10 * time.Minute
+	in.LastFinishedID = "retry"
+	in.Request = &state.Request{ID: "req", Via: string(TriggerBatchRetry), Head: "abc123", BatchAccount: in.Me, BatchAttemptID: "old", Params: state.ReviewParams{Model: "pool", Fresh: true}}
+	in.Attempts = []AttemptSummary{
+		{ID: "old", Trigger: TriggerWatch, Head: "abc123", Outcome: state.OutcomeFailed, ErrorClass: ErrClassProviderTransient, Retry: MaxRetries, StartedAt: in.Now.Add(-time.Hour), FinishedAt: in.Now.Add(-15 * time.Minute)},
+		{ID: "retry", Trigger: TriggerBatchRetry, Head: "abc123", RequestID: "req", Outcome: state.OutcomeFailed, ErrorClass: ErrClassProviderTransient, StartedAt: in.Now.Add(-7 * time.Minute), FinishedAt: in.Now},
+	}
+	for _, cause := range []ErrorClass{ErrClassProviderTransient, ErrClassIncompleteRetry} {
+		in.Attempts[1].ErrorClass = cause
+		wait := Decide(in)
+		if wait.Action != ActionWait || wait.ClearRequest || wait.Reason != ReasonRetryBackoff || wait.Retry != 1 ||
+			!wait.At.Equal(in.Now.Add(Backoff(1))) || wait.RetryTimeLimit != 8*time.Minute || wait.Params.Fresh || wait.Params.Model != "pool" {
+			t.Fatal(wait)
+		}
+		ready := in
+		ready.Now = wait.At
+		if start := Decide(ready); start.Action != ActionRun || start.Trigger != TriggerBatchRetry || start.RequestID != "req" || start.Head != "abc123" || start.Retry != 1 {
+			t.Fatal(start)
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*Input)
+	}{
+		{"disabled", func(other *Input) { other.Settings.MaxRetriesSet = true; other.Settings.MaxRetries = 0 }},
+		{"exhausted", func(other *Input) { other.Attempts[1].Retry = MaxRetries }},
+		{"expired", func(other *Input) { other.Attempts[1].StartedAt = in.Now.Add(-16 * time.Minute) }},
+		{"changed owner", func(other *Input) { other.Me = "another" }},
+		{"changed request", func(other *Input) { other.Attempts[1].RequestID = "different" }},
+		{"changed head", func(other *Input) { other.Pull.HeadSHA = "different" }},
+		{"canceled", func(other *Input) { other.Attempts[1].UserCanceled = true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			other := in
+			other.Attempts = append([]AttemptSummary(nil), in.Attempts...)
+			pull := *in.Pull
+			other.Pull = &pull
+			tc.change(&other)
+			if decision := Decide(other); !decision.ClearRequest || decision.Trigger == TriggerBatchRetry && decision.Action == ActionRun {
+				t.Fatal(decision)
+			}
+		})
+	}
+	in.BreakerOpenUntil = in.Now.Add(5 * time.Minute)
+	if hold := Decide(in); hold.Reason != ReasonBreakerOpen || !hold.At.Equal(in.BreakerOpenUntil) {
+		t.Fatal(hold)
+	}
+	in.Paused = true
+	if hold := Decide(in); hold.Reason != ReasonPaused || hold.ClearRequest {
+		t.Fatal(hold)
+	}
+}
+
+func TestBatchContinuationOutOfOrderReplayAndHandoffAfterRetry(t *testing.T) {
+	in := baseInput()
+	in.Request = &state.Request{ID: "req", Via: string(TriggerBatchRetry), Head: "abc123", BatchAccount: in.Me, BatchAttemptID: "watch"}
+	// Out-of-order replay: B finished before A, while LastFinishedID (start order) is B.
+	in.LastFinishedID = "b"
+	in.Attempts = []AttemptSummary{
+		{ID: "b", Trigger: TriggerBatchRetry, Head: "abc123", RequestID: "req", Retry: 1, Outcome: state.OutcomeFailed, ErrorClass: ErrClassProviderTransient, StartedAt: in.Now.Add(-2 * time.Minute), FinishedAt: in.Now},
+		{ID: "a", Trigger: TriggerBatchRetry, Head: "abc123", RequestID: "req", Retry: 0, Outcome: state.OutcomeFailed, ErrorClass: ErrClassProviderTransient, StartedAt: in.Now.Add(-5 * time.Minute), FinishedAt: in.Now.Add(-3 * time.Minute)},
+	}
+	wait := Decide(in)
+	if wait.Action != ActionWait || wait.ClearRequest || wait.Reason != ReasonRetryBackoff || wait.Retry != 2 || wait.FailedAttemptID != "b" {
+		t.Fatalf("out-of-order replay lost batch continuation: %+v", wait)
+	}
+
+	// Handoff during retry 2 after out-of-order replay [b(retry=1), a(retry=0), c(retry=2)]
+	// preserves the driving failure b (retry=1) rather than replay-tail a.
+	in.Settings.PerHour = 3
+	in.WatchStarts = []time.Time{in.Now.Add(-15 * time.Minute), in.Now.Add(-10 * time.Minute), in.Now.Add(-5 * time.Minute)}
+	in.LastFinishedID = "c"
+	in.Attempts = []AttemptSummary{
+		{ID: "b", Trigger: TriggerBatchRetry, Head: "abc123", RequestID: "req", Retry: 1, Outcome: state.OutcomeFailed, ErrorClass: ErrClassProviderTransient, StartedAt: in.Now.Add(-8 * time.Minute), FinishedAt: in.Now.Add(-7 * time.Minute)},
+		{ID: "a", Trigger: TriggerBatchRetry, Head: "abc123", RequestID: "req", Retry: 0, Outcome: state.OutcomeFailed, ErrorClass: ErrClassProviderTransient, StartedAt: in.Now.Add(-12 * time.Minute), FinishedAt: in.Now.Add(-11 * time.Minute)},
+		{ID: "c", Trigger: TriggerBatchRetry, Head: "abc123", RequestID: "req", Retry: 2, Outcome: state.OutcomeInterrupted, ErrorClass: ErrClassHandoff, StartedAt: in.Now.Add(-5 * time.Minute), FinishedAt: in.Now.Add(-time.Minute)},
+	}
+	quota := Decide(in)
+	if quota.Action != ActionWait || quota.ClearRequest || quota.Reason != ReasonQuotaHour || quota.Retry != 2 || quota.FailedAttemptID != "b" {
+		t.Fatalf("handoff after out-of-order retries lost driving FailedAttemptID: %+v", quota)
 	}
 }
 

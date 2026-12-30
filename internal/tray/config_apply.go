@@ -4,7 +4,6 @@ import (
 	"reflect"
 
 	"github.com/egoist/mygo/ui"
-	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -20,7 +19,22 @@ func (a *App) currentEdit() *configEdit {
 }
 
 func (a *App) matchesEdit(edit *configEdit) bool {
-	return edit != nil && edit.epoch == a.snap.accountEpoch && reflect.DeepEqual(edit.work, cloneConfig(a.cfg.work))
+	if edit == nil || edit.epoch != a.snap.accountEpoch {
+		return false
+	}
+	if reflect.DeepEqual(edit.work, a.cfg.work) {
+		return true
+	}
+	return reflect.DeepEqual(edit.work, cloneConfig(a.cfg.work))
+}
+
+func (a *App) recordScopeRollback(before *configEdit) {
+	// Edits coalesced during preview share one confirmation. A second
+	// expansion must not become the rollback point for the first one.
+	// During reconfirm, the confirmation baseline is d.base (rebuilt on apply).
+	if !a.cfg.reconfirm && a.cfg.rollback == nil && affectsScope(before.work, a.cfg.work) && a.cfg.work.AnyAutoPostEnabled() {
+		a.cfg.rollback = before
+	}
 }
 
 // Shared controls can also be editing an isolated dialog (a rule, a
@@ -30,11 +44,7 @@ func (a *App) changeSetting(change func()) {
 	before := a.currentEdit()
 	change()
 	if !a.matchesEdit(before) {
-		// Edits coalesced during preview share one confirmation. A second
-		// expansion must not become the rollback point for the first one.
-		if a.cfg.rollback == nil && affectsScope(before.work, a.cfg.work) && a.cfg.work.AnyAutoPostEnabled() {
-			a.cfg.rollback = before
-		}
+		a.recordScopeRollback(before)
 		a.applyConfigEdits()
 	} else {
 		a.bump()
@@ -44,7 +54,7 @@ func (a *App) changeSetting(change func()) {
 // Track the original draft once per edit. Keep the working value current
 // for validation and conflict detection, but don't write a partially typed
 // duration, model limit or label. Enter and focus loss share one commit.
-func (a *App) settingInput(input *ui.TextInputElement, change func()) {
+func (a *App) settingInput(input *ui.TextInputElement, text *ui.Signal[string], value func() string, change func()) {
 	var edit *configEdit
 	finish := func() {
 		if edit == nil {
@@ -56,20 +66,40 @@ func (a *App) settingInput(input *ui.TextInputElement, change func()) {
 			return
 		}
 		a.cfg.typing = nil
-		if before.epoch == a.snap.accountEpoch && !a.matchesEdit(before) {
+		if before.epoch != a.snap.accountEpoch {
+			a.bump()
+			return
+		}
+		if !a.matchesEdit(before) {
+			a.recordScopeRollback(before)
 			a.applyConfigEdits()
-		} else if !a.isBusy("config.save") && !a.isBusy("config.preview") {
+			return
+		}
+		if a.cfg.queued != nil && !a.isBusy("config.save") && !a.isBusy("config.preview") {
 			a.flushConfigEdits()
 		}
+		a.bump()
 	}
 	ui.OnCleanup(func() {
-		if edit != nil && a.cfg.typing == edit {
+		if !a.exiting && edit != nil && a.cfg.typing == edit {
 			a.post(finish)
 		}
 	})
-	input.OnSubmit(finish).OnFocusLeave(finish).OnChange(func() {
+	input.OnSubmit(finish).OnFocusLeave(finish)
+	// Undo and redo update the text signal without firing OnChange.
+	// Values mirrored from a service refresh already match the draft.
+	ui.Watch(text.Get, func(shown, _ string) {
+		if shown == value() {
+			return
+		}
 		if edit == nil || a.cfg.typing != edit {
-			edit = a.currentEdit()
+			if prev := a.cfg.typing; prev != nil && prev != edit && prev.epoch == a.snap.accountEpoch {
+				// Another input was unmounted before its deferred cleanup ran;
+				// inherit its pre-edit snapshot so auto-apply is preserved.
+				edit = prev
+			} else {
+				edit = a.currentEdit()
+			}
 			a.cfg.typing = edit
 		}
 		change()
@@ -84,11 +114,15 @@ func (a *App) applyConfigEdits() {
 	if !d.loaded || a.exiting {
 		return
 	}
-	if d.reconfirm {
+	if d.reconfirm || d.manualDraft {
 		if d.dirty() {
 			return
 		}
 		d.reconfirm = false
+		d.manualDraft = false
+	}
+	if d.pendingRevert {
+		return
 	}
 	if a.isBusy("config.save") || a.isBusy("config.preview") {
 		d.queued = a.currentEdit()
@@ -110,37 +144,26 @@ func (a *App) applyConfigEdits() {
 func (a *App) flushConfigEdits() {
 	d := &a.cfg
 	edit := d.queued
-	if edit == nil || d.pendingSave != nil {
+	if edit == nil {
 		return
 	}
-	if edit.epoch == a.snap.accountEpoch && d.typing != nil && !a.matchesEdit(edit) {
-		// The next field is still being typed. Committing it supersedes
-		// this snapshot. Undoing that input must still apply this one.
+	if !a.currentAccount(edit.epoch) || edit.epoch != a.snap.accountEpoch {
+		d.queued = nil
+		return
+	}
+	if d.confirm != nil || d.reconfirm || d.manualDraft || d.pendingRevert {
+		d.queued = nil
+		return
+	}
+	if d.pendingSave != nil || a.isBusy("config.save") || a.isBusy("config.preview") {
+		return
+	}
+	if !a.matchesEdit(edit) {
+		if d.typing == nil || d.typing.epoch != edit.epoch {
+			d.queued = nil
+		}
 		return
 	}
 	d.queued = nil
-	if d.confirm == nil && a.matchesEdit(edit) && a.currentAccount(edit.epoch) {
-		a.applyConfigEdits()
-	}
-}
-
-// Advance only an editor opened during our own successful write. Leave
-// credential operations, previews and unrelated service revisions pinned.
-func (a *App) advanceEditors(p saveProposal, saved api.ConfigSnapshot) {
-	if !reflect.DeepEqual(p.config, cloneConfig(saved.Config)) {
-		return
-	}
-	m, r := &a.models, &a.repos
-	if (m.poolOpen || m.individualOpen) && m.rev == p.revision {
-		m.rev = saved.Revision
-	}
-	if m.provider.edit && m.provider.rev == p.revision {
-		m.provider.rev = saved.Revision
-	}
-	if (r.rule.edit || r.rule.person) && r.rule.rev == p.revision {
-		r.rule.rev = saved.Revision
-	}
-	if (r.discovery || r.adding) && r.editorRev == p.revision {
-		r.editorRev = saved.Revision
-	}
+	a.applyConfigEdits()
 }

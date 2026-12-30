@@ -85,10 +85,10 @@ func TestWorkerStreamDirectionsAndSwitch(t *testing.T) {
 	defer app.closeWorkerStream()
 	showSampleDirections(app)
 	syncFrame(app, tester)
-	if !tester.HasText("审查方向 1/4") || !tester.HasText("配置向后兼容性") || tester.HasText("Unrelated job") {
+	if !tester.HasText("审查方向 1/4") || tester.HasText("配置向后兼容性") || !tester.HasText(app.Tf("stream.finished", 1)) || tester.HasText("Unrelated job") {
 		t.Fatal(tester.Texts())
 	}
-	click(t, tester, app.T("stream.focus"))
+	click(t, tester, app.snap.Live.Workers[0].Label)
 	if !tester.HasText("重试会不会重复占用槽位") || !tester.HasText("internal/review/pool.go") {
 		t.Fatal(tester.Texts())
 	}
@@ -171,6 +171,7 @@ func TestWorkerStreamThroughLocalAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 	tester.Frame()
+	click(t, tester, "1. Stream cleanup")
 	click(t, tester, app.T("stream.view"))
 	framesUntil(t, tester, func() bool { return tester.HasText("partial response") })
 	worker.OnAgentEvent(agent.LiveEvent{Kind: agent.LiveEventTurnRetry, Turn: 1})

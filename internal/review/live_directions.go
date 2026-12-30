@@ -8,6 +8,8 @@ import (
 )
 
 type LiveDirection struct {
+	// PassID separates plans that share an attempt during model failover.
+	PassID     uint64   `json:"pass_id,omitempty"`
 	WorkerName string   `json:"worker_name"`
 	Label      string   `json:"label"`
 	Focus      string   `json:"focus,omitempty"`
@@ -31,6 +33,10 @@ func (tracker *LiveTracker) trackDirections(attemptID string, directions []Direc
 		}
 	}
 	tracker.mu.Lock()
+	tracker.seq++
+	for i := range plan {
+		plan[i].PassID = tracker.seq
+	}
 	tracker.plans[attemptID] = plan
 	tracker.mu.Unlock()
 	return func() {

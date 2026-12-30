@@ -2,7 +2,6 @@ package tray
 
 import (
 	"fmt"
-	"github.com/ELY-Open-Source/CrychicUI/navigation"
 	"slices"
 	"strings"
 	"time"
@@ -30,6 +29,9 @@ func (a *App) visiblePRs() []PRItem {
 	p := &a.prs
 	q := normalizePRQuery(p.query)
 	items := a.snap.Items
+	if p.scope == queueRemoved {
+		items = a.removedItems()
+	}
 	if p.showHistory() && len(p.history.rows) > 0 {
 		seen := make(map[string]bool, len(items))
 		for _, it := range items {
@@ -45,13 +47,16 @@ func (a *App) visiblePRs() []PRItem {
 	}
 	out := make([]PRItem, 0, len(items))
 	for _, it := range items {
-		if p.scope != "" && queueFor(it) != p.scope {
+		if p.scope != queueRemoved && a.snap.isRemoved(it) && (p.target != it.Key || !p.showHistory()) {
+			continue
+		}
+		if p.scope != "" && p.scope != queueRemoved && queueFor(it) != p.scope {
 			continue
 		}
 		if p.wait != "" && waitBucketFor(it) != p.wait {
 			continue
 		}
-		if !inFilter(it, p.filter) {
+		if p.scope == "" && !inFilter(it, p.filter) {
 			continue
 		}
 		if !matchesPRQuery(it, q) {
@@ -60,8 +65,10 @@ func (a *App) visiblePRs() []PRItem {
 		out = append(out, it)
 	}
 	if p.target != "" && p.showHistory() && q == "" {
-		if slices.ContainsFunc(out, func(it PRItem) bool { return it.Key == p.target }) {
-			p.target = ""
+		if index := slices.IndexFunc(out, func(it PRItem) bool { return it.Key == p.target }); index >= 0 {
+			if !a.snap.isRemoved(out[index]) {
+				p.target = ""
+			}
 		} else if it, ok := a.pendingTarget(); ok {
 			out = append([]PRItem{it}, out...)
 		}
@@ -91,10 +98,6 @@ func clampFilter(idx, n int) int {
 
 func (a *App) prList() {
 	p := &a.prs
-	filterLabels := []string{a.T("pr.attention"), a.T("pr.active"), a.T("pr.all")}
-	filterSig := bindValue(a, func() string {
-		return filterLabels[clampFilter(p.filter, len(filterLabels))]
-	})
 	querySig := bindSignal(a, &p.query)
 
 	listMemo := ui.NewMemoFunc(func() []PRItem {
@@ -158,7 +161,7 @@ func (a *App) prList() {
 	ui.Column().Style(fillStyle).Children(func() {
 		ui.Column().Style(fillW, s.Gap(sp2), s.Padding(sp4, sp3, sp3, sp3)).Children(func() {
 			ui.Row().Style(fillW, s.Align(s.Center), s.Gap(sp2)).Children(func() {
-				ui.Text(a.T("pr.listTitle")).Style(s.FontSize(fsTitle), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text), grow1)
+				ui.Text(a.T("pr.listTitle")).Style(s.FontSize(fsTitle), s.When(func() bool { a.watch(); return p.split < 300 }, s.FontSize(fsSection)), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text), grow1)
 				actionButton(a.T("pr.manual"), func() {
 					p.manual = manualForm{open: true}
 					a.bump()
@@ -167,17 +170,7 @@ func (a *App) prList() {
 					return !a.snap.Online || a.snap.Status.Draining()
 				})
 			})
-			navigation.UnderlineTabs(a.T("nav.prs"), filterLabels, filterSig).OnChange(func() {
-				if idx := slices.Index(filterLabels, filterSig.Peek()); idx >= 0 {
-					p.filter, p.scope, p.wait = idx, "", ""
-					p.filterChosen = true
-					p.scrollToSelected = true
-					if p.showHistory() {
-						a.ensureHistory()
-					}
-					a.bump()
-				}
-			})
+			a.prFilters(listMemo)
 			ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Center)).Children(func() {
 				input.SearchInput(querySig, input.SearchInputOptions{Placeholder: a.T("pr.search")}).
 					Style(grow1).OnChange(func() {
@@ -186,8 +179,6 @@ func (a *App) prList() {
 					a.bump()
 				})
 			})
-			a.scopeBar()
-			a.waitBar()
 		})
 
 		ui.Show(func() bool {
@@ -199,38 +190,7 @@ func (a *App) prList() {
 			})
 		})
 
-		ui.Show(func() bool {
-			a.watch()
-			if p.scope != queueFailed && !(p.scope == "" && p.filter == prFilterAttention) {
-				return false
-			}
-			return len(failedIDs(listMemo.Get())) > 1
-		}, func() {
-			ui.Row().Style(fillW, s.Padding(sp1, sp3, sp2, sp3), s.Align(s.Center), s.Gap(sp2)).Children(func() {
-				muted(func() string {
-					return a.Tf("pr.failures", len(failedIDs(listMemo.Get())))
-				}).Style(grow1)
-				actionButton(a.T("pr.retryAll"), func() {
-					ids := failedIDs(listMemo.Peek())
-					if len(ids) > 1 {
-						a.previewRetry(ids)
-					}
-				}).Disabled(func() bool {
-					a.watch()
-					return !a.canPreviewBatch()
-				})
-			})
-		})
-
-		ui.Show(func() bool {
-			a.watch()
-			return p.batch.tracking()
-		}, func() {
-			actionButton(a.T("pr.batch"), func() {
-				p.batch.open = true
-				a.bump()
-			}).Style(s.Margin(0, sp3, sp2, sp3))
-		})
+		a.listTools(listMemo)
 
 		ui.Show(func() bool {
 			return len(listMemo.Get()) == 0
@@ -238,64 +198,98 @@ func (a *App) prList() {
 			ui.Column().Style(fillW, growV).Children(func() {
 				ui.Show(func() bool {
 					a.watch()
-					return a.snap.workbenchCurrent() && p.scope == "" && p.wait == "" && p.filter == prFilterAttention && p.query == ""
+					return p.scope == queueRemoved && p.query == ""
 				}, func() {
-					emptyState(a.T("pr.caughtUp"), a.T("pr.caughtUpHint"))
+					emptyStateWith("trash-2", a.T("remove.empty"), "", "", nil)
 				}, func() {
-					emptyState(a.T("pr.noMatches"), "")
+					ui.Show(func() bool {
+						a.watch()
+						return a.snap.workbenchCurrent() && p.scope == "" && p.wait == "" && p.filter == prFilterAttention && p.query == ""
+					}, func() {
+						emptyState(a.T("pr.caughtUp"), a.T("pr.caughtUpHint"))
+					}, func() {
+						emptyState(a.T("pr.noMatches"), "")
+					})
 				})
 			})
 		}, func() {
 			selectionPanel().Children(func() {
-				listEl = ui.List(listMemo, func(it PRItem) string { return it.Key }, func(initial PRItem, r ui.ListRow) {
-					key := initial.Key
-					current := func() PRItem {
-						for _, item := range listMemo.Get() {
-							if item.Key == key {
-								return item
-							}
-						}
-						return initial
+				// In a running-only queue, every row already has the same
+				// status. Show the useful stage beside the repository instead.
+				ui.DynamicOn(func() bool { a.watch(); return p.scope == queueRunning }, func(runningOnly bool) {
+					height := float32(76)
+					if runningOnly {
+						height = 60
 					}
-					currentPeek := func() PRItem {
-						for _, item := range listMemo.Peek() {
-							if item.Key == key {
-								return item
+					listEl = ui.List(listMemo, func(it PRItem) string { return it.Key }, func(initial PRItem, r ui.ListRow) {
+						key := initial.Key
+						current := func() PRItem {
+							for _, item := range listMemo.Get() {
+								if item.Key == key {
+									return item
+								}
 							}
+							return initial
 						}
-						return initial
-					}
-					listRow(r.Selected, 82).Children(func() {
-						title := func() string {
-							a.watch()
-							it := current()
-							if it.Title != "" {
-								return it.Title
+						currentPeek := func() PRItem {
+							for _, item := range listMemo.Peek() {
+								if item.Key == key {
+									return item
+								}
 							}
-							return a.reason(it)
+							return initial
 						}
-						ui.Text(title).Tooltip(title).Style(s.FontSize(fsBody), s.FontWeight(s.Semibold),
-							s.SingleLine(true), fillW, s.TextColor(s.Palette.Text))
-						ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Center)).Children(func() {
-							reference := prRef(initial.Repo, initial.Number)
-							muted(reference).TruncateMiddle().Tooltip(reference).Style(grow1, s.SingleLine(true))
-							muted(func() string {
+						listRow(r.Selected, height).Children(func() {
+							title := func() string {
 								a.watch()
-								return a.rowTime(current())
-							}).Style(s.SingleLine(true), s.NoShrink(true))
+								it := current()
+								if it.Title != "" {
+									return it.Title
+								}
+								return a.reason(it)
+							}
+							ui.Text(title).TooltipTruncated().Style(s.FontSize(fsBody), s.FontWeight(s.Semibold),
+								s.SingleLine(true), fillW, s.TextColor(s.Palette.Text))
+							ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Center)).Children(func() {
+								reference := prRef(initial.Repo, initial.Number)
+								muted(reference).TruncateMiddle().TooltipTruncated().Style(grow1, s.SingleLine(true))
+								if runningOnly {
+									stage := func() string {
+										a.watch()
+										label, more := a.rowStatus(current())
+										return fallback(more, label)
+									}
+									muted(stage).Tooltip(func() string {
+										return stage() + "   " + a.rowTime(current())
+									}).Style(s.SingleLine(true), s.MaxWidth(144), s.TextColor(colInfo))
+									return
+								}
+								muted(func() string {
+									a.watch()
+									return a.rowTime(current())
+								}).Style(s.SingleLine(true), s.NoShrink(true))
+							})
+							if runningOnly {
+								return
+							}
+							ui.DynamicOn(func() string {
+								a.watch()
+								it := current()
+								st, more := a.rowStatus(it)
+								return string(it.Kind) + "|" + string(waitBucketFor(it)) + "|" + st + "|" + more
+							}, func(_ string) {
+								a.queueLine(currentPeek())
+							})
 						})
-						ui.DynamicOn(func() string {
-							a.watch()
-							it := current()
-							st, more := a.rowStatus(it)
-							return string(it.Kind) + "|" + string(waitBucketFor(it)) + "|" + st + "|" + more
-						}, func(_ string) {
-							a.queueLine(currentPeek())
-						})
-					})
-				}).RowHeight(82).Select(selSig).RowLabel(func(it PRItem) string {
-					return it.Key + " " + it.Title + " " + a.T(kindKey(it.Kind))
-				}).Style(fillW, growV)
+					}).RowHeight(height).Select(selSig).RowLabel(func(it PRItem) string {
+						status, _ := a.itemStatusChip(it)
+						return it.Key + " " + it.Title + " " + status
+					}).Style(fillW, growV)
+					// A scope change can consume the scroll request on the old list.
+					if pos := slices.IndexFunc(listMemo.Peek(), func(it PRItem) bool { return it.Key == p.selected }); pos >= 0 {
+						listEl.ScrollTo(pos, s.Center)
+					}
+				})
 			})
 		})
 
@@ -310,6 +304,14 @@ func (a *App) prList() {
 }
 
 func (a *App) selectedPR() (PRItem, bool) {
+	if a.prs.scope == queueRemoved {
+		for _, item := range a.removedItems() {
+			if item.Key == a.prs.selected {
+				return item, true
+			}
+		}
+		return PRItem{}, false
+	}
 	for _, it := range a.snap.Items {
 		if it.Key == a.prs.selected {
 			return it, true
@@ -347,6 +349,9 @@ func (a *App) prReason(it PRItem, includeTime bool) string {
 	}
 	if it.Attention == attnDraft {
 		return ""
+	}
+	if it.Attention == attnPublishErr {
+		return a.T("delivery.postFailed")
 	}
 	if k := attnKey(it.Attention); k != "" {
 		return a.T(k)
@@ -419,7 +424,7 @@ func (a *App) chooseDefaultFilter() {
 			return
 		}
 		p.filter = prFilterAll
-		for _, it := range a.snap.Items {
+		for _, it := range a.snap.activeItems() {
 			if needsDecision(it) {
 				p.filter = prFilterAttention
 				break
@@ -445,7 +450,11 @@ func (a *App) prsView() {
 	splitSig := bindSignal(a, &p.split)
 	ui.Watch(splitSig.Get, func(v, prev float32) {
 		if v != prev && p.split != v {
+			wasCompact := p.split < 300
 			p.split = v
+			if (v < 300) != wasCompact {
+				a.bump()
+			}
 		}
 	})
 
@@ -479,6 +488,9 @@ func (a *App) prsView() {
 			if a.snap.FetchedAt.IsZero() {
 				return "empty:loading"
 			}
+			if p.scope == queueRemoved && p.query == "" {
+				return "empty:removed"
+			}
 			if a.snap.workbenchCurrent() && len(a.snap.Items) == 0 && p.query == "" && p.scope == "" && p.wait == "" {
 				return "empty:start"
 			}
@@ -495,6 +507,8 @@ func (a *App) prsView() {
 			switch mode {
 			case "empty:loading":
 				emptyState(a.T("common.loading"), "")
+			case "empty:removed":
+				emptyStateWith("trash-2", a.T("remove.empty"), "", "", nil)
 			case "empty:brief":
 				a.inboxBrief()
 			case "empty:start":
@@ -512,6 +526,7 @@ func (a *App) prsView() {
 	a.manualDialog()
 	a.batchDialog()
 	a.prDialogs()
+	a.removalPrompt()
 }
 
 func prID(v state.PRKey) string { return fmt.Sprintf("%s#%d", v.FullName(), v.Number) }

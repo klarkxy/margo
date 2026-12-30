@@ -92,14 +92,14 @@ func (a *App) trialScope(t *reviewTrial) {
 	if t.key == "" {
 		return
 	}
-	ui.DynamicOn(func() [2]bool { a.watch(); return [2]bool{t.target.AttemptID != "", t.rule >= 0} }, func(opts [2]bool) {
+	ui.DynamicOn(func() [3]bool { a.watch(); return [3]bool{t.baseReady, t.target.AttemptID != "", t.rule >= 0} }, func(opts [3]bool) {
 		ui.Row().Style(fillW, s.Wrap(true), s.Gap(sp2), s.Align(s.Center)).Children(func() {
 			var labels, modes []string
 			for _, v := range []struct {
 				mode, label string
 				show        bool
 			}{
-				{trialInspect, "trial.effective", true}, {trialOnce, "trial.once", opts[0]}, {trialRepo, "trial.repo", true}, {trialRule, "trial.rule", opts[1]},
+				{trialInspect, "trial.effective", true}, {trialOnce, "trial.once", opts[0] && opts[1]}, {trialRepo, "trial.repo", opts[0]}, {trialRule, "trial.rule", opts[0] && opts[2]},
 			} {
 				if !v.show {
 					continue
@@ -135,7 +135,7 @@ func (a *App) trialScope(t *reviewTrial) {
 				t.errorText = ""
 				t.loading = false
 				t.effects = nil
-				if !validManualTimeout(t.duration) {
+				if !validPositiveTimeout(t.duration) {
 					t.errorText = a.T("trial.invalid")
 				}
 				a.bump()
@@ -243,10 +243,14 @@ func (a *App) ruleSummaryLine(row api.RuleEffect) {
 	ui.Text(strings.Join(labels, "  ·  ")).Style(fillW).Selectable()
 	for _, after := range row.After {
 		before := settingOf(row.Before, after.Key)
-		if before.Value == after.Value || after.Key == "review.rule" || after.Key == "repo.indices" {
+		if after.Key == "review.rule" || after.Key == "repo.indices" {
 			continue
 		}
-		text := fmt.Sprintf("%s   %s  →  %s", a.settingName(after.Key), a.settingValue(before), a.settingValue(after))
+		beforeVal, afterVal := a.settingValue(before), a.settingValue(after)
+		if before.Value == after.Value && beforeVal == afterVal {
+			continue
+		}
+		text := fmt.Sprintf("%s   %s  →  %s", a.settingName(after.Key), beforeVal, afterVal)
 		ui.Text(text).Style(fillW, s.FontSize(fsSmall), s.TextColor(colAccentInk)).Selectable()
 	}
 }

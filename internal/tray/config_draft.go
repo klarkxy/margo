@@ -22,6 +22,8 @@ type configDraft struct {
 	rollback       *configEdit
 	reconfirm      bool
 	retainUndo     bool
+	manualDraft    bool // work contains edits that require explicit apply (prior-account/manual)
+	pendingRevert  bool // work reverted an in-flight write before an external revision arrived
 	writing        bool
 	loaded         bool
 	base           store.Config // as last read or saved
@@ -61,8 +63,11 @@ func (d *configDraft) sync(s *Snapshot) {
 			d.acceptSave(s.Config, receipt)
 			return
 		}
-		if s.FetchedAt.Before(receipt.completed) {
+		if !s.FetchedAt.After(receipt.completed) {
 			return
+		}
+		if !receipt.stop && !reflect.DeepEqual(cloneConfig(d.work), receipt.proposed) && !reflect.DeepEqual(cloneConfig(d.work), cloneConfig(s.Config.Config)) {
+			d.pendingRevert = true
 		}
 		d.pendingSave = nil
 	}
@@ -74,6 +79,8 @@ func (d *configDraft) sync(s *Snapshot) {
 		d.saveErr = ""
 		d.reconfirm = false
 		d.rollback = nil
+		d.manualDraft = false
+		d.pendingRevert = false
 		d.loaded = true
 		return
 	}
@@ -81,16 +88,21 @@ func (d *configDraft) sync(s *Snapshot) {
 		d.remoteRev = rev
 	} else {
 		d.remoteRev = ""
+		if (d.retainUndo || d.pendingRevert) && d.pendingSave == nil && reflect.DeepEqual(d.base, d.work) {
+			d.retainUndo = false
+			d.pendingRevert = false
+		}
 	}
 }
 
 func (d *configDraft) dirty() bool {
-	return d.loaded && (d.retainUndo || !reflect.DeepEqual(d.base, d.work))
+	return d.loaded && (d.retainUndo || d.pendingRevert || !reflect.DeepEqual(d.base, d.work))
 }
 
 func (d *configDraft) discard() {
 	d.typing, d.queued = nil, nil
 	d.rollback, d.reconfirm, d.retainUndo = nil, false, false
+	d.manualDraft, d.pendingRevert = false, false
 	d.pendingSave = nil
 	d.work = cloneConfig(d.base)
 	d.confirm = nil
@@ -156,7 +168,11 @@ func (a *App) saveBar() {
 					return a.T("common.retry")
 				}, func() {
 					if a.configReady() && !a.snap.accountPending {
+						if d.reconfirm && affectsScope(d.base, d.work) && d.work.AnyAutoPostEnabled() {
+							d.rollback = &configEdit{work: cloneConfig(d.base), epoch: a.snap.accountEpoch}
+						}
 						d.reconfirm = false
+						d.manualDraft = false
 						a.applyConfigEdits()
 					}
 				}).Disabled(func() bool {
@@ -205,7 +221,7 @@ func optText(a *App, key, label, help string, value *string, inherited string) {
 	fieldRow(label, help, func() {
 		input := ui.TextInput(sig).Placeholder(placeholder)
 		input.Key(key).Label(label).Style(grow1, s.MaxWidth(360))
-		a.settingInput(input, func() {
+		a.settingInput(input, sig, func() string { return *value }, func() {
 			*value = sig.Peek()
 			a.bump()
 		})
@@ -232,7 +248,7 @@ func optInt(a *App, key, label, help, unit string, value *int, inherited string)
 	fieldRow(label, help, func() {
 		input := ui.TextInput(sig).Placeholder(placeholder)
 		input.Key(key).Label(label).Style(s.Width(140))
-		a.settingInput(input, func() {
+		a.settingInput(input, sig, format, func() {
 			text := strings.TrimSpace(sig.Peek())
 			if text == "" {
 				*value = 0
@@ -285,7 +301,11 @@ func optBool(a *App, label, help string, value **bool, inherited bool) {
 	if inherited {
 		inh = a.T("common.on")
 	}
-	labels := []string{a.Tf("common.defaultV", inh), a.T("common.on"), a.T("common.off")}
+	optBoolLabel(a, label, help, value, a.Tf("common.defaultV", inh))
+}
+
+func optBoolLabel(a *App, label, help string, value **bool, inheritLabel string) {
+	labels := []string{inheritLabel, a.T("common.on"), a.T("common.off")}
 	current := func() string {
 		if *value == nil {
 			return labels[0]
