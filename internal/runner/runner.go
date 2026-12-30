@@ -271,22 +271,16 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	if d.Ledger == nil {
 		return out, fmt.Errorf("runner ledger is nil")
 	}
+	if !validGitHubName(req.Owner) || !validGitHubName(req.Repo) {
+		return out, fmt.Errorf("invalid GitHub owner or repo name %q", req.Owner+"/"+req.Repo)
+	}
 	if d.Tracker != nil {
 		d.Tracker.Stage("prepare")
 	}
 	stderr := writerOrDiscard(d.Stderr)
-	repoDir, remote, err := resolveRepoAndRemote(ctx, d.Config, req.Owner, req.Repo)
-	if err != nil {
-		return out, err
-	}
-	if remote == "" {
-		remote, err = MatchingRemote(ctx, repoDir, req.Owner, req.Repo)
-		if err != nil {
-			return out, err
-		}
-	}
 	client := d.GitHub
 	if client == nil {
+		var err error
 		client, err = d.newGitHub(ctx)
 		if err != nil {
 			return out, err
@@ -450,6 +444,23 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	regularRows := priorRows
 	if req.Target == nil {
 		priorRows, req.Pending, err = pushRecheckRows(d.Ledger, rows, regularRows, req)
+		if err != nil {
+			return out, err
+		}
+		if req.SkipNoOp && !req.Full && len(req.Pending) == 0 && len(priorRows) == 0 &&
+			CanTryFastNoOpSync(baseline, baselineOK, rows) &&
+			IsFastNoOpSync(ctx, client, req.Owner, req.Repo, pr, baseline) {
+			fmt.Fprintf(stderr, "incremental review: 0 changed PR files and no recheck work (verified without git fetch); skipping no-op review\n")
+			out.SkippedNoOp = true
+			return out, nil
+		}
+	}
+	repoDir, remote, err := resolveRepoAndRemote(ctx, d.Config, req.Owner, req.Repo)
+	if err != nil {
+		return out, err
+	}
+	if remote == "" {
+		remote, err = MatchingRemote(ctx, repoDir, req.Owner, req.Repo)
 		if err != nil {
 			return out, err
 		}

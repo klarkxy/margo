@@ -8,7 +8,9 @@ import (
 
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/policy"
+	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/state"
+	"github.com/klarkxy/margo/internal/store"
 	"github.com/klarkxy/margo/internal/watch"
 )
 
@@ -255,11 +257,31 @@ func (e *Engine) readDetail(pr *prState, client *gh.Client, reopen bool, prepare
 	}
 	pr.detail = r
 	pr.dirty = true
+	var fastNoOpBaseline store.Draft
+	var checkFastNoOp bool
+	if prepare != nil && prepare.Trigger == policy.TriggerWatch && !reopen && !r.batch && !r.priority &&
+		e.book.Request(key) == nil && len(e.pendingRechecks(key)) == 0 {
+		if baseline, ok, bErr := e.book.LatestPostedDraft(key.Owner, key.Repo, key.Number); bErr == nil && ok {
+			if rows, rErr := e.book.PRFindings(key.FullName(), key.Number); rErr == nil &&
+				runner.CanTryFastNoOpSync(baseline, ok, rows) {
+				fastNoOpBaseline = baseline
+				checkFastNoOp = true
+			}
+		}
+	}
 	e.bgWG.Add(1)
 	go func() {
 		defer e.bgWG.Done()
 		live, err, sent := client.ProbePR(gh.WithReadClass(ctx, class), key.Owner, key.Repo, key.Number)
 		receivedAt := time.Now()
+		fastNoOp := false
+		if checkFastNoOp && err == nil && live.Matches(key.Owner, key.Repo, key.Number) &&
+			live.State == "open" && !live.Draft && live.HeadSHA != "" &&
+			!strings.EqualFold(live.HeadSHA, fastNoOpBaseline.HeadSHA) {
+			checkCtx, cancelCheck := context.WithTimeout(gh.WithReadClass(ctx, class), 15*time.Second)
+			fastNoOp = runner.IsFastNoOpSync(checkCtx, client, key.Owner, key.Repo, live, fastNoOpBaseline)
+			cancelCheck()
+		}
 		e.send(func() {
 			for _, stop := range r.stops {
 				stop()
@@ -295,10 +317,12 @@ func (e *Engine) readDetail(pr *prState, client *gh.Client, reopen bool, prepare
 						live.Title = r.updatedTitle
 					}
 					e.observeOpenPull(key, live.Pull(), e.clock.Now())
-					// A normal GET can wait for a worker, including a protected
-					// opening. If a running review already took its PR slot,
-					// revalidate when the PR budget reopens as before.
-					if prepare == nil || r.priority || e.runningCount() < e.concurrency() {
+					if fastNoOp && e.trySkipNoOpPreflight(pr, live, fastNoOpBaseline) {
+						r.err = nil
+					} else if prepare == nil || r.priority || e.runningCount() < e.concurrency() {
+						// A normal GET can wait for a worker, including a protected
+						// opening. If a running review already took its PR slot,
+						// revalidate when the PR budget reopens as before.
 						pr.preflight = &preparedPull{version: e.pullVersion(key), detail: &live, receivedAt: receivedAt, batch: r.batch}
 						// Only the dispatch triggered by this GET may share its batch slot.
 						// Keep the detail cached if capacity is unavailable.
@@ -324,4 +348,52 @@ func (e *Engine) readDetail(pr *prState, client *gh.Client, reopen bool, prepare
 		})
 	}()
 	return r
+}
+
+func shortCommitSHA(sha string) string {
+	if len(sha) > 7 {
+		return sha[:7]
+	}
+	return sha
+}
+
+// trySkipNoOpPreflight records a preflight-verified no-op sync head in the
+// ledger without creating a review attempt, charging watch quota, or adding
+// timeline noise. Any concurrent state change falls back to the normal path.
+func (e *Engine) trySkipNoOpPreflight(pr *prState, live gh.PR, baseline store.Draft) bool {
+	key := pr.key
+	if live.Draft || pr.running != nil || e.book.Request(key) != nil {
+		return false
+	}
+	if pr.obs == nil || pr.obs.State != "open" || !strings.EqualFold(pr.obs.HeadSHA, live.HeadSHA) {
+		return false
+	}
+	repo := key.FullName()
+	if !e.watcher.Scope(e.cfg, repo).Watched {
+		return false
+	}
+	if !e.tryEnterActorRepo(repo) {
+		return false
+	}
+	defer e.leaveActorRepo(repo)
+	if len(e.pendingRechecks(key)) > 0 {
+		return false
+	}
+	latest, ok, err := e.book.LatestPostedDraft(key.Owner, key.Repo, key.Number)
+	if err != nil || !ok || latest.ID != baseline.ID {
+		return false
+	}
+	rows, err := e.book.PRFindings(repo, key.Number)
+	if err != nil || !runner.CanTryFastNoOpSync(latest, ok, rows) {
+		return false
+	}
+	if err := e.book.RecordCoveredHead(key, live.HeadSHA); err != nil {
+		e.logf("record covered head %s: %v", key, err)
+		return false
+	}
+	if err := e.queueCheckpointCleanup(key, "", live.HeadSHA, true, e.clock.Now()); err != nil {
+		e.logf("record checkpoint finish %s: %v", key, err)
+	}
+	e.logf("skipped no-op sync on %s @ %s (matches published review %s)", key, shortCommitSHA(live.HeadSHA), shortCommitSHA(baseline.HeadSHA))
+	return true
 }
