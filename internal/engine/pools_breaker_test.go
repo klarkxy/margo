@@ -222,7 +222,10 @@ func TestSingleModelTransientFailureCountsOnceTowardBreaker(t *testing.T) {
 		t.Fatal("breaker opened after 1st failure (double-counting regression)")
 	}
 
-	clock.Advance(policy.Backoff(1) + time.Second)
+	if current := eng.Snapshot().PRs[0].Current; !current.NextAt.Equal(clock.Now().Add(5 * time.Minute)) {
+		t.Fatalf("503 Retry-After ignored: %+v", current)
+	}
+	clock.Advance(5 * time.Minute)
 	a2 := waitAttempt(a1.ID)
 	if a2.Outcome != state.OutcomeFailed || a2.ErrorClass != policy.ErrClassProviderTransient {
 		t.Fatalf("attempt 2 = %+v, want failed / provider_transient", a2)
@@ -231,7 +234,7 @@ func TestSingleModelTransientFailureCountsOnceTowardBreaker(t *testing.T) {
 		t.Fatal("breaker opened after 2nd failure; threshold is 3 (double-counting regression)")
 	}
 
-	clock.Advance(policy.Backoff(2) + time.Second)
+	clock.Advance(5 * time.Minute)
 	a3 := waitAttempt(a2.ID)
 	if a3.Outcome != state.OutcomeFailed || a3.ErrorClass != policy.ErrClassProviderTransient {
 		t.Fatalf("attempt 3 = %+v, want failed / provider_transient", a3)

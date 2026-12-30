@@ -59,7 +59,7 @@ func reviewObservations(attempts []engine.AttemptView) ReviewObservations {
 	byHead := make(map[revision]RepeatedReview)
 	for i := range attempts {
 		at := &attempts[i]
-		class := outcomeClass(at.Outcome)
+		class := outcomeClass(at)
 		if class != "error" && class != "done" {
 			continue
 		}

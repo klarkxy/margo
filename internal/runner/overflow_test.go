@@ -42,6 +42,28 @@ func lastUserText(r *http.Request) string {
 	return string(payload.Messages[len(payload.Messages)-1].Content)
 }
 
+func streamDirectionUntilBackup(t *testing.T, w http.ResponseWriter, r *http.Request, backupSawDirection <-chan struct{}) {
+	t.Helper()
+	// Open the launch gate with a content delta, but keep the only home
+	// slot busy until the sibling direction reaches the backup.
+	const delta = `data: {"choices":[{"delta":{"content":%q}}]}` + "\n\n"
+	w.Header().Set("Content-Type", "text/event-stream")
+	fmt.Fprintf(w, delta, `{"findings":`)
+	if err := http.NewResponseController(w).Flush(); err != nil {
+		t.Errorf("flush first direction delta: %v", err)
+		return
+	}
+	select {
+	case <-backupSawDirection:
+	case <-r.Context().Done():
+		return
+	case <-time.After(5 * time.Second):
+		t.Error("timed out waiting for backup to receive a review direction")
+	}
+	fmt.Fprintf(w, delta, `[]}`)
+	fmt.Fprint(w, "data: [DONE]\n\n")
+}
+
 func TestExecuteReviewOverflowsDirectionsToIdlePoolMember(t *testing.T) {
 	t.Cleanup(store.SetConfigDirForTest(t.TempDir()))
 	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
@@ -57,11 +79,7 @@ func TestExecuteReviewOverflowsDirectionsToIdlePoolMember(t *testing.T) {
 		case strings.Contains(text, "plan the review"):
 			writeChatContent(w, `{"directions":[{"name":"first","focus":"f","questions":["q"]},{"name":"second","focus":"f","questions":["q"]}]}`)
 		case strings.Contains(text, "review direction"):
-			select {
-			case <-backupSawDirection:
-			case <-time.After(5 * time.Second):
-			}
-			writeChatContent(w, `{"findings":[]}`)
+			streamDirectionUntilBackup(t, w, r, backupSawDirection)
 		default:
 			writeChatContent(w, "survey facts")
 		}
@@ -195,9 +213,8 @@ func TestExecuteReviewOverflowMemberFailureContinuesOnHealthyHome(t *testing.T) 
 	secret.UseMemoryForTest(t)
 	llm.ResetPoolCursorsForTest()
 
-	backupFailed := make(chan struct{})
+	backupSawDirection := make(chan struct{})
 	var once sync.Once
-	var backupCalls atomic.Int32
 	var primaryDirections atomic.Int32
 	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		text := lastUserText(r)
@@ -205,12 +222,9 @@ func TestExecuteReviewOverflowMemberFailureContinuesOnHealthyHome(t *testing.T) 
 		case strings.Contains(text, "plan the review"):
 			writeChatContent(w, `{"directions":[{"name":"first","focus":"f","questions":["q"]},{"name":"second","focus":"f","questions":["q"]}]}`)
 		case strings.Contains(text, "review direction"):
-			n := primaryDirections.Add(1)
-			if n == 1 {
-				select {
-				case <-backupFailed:
-				case <-time.After(5 * time.Second):
-				}
+			if primaryDirections.Add(1) == 1 {
+				streamDirectionUntilBackup(t, w, r, backupSawDirection)
+				return
 			}
 			writeChatContent(w, `{"findings":[]}`)
 		default:
@@ -219,8 +233,9 @@ func TestExecuteReviewOverflowMemberFailureContinuesOnHealthyHome(t *testing.T) 
 	}))
 	defer primary.Close()
 	backup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		backupCalls.Add(1)
-		once.Do(func() { close(backupFailed) })
+		if strings.Contains(lastUserText(r), "review direction") {
+			once.Do(func() { close(backupSawDirection) })
+		}
 		w.WriteHeader(http.StatusServiceUnavailable)
 		_, _ = w.Write([]byte(`{"error":{"message":"upstream overloaded"}}`))
 	}))
