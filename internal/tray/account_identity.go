@@ -201,6 +201,8 @@ func (a *App) currentAccount(epoch uint64) bool {
 
 // UI thread. Leave pending configuration edits and unrelated pages intact.
 func (a *App) resetAccountUI(login string) {
+	a.resetAssistantFocus()
+	a.settings.example = ""
 	a.invalidateTargets()
 	a.prs = prsPage{split: a.prs.split, history: historyPage{account: login}}
 	p := &a.repos

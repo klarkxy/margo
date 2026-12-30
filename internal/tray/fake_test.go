@@ -67,6 +67,17 @@ func (f *fakeClient) Timeline(ctx context.Context, key state.PRKey, before strin
 func (f *fakeClient) Attempts(context.Context, int, string) ([]engine.AttemptView, error) {
 	return nil, nil
 }
+func (f *fakeClient) CompareRules(_ context.Context, in api.RuleComparison) ([]api.RuleEffect, error) {
+	f.record("compare rules")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	snap := &engine.Snapshot{Me: f.inventory.Login}
+	for i := range f.prs {
+		snap.PRs = append(snap.PRs, &f.prs[i])
+	}
+	return api.CompareRuleExamples(in, snap), nil
+}
+
 func (f *fakeClient) TestRules(_ context.Context, in api.RuleTest) ([]store.EffectiveSetting, error) {
 	f.record("test rules " + in.Ref)
 	return store.ExplainConfig(in.Config, store.ExplainScope{RepoIndex: -1, PersonIndex: -1, Author: in.Author, RepoName: in.Ref})
@@ -413,6 +424,18 @@ func (f *fakeClient) SendAssistantMessage(_ context.Context, text, model string)
 	return cloneAssistantSnapshot(f.assistant), nil
 }
 
+func (f *fakeClient) ComposeAssistant(ctx context.Context, req assistant.ComposeRequest) (assistant.Snapshot, error) {
+	snap, err := f.SendAssistantMessage(ctx, req.Text, req.Model)
+	if err == nil && len(snap.Messages) >= 2 {
+		snap.Messages[len(snap.Messages)-2].Context = req.Focus
+	}
+	return snap, err
+}
+
+func (f *fakeClient) ResolveAssistantProposal(context.Context, assistant.ProposalDecision) (assistant.ProposalResult, error) {
+	return assistant.ProposalResult{}, assistant.ErrConfirmNotFound
+}
+
 func (f *fakeClient) ConfirmAssistantAction(_ context.Context, id string, approved bool) (assistant.Snapshot, error) {
 	stateLabel := "reject"
 	if approved {
@@ -484,7 +507,7 @@ func sampleClient() *fakeClient {
 	}
 	poll := ago(40 * time.Second)
 	f.status = api.Status{
-		Workbench: true, Assistant: true, TargetedActions: true,
+		Workbench: true, Assistant: true, AssistantDrafts: true, TargetedActions: true, RulePreviews: true,
 		Version: "v0.9.0", APIVersion: 3, Language: "zh-CN", Readiness: api.DaemonReady,
 		InventoryVersion: "inv-1", Concurrency: 10, Running: 2,
 		Health: &api.DaemonHealth{Readiness: api.DaemonReady, LastSuccessfulPollAt: &poll},

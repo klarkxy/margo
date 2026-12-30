@@ -2,11 +2,11 @@ package tray
 
 import (
 	"fmt"
+	"github.com/ELY-Open-Source/CrychicUI/navigation"
 	"slices"
 	"strings"
 	"time"
 
-	cuiChoice "github.com/ELY-Open-Source/CrychicUI/choice"
 	"github.com/ELY-Open-Source/CrychicUI/input"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -159,7 +159,7 @@ func (a *App) prList() {
 		ui.Column().Style(fillW, s.Gap(sp2), s.Padding(sp4, sp3, sp3, sp3)).Children(func() {
 			ui.Row().Style(fillW, s.Align(s.Center), s.Gap(sp2)).Children(func() {
 				ui.Text(a.T("pr.listTitle")).Style(s.FontSize(fsTitle), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text), grow1)
-				primaryButton(a.T("pr.manual"), func() {
+				actionButton(a.T("pr.manual"), func() {
 					p.manual = manualForm{open: true}
 					a.bump()
 				}).Disabled(func() bool {
@@ -167,7 +167,7 @@ func (a *App) prList() {
 					return !a.snap.Online || a.snap.Status.Draining()
 				})
 			})
-			cuiChoice.Segments(a.T("nav.prs"), filterLabels, filterSig).OnChange(func() {
+			navigation.UnderlineTabs(a.T("nav.prs"), filterLabels, filterSig).OnChange(func() {
 				if idx := slices.Index(filterLabels, filterSig.Peek()); idx >= 0 {
 					p.filter, p.scope, p.wait = idx, "", ""
 					p.filterChosen = true
@@ -188,6 +188,15 @@ func (a *App) prList() {
 			})
 			a.scopeBar()
 			a.waitBar()
+		})
+
+		ui.Show(func() bool {
+			a.watch()
+			return p.filter == prFilterAttention && p.query == "" && p.scope == "" && p.wait == "" && a.snap.Online && (a.assistantHasPendingConfirm() || a.assistant.snap.Proposal != nil || a.snap.Status.AssistantPending)
+		}, func() {
+			ui.Row().Style(fillW, s.Padding(0, sp3, sp2, sp3)).Children(func() {
+				actionButton(a.T("guide.pendingHere"), func() { a.navigate(PageAssistant) }).Style(fillW)
+			})
 		})
 
 		ui.Show(func() bool {
@@ -290,6 +299,7 @@ func (a *App) prList() {
 			})
 		})
 
+		a.automaticFooter()
 		ui.Show(func() bool {
 			a.watch()
 			return p.showHistory()
@@ -402,9 +412,15 @@ func (a *App) identity() string {
 func (a *App) chooseDefaultFilter() {
 	p := &a.prs
 	if !p.filterChosen && len(a.snap.Items) > 0 {
+		if a.snap.workbenchCurrent() {
+			// A complete first read can safely show a quiet inbox. Keep
+			// anything readable visible on a partial or stale first read.
+			p.filter, p.filterChosen = prFilterAttention, true
+			return
+		}
 		p.filter = prFilterAll
 		for _, it := range a.snap.Items {
-			if it.Attention != attnNone {
+			if needsDecision(it) {
 				p.filter = prFilterAttention
 				break
 			}
@@ -412,9 +428,7 @@ func (a *App) chooseDefaultFilter() {
 				p.filter = prFilterActive
 			}
 		}
-		// Show available rows during a partial first poll. Let a complete
-		// snapshot choose again unless the user has picked a filter.
-		p.filterChosen = a.snap.workbenchCurrent()
+		// A later complete snapshot may still select the inbox.
 	}
 }
 
@@ -468,6 +482,9 @@ func (a *App) prsView() {
 			if a.snap.workbenchCurrent() && len(a.snap.Items) == 0 && p.query == "" && p.scope == "" && p.wait == "" {
 				return "empty:start"
 			}
+			if a.snap.workbenchCurrent() && p.filter == prFilterAttention && p.query == "" && p.scope == "" && p.wait == "" {
+				return "empty:brief"
+			}
 			return "empty:none"
 		}, func(mode string) {
 			if key, ok := strings.CutPrefix(mode, "pr:"); ok {
@@ -478,6 +495,8 @@ func (a *App) prsView() {
 			switch mode {
 			case "empty:loading":
 				emptyState(a.T("common.loading"), "")
+			case "empty:brief":
+				a.inboxBrief()
 			case "empty:start":
 				emptyStateWith("git-pull-request", a.T("pr.getStarted"), a.T("pr.startHint"), a.T("pr.pickRepos"), func() {
 					a.jumpRepos(repoFilterAll)
@@ -499,9 +518,9 @@ func prID(v state.PRKey) string { return fmt.Sprintf("%s#%d", v.FullName(), v.Nu
 
 func init() {
 	register(map[string]msg{
-		"pr.listTitle":     {"审查列表", "Reviews", "レビュー一覧"},
+		"pr.listTitle":     {"工作台", "Workbench", "ワークベンチ"},
 		"pr.caughtUp":      {"暂时没有待处理的 PR", "Inbox is clear", "要対応の PR はありません"},
-		"pr.caughtUpHint":  {"切换到「进行中」查看进度，或在「全部」中查找历史记录。", "Check Active for progress or All for earlier reviews.", "進行中の状況や「すべて」の履歴を確認できます。"},
+		"pr.caughtUpHint":  {"新草稿和异常会显示在这里。", "New drafts and issues appear here.", "新しい下書きや問題をここに表示します。"},
 		"pr.getStarted":    {"开始第一次审查", "Start your first review", "最初のレビューを開始"},
 		"pr.startHint":     {"用「手动审查」指定一个 PR，或选择要自动监控的仓库。", "Use Review a PR for a single request or choose repositories to watch automatically.", "手動で PR を指定するか、自動監視するリポジトリを選択してください。"},
 		"pr.pickRepos":     {"选择监控仓库", "Choose repositories", "監視するリポジトリを選択"},
@@ -514,7 +533,7 @@ func init() {
 		"stage.filter":     {"筛选意见", "Filtering findings", "指摘を選別中"},
 		"stage.save":       {"保存草稿", "Saving draft", "下書きを保存中"},
 		"pr.attention":     {"需处理", "Inbox", "要対応"},
-		"pr.active":        {"进行中", "Active", "進行中"},
+		"pr.active":        {"跟进中", "Active", "進行中"},
 		"pr.all":           {"全部", "All", "すべて"},
 		"pr.search":        {"搜索 PR、仓库或作者", "Search PRs, repos, authors", "PR、リポジトリ、作成者"},
 		"pr.manual":        {"手动审查", "Review a PR", "手動レビュー"},

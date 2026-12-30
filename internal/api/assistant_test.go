@@ -157,7 +157,7 @@ func TestAssistantEndpointsAndSSEStream(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !status.Assistant {
+	if !status.Assistant || !status.AssistantDrafts {
 		t.Fatal("expected Status.Assistant == true")
 	}
 
@@ -236,5 +236,41 @@ func TestAssistantEndpointsAndSSEStream(t *testing.T) {
 	}
 	if len(cleared.Messages) != 0 {
 		t.Fatalf("expected cleared messages, got %d", len(cleared.Messages))
+	}
+
+	// The desktop uses a distinct path so older services cannot mistakenly
+	// save a proposal. Exercise HTTP, the event stream and config read-back.
+	roundMu.Lock()
+	round = 0
+	roundMu.Unlock()
+	cfgMu.Lock()
+	draft, rev := curCfg, curRev
+	cfgMu.Unlock()
+	draft.Concurrency = 8
+	draft.Language = "ja"
+	req := assistant.ComposeRequest{Text: "Prepare an adjustment", Draft: &draft, Revision: rev, Focus: &assistant.Focus{Area: "settings"}}
+	if _, err := client.ComposeAssistant(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	var proposal *assistant.Proposal
+	timeout := time.After(5 * time.Second)
+	for proposal == nil {
+		select {
+		case ev := <-events:
+			if ev.Op == "done" && ev.Snapshot != nil {
+				proposal = ev.Snapshot.Proposal
+			}
+		case <-timeout:
+			t.Fatal("missing proposal event")
+		}
+	}
+	res, err := client.ResolveAssistantProposal(ctx, assistant.ProposalDecision{ID: proposal.ID, Revision: rev, Draft: &draft, Accept: true})
+	if err != nil || res.Config == nil || res.Config.Concurrency != 1 || res.Config.Language != "ja" {
+		t.Fatalf("resolution: %v %v", res, err)
+	}
+	cfgMu.Lock()
+	defer cfgMu.Unlock()
+	if curRev != rev || curCfg.Language == "ja" {
+		t.Fatal("proposal was saved")
 	}
 }

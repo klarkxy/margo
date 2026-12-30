@@ -87,6 +87,7 @@ func TestPRSelectionAndFilters(t *testing.T) {
 	if a.prs.query != "" || a.prs.selected != "acme/web-app#4616" {
 		t.Fatalf("notification not selected: %q", a.prs.selected)
 	}
+	click(t, tt, a.T("common.more"))
 	click(t, tt, a.T("common.openGH"))
 	if !f.called("url https://github.com/acme/web-app/pull/4616") {
 		t.Fatal("wrong external link")
@@ -179,6 +180,7 @@ func TestDiscardNeedsConfirmation(t *testing.T) {
 	a, tt := newWindow(t, f)
 	a.OpenNotification(EventDraftReady{Repo: "example/chat", Number: 7})
 	tt.Frame()
+	click(t, tt, a.T("common.more"))
 	click(t, tt, a.T("pr.discard"))
 	if !a.prs.dialog.open || f.called("discard draft-chat-7") {
 		t.Fatal("missing confirmation")
@@ -271,7 +273,7 @@ func TestRepositorySummaryAndAssistantHandoff(t *testing.T) {
 		t.Fatal("opening a repository changed the draft")
 	}
 	click(t, tt, a.T("repo.adjustOne"))
-	if a.page != string(PageAssistant) || !strings.Contains(a.assistant.input, "Acme/Web-App") {
+	if a.page != string(PageRepos) || !a.assistant.drawer || a.assistant.focus.Repo != "Acme/Web-App" || !strings.Contains(a.assistant.input, "Acme/Web-App") {
 		t.Fatalf("adjust button did not hand off to assistant: page=%s input=%q", a.page, a.assistant.input)
 	}
 	if f.called("save config") {

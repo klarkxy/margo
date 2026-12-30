@@ -5,7 +5,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/ELY-Open-Source/CrychicUI/button"
 	cuiChoice "github.com/ELY-Open-Source/CrychicUI/choice"
 	"github.com/ELY-Open-Source/CrychicUI/layout"
 	s "github.com/egoist/mygo/style"
@@ -86,10 +85,10 @@ func (a *App) repoDetailFor(name string) {
 		ui.Row().Style(fillW, s.Padding(sp1, sp4, sp2, sp4), s.Gap(sp2), s.Align(s.Center)).Children(func() {
 			ui.Text(name).Style(s.FontSize(fsSection), s.FontWeight(s.Bold), s.SingleLine(true), grow1).
 				TruncateMiddle().Tooltip(name)
-			button.Outline(a.T("repo.viewPRs"), func() {
+			actionButton(a.T("repo.viewPRs"), func() {
 				a.showRepoPRs(name)
 			})
-			button.Outline(func() string {
+			actionButton(func() string {
 				if narrow() {
 					return a.T("queue.back")
 				}
@@ -154,8 +153,8 @@ func (a *App) repoDetailFor(name string) {
 					ui.Text(a.T("repo.settings")).Style(s.FontSize(fsSection), s.FontWeight(s.Semibold))
 					infoTip(a.T("repo.inherit"))
 					ui.Spacer()
-					ui.Show(func() bool { a.watch(); return a.snap.Status.Assistant }, func() {
-						button.Outline(a.T("repo.adjustOne"), func() {
+					ui.Show(func() bool { a.watch(); return a.snap.Status.Assistant && a.snap.Status.AssistantDrafts }, func() {
+						actionButton(a.T("repo.adjustOne"), func() {
 							a.openAssistant(a.Tf("asst.prefillRepoOne", name))
 						}).Disabled(func() bool { a.watch(); return !a.snap.Online })
 					})

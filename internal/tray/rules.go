@@ -7,7 +7,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/ELY-Open-Source/CrychicUI/button"
 	"github.com/ELY-Open-Source/CrychicUI/layout"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -113,16 +112,21 @@ func (a *App) rulesView() {
 							ui.Text(fallback(cur.Name, a.T("rule.unnamed"))).Style(s.FontWeight(s.Semibold), s.SingleLine(true))
 							summary := a.ruleSummary(cur)
 							muted(summary).Style(s.MaxLines(2)).Tooltip(summary)
+							if previous := shadowedAction(cfg.Routes, idx); previous >= 0 {
+								ui.Text(a.Tf("insight.masked", previous+1)).Style(fillW, s.TextColor(s.Palette.Warning), s.FontSize(fsSmall))
+							}
 						})
-						button.IconButton(a.T("rule.up"), "chevron-up", func() {
-							moveItem(cfg.Routes, idx, idx-1)
-							a.bump()
-						}).Disabled(idx == 0)
-						button.IconButton(a.T("rule.down"), "chevron-down", func() {
-							moveItem(cfg.Routes, idx, idx+1)
-							a.bump()
-						}).Disabled(idx == len(cfg.Routes)-1)
-						button.Outline(a.T("common.edit"), func() {
+						if len(cfg.Routes) > 1 {
+							plainIcon(a.T("rule.up"), "chevron-up", func() {
+								moveItem(cfg.Routes, idx, idx-1)
+								a.bump()
+							}).Disabled(idx == 0)
+							plainIcon(a.T("rule.down"), "chevron-down", func() {
+								moveItem(cfg.Routes, idx, idx+1)
+								a.bump()
+							}).Disabled(idx == len(cfg.Routes)-1)
+						}
+						actionButton(a.T("common.edit"), func() {
 							a.editRule(idx)
 						})
 						dangerButton(a.T("common.remove"), func() {
@@ -138,7 +142,7 @@ func (a *App) rulesView() {
 
 		sectionTitle(a.T("rule.people"), func() {
 			ui.Spacer()
-			button.Outline(a.T("rule.addPerson"), func() {
+			actionButton(a.T("rule.addPerson"), func() {
 				a.editPerson(-1)
 			})
 		})
@@ -155,7 +159,7 @@ func (a *App) rulesView() {
 					ui.Row().Key("person"+person.Login).Style(fillW, s.Gap(sp3), s.Align(s.Center)).Children(func() {
 						ui.Text("@" + person.Login).Style(grow1)
 						muted(person.Model + "  " + person.Effort)
-						button.Outline(a.T("common.edit"), func() {
+						actionButton(a.T("common.edit"), func() {
 							a.editPerson(idx)
 						})
 						dangerButton(a.T("common.remove"), func() {
@@ -329,7 +333,7 @@ func (a *App) ruleDialogs() {
 					})
 				}).Style(fillW, s.MaxHeight(func() s.Length { return s.Px(max(180, size.Get().Height-220)) }))
 				ui.Row().Style(fillW, s.Justify(s.End)).Children(func() {
-					button.Outline(a.T("common.close"), func() {
+					actionButton(a.T("common.close"), func() {
 						e.showPreview = false
 						a.bump()
 					})
@@ -384,16 +388,16 @@ func (a *App) testRule() {
 
 func (a *App) ruleResults(settings []store.EffectiveSetting) {
 	ui.Column().Style(fillW).Children(func() {
-		for _, key := range []string{"review.rule", "review.decision", "review.auto_post", "model", "effort", "intensity", "plan", "timeout", "idle_timeout", "max_lines", "language", "inline_min_severity"} {
+		for _, key := range []string{"review.rule", "review.decision", "review.auto_post", "model", "timeout", "watch.job_timeout", "effort", "intensity", "plan", "idle_timeout", "max_lines", "language", "inline_min_severity", "repo.watch_mode", "repo.tokens_per_day"} {
 			for _, st := range settings {
 				if key != st.Key {
 					continue
 				}
 				cur := st
 				ui.Row().Key(cur.Key).Style(fillW, s.Gap(sp2), s.Padding(sp1, 0), s.Align(s.Center)).Children(func() {
-					ui.Text(cur.Key).Style(s.Width(158), s.NoShrink(true))
-					ui.Text(fallback(cur.Value, "—")).Style(grow1).Selectable()
-					muted(cur.Source).Style(s.MaxWidth(230)).Selectable()
+					ui.Text(a.settingName(cur.Key)).Style(s.Width(150), s.NoShrink(true)).Tooltip(cur.Key)
+					ui.Text(a.settingValue(cur)).Style(grow1).Selectable()
+					muted(a.settingOrigin(cur)).Style(s.MaxWidth(185)).Tooltip(cur.Source).Selectable()
 					if cur.Note != "" {
 						infoTip(cur.Note)
 					}

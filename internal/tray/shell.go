@@ -98,6 +98,8 @@ func (a *App) shell() {
 		})
 	})
 	a.workerStreamDialog()
+	a.trialDialog()
+	a.assistantDrawer()
 }
 
 func (a *App) brand() {
@@ -126,7 +128,7 @@ func (a *App) navigation() {
 	ui.Sidebar(navSel, func() {
 		ui.SidebarItem(string(PagePRs), pullIcon, a.T("nav.prs")).Children(func() {
 			ui.Show(func() bool { return stats.Get().counts == nil }, func() {
-				ui.Badge("—")
+				muted("—")
 			}, func() {
 				ui.Show(func() bool { return stats.Get().attention > 0 }, func() {
 					chip(func() string { return fmt.Sprint(stats.Get().attention) }, toneAccent).
@@ -137,7 +139,7 @@ func (a *App) navigation() {
 		ui.SidebarItem(string(PageAssistant), assistantIcon, a.T("nav.assistant")).Children(func() {
 			ui.Show(func() bool {
 				a.watch()
-				return a.assistantHasPendingConfirm()
+				return a.assistantHasPendingConfirm() || a.assistant.snap.Proposal != nil || a.snap.Status.AssistantPending
 			}, func() {
 				chip("!", toneWarning).Tooltip(a.T("asst.pendingConfirm"))
 			})
@@ -255,7 +257,7 @@ func (a *App) serviceBlock() {
 					return a.waitingBreakdownText(a.snap.queueStats().waitingCounts)
 				})
 			})
-			button.Outline(func() string {
+			actionButton(func() string {
 				a.watch()
 				if a.snap.Status.Paused {
 					return a.T("service.resume")
@@ -307,7 +309,7 @@ func (a *App) serviceDetails() {
 			kv(a.T("service.dayTokens"), limitText(a, st.Watch.DayTokens, st.Watch.DayTokenLimit, true))
 			kv(a.T("service.version"), st.Version)
 			muted(a.T("service.pauseHint")).Style(fillW)
-			button.Outline(a.T("service.limits"), func() {
+			actionButton(a.T("service.limits"), func() {
 				a.settings.statusOpen = false
 				a.jumpLimits()
 			}).Style(fillW)

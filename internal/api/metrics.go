@@ -58,6 +58,7 @@ type RepoMetrics struct {
 }
 
 type Metrics struct {
+	Observations      ReviewObservations   `json:"observations,omitzero"`
 	Trend             []MetricBucket       `json:"trend,omitempty"`
 	Range             string               `json:"range,omitempty"`
 	RangeSince        *time.Time           `json:"range_since,omitempty"`
@@ -465,6 +466,8 @@ func buildMetricsForWindow(attempts []engine.AttemptView, snap *engine.Snapshot,
 		m.ByRepo = []RepoMetrics{}
 	}
 	m.Recent = recent
+	m.Observations = reviewObservations(attempts)
+	m.Observations.Comparison = dailyComparison(m)
 	if m.Recent == nil {
 		m.Recent = []RunMetric{}
 	}

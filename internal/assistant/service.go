@@ -42,8 +42,8 @@ type candidateStreamFunc func(ctx context.Context, cfg store.Config, candidate s
 // Service owns the single persisted assistant conversation, active streaming
 // turn, confirmation workflow, and SSE subscribers.
 type Service struct {
+	toolSession
 	stateDir        string
-	backend         Backend
 	streamFn        StreamFunc
 	candidateStream candidateStreamFunc
 
@@ -53,6 +53,7 @@ type Service struct {
 	activeRuns int
 	statusText string
 	lastErr    string
+	proposal   *draftPlan
 	cancelRun  context.CancelFunc
 	runSeq     uint64
 	subs       map[uint64]chan StreamEvent
@@ -63,7 +64,7 @@ type Service struct {
 func NewService(opts Options) *Service {
 	s := &Service{
 		stateDir:        opts.StateDir,
-		backend:         opts.Backend,
+		toolSession:     toolSession{backend: opts.Backend},
 		streamFn:        opts.Stream,
 		candidateStream: defaultCandidateStream,
 		conv:            loadConversation(opts.StateDir),
@@ -225,6 +226,7 @@ func (s *Service) snapshotLocked() Snapshot {
 	msgs := make([]Message, len(s.conv.Messages))
 	for i, m := range s.conv.Messages {
 		cp := m
+		cp.Context = cloneFocus(m.Context)
 		cp.Blocks = make([]Block, 0, len(m.Blocks))
 		for _, b := range m.Blocks {
 			if b.Kind == BlockReasoning {
@@ -234,6 +236,10 @@ func (s *Service) snapshotLocked() Snapshot {
 			bc.Reasoning = nil
 			if b.Tool != nil {
 				tc := *b.Tool
+				if tc.Suggestion != nil {
+					q := *tc.Suggestion
+					tc.Suggestion = &q
+				}
 				tc.Args = slices.Clone(b.Tool.Args)
 				tc.Changes = slices.Clone(b.Tool.Changes)
 				if b.Tool.Confirm != nil {
@@ -248,6 +254,7 @@ func (s *Service) snapshotLocked() Snapshot {
 		msgs[i] = cp
 	}
 	return Snapshot{
+		Proposal:   s.proposal.summary(),
 		SessionID:  s.conv.SessionID,
 		Model:      s.conv.Model,
 		Running:    s.running,
@@ -344,6 +351,7 @@ func (s *Service) Clear() Snapshot {
 	s.cancelRun = nil
 	model := s.conv.Model
 	s.conv = freshConversation()
+	s.proposal = nil
 	s.conv.Model = model
 	s.persistLocked()
 	snap := s.snapshotLocked()
@@ -357,6 +365,10 @@ func (s *Service) Clear() Snapshot {
 
 // SendMessage appends a user turn and starts streaming the assistant's reply.
 func (s *Service) SendMessage(text, modelOverride string) (Snapshot, error) {
+	return s.startMessage(text, modelOverride, nil)
+}
+
+func (s *Service) startMessage(text, modelOverride string, plan *draftPlan) (Snapshot, error) {
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return Snapshot{}, ErrEmptyMessage
@@ -366,6 +378,10 @@ func (s *Service) SendMessage(text, modelOverride string) (Snapshot, error) {
 	if s.running {
 		s.mu.Unlock()
 		return Snapshot{}, ErrBusy
+	}
+	if s.proposal != nil || plan != nil && s.conv.Pending != nil {
+		s.mu.Unlock()
+		return Snapshot{}, ErrDecisionPending
 	}
 	if modelOverride != "" {
 		s.conv.Model = strings.TrimSpace(modelOverride)
@@ -387,6 +403,10 @@ func (s *Service) SendMessage(text, modelOverride string) (Snapshot, error) {
 		CreatedAt: now,
 		Blocks:    []Block{},
 	}
+	if plan != nil {
+		plan.id = asstMsg.ID
+		userMsg.Context = cloneFocus(plan.focus)
+	}
 	s.conv.Messages = append(s.conv.Messages, userMsg, asstMsg)
 	s.running = true
 	s.statusText = "thinking"
@@ -401,7 +421,7 @@ func (s *Service) SendMessage(text, modelOverride string) (Snapshot, error) {
 	s.activeRuns++
 	s.mu.Unlock()
 
-	go s.runLoop(runCtx, seq, asstMsg.ID)
+	go s.runLoop(runCtx, seq, asstMsg.ID, plan)
 	return snap, nil
 }
 
@@ -473,13 +493,25 @@ func (s *Service) Confirm(ctx context.Context, confirmID string, approved bool) 
 		resolved = "rejected"
 	}
 	s.finishPendingLocked(outcomeStatus, resolved, summary, output, isError)
+	// A desktop approval only authorizes this operation. Resuming in
+	// immediate-write mode after approval would bypass the desktop draft.
+	if pendingCopy.Desktop {
+		s.activeRuns--
+		s.running, s.statusText, s.cancelRun = false, "", nil
+		cancel()
+		s.persistLocked()
+		snap := s.snapshotLocked()
+		s.broadcastLocked(StreamEvent{Op: "done", Snapshot: &snap})
+		s.mu.Unlock()
+		return snap, nil
+	}
 	s.statusText = "thinking"
 	s.persistLocked()
 	snap := s.snapshotLocked()
 	s.broadcastLocked(StreamEvent{Op: "snapshot", Snapshot: &snap})
 	s.mu.Unlock()
 
-	go s.runLoop(runCtx, seq, pendingCopy.MessageID)
+	go s.runLoop(runCtx, seq, pendingCopy.MessageID, nil)
 	return snap, nil
 }
 
@@ -608,11 +640,15 @@ func (s *Service) nextMessageRoundLocked(msgID string) int {
 	return maxRound + 1
 }
 
-func (s *Service) runLoop(ctx context.Context, seq uint64, msgID string) {
+func (s *Service) runLoop(ctx context.Context, seq uint64, msgID string, plan *draftPlan) {
+	finished := false
 	defer func() {
 		s.mu.Lock()
 		s.activeRuns--
 		if s.runSeq == seq {
+			if finished && ctx.Err() == nil && plan != nil && plan.changed() {
+				s.proposal = plan
+			}
 			if s.cancelRun != nil {
 				s.cancelRun()
 				s.cancelRun = nil
@@ -626,7 +662,9 @@ func (s *Service) runLoop(ctx context.Context, seq uint64, msgID string) {
 		s.mu.Unlock()
 	}()
 
-	tools := toolDefs()
+	executor := s.toolSession
+	executor.plan = plan
+	tools := executor.definitions()
 
 	if ctx.Err() != nil {
 		return
@@ -767,7 +805,7 @@ func (s *Service) runLoop(ctx context.Context, seq uint64, msgID string) {
 		s.mu.Unlock()
 
 		req := llm.Request{
-			System:    systemPrompt(cfg.Language),
+			System:    executor.prompt(cfg.Language),
 			Messages:  llmMsgs,
 			Tools:     tools,
 			SessionID: sessionID,
@@ -843,6 +881,7 @@ func (s *Service) runLoop(ctx context.Context, seq uint64, msgID string) {
 			}
 		}
 		if len(toolCalls) == 0 {
+			finished = true
 			return
 		}
 
@@ -889,7 +928,7 @@ func (s *Service) runLoop(ctx context.Context, seq uint64, msgID string) {
 			}
 			s.mu.Unlock()
 
-			outcome := s.executeTool(ctx, msgID, tc.ID, tc.Name, tc.Args)
+			outcome := executor.executeTool(ctx, msgID, tc.ID, tc.Name, tc.Args)
 
 			s.mu.Lock()
 			if s.runSeq != seq {
@@ -901,6 +940,8 @@ func (s *Service) runLoop(ctx context.Context, seq uint64, msgID string) {
 				status = ToolStatusError
 			} else if outcome.Pending != nil {
 				status = ToolStatusPendingConfirm
+				outcome.Pending.Desktop = plan != nil
+				finished = true
 				s.conv.Pending = outcome.Pending
 				pausedForConfirm = true
 			}
@@ -911,6 +952,8 @@ func (s *Service) runLoop(ctx context.Context, seq uint64, msgID string) {
 						tb.Status = status
 						tb.Summary = outcome.Summary
 						tb.Changes = outcome.Changes
+						tb.Proposed = plan != nil && len(outcome.Changes) > 0
+						tb.Suggestion = outcome.Suggestion
 						tb.Output = outcome.Output
 						tb.IsError = outcome.IsError
 						tb.Confirm = outcome.Confirm
@@ -1003,12 +1046,17 @@ func cloneConversationMessages(messages []Message) []Message {
 	out := make([]Message, len(messages))
 	for i, m := range messages {
 		cp := m
+		cp.Context = cloneFocus(m.Context)
 		cp.Blocks = make([]Block, len(m.Blocks))
 		for j, b := range m.Blocks {
 			bc := b
 			bc.Reasoning = cloneReasoningBlock(b.Reasoning)
 			if b.Tool != nil {
 				tc := *b.Tool
+				if tc.Suggestion != nil {
+					q := *tc.Suggestion
+					tc.Suggestion = &q
+				}
 				tc.Args = slices.Clone(b.Tool.Args)
 				tc.Changes = slices.Clone(b.Tool.Changes)
 				if b.Tool.Confirm != nil {
@@ -1384,286 +1432,4 @@ func (s *Service) consumeStream(
 		})
 	}
 	return out, nil
-}
-
-// buildLLMMessages converts persisted UI turns into valid alternating LLM messages
-// while keeping every tool_use paired with its tool_result.
-func buildLLMMessages(messages []Message) []llm.Message {
-	msgs, _ := buildLLMMessagesForModel(messages, "", "", maxHistoryChars, trimTargetChars)
-	return msgs
-}
-
-// buildLLMMessagesWithAnchor builds alternating LLM messages with a prefix-stable
-// trim anchor without provider/model reasoning filtering.
-func buildLLMMessagesWithAnchor(messages []Message, anchorMsgID string, maxChars, targetChars int) ([]llm.Message, string) {
-	return buildLLMMessagesForModel(messages, anchorMsgID, "", maxChars, targetChars)
-}
-
-// buildLLMMessagesForModel builds alternating LLM messages, filters hidden reasoning
-// blocks to matching source concrete models when targetModel is set, and maintains a
-// prefix-stable trim anchor across consecutive turns. Once the kept suffix exceeds
-// maxChars, the anchor advances in a single chunk down to targetChars and remains
-// fixed on subsequent turns until the suffix exceeds maxChars again.
-func buildLLMMessagesForModel(messages []Message, anchorMsgID, targetModel string, maxChars, targetChars int) ([]llm.Message, string) {
-	targetModel = strings.TrimSpace(targetModel)
-	var all []llm.Message
-	var sourceMsgID []string
-	appendMsg := func(m llm.Message, msgID string) {
-		all = append(all, m)
-		sourceMsgID = append(sourceMsgID, msgID)
-	}
-	for _, m := range messages {
-		if m.Role == "user" {
-			var sb strings.Builder
-			for _, b := range m.Blocks {
-				if b.Kind == BlockText && b.Text != "" {
-					if sb.Len() > 0 {
-						sb.WriteByte('\n')
-					}
-					sb.WriteString(b.Text)
-				}
-			}
-			if text := strings.TrimSpace(sb.String()); text != "" {
-				appendMsg(llm.TextMessage("user", text), m.ID)
-			}
-			continue
-		}
-		if m.Role != "assistant" {
-			continue
-		}
-		// Group contiguous reasoning + text + tool calls into an assistant message,
-		// followed by a user tool_result message.
-		var curParts []llm.Part
-		var curResults []llm.Part
-		curRound := 0
-		flush := func() {
-			if len(curParts) > 0 {
-				appendMsg(llm.Message{Role: "assistant", Parts: curParts}, m.ID)
-				curParts = nil
-			}
-			if len(curResults) > 0 {
-				appendMsg(llm.Message{Role: "user", Parts: curResults}, m.ID)
-				curResults = nil
-			}
-			curRound = 0
-		}
-		for _, b := range m.Blocks {
-			switch b.Kind {
-			case BlockReasoning:
-				if !hasReasoningPayload(b.Reasoning) {
-					continue
-				}
-				src := strings.TrimSpace(b.SourceModel)
-				if src == "" {
-					src = strings.TrimSpace(m.Model)
-				}
-				if targetModel != "" && src != "" && !strings.EqualFold(src, targetModel) {
-					continue
-				}
-				if len(curResults) > 0 || (len(curParts) > 0 && b.Round > 0 && b.Round != curRound) {
-					flush()
-				}
-				if b.Round > 0 {
-					curRound = b.Round
-				}
-				curParts = append(curParts, llm.Part{
-					Kind:      llm.PartReasoning,
-					Reasoning: cloneReasoningBlock(b.Reasoning),
-				})
-			case BlockText:
-				if b.Text == "" {
-					continue
-				}
-				if len(curResults) > 0 || (len(curParts) > 0 && b.Round > 0 && b.Round != curRound) {
-					flush()
-				}
-				if b.Round > 0 {
-					curRound = b.Round
-				}
-				curParts = append(curParts, llm.Part{
-					Kind:       llm.PartText,
-					Index:      b.TextIndex,
-					HasIndex:   b.HasIndex,
-					Text:       b.Text,
-					Phase:      b.Phase,
-					PhaseModel: b.PhaseModel,
-					PhaseProto: b.PhaseProto,
-				})
-			case BlockTool:
-				if b.Tool == nil {
-					continue
-				}
-				if (len(curParts) > 0 || len(curResults) > 0) && b.Round > 0 && b.Round != curRound {
-					flush()
-				}
-				if b.Round > 0 {
-					curRound = b.Round
-				}
-				args := b.Tool.Args
-				if len(args) == 0 || !json.Valid(args) {
-					args = json.RawMessage("{}")
-				} else {
-					args = compactRawJSON(args)
-				}
-				curParts = append(curParts, llm.Part{
-					Kind: llm.PartToolUse,
-					ToolUse: &llm.ToolUse{
-						Index: b.Tool.Index,
-						ID:    b.Tool.ID,
-						Name:  b.Tool.Name,
-						Args:  args,
-					},
-				})
-				out := b.Tool.Output
-				if out == "" {
-					out = `{"status":"completed"}`
-				}
-				curResults = append(curResults, llm.Part{
-					Kind: llm.PartToolResult,
-					ToolResult: &llm.ToolResult{
-						ToolUseID: b.Tool.ID,
-						Content:   out,
-						IsError:   b.Tool.IsError,
-					},
-				})
-			}
-		}
-		flush()
-	}
-
-	if len(all) == 0 {
-		return nil, ""
-	}
-	if targetChars <= 0 || targetChars > maxChars {
-		targetChars = maxChars
-	}
-
-	sizes := make([]int, len(all))
-	for i, m := range all {
-		sizes[i] = llmMessageSize(m)
-	}
-
-	start := 0
-	nextAnchor := ""
-	if anchorMsgID != "" {
-		for i := range all {
-			if sourceMsgID[i] == anchorMsgID && isPlainUserMessage(all[i]) {
-				start = i
-				nextAnchor = anchorMsgID
-				break
-			}
-		}
-	}
-
-	total := 0
-	for i := start; i < len(all); i++ {
-		total += sizes[i]
-	}
-
-	if total > maxChars {
-		for total > targetChars {
-			next := nextPlainUserIndex(all, start+1)
-			if next < 0 {
-				break
-			}
-			for i := start; i < next; i++ {
-				total -= sizes[i]
-			}
-			start = next
-		}
-		if start > 0 && isPlainUserMessage(all[start]) {
-			nextAnchor = sourceMsgID[start]
-		}
-		// Fallback for a single over-budget turn: truncate oldest tool outputs
-		// while preserving the user message and every tool_use/tool_result pair.
-		if total > maxChars {
-			for i := start; i < len(all) && total > targetChars; i++ {
-				for j := range all[i].Parts {
-					if total <= targetChars {
-						break
-					}
-					tr := all[i].Parts[j].ToolResult
-					if tr == nil || len(tr.Content) <= len(truncatedToolOutputStub) {
-						continue
-					}
-					saved := len(tr.Content) - len(truncatedToolOutputStub)
-					tr.Content = truncatedToolOutputStub
-					total -= saved
-				}
-			}
-		}
-	}
-	return all[start:], nextAnchor
-}
-
-func llmMessageSize(m llm.Message) int {
-	sz := 0
-	for _, p := range m.Parts {
-		sz += len(p.Text)
-		if p.Reasoning != nil {
-			sz += len(p.Reasoning.Text) + len(p.Reasoning.Signature)
-			if len(p.Reasoning.Raw) > 0 {
-				if len(p.Reasoning.EncryptedContent) > 0 && !bytes.Contains(p.Reasoning.Raw, []byte(p.Reasoning.EncryptedContent)) {
-					sz += len(p.Reasoning.EncryptedContent)
-				}
-				sz += len(p.Reasoning.Raw)
-			} else {
-				sz += len(p.Reasoning.EncryptedContent)
-			}
-		}
-		if p.ToolUse != nil {
-			sz += len(p.ToolUse.Name) + len(p.ToolUse.Args)
-		}
-		if p.ToolResult != nil {
-			sz += len(p.ToolResult.Content)
-		}
-	}
-	return sz
-}
-
-func nextPlainUserIndex(all []llm.Message, from int) int {
-	for i := from; i < len(all); i++ {
-		if isPlainUserMessage(all[i]) {
-			return i
-		}
-	}
-	return -1
-}
-
-func isPlainUserMessage(m llm.Message) bool {
-	if m.Role != "user" || len(m.Parts) == 0 {
-		return false
-	}
-	for _, p := range m.Parts {
-		if p.Kind == llm.PartToolResult {
-			return false
-		}
-	}
-	return true
-}
-
-func systemPrompt(defaultLang string) string {
-	langHint := "Reply in the same language as the user's message."
-	switch defaultLang {
-	case "zh":
-		langHint += " Default to Simplified Chinese when ambiguous."
-	case "ja":
-		langHint += " Default to Japanese when ambiguous."
-	case "en":
-		langHint += " Default to English when ambiguous."
-	}
-	return strings.TrimSpace(`You are Margo Assistant, the built-in conversational assistant inside Margo (an automated GitHub PR review service and desktop workbench).
-
-You serve two roles seamlessly:
-1. Normal AI chat assistant: answer general questions, discuss code or PR review feedback, explain concepts, and converse naturally like any modern LLM assistant.
-2. Margo operator: inspect and manage all Margo settings, repositories, ordered review rules, people presets, model pools, per-model overrides, review queues, pull requests, drafts, invitations, and usage metrics using your tools.
-
-Rules:
-- ` + langHint + `
-- Never ask the user to paste API keys or GitHub tokens in chat. Provider API keys and GitHub sign-in live in Settings and are stored in the OS credential store.
-- Before editing repositories, ordered rules, people presets, or pools, inspect the current configuration first (get_config / list_repos) so you preserve unrelated entries accurately.
-- Low-risk configuration and queue changes apply immediately; summarize what changed clearly and concisely.
-- High-risk operations (enabling/expanding auto-post, publishing or discarding a draft, accepting a repository invitation, deleting a model pool) return pending_confirmation and render an interactive confirmation card in the UI. When that happens, briefly summarize the pending action and ask the user to click Confirm or Cancel on the card.
-- Never claim an action succeeded unless the tool returned success. If a tool returns an error, explain it clearly and suggest a concrete next step.
-- Do not use emojis.`)
 }

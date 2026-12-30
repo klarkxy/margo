@@ -304,7 +304,7 @@ func (b *apiAssistantBackend) ListPulls(_ context.Context, filter, repo, query s
 		switch filter {
 		case "", "all":
 		case "attention":
-			if attn == "" {
+			if !p.Review.NeedsDecision(p.PRView) {
 				continue
 			}
 		case "active":
@@ -357,7 +357,7 @@ func (b *apiAssistantBackend) ListPulls(_ context.Context, filter, repo, query s
 	return map[string]any{"count": len(out), "pulls": out}, nil
 }
 
-func (b *apiAssistantBackend) GetPRDetail(_ context.Context, pr string) (any, error) {
+func (b *apiAssistantBackend) GetPRDetail(ctx context.Context, pr string, focus *assistant.Focus) (any, error) {
 	owner, repo, number, err := gh.ParseRef(strings.TrimSpace(pr))
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", runner.ErrUsage, err)
@@ -373,6 +373,9 @@ func (b *apiAssistantBackend) GetPRDetail(_ context.Context, pr string) (any, er
 		}
 	}
 	attempts := b.h.engine.PRAttempts(key, "", 20)
+	if focus != nil && strings.EqualFold(focus.PR, key.String()) {
+		return b.focusedReview(ctx, *focus, pv, snap, key, attempts), nil
+	}
 	tl := BuildTimeline(pv, attempts, 20)
 	out := map[string]any{
 		"pr":       key.String(),
@@ -412,14 +415,19 @@ func (b *apiAssistantBackend) GetUsage(_ context.Context, window string) (any, e
 		return nil, fmt.Errorf("%w: invalid metrics range %q", runner.ErrUsage, window)
 	}
 	snap := b.h.engine.Snapshot()
-	_, _, doc, docErr := readDoctorRaw()
 	var attempts []engine.AttemptView
 	if rangeName == MetricsRangeAll {
 		attempts = b.h.engine.Attempts("", 0)
 	} else {
 		attempts = b.h.engine.AttemptsInWindow(since, until)
 	}
-	return buildMetricsForWindow(attempts, snap, doc.Results, docErr, rangeName, since, until), nil
+	m := buildMetricsForWindow(attempts, snap, nil, nil, rangeName, since, until)
+	// Keep the attribution and coverage ahead of potentially large tables.
+	// Only the leading groups are needed for a conversational summary.
+	m.ByRepo = m.ByRepo[:min(8, len(m.ByRepo))]
+	m.ByModel = m.ByModel[:min(8, len(m.ByModel))]
+	m.Recent = m.Recent[:min(5, len(m.Recent))]
+	return m, nil
 }
 
 func (b *apiAssistantBackend) SetPaused(ctx context.Context, paused bool) error {

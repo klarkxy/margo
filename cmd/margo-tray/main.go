@@ -392,6 +392,14 @@ func (h *clientHolder) TestRules(ctx context.Context, in api.RuleTest) ([]store.
 	}
 	return c.TestRules(ctx, in)
 }
+
+func (h *clientHolder) CompareRules(ctx context.Context, in api.RuleComparison) ([]api.RuleEffect, error) {
+	c, err := h.get()
+	if err != nil {
+		return nil, err
+	}
+	return c.CompareRules(ctx, in)
+}
 func (h *clientHolder) DraftReview(ctx context.Context, id string, drop []string) (api.DraftReview, error) {
 	c, e := h.get()
 	if e != nil {
@@ -451,12 +459,20 @@ func (h *clientHolder) StreamAssistant(ctx context.Context, onEvent func(assista
 	}
 	return c.StreamAssistant(ctx, onEvent)
 }
-func (h *clientHolder) SendAssistantMessage(ctx context.Context, text, model string) (assistant.Snapshot, error) {
+func (h *clientHolder) ComposeAssistant(ctx context.Context, in assistant.ComposeRequest) (assistant.Snapshot, error) {
 	c, e := h.get()
 	if e != nil {
 		return assistant.Snapshot{}, e
 	}
-	return c.SendAssistantMessage(ctx, text, model)
+	return c.ComposeAssistant(ctx, in)
+}
+
+func (h *clientHolder) ResolveAssistantProposal(ctx context.Context, in assistant.ProposalDecision) (assistant.ProposalResult, error) {
+	c, err := h.get()
+	if err != nil {
+		return assistant.ProposalResult{}, err
+	}
+	return c.ResolveAssistantProposal(ctx, in)
 }
 func (h *clientHolder) ConfirmAssistantAction(ctx context.Context, id string, approved bool) (assistant.Snapshot, error) {
 	c, e := h.get()

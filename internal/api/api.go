@@ -183,7 +183,7 @@ func errorStatus(err error) int {
 		return 400
 	case errors.Is(err, engine.ErrBatchNotFound), errors.Is(err, store.ErrDraftNotFound), errors.Is(err, errNotFound), errors.Is(err, assistant.ErrConfirmNotFound):
 		return 404
-	case errors.Is(err, assistant.ErrBusy):
+	case errors.Is(err, assistant.ErrBusy), errors.Is(err, assistant.ErrDecisionPending), errors.Is(err, assistant.ErrProposalChanged):
 		return 409
 	case errors.Is(err, engine.ErrBatchConflict), errors.Is(err, runner.ErrRefused),
 		errors.Is(err, store.ErrDraftBusy),
@@ -383,6 +383,7 @@ func NewServer(b Backend) *Handler {
 	h.registerGitHubAuth(configFile)
 	h.registerLive()
 	h.registerAssistant(configFile, b.StateDir, b.AssistantStream)
+	h.registerAssistantDrafts()
 	statusHandler := func(w http.ResponseWriter, r *http.Request) {
 		snap := eng.Snapshot()
 		language, settings, access := snap.WatchStatus()
@@ -409,8 +410,11 @@ func NewServer(b Backend) *Handler {
 			HandoffID:        h.handoff.id,
 			CanStop:          h.handoff.stop != nil,
 			Workbench:        true,
+			RulePreviews:     true,
 			Assistant:        true,
+			AssistantDrafts:  true,
 			AssistantRunning: h.assistant.Active(),
+			AssistantPending: h.assistant.NeedsDecision(),
 			TargetedActions:  true,
 			InventoryVersion: snap.Watch.InventoryVersion,
 			SnapshotVersion:  snap.Version,

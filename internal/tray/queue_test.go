@@ -157,8 +157,12 @@ func TestQueueMatchesTrayAndExplainsBudget(t *testing.T) {
 	f.status.Running = 0
 	s := &Snapshot{Online: true, Status: f.status, Items: []PRItem{item}}
 	summary := summarize(s)
-	if summary.waiting != 1 || summary.attention != 1 || summary.state == StateIdle {
+	if summary.waiting != 1 || summary.attention != 0 || summary.state != StateBusy || inFilter(item, prFilterAttention) || !inFilter(item, prFilterActive) {
 		t.Fatalf("tray misclassified blocked wait: %+v", summary)
+	}
+	item.View.Current.NextAt = time.Time{}
+	if !inFilter(item, prFilterAttention) || summarize(s).attention != 1 {
+		t.Fatal("indefinite budget hold hidden from inbox")
 	}
 	s.Items[0].Attention = attnNone
 	if got := summarize(s); got.state != StateBusy || got.waiting != 1 || got.attention != 0 {

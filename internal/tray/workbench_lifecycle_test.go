@@ -48,6 +48,11 @@ func TestModelPoolAndProviderActions(t *testing.T) {
 	click(t, tt, a.T("common.discard"))
 	a.jumpSettings("models")
 	syncFrame(a, tt)
+	if tt.HasText(a.T("model.test")) {
+		t.Fatal("provider maintenance should be in More")
+	}
+	click(t, tt, a.T("common.more"))
+	syncFrame(a, tt)
 	click(t, tt, a.T("model.test"))
 	a.models.provider.model = "deepseek-chat"
 	syncFrame(a, tt)
@@ -57,6 +62,7 @@ func TestModelPoolAndProviderActions(t *testing.T) {
 		t.Fatal("wrong probe target")
 	}
 	click(t, tt, a.T("common.close"))
+	click(t, tt, a.T("common.more"))
 	click(t, tt, a.T("model.key"))
 	a.models.provider.secret = "sample-sensitive-text"
 	syncFrame(a, tt)
@@ -244,7 +250,7 @@ func TestQuotaAlertOpensLimitsWithOptionalAssistant(t *testing.T) {
 		t.Fatal("quota alert did not open limit controls")
 	}
 	click(t, tt, a.T("set.openAssistant"))
-	if a.page != string(PageAssistant) || a.assistant.input != a.T("asst.prefillLimits") {
+	if a.page != string(PageSettings) || !a.assistant.drawer || a.assistant.focus.Section != "limits" || a.assistant.input != a.T("asst.prefillLimits") {
 		t.Fatalf("quota alert did not open assistant with prefill: page=%s input=%q", a.page, a.assistant.input)
 	}
 }

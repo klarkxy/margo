@@ -3,13 +3,12 @@ package tray
 import (
 	"cmp"
 	"fmt"
+	"github.com/ELY-Open-Source/CrychicUI/navigation"
 	"slices"
 	"strings"
 	"time"
 
-	cuiChoice "github.com/ELY-Open-Source/CrychicUI/choice"
 	"github.com/ELY-Open-Source/CrychicUI/kit"
-	"github.com/ELY-Open-Source/CrychicUI/layout"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/chart"
@@ -18,6 +17,7 @@ import (
 )
 
 type usagePage struct {
+	insights      bool
 	rangeIdx      int
 	perf          bool
 	repos, models sortedTable
@@ -92,13 +92,14 @@ func (a *App) usageView() {
 		ui.Show(func() bool {
 			a.watch()
 			snap := a.snap
-			return !snap.metricsAt.IsZero() && snap.showMetrics(window(), time.Now())
+			return size.Get().Width >= 1040 && !snap.metricsAt.IsZero() && snap.showMetrics(window(), time.Now())
 		}, func() {
 			muted(func() string {
 				a.watch()
 				return a.Tf("usage.updated", fmtClock(a.snap.metricsAt))
 			})
 		})
+		a.askButton(a.T("guide.inspectUsage"), func() { a.openAssistant(a.T("guide.usagePrompt")) })
 		actionButton(a.T("service.limits"), func() {
 			a.jumpLimits()
 		}).Disabled(func() bool {
@@ -129,7 +130,7 @@ func (a *App) usageView() {
 	rangeSel := bindValue(a, func() string { return rangeLabelFor(p.rangeIdx) })
 
 	scrollPage(func() {
-		cuiChoice.Segments(a.T("usage.range"), rangeLabels, rangeSel).OnChange(func() {
+		navigation.UnderlineTabs(a.T("usage.range"), rangeLabels, rangeSel).OnChange(func() {
 			if idx := slices.Index(rangeLabels, rangeSel.Peek()); idx >= 0 && idx != p.rangeIdx {
 				p.rangeIdx = idx
 				a.publishHints()
@@ -179,12 +180,12 @@ func (a *App) usageView() {
 
 		ui.Show(ready, func() {
 			headline := func(label string, mainFn, detailFn func() string) {
-				layout.Card(func() {
+				ui.Column().Style(grow1, s.Padding(sp2, 0), s.Gap(sp1)).Children(func() {
 					// A fixed row keeps Latin and CJK labels on one baseline.
 					ui.Row().Style(s.Height(18), s.Align(s.Center)).Children(func() { muted(label) })
 					kit.Numeric(mainFn).Style(s.FontSize(fsBig), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text))
 					muted(detailFn).Style(s.MaxLines(2)).Tooltip(detailFn)
-				}).Style(grow1, s.Padding(sp3), s.Gap(sp1))
+				})
 			}
 
 			ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Stretch), s.Padding(sp3, 0, sp2, 0)).Children(func() {
@@ -236,6 +237,7 @@ func (a *App) usageView() {
 				})
 			})
 
+			a.usageObservations()
 			trendMemo := ui.NewMemoFunc(func() []api.MetricBucket {
 				a.watch()
 				return a.snap.Metrics.Trend
@@ -388,7 +390,7 @@ func (a *App) usagePlot(trend []api.MetricBucket) {
 		}
 	}
 
-	kit.Card().BaseStyle(s.Padding(sp3, sp4), s.Gap(sp2)).Style(fillW).Children(func() {
+	ui.Column().Style(fillW, s.Padding(sp3, 0), s.Gap(sp2)).Children(func() {
 		ui.Row().Style(fillW, s.Align(s.Center), s.Gap(sp2)).Children(func() {
 			dot(toneInfo)
 			muted("Token")

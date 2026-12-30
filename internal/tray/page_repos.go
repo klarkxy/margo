@@ -7,7 +7,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/ELY-Open-Source/CrychicUI/button"
 	cuiChoice "github.com/ELY-Open-Source/CrychicUI/choice"
 	"github.com/ELY-Open-Source/CrychicUI/input"
 	"github.com/ELY-Open-Source/CrychicUI/navigation"
@@ -74,9 +73,9 @@ func (a *App) reposLoadedView(p *reposPage) {
 		ui.Show(func() bool { a.watch(); return p.tab == 0 }, func() {
 			ui.Show(func() bool {
 				a.watch()
-				return p.selected == "" && a.snap.Status.Assistant
+				return p.selected == "" && a.snap.Status.Assistant && a.snap.Status.AssistantDrafts
 			}, func() {
-				button.Outline(a.T("repo.askAssistant"), func() {
+				actionButton(a.T("repo.askAssistant"), func() {
 					a.openAssistant(a.T("asst.prefillRepos"))
 				}).Disabled(func() bool { a.watch(); return !a.snap.Online })
 			})
@@ -87,7 +86,8 @@ func (a *App) reposLoadedView(p *reposPage) {
 				a.bump()
 			})
 		}, func() {
-			button.Outline(a.T("rule.preview"), func() {
+			a.askButton(a.T("repo.askAssistant"), func() { a.openAssistant("") })
+			actionButton(a.T("rule.preview"), func() {
 				a.previewRules()
 			}).Disabled(func() bool {
 				a.watch()
@@ -193,23 +193,14 @@ func (a *App) repoToolbar() {
 				return ""
 			}).Style(s.SingleLine(true))
 		})
-		button.Outline(a.T("repo.scope"), func() {
+		actionButton(a.T("repo.scope"), func() {
 			p.owners = slices.Clone(cfg.Watch.Owners)
 			p.forks = cfg.Watch.IncludeForks
 			p.discovery = true
 			p.editorRev = a.cfg.revision
 			a.bump()
 		})
-		button.Outline(a.T("repo.scan"), func() {
-			a.do("scan", func(ctx context.Context) error { _, err := a.client.RefreshWatch(ctx); return err }, func(err error) {
-				if err != nil {
-					a.toastErr(err)
-					return
-				}
-				a.toast(a.T("repo.scanning"))
-				a.requestReload(func(r *reloadFlags) { r.inventory = true })
-			})
-		}).Disabled(func() bool {
+		actionButton(a.T("repo.scan"), a.scanRepositories).Disabled(func() bool {
 			a.watch()
 			return !a.snap.Online || a.isBusy("scan")
 		})
@@ -394,7 +385,7 @@ func (a *App) repoTable(compact bool) {
 					a.bump()
 				})
 			} else {
-				cuiChoice.Segments(a.T("repo.status"), opts, filterLabel).OnChange(func() {
+				navigation.UnderlineTabs(a.T("repo.status"), opts, filterLabel).OnChange(func() {
 					p.filter = max(0, slices.Index(opts, filterLabel.Peek()))
 					a.bump()
 				})
@@ -515,6 +506,17 @@ func (s *Snapshot) hasInvitation(name, login, version string) bool {
 	})
 }
 
+func (a *App) scanRepositories() {
+	a.do("scan", func(ctx context.Context) error { _, err := a.client.RefreshWatch(ctx); return err }, func(err error) {
+		if err != nil {
+			a.toastErr(err)
+			return
+		}
+		a.toast(a.T("repo.scanning"))
+		a.requestReload(func(r *reloadFlags) { r.inventory = true })
+	})
+}
+
 func (a *App) canAcceptInvite(name, login, version string) bool {
 	if a.isBusy("invitation") || !sameLogin(a.invitationLogin(), login) || !a.snap.hasInvitation(name, login, version) {
 		return false
@@ -580,7 +582,7 @@ func (a *App) repoModals() {
 				p.forks = forksSig.Peek()
 				a.bump()
 			})
-		button.Outline(a.T("repo.authorRules"), func() {
+		actionButton(a.T("repo.authorRules"), func() {
 			cfg.Watch.Owners = slices.Clone(p.owners)
 			cfg.Watch.IncludeForks = p.forks
 			p.discovery = false

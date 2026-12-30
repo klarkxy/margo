@@ -5,7 +5,6 @@ import (
 
 	"github.com/ELY-Open-Source/CrychicUI/button"
 	"github.com/ELY-Open-Source/CrychicUI/code"
-	"github.com/ELY-Open-Source/CrychicUI/kit"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
@@ -80,8 +79,8 @@ func (a *App) chatMarkdownOptions() *markdown.Options {
 }
 
 func (a *App) renderPlainCodeBlock(lang string, b *markdown.CodeBlockView) {
-	kit.Card().BaseStyle(s.Gap(sp1), s.Padding(sp2, sp3)).Style(
-		fillW, s.Background(s.Palette.Surface), s.BorderColor(colDivider),
+	ui.Column().Style(
+		fillW, s.Gap(sp1), s.Padding(sp2, sp3), s.Background(s.Palette.Surface),
 	).Children(func() {
 		ui.Row().Style(fillW, s.Align(s.Center), s.Gap(sp2)).Children(func() {
 			if lang != "" {

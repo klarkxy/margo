@@ -37,7 +37,7 @@ func (app *App) directionRows(detail *prDetails, plan []review.LiveDirection, wo
 	shown := make(map[string]bool)
 	for _, dir := range plan {
 		direction := dir
-		card(func() {
+		detailGroup(func() {
 			matched := false
 			for _, w := range workers {
 				if w.Name != direction.WorkerName || w.Label != "" && w.Label != direction.Label {
@@ -75,7 +75,7 @@ func (app *App) directionRows(detail *prDetails, plan []review.LiveDirection, wo
 	for _, w := range workers {
 		if !shown[w.ID] {
 			worker := w
-			card(func() { app.workerRow(detail.key, worker) }).Key(worker.ID)
+			detailGroup(func() { app.workerRow(detail.key, worker) }).Key(worker.ID)
 		}
 	}
 }

@@ -3,6 +3,7 @@ package tray
 import (
 	"errors"
 	"fmt"
+	"github.com/ELY-Open-Source/CrychicUI/navigation"
 	"math"
 	"slices"
 	"strings"
@@ -257,7 +258,7 @@ func (app *App) workerStreamDialog() {
 					})
 				})
 				ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Center)).Children(func() {
-					cuiChoice.Segments(app.T("stream.title"), modeLabels, modeSig).OnChange(func() {
+					navigation.UnderlineTabs(app.T("stream.title"), modeLabels, modeSig).OnChange(func() {
 						if idx := slices.Index(modeLabels, modeSig.Peek()); idx >= 0 {
 							viewer.mode = idx
 							viewer.follow = true

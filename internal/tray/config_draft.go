@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ELY-Open-Source/CrychicUI/button"
 	cuiChoice "github.com/ELY-Open-Source/CrychicUI/choice"
 	"github.com/ELY-Open-Source/CrychicUI/kit"
 	s "github.com/egoist/mygo/style"
@@ -141,7 +140,10 @@ func (a *App) saveBar() {
 					return s.Palette.Text
 				}
 			}))
-			button.Outline(a.T("common.discard"), func() {
+			ui.Show(func() bool { a.watch(); return a.snap.Status.RulePreviews }, func() {
+				ghostButton(a.T("trial.bar"), a.inspectDraft).Disabled(func() bool { a.watch(); return !a.configReady() })
+			})
+			actionButton(a.T("common.discard"), func() {
 				d.discard()
 				d.sync(a.snap)
 				a.resetEditors()
@@ -183,7 +185,7 @@ func fieldRow(label, help string, control func()) {
 // resetMark is a small CrychicUI icon button that clears an override.
 func resetMark(a *App, show func() bool, clear func()) {
 	ui.Show(show, func() {
-		button.IconButton(a.T("common.reset"), "rotate-ccw", clear).Tooltip(a.T("common.reset"))
+		plainIcon(a.T("common.reset"), "rotate-ccw", clear).Tooltip(a.T("common.reset"))
 	})
 }
 

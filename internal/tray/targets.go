@@ -16,6 +16,7 @@ import (
 // A new destination or service session retires confirmations from the old one.
 // Already dispatched writes still finish and wake the normal refresh loop.
 func (a *App) invalidateTargets() {
+	a.trial = nil
 	a.targetEpoch++
 	a.repos.invite = false
 	if a.prs.manual.retryID != "" {
@@ -107,6 +108,12 @@ func (a *App) retryCurrent(m manualForm, repo string, num int) bool {
 }
 
 func (a *App) submitReview(m manualForm, repo string, num int) {
+	m.params.Timeout = strings.TrimSpace(m.params.Timeout)
+	m.params.FollowAutoPost = false
+	if !validManualTimeout(m.params.Timeout) {
+		a.toast(a.T("trial.invalid"))
+		return
+	}
 	if !a.canAct() || m.retryID != "" && !a.retryCurrent(m, repo, num) {
 		a.toast(a.T("pr.changed"))
 		return

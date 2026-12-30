@@ -11,16 +11,16 @@ func TestButtonsInOneRowShareHeight(t *testing.T) {
 	nothing := func() {}
 	tt := openTester(t, func() {
 		ui.Row().Style(s.Align(s.Start), s.Gap(sp2)).Children(func() {
-			actionButton("outline", nothing)
+			actionButton("secondary", nothing)
 			primaryButton("primary", nothing)
 			ghostButton("ghost", nothing)
 			dangerButton("danger", nothing)
 			dangerConfirmButton("confirm", nothing)
 		})
 	}, 600, 80, ui.TesterOptions{})
-	want, ok := tt.Find("outline")
+	want, ok := tt.Find("secondary")
 	if !ok {
-		t.Fatal("missing outlined button")
+		t.Fatal("missing secondary action")
 	}
 	for _, label := range []string{"primary", "ghost", "danger", "confirm"} {
 		if got, ok := tt.Find(label); !ok || got.H != want.H || got.Y != want.Y {

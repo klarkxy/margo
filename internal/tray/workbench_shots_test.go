@@ -149,6 +149,23 @@ func TestWorkbenchShots(t *testing.T) {
 		{"settings-limits", PageSettings, "ja", func(a *App) { a.settings.jump = "limits" }},
 		{"settings-schedule", PageSettings, "en", func(a *App) { a.settings.jump = "schedule" }},
 		{"settings-general", PageSettings, "zh", func(a *App) { a.settings.jump = "general" }},
+		{"settings-overview", PageSettings, "zh", func(a *App) {}},
+		{"caught-up", PagePRs, "zh", func(a *App) {
+			a.prs.filter, a.prs.filterChosen = prFilterAttention, true
+			var rows []PRItem
+			for _, r := range a.snap.Items {
+				if !needsDecision(r) {
+					rows = append(rows, r)
+				}
+			}
+			a.snap.Items = rows
+		}},
+		{"settings-overview-en", PageSettings, "en", func(a *App) {}},
+		{"setup-plan", PageSettings, "zh", func(a *App) { a.askAt(assistant.Focus{Area: "setup"}, "") }},
+		{"usage-details", PageUsage, "zh", func(a *App) {
+			a.usage.insights = true
+			a.snap.Metrics.Observations = api.ReviewObservations{ReportedFailures: 12, FailedTokens: 26400000, Timeouts: 5, Repeated: []api.RepeatedReview{{PR: "acme/web-app#4616", Head: "aaa111", Tokens: 6284000, Reviews: 2, Failed: 2, Reported: 2}}}
+		}},
 		{"settings-search", PageSettings, "zh", func(a *App) { a.settings.search = a.T("field.tokens") }},
 		{"invite", PageRepos, "zh", func(a *App) {
 			repo := &a.snap.Inventory.Repos[0]

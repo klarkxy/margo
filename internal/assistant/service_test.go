@@ -98,7 +98,7 @@ func (b *fakeBackend) ListPulls(context.Context, string, string, string, int) (a
 	return []map[string]any{{"pr": "acme/app#12", "state": "draft", "draft_id": "draft-1"}}, nil
 }
 
-func (b *fakeBackend) GetPRDetail(_ context.Context, pr string) (any, error) {
+func (b *fakeBackend) GetPRDetail(_ context.Context, pr string, _ *Focus) (any, error) {
 	return map[string]any{"pr": pr, "draft_id": "draft-1"}, nil
 }
 

@@ -47,8 +47,11 @@ type Status struct {
 	HandoffID        string        `json:"handoff_id,omitempty"`
 	CanStop          bool          `json:"can_stop,omitempty"`
 	Workbench        bool          `json:"workbench,omitempty"`
+	RulePreviews     bool          `json:"rule_previews,omitempty"`
 	Assistant        bool          `json:"assistant,omitempty"`
+	AssistantDrafts  bool          `json:"assistant_drafts,omitempty"`
 	AssistantRunning bool          `json:"assistant_running,omitempty"`
+	AssistantPending bool          `json:"assistant_pending,omitempty"`
 	Alerts           []Alert       `json:"alerts,omitempty"`
 	InventoryVersion string        `json:"inventory_version,omitempty"`
 	SnapshotVersion  uint64        `json:"snapshot_version,omitempty"`
