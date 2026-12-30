@@ -315,7 +315,8 @@ func (a *App) prList() {
 							})
 						})
 					}).RowHeight(height).Select(selSig).RowLabel(func(it PRItem) string {
-						return it.Key + " " + it.Title + " " + a.T(kindKey(it.Kind))
+						status, _ := a.itemStatusChip(it)
+						return it.Key + " " + it.Title + " " + status
 					}).Style(fillW, growV)
 					// A scope change can consume the scroll request on the old list.
 					if pos := slices.IndexFunc(listMemo.Peek(), func(it PRItem) bool { return it.Key == p.selected }); pos >= 0 {
@@ -373,6 +374,9 @@ func (a *App) prReason(it PRItem, includeTime bool) string {
 	}
 	if it.Attention == attnDraft {
 		return ""
+	}
+	if it.Attention == attnPublishErr {
+		return a.T("delivery.postFailed")
 	}
 	if k := attnKey(it.Attention); k != "" {
 		return a.T(k)

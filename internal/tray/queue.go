@@ -439,7 +439,10 @@ func (a *App) itemStatusChip(it PRItem) (string, tone) {
 		return a.T("queue.unconfirmed"), kindTone(it.Kind)
 	}
 	if it.Attention == attnPublishErr {
-		return a.T("attn.publishErr"), toneDanger
+		return a.T("delivery.postFailed"), toneDanger
+	}
+	if it.Kind == kindDraft {
+		return a.draftStatusChip(it)
 	}
 	if queueFor(it) == queueWaiting {
 		switch b := waitBucketFor(it); b {
@@ -503,7 +506,7 @@ func init() {
 		"queue.running":           {"审查中", "Reviewing", "レビュー中"},
 		"queue.waiting":           {"等待中", "Waiting", "待機中"},
 		"queue.failed":            {"失败", "Failed", "失敗"},
-		"queue.drafts":            {"待发布", "To publish", "公開待ち"},
+		"queue.drafts":            {"草稿", "Drafts", "下書き"},
 		"queue.done":              {"已完成", "Done", "完了"},
 		"queue.skipped":           {"已跳过", "Skipped", "スキップ"},
 		"queue.back":              {"返回列表", "Back to list", "一覧に戻る"},
