@@ -1015,6 +1015,10 @@ func classifyFailure(err error) store.FailureClass {
 	if errors.As(err, &idleErr) {
 		return store.FailureTimeout
 	}
+	var turnTimeoutErr *llm.TurnTimeoutError
+	if errors.As(err, &turnTimeoutErr) {
+		return store.FailureTimeout
+	}
 	if errors.Is(err, llm.ErrMissingAPIKey) || missingModelEndpoint(err) {
 		return store.FailureConfiguration
 	}

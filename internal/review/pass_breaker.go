@@ -211,6 +211,7 @@ func isTransientEndpointFailure(err error) bool {
 		errors.As(err, new(*llm.TransportError)) ||
 		errors.As(err, new(*llm.StreamClosedError)) ||
 		errors.As(err, new(*llm.StreamIdleError)) ||
+		errors.As(err, new(*llm.TurnTimeoutError)) ||
 		errors.As(err, new(*llm.StreamProtocolError)) {
 		return true
 	}

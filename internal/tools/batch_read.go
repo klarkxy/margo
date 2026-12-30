@@ -324,19 +324,16 @@ func preloadGitBase(ctx context.Context, repoDir, baseRev string, rels []string,
 	cmd.Stdin = strings.NewReader(stdinBuf.String())
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil
-	}
-	done, err := perf.Start(ctx, cmd)
+	mp, stdout, done, err := perf.StartStdoutPipe(ctx, cmd)
 	if err != nil {
 		return nil
 	}
 	finished := false
 	defer func() {
 		if !finished {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
+			_ = mp.Terminate()
+			_ = stdout.Close()
+			_ = mp.Wait()
 		}
 		done()
 	}()
@@ -404,7 +401,7 @@ func preloadGitBase(ctx context.Context, repoDir, baseRev string, rels []string,
 	}
 
 	finished = true
-	_ = cmd.Wait()
+	_ = mp.Wait()
 	return errs
 }
 

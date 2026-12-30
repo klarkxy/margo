@@ -28,7 +28,8 @@ func providerFailure(err error) bool {
 		errors.As(err, new(*llm.RequestError)) ||
 		errors.As(err, new(*llm.TransportError)) ||
 		errors.As(err, new(*llm.StreamClosedError)) || errors.As(err, new(*llm.StreamIdleError)) ||
-		errors.As(err, new(*llm.StreamBreakerError)) || errors.As(err, new(*llm.HTTPError)))
+		errors.As(err, new(*llm.StreamBreakerError)) || errors.As(err, new(*llm.TurnTimeoutError)) ||
+		errors.As(err, new(*llm.HTTPError)))
 }
 
 // A generic review can recover from an unusable plan. It cannot fix an

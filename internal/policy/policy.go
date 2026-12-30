@@ -969,6 +969,10 @@ func ClassifyError(err error) ErrorClass {
 	if errors.As(err, &idle) {
 		return ErrClassProviderTransient
 	}
+	var turnTimeout *llm.TurnTimeoutError
+	if errors.As(err, &turnTimeout) {
+		return ErrClassProviderTransient
+	}
 	var streamErr *llm.StreamError
 	if errors.As(err, &streamErr) {
 		if streamErr.Retryable() {
