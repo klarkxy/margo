@@ -843,7 +843,10 @@ var markPublishRateLimited = func(l Ledger, id, token, publishID string) error {
 }
 
 var claimRenewInterval = time.Minute
-var markPostedRetryDelay = 200 * time.Millisecond
+var (
+	markPostedRetryDelay = 200 * time.Millisecond
+	resolutionReplyDelay = time.Second
+)
 
 func startClaimRenewal(ledger Ledger, id, token string) func() {
 	done := make(chan struct{})
@@ -962,6 +965,7 @@ func syncReviewLabels(ctx context.Context, client *gh.Client, labels store.Label
 	managed := []string{labels.Approved, labels.ChangesRequested, labels.NeedsDecision, labels.ReReview}
 	removed := map[string]bool{}
 	ok := true
+	rateLimited := false
 	for _, name := range managed {
 		if name == "" || name == target || removed[name] || !currentSet[name] {
 			continue
@@ -970,9 +974,17 @@ func syncReviewLabels(ctx context.Context, client *gh.Client, labels store.Label
 		if err := client.RemoveIssueLabel(ctx, draft.Owner, draft.Repo, draft.Number, name); err != nil {
 			warn("could not remove label %q: %v", name, err)
 			ok = ok && permanentWriteError(err)
+			var apiErr *gh.APIError
+			if errors.As(err, &apiErr) && apiErr.RateLimited {
+				rateLimited = true
+				break
+			}
 			continue
 		}
 		delete(currentSet, name)
+	}
+	if rateLimited {
+		return false
 	}
 	var add []string
 	queued := map[string]bool{}
@@ -1952,8 +1964,9 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 		}
 		effectsCtx := ctx
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			grace := resolutionEffectsGrace(len(resolutionCommentIDs))
 			var cancel context.CancelFunc
-			effectsCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			effectsCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), grace)
 			defer cancel()
 		}
 		saveEffects := func(complete bool) error {
@@ -1987,6 +2000,14 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 	return result, nil
 }
 
+func resolutionEffectsGrace(pendingReplies int) time.Duration {
+	grace := 15 * time.Second
+	if pendingReplies > 1 && resolutionReplyDelay > 0 {
+		grace += time.Duration(pendingReplies-1) * resolutionReplyDelay
+	}
+	return min(grace, 2*time.Minute)
+}
+
 func finishResolutionReplies(ctx context.Context, client *gh.Client, draft store.Draft, publishID string, publisher int64, pending map[string]int64, replies map[int64]int64, save func() error, permanentWriteError func(error) bool, warn func(string, ...any)) error {
 	if len(pending) == 0 {
 		return nil
@@ -2007,6 +2028,7 @@ func finishResolutionReplies(ctx context.Context, client *gh.Client, draft store
 			return nil
 		}
 	}
+	postedAny := false
 	for _, recheck := range draft.Rechecks {
 		commentID := pending[recheck.ID]
 		if recheck.ExecutionFailed || recheck.Status != finding.RecheckResolved || commentID == 0 {
@@ -2023,6 +2045,17 @@ func finishResolutionReplies(ctx context.Context, client *gh.Client, draft store
 			replies[matched] = commentID
 		}
 		if !found && !resolvedThreads[commentID] {
+			if postedAny && resolutionReplyDelay > 0 {
+				timer := time.NewTimer(resolutionReplyDelay)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					warn("stopped remaining resolution replies: %v", ctx.Err())
+					return nil
+				case <-timer.C:
+				}
+			}
+			postedAny = true
 			id, err := client.ReplyToComment(ctx, draft.Owner, draft.Repo, draft.Number, commentID, marked)
 			if err == nil && id > 0 {
 				replies[id] = commentID
@@ -2032,6 +2065,13 @@ func finishResolutionReplies(ctx context.Context, client *gh.Client, draft store
 			}
 			if err != nil {
 				warn("could not reply to finding %s: %v", recheck.ID, err)
+				var apiErr *gh.APIError
+				if errors.As(err, &apiErr) && apiErr.RateLimited {
+					break
+				}
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					break
+				}
 				if !permanentWriteError(err) {
 					continue
 				}

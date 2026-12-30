@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -366,7 +367,11 @@ func TestSharedReadLateSuccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.observeWrite("host", "bot", "core", 429, http.Header{"Retry-After": {"70"}}, nil)
+	s.mu.Lock()
+	g := s.group(readKey{"host", "bot"})
+	g.observe("core", 429, http.Header{"Retry-After": {"70"}}, true, s.now())
+	g.notify()
+	s.mu.Unlock()
 	finish(200, http.Header{"X-Ratelimit-Remaining": {"4985"}}, nil)
 	if _, err := s.acquire(ctx, ctx, "host", "bot", "graphql"); err == nil {
 		t.Fatal("stale response cleared shared cooldown")
@@ -377,6 +382,107 @@ func TestSharedReadLateSuccess(t *testing.T) {
 			t.Fatal(err)
 		}
 		release(200, nil, nil)
+	}
+}
+
+func TestObserveWriteSecondaryDoesNotBlockReads(t *testing.T) {
+	var nowMu sync.Mutex
+	cur := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	now := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return cur
+	}
+	s := NewReadSchedulerWithClock(now, time.After)
+	defer s.Close()
+	ctx := t.Context()
+
+	// Content-creation secondary 403/429 on writes (with plenty of primary quota)
+	// must NOT freeze unrelated GET reads across core or graphql.
+	h403 := http.Header{}
+	h403.Set("X-RateLimit-Remaining", "4710")
+	h403.Set("X-RateLimit-Reset", strconv.FormatInt(cur.Add(40*time.Minute).Unix(), 10))
+	s.observeWrite("host", "bot", "core", 403, h403, []byte(`{"message":"You have exceeded a secondary rate limit"}`))
+	h429 := http.Header{}
+	h429.Set("Retry-After", "120")
+	h429.Set("X-RateLimit-Remaining", "4709")
+	s.observeWrite("host", "bot", "core", 429, h429, []byte(`{"message":"secondary rate limit"}`))
+
+	for _, resource := range []string{"core", "graphql"} {
+		release, err := s.acquire(ctx, ctx, "host", "bot", resource)
+		if err != nil {
+			t.Fatalf("write secondary rate limit blocked %s read: %v", resource, err)
+		}
+		release(200, nil, nil)
+		nowMu.Lock()
+		cur = cur.Add(2 * time.Second)
+		nowMu.Unlock()
+	}
+}
+
+func TestObserveWritePrimaryExhaustionPropagatesToReserve(t *testing.T) {
+	cur := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	resetAt := cur.Add(5 * time.Minute)
+	s := NewReadSchedulerWithClock(func() time.Time { return cur }, time.After)
+	defer s.Close()
+	ctx := t.Context()
+
+	h := http.Header{}
+	h.Set("X-RateLimit-Remaining", "0")
+	h.Set("X-RateLimit-Reset", strconv.FormatInt(resetAt.Unix(), 10))
+	s.observeWrite("host", "bot", "core", 403, h, []byte(`{"message":"API rate limit exceeded"}`))
+
+	_, err := s.acquire(ctx, ctx, "host", "bot", "core")
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || !apiErr.RateLimited || !apiErr.localReserve {
+		t.Fatalf("expected primary core reserve error, got %v", err)
+	}
+	if !strings.Contains(apiErr.Message, "retry_at "+resetAt.UTC().Format(time.RFC3339)) || !strings.Contains(apiErr.Message, "in 5m0s") {
+		t.Fatalf("readLimitError missing retry_at diagnostics: %q", apiErr.Message)
+	}
+	// Separate GraphQL primary bucket must stay unblocked.
+	release, err := s.acquire(ctx, ctx, "host", "bot", "graphql")
+	if err != nil {
+		t.Fatalf("core primary reserve unexpectedly blocked graphql: %v", err)
+	}
+	release(200, nil, nil)
+}
+
+func TestSecondaryBackoffDoesNotCompoundWithinActiveCooldown(t *testing.T) {
+	cur := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	g := &readGroup{identity: "bot", changed: make(chan struct{}), reserve: make(map[string]time.Time)}
+	h := http.Header{}
+	h.Set("X-RateLimit-Remaining", "4500")
+
+	// First secondary failure starts a 1m cooldown window.
+	first := g.observe("core", 403, h, true, cur)
+	if first == nil || g.backoff != time.Minute || !g.secondary.Equal(cur.Add(time.Minute)) {
+		t.Fatalf("first secondary: backoff=%v secondary=%v err=%v", g.backoff, g.secondary, first)
+	}
+
+	// Multiple additional failures arriving inside the same active window must NOT compound.
+	for i := 1; i <= 10; i++ {
+		g.observe("core", 403, h, true, cur.Add(time.Duration(i)*time.Second))
+	}
+	if g.backoff != time.Minute || !g.secondary.Equal(cur.Add(time.Minute)) {
+		t.Fatalf("compounded within active window: backoff=%v secondary=%v", g.backoff, g.secondary)
+	}
+
+	// Explicit Retry-After later than current window is still honored without doubling g.backoff.
+	later := cur.Add(10 * time.Second)
+	hRetry := http.Header{}
+	hRetry.Set("Retry-After", "180")
+	hRetry.Set("X-RateLimit-Remaining", "4500")
+	g.observe("core", 429, hRetry, true, later)
+	if g.backoff != time.Minute || !g.secondary.Equal(later.Add(3*time.Minute)) {
+		t.Fatalf("explicit Retry-After: backoff=%v secondary=%v", g.backoff, g.secondary)
+	}
+
+	// Once the cooldown expires, a fresh failure without Retry-After escalates 1m -> 2m.
+	afterExpiry := g.secondary.Add(time.Second)
+	g.observe("core", 403, h, true, afterExpiry)
+	if g.backoff != 2*time.Minute || !g.secondary.Equal(afterExpiry.Add(2*time.Minute)) {
+		t.Fatalf("post-expiry escalation: backoff=%v secondary=%v", g.backoff, g.secondary)
 	}
 }
 
