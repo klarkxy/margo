@@ -220,12 +220,12 @@ func TestMetricsCollectorFullRunDimensionsAndJSON(t *testing.T) {
 		t.Fatalf("unexpected survey grep/tool avg metrics: %+v", s)
 	}
 
-	// d2 was spilled to kimi-k2.
-	if !m.Agents[3].Spilled || m.Agents[3].Model != "kimi-k2" || m.Agents[3].Effort != "medium" {
+	// d2 was spilled to kimi-k2 (measured 0% cache hit, usage present).
+	if !m.Agents[3].Spilled || m.Agents[3].Model != "kimi-k2" || m.Agents[3].Effort != "medium" || m.Agents[3].Turn1UsageMissing {
 		t.Fatalf("unexpected d2 model/spill metrics: %+v", m.Agents[3])
 	}
-	// d3 had 1 zero-usage turn with estimated 45000 > turn 2's 30000.
-	if m.Agents[4].ZeroUsageTurns != 1 || m.Agents[4].MaxPromptTokens != 45000 {
+	// d3 had 1 zero-usage turn on turn 1 with estimated 45000 > turn 2's 30000.
+	if m.Agents[4].ZeroUsageTurns != 1 || m.Agents[4].MaxPromptTokens != 45000 || !m.Agents[4].Turn1UsageMissing {
 		t.Fatalf("unexpected d3 zero-usage/max-prompt metrics: %+v", m.Agents[4])
 	}
 
@@ -295,14 +295,16 @@ func TestCacheDropDetectionAndCauseAttribution(t *testing.T) {
 		Usage:     llm.Usage{UncachedInput: 24000, CacheRead: 1000},
 		Timestamp: base.Add(11 * time.Second),
 	})
-	// Turn 5: compaction applied pre-turn (direct InjectedCause) -> cache drops to 5000 / 25000.
+	// Turn 5: cache drops to 5000 / 25000 with no prior pendingCause while
+	// injecting soft_turn at turn end -> turn 5 stays upstream_miss and saves
+	// soft_turn for turn 6!
 	obs.OnTurn(agent.TurnEvent{
 		Turn:          5,
 		Usage:         llm.Usage{UncachedInput: 10000, CacheRead: 5000},
-		InjectedCause: "compaction",
+		InjectedCause: "soft_turn",
 		Timestamp:     base.Add(15 * time.Second),
 	})
-	// Turn 6: huge tool output (50k uncached) while retaining 14.5k / 15k (96.7%) -> NO drop!
+	// Turn 6: huge tool output (50k uncached) while retaining 14.5k / 15k (96.7%) -> NO drop, clears soft_turn!
 	obs.OnTurn(agent.TurnEvent{
 		Turn:      6,
 		Usage:     llm.Usage{UncachedInput: 50000, CacheRead: 14500},
@@ -314,7 +316,7 @@ func TestCacheDropDetectionAndCauseAttribution(t *testing.T) {
 		Usage:     llm.Usage{UncachedInput: 66000, CacheRead: 0},
 		Timestamp: base.Add(18*time.Second + 6*time.Minute),
 	})
-	// Turn 8: format_retry injected at turn 7? No, inject format_retry on turn 8, then zero-usage turn 9, then drop on turn 10.
+	// Turn 8: injects format_retry at turn end, followed by zero-usage turn 9, then drop on turn 10.
 	obs.OnTurn(agent.TurnEvent{
 		Turn:          8,
 		Usage:         llm.Usage{UncachedInput: 2000, CacheRead: 65000},
@@ -341,7 +343,7 @@ func TestCacheDropDetectionAndCauseAttribution(t *testing.T) {
 	if drops[0].Turn != 4 || drops[0].Cause != "limit_reminder" || drops[0].PrevPromptTokens != 23500 || drops[0].CacheRead != 1000 || drops[0].GapMs != 5000 {
 		t.Fatalf("unexpected drop[0]: %+v", drops[0])
 	}
-	if drops[1].Turn != 5 || drops[1].Cause != "compaction" || drops[1].PrevPromptTokens != 25000 || drops[1].GapMs != 4000 {
+	if drops[1].Turn != 5 || drops[1].Cause != "upstream_miss" || drops[1].PrevPromptTokens != 25000 || drops[1].GapMs != 4000 {
 		t.Fatalf("unexpected drop[1]: %+v", drops[1])
 	}
 	if drops[2].Turn != 7 || drops[2].Cause != "upstream_miss" || drops[2].PrevPromptTokens != 64500 || drops[2].GapMs != 360000 {
@@ -349,6 +351,59 @@ func TestCacheDropDetectionAndCauseAttribution(t *testing.T) {
 	}
 	if drops[3].Turn != 10 || drops[3].Cause != "format_retry" || drops[3].PrevPromptTokens != 67000 || drops[3].GapMs != 3000 {
 		t.Fatalf("unexpected drop[3]: %+v", drops[3])
+	}
+}
+
+func TestCacheDropNextTurnSoftTurnAttributionAndTrueIdleGap(t *testing.T) {
+	c := NewMetricsCollector(RunMetricsInit{Mode: "survey"})
+	obs := c.AgentObserver(AgentMeta{Name: "reviewer-d1", Kind: "reviewer"})
+
+	base := time.Date(2026, 12, 24, 3, 0, 0, 0, time.UTC)
+
+	// Turn 1: initial request [0s..5s], tools finish at 6s, no injection.
+	obs.OnTurn(agent.TurnEvent{
+		Turn:         1,
+		RequestStart: base,
+		ResponseEnd:  base.Add(5 * time.Second),
+		Timestamp:    base.Add(6 * time.Second),
+		Usage:        llm.Usage{UncachedInput: 20000, CacheRead: 0},
+	})
+	// Turn 2: starts 200ms after Turn 1's tools (1200ms after Turn 1 ResponseEnd),
+	// takes 6m to stream/execute tools, drops cache, AND injects soft_turn at turn end.
+	// Turn 2 must stay "upstream_miss" with small IdleGapMs (1200ms) despite huge GapMs (360200ms)!
+	obs.OnTurn(agent.TurnEvent{
+		Turn:          2,
+		RequestStart:  base.Add(6*time.Second + 200*time.Millisecond),
+		ResponseEnd:   base.Add(6*time.Minute + 5*time.Second),
+		Timestamp:     base.Add(6*time.Minute + 6*time.Second + 200*time.Millisecond),
+		Usage:         llm.Usage{UncachedInput: 21000, CacheRead: 1000},
+		InjectedCause: "soft_turn",
+	})
+	// Turn 3: truly sits idle for 5m30s after Turn 2 ResponseEnd, then drops cache ->
+	// attributed to Turn 2's "soft_turn" with IdleGapMs = 330000ms!
+	obs.OnTurn(agent.TurnEvent{
+		Turn:         3,
+		RequestStart: base.Add(11*time.Minute + 35*time.Second),
+		ResponseEnd:  base.Add(11*time.Minute + 38*time.Second),
+		Timestamp:    base.Add(11*time.Minute + 38*time.Second),
+		Usage:        llm.Usage{UncachedInput: 23000, CacheRead: 500},
+	})
+
+	m := c.Finalize(12 * time.Minute)
+	ag := m.Agents[0]
+	if ag.MaxIdleGapMs != 330000 {
+		t.Fatalf("MaxIdleGapMs = %d, want 330000", ag.MaxIdleGapMs)
+	}
+	if len(ag.CacheDrops) != 2 {
+		t.Fatalf("len(CacheDrops) = %d, want 2: %+v", len(ag.CacheDrops), ag.CacheDrops)
+	}
+	if ag.CacheDrops[0].Turn != 2 || ag.CacheDrops[0].Cause != "upstream_miss" ||
+		ag.CacheDrops[0].IdleGapMs != 1200 || ag.CacheDrops[0].GapMs != 360200 {
+		t.Fatalf("turn 2 drop misattributed or wrong idle gap: %+v", ag.CacheDrops[0])
+	}
+	if ag.CacheDrops[1].Turn != 3 || ag.CacheDrops[1].Cause != "soft_turn" ||
+		ag.CacheDrops[1].IdleGapMs != 330000 {
+		t.Fatalf("turn 3 drop missing soft_turn cause or idle gap: %+v", ag.CacheDrops[1])
 	}
 }
 

@@ -267,6 +267,11 @@ func TestEffortScopedStageAlignmentAcrossProtocols(t *testing.T) {
 			if got := opts.filterEffort(slot); got != tc.want[stageConservativeFilter] {
 				t.Errorf("filterEffort() = %q, want %q", got, tc.want[stageConservativeFilter])
 			}
+			for _, origin := range []reviewStage{stageSurvey, stagePlanner, stageReviewer} {
+				if got := opts.filterEffortForHistory(slot, origin); got != tc.want[origin] {
+					t.Errorf("filterEffortForHistory(%s) = %q, want %q", origin, got, tc.want[origin])
+				}
+			}
 		})
 	}
 }

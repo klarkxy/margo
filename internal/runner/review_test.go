@@ -715,6 +715,7 @@ func TestExecuteReviewConservativeFilterDefaultOnAndOptOut(t *testing.T) {
 	bugID := finding.Fingerprint(finding.KindBug, "a.go", bugTitle)
 	var filterCalls int
 	var filterEffort string
+	var filterToolChoice any
 
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
@@ -736,6 +737,7 @@ func TestExecuteReviewConservativeFilterDefaultOnAndOptOut(t *testing.T) {
 		case payload.ToolChoice == "none" || strings.Contains(body, "conservative secondary verification filter"):
 			filterCalls++
 			filterEffort = payload.Effort
+			filterToolChoice = payload.ToolChoice
 			content = fmt.Sprintf(`{"analysis":[{"id":%q,"protected_category":"none","repo_grounded_contradiction":false,"ground":"downgrade_unverified_dependency_or_asset","reasoning":"Dependency internals were not read."}],"comment_ids":[],"downgrade_to_investigate":[%q]}`, bugID, bugID)
 		case strings.Contains(body, "# Next task: review direction"):
 			content = fmt.Sprintf(`{"findings":[{"kind":"bug","severity":"error","path":"a.go","start_line":1,"end_line":1,"title":%q,"scenario":"speculates about third-party internals","evidence":[{"path":"a.go","start_line":1,"end_line":1,"note":"line 1"}]}]}`, bugTitle)
@@ -774,7 +776,8 @@ func TestExecuteReviewConservativeFilterDefaultOnAndOptOut(t *testing.T) {
 	}}
 	cfg.Model = "stub/m1"
 
-	// Default ON: filter runs at low effort (capped from high) and downgrades the unverified bug.
+	// Default ON: filter inherits warm Survey history, aligns effort to high,
+	// omits wire tool_choice on turn 1, and downgrades the unverified bug.
 	res, err := ExecuteReview(context.Background(), cfg, ReviewOptions{
 		Model:  cfg.Model,
 		Effort: "high",
@@ -786,8 +789,11 @@ func TestExecuteReviewConservativeFilterDefaultOnAndOptOut(t *testing.T) {
 	if filterCalls != 1 {
 		t.Fatalf("expected conservative filter called once by default, got %d", filterCalls)
 	}
-	if filterEffort != "low" {
-		t.Fatalf("expected filter effort capped to low, got %q", filterEffort)
+	if filterEffort != "high" {
+		t.Fatalf("expected filter effort aligned to high with inherited history, got %q", filterEffort)
+	}
+	if filterToolChoice != nil {
+		t.Fatalf("expected filter turn 1 wire tool_choice omitted for cache stability, got %v", filterToolChoice)
 	}
 	if res.FilterReport == nil || !res.FilterReport.Enabled || len(res.FilterReport.Downgraded) != 1 {
 		t.Fatalf("unexpected FilterReport: %+v", res.FilterReport)

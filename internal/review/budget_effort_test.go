@@ -129,18 +129,21 @@ func TestStageTieredDefaultEffortAndExplicitOverrides(t *testing.T) {
 		}
 	}
 
-	t.Run("planner and reviewers default to medium", func(t *testing.T) {
-		runCase(t, "", "", "low", "medium", "medium", "medium", "low")
+	t.Run("planner and reviewers default to medium and warm-history filter aligns", func(t *testing.T) {
+		runCase(t, "", "", "low", "medium", "medium", "medium", "medium")
 	})
-	t.Run("heavy raises reviewer and recheck effort while planner stays medium", func(t *testing.T) {
-		runCase(t, "", store.IntensityHeavy, "low", "medium", "high", "high", "low")
+	t.Run("heavy raises reviewer, recheck, and warm-history filter effort while planner stays medium", func(t *testing.T) {
+		runCase(t, "", store.IntensityHeavy, "low", "medium", "high", "high", "high")
 	})
-	t.Run("explicit effort override is preserved across review stages while filter caps at low", func(t *testing.T) {
-		runCase(t, "high", store.IntensityLight, "high", "high", "high", "high", "low")
+	t.Run("explicit effort override is preserved across review stages including warm-history filter", func(t *testing.T) {
+		runCase(t, "high", store.IntensityLight, "high", "high", "high", "high", "high")
 	})
 	t.Run("explicit low effort override is preserved even under heavy intensity", func(t *testing.T) {
 		runCase(t, "low", store.IntensityHeavy, "low", "low", "low", "low", "low")
 	})
+	if got := effectiveFilterEffort("high"); got != "low" {
+		t.Fatalf("effectiveFilterEffort(high) = %q, want low", got)
+	}
 }
 
 func TestDiffScaleAdaptiveCapsAndIntensityScaling(t *testing.T) {

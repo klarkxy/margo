@@ -28,16 +28,6 @@ func (c *Client) NeedsBoundedOutput(model string) bool {
 	return (c.Provider.Protocol == "" || c.Provider.Protocol == ProtocolOpenAIChat) && isDeepSeekFlash(model)
 }
 
-// ToolChoiceNoneBreaksCache identifies endpoints where sending
-// tool_choice="none" strips historical reasoning_content or invalidates the
-// prompt cache on the server, so callers should enforce tool-free turns locally.
-func (c *Client) ToolChoiceNoneBreaksCache(model string) bool {
-	if c.Provider.Protocol == ProtocolAnthropic {
-		return true
-	}
-	return (c.Provider.Protocol == "" || c.Provider.Protocol == ProtocolOpenAIChat) && isDeepSeekFlash(model)
-}
-
 func isDeepSeekFlash(model string) bool {
 	return strings.EqualFold(model[strings.LastIndexByte(model, '/')+1:], "deepseek-v4.1-flash")
 }

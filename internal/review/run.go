@@ -651,6 +651,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	var reviewerFailures []Failure
 	var reviewerAgents []AgentReport
 	var activeDirections []Direction
+	var filterHistoryStage reviewStage
 
 	switch {
 	case len(reviewed) == 0:
@@ -669,6 +670,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			surveyRes, surveyReport, err = runSurvey(ctx, opts, common, toolset, artifacts, cp, addUsage)
 			result.Agents = append(result.Agents, surveyReport)
 			if err == nil {
+				filterHistoryStage = stageSurvey
 				surveyRes.Messages = markLastPartCache(surveyRes.Messages)
 				cp.recordSurveyDone(surveyRes, surveyReport, opts.surveyTaskText)
 			}
@@ -696,6 +698,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 				directions, plannerAssessment, plannerReport, plannerUsage, plannerDur, err = runPlanner(ctx, opts, common, surveyRes, reviewed, toolset, artifacts, cp, addUsage)
 				result.Agents = append(result.Agents, plannerReport)
 				if err == nil {
+					filterHistoryStage = stagePlanner
 					cache = opts.surveyCache(isPlannerCacheWarm(plannerUsage, plannerDur, false), plannerReport.Stats, plannerUsage)
 				} else {
 					result.Failures = append(result.Failures, Failure{Agent: "planner", Error: llm.SanitizeErrorText(err.Error())})
@@ -748,6 +751,19 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 				reviewers, reviewerFailures, reviewerAgents, err = runDirectionReviewersWithCheckpoint(
 					ctx, opts, common, directions, historyFor, toolset, artifacts, cp, !plannerFallback, gate, addUsage, progress, startRecheck,
 				)
+				homeReviewerRan := false
+				for i, outcome := range reviewers {
+					if outcome.reused {
+						continue
+					}
+					if i < len(reviewerAgents) && outcome.stats.Turns > 0 && reviewerAgents[i].Model == "" {
+						homeReviewerRan = true
+						break
+					}
+				}
+				if homeReviewerRan || !verbatim || filterHistoryStage == "" {
+					filterHistoryStage = stageReviewer
+				}
 				for i, dir := range directions {
 					if i >= len(reviewers) {
 						break
@@ -892,7 +908,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			cancelEv()
 			result.EvidenceCheck = &evReport
 			_ = artifacts.WriteDebugJSON("evidence_check.json", evReport)
-			filtered, filterRep, filterAgent, filterErr := runConservativeFilter(ctx, opts, common, toolset, result.Findings, result.EvidenceCheck, historyFor, artifacts, addUsage)
+			filtered, filterRep, filterAgent, filterErr := runConservativeFilter(ctx, opts, common, toolset, result.Findings, result.EvidenceCheck, historyFor, filterHistoryStage, artifacts, addUsage)
 			result.Findings = filtered
 			result.FilterReport = &filterRep
 			preFilterAgent = filterAgent
@@ -1168,7 +1184,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 				result.FilterReport = &filterRep
 				_ = artifacts.WriteDebugJSON("conservative_filter.json", filterRep)
 			} else {
-				filtered, filterRep, filterAgent, filterErr := runConservativeFilter(ctx, opts, common, toolset, result.Findings, result.EvidenceCheck, historyFor, artifacts, addUsage)
+				filtered, filterRep, filterAgent, filterErr := runConservativeFilter(ctx, opts, common, toolset, result.Findings, result.EvidenceCheck, historyFor, filterHistoryStage, artifacts, addUsage)
 				result.Findings = filtered
 				result.FilterReport = &filterRep
 				if filterAgent != nil {

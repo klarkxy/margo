@@ -37,11 +37,21 @@ func EffortScopedCache(client Streamer, model string) bool {
 }
 
 // StableToolChoiceCache reports whether switching tool_choice to "none"
-// invalidates the provider's prompt cache. When true, the agent enforces
-// disabled tools client-side while keeping wire tool_choice stable.
+// conflicts with protocol features or unconditionally invalidates the
+// provider's prompt cache. When true, the agent enforces disabled tools
+// client-side while never sending wire tool_choice="none".
 func StableToolChoiceCache(client Streamer, model string) bool {
 	c, ok := client.(interface{ ToolChoiceNoneBreaksCache(string) bool })
 	return ok && c.ToolChoiceNoneBreaksCache(model)
+}
+
+// AdaptiveToolChoiceCache reports whether the provider supports keeping wire
+// tool_choice stable ("") on the initial internally disabled turn when a
+// recovery turn remains, escalating to tool_choice="none" after a prohibited
+// tool call or on the final turn.
+func AdaptiveToolChoiceCache(client Streamer, model string) bool {
+	c, ok := client.(interface{ AdaptiveToolChoiceCache(string) bool })
+	return ok && c.AdaptiveToolChoiceCache(model)
 }
 
 // UnlimitedTurns removes only the model turn ceiling. Zero retains the default.
@@ -55,6 +65,7 @@ type RunConfig struct {
 	System                    string
 	Tools                     []Tool
 	ToolChoice                string
+	PreferStableToolChoice    bool
 	Finish                    func(text string) (json.RawMessage, error)
 	RetryFinish               func(json.RawMessage) error
 	TextCompletion            *TextCompletion
@@ -323,6 +334,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 	outputLimit := defaultOutputLimit(client, cfg.ContextWindow, cfg.Model)
 	effortScoped := EffortScopedCache(client, cfg.Model)
 	stableToolChoice := StableToolChoiceCache(client, cfg.Model)
+	adaptiveToolChoice := !stableToolChoice && AdaptiveToolChoiceCache(client, cfg.Model)
 	streamClient := client
 	if outputLimit > 0 {
 		flash.Streamer, flash.structured = client, cfg.Finish != nil
@@ -351,13 +363,24 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			}
 			return Result{Usage: deltaUsage, Messages: messages, Stats: resultStats()}, errTokenLimit
 		}
-		toolsDisabled := cfg.ToolChoice == llm.ToolChoiceNone || limitReminderActive || contextFuseActive || stats.FormatRetries > 0 || (cfg.MaxTurns > 0 && turn == cfg.MaxTurns)
+		callerDisabledTools := cfg.ToolChoice == llm.ToolChoiceNone
+		internallyDisabledTools := limitReminderActive || contextFuseActive || stats.FormatRetries > 0 || (cfg.MaxTurns > 0 && turn == cfg.MaxTurns)
+		toolsDisabled := callerDisabledTools || internallyDisabledTools
 		wireToolChoice := cfg.ToolChoice
-		if stableToolChoice && wireToolChoice == llm.ToolChoiceNone {
-			wireToolChoice = ""
-		}
-		if toolsDisabled && !stableToolChoice {
-			wireToolChoice = llm.ToolChoiceNone
+		if stableToolChoice {
+			if wireToolChoice == llm.ToolChoiceNone {
+				wireToolChoice = ""
+			}
+		} else if toolsDisabled {
+			hasRecoveryTurn := !completingText && (cfg.MaxTurns == UnlimitedTurns || turn < cfg.MaxTurns)
+			canKeepStable := adaptiveToolChoice &&
+				(!callerDisabledTools || cfg.PreferStableToolChoice) &&
+				len(defs) > 0 && disabledToolTurns == 0 && hasRecoveryTurn
+			if canKeepStable {
+				wireToolChoice = ""
+			} else {
+				wireToolChoice = llm.ToolChoiceNone
+			}
 		}
 		turnEffort := cfg.Effort
 		if degradedEffortCap != "" && !effortScoped {
@@ -496,6 +519,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			return Result{Usage: deltaUsage, Messages: messages, Stats: resultStats()}, err
 		}
 		fireFirstResp()
+		respEnd := time.Now()
 		assistant, usage, stopReason := reply.message, reply.usage, reply.stopReason
 		deltaUsage.Add(usage)
 		progress.budgetOutput += usage.BudgetOutputTokens()
@@ -540,6 +564,8 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 						Turn:                  turn,
 						TTFT:                  turnTTFT,
 						ActiveDuration:        time.Since(reqStart),
+						RequestStart:          reqStart,
+						ResponseEnd:           respEnd,
 						Usage:                 usage,
 						PromptTokens:          lastPromptTokens,
 						EstimatedPromptTokens: estPromptTokens,
@@ -737,6 +763,8 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 				TTFT:                  turnTTFT,
 				ActiveDuration:        time.Since(reqStart),
 				ToolDuration:          toolWallDur,
+				RequestStart:          reqStart,
+				ResponseEnd:           respEnd,
 				Usage:                 usage,
 				PromptTokens:          lastPromptTokens,
 				EstimatedPromptTokens: estPromptTokens,

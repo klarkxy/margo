@@ -406,6 +406,13 @@ func (opts Options) filterEffort(slot agentSlot) string {
 	return effectiveFilterEffort(opts.stageEffort(slot.Effort, stageConservativeFilter))
 }
 
+func (opts Options) filterEffortForHistory(slot agentSlot, historyStage reviewStage) string {
+	if historyStage == "" {
+		historyStage = stageReviewer
+	}
+	return opts.stageEffort(slot.Effort, historyStage)
+}
+
 func filterPromptFits(client agent.Streamer, cfg agent.RunConfig, messages []llm.Message) bool {
 	if !cfg.PromptFits(messages) {
 		return false
@@ -1053,6 +1060,7 @@ func runConservativeFilter(
 	findings []finding.Finding,
 	evidence *EvidenceVerificationReport,
 	historyFor func(Endpoint) []llm.Message,
+	historyStage reviewStage,
 	artifacts *Artifacts,
 	addUsage func(string, llm.Usage),
 ) ([]finding.Finding, ConservativeFilterReport, *AgentReport, error) {
@@ -1104,7 +1112,15 @@ func runConservativeFilter(
 	defer slot.release()
 	liveWorker.SlotAcquired(slot.Name, slot.spilled)
 	slot.report(&report)
-	filterEffort := opts.filterEffort(slot)
+	baseEffort := opts.filterEffort(slot)
+	var history []llm.Message
+	if historyFor != nil {
+		history = historyFor(slot.Endpoint)
+	}
+	filterEffort := baseEffort
+	if len(history) > 0 {
+		filterEffort = opts.filterEffortForHistory(slot, historyStage)
+	}
 	obs.SetModel(slotMetricsModel(slot), filterEffort, slot.spilled)
 
 	cfg := agent.RunConfig{
@@ -1125,10 +1141,6 @@ func runConservativeFilter(
 		Observer:        agentObserverInterface(obs),
 		OnLiveEvent:     liveWorker.OnAgentEvent,
 	}
-	var history []llm.Message
-	if historyFor != nil {
-		history = historyFor(slot.Endpoint)
-	}
 	var initial []llm.Part
 	var cov *filterDiffCoverage
 	var histInitial []llm.Part
@@ -1147,50 +1159,67 @@ func runConservativeFilter(
 	if len(initial) == 0 {
 		task, fCov := buildConservativeFilterTaskWithHistory(findings, evidence, opts.Input, common, opts.Language, false, nil)
 		freshInitial := initialParts(common, task)
-		if filterPromptFits(slot.Client, cfg, []llm.Message{{Role: "user", Parts: freshInitial}}) {
-			initial = freshInitial
-			cov = fCov
-		} else {
-			// When a protocol's thinking budget overflows a tight context
-			// window, try stepped-down effort (preferring inherited history
-			// first, then no-history) before falling back to empty effort.
-			var fallbacks []string
+		// When a protocol's thinking budget overflows a tight context window,
+		// try stepped-down effort on inherited history first, then fall back
+		// to the standalone no-history prompt at baseEffort or lower.
+		var histFallbacks []string
+		if len(histInitial) > 0 {
 			if low := effectiveFilterEffort(cfg.Effort); low != cfg.Effort {
-				fallbacks = append(fallbacks, low)
+				histFallbacks = append(histFallbacks, low)
 			}
-			if cfg.Effort != "" && !slices.Contains(fallbacks, "") {
-				fallbacks = append(fallbacks, "")
+			if cfg.Effort != "" && !slices.Contains(histFallbacks, "") {
+				histFallbacks = append(histFallbacks, "")
 			}
-			fitted := false
-			for _, eff := range fallbacks {
-				cand := cfg
-				cand.Effort = eff
-				if len(histInitial) > 0 && filterPromptFits(slot.Client, cand, append(slices.Clip(history), llm.Message{Role: "user", Parts: histInitial})) {
-					cfg.Effort = eff
-					cfg.History = history
-					initial = histInitial
-					cov = histCov
-					fitted = true
-					break
-				}
-				if filterPromptFits(slot.Client, cand, []llm.Message{{Role: "user", Parts: freshInitial}}) {
-					cfg.Effort = eff
-					initial = freshInitial
-					cov = fCov
-					fitted = true
-					break
-				}
+		}
+		fitted := false
+		for _, eff := range histFallbacks {
+			cand := cfg
+			cand.Effort = eff
+			if filterPromptFits(slot.Client, cand, append(slices.Clip(history), llm.Message{Role: "user", Parts: histInitial})) {
+				cfg.Effort = eff
+				cfg.History = history
+				initial = histInitial
+				cov = histCov
+				fitted = true
+				break
 			}
-			if !fitted {
-				if len(fallbacks) > 0 {
-					cfg.Effort = fallbacks[len(fallbacks)-1]
-				}
+		}
+		if !fitted {
+			cfg.Effort = baseEffort
+			if filterPromptFits(slot.Client, cfg, []llm.Message{{Role: "user", Parts: freshInitial}}) {
 				initial = freshInitial
 				cov = fCov
+			} else {
+				var freshFallbacks []string
+				if low := effectiveFilterEffort(cfg.Effort); low != cfg.Effort {
+					freshFallbacks = append(freshFallbacks, low)
+				}
+				if cfg.Effort != "" && !slices.Contains(freshFallbacks, "") {
+					freshFallbacks = append(freshFallbacks, "")
+				}
+				for _, eff := range freshFallbacks {
+					cand := cfg
+					cand.Effort = eff
+					if filterPromptFits(slot.Client, cand, []llm.Message{{Role: "user", Parts: freshInitial}}) {
+						cfg.Effort = eff
+						initial = freshInitial
+						cov = fCov
+						fitted = true
+						break
+					}
+				}
+				if !fitted {
+					if len(freshFallbacks) > 0 {
+						cfg.Effort = freshFallbacks[len(freshFallbacks)-1]
+					}
+					initial = freshInitial
+					cov = fCov
+				}
 			}
-			obs.SetModel(slotMetricsModel(slot), cfg.Effort, slot.spilled)
 		}
 	}
+	cfg.PreferStableToolChoice = len(cfg.History) > 0 && len(cfg.Tools) > 0
+	obs.SetModel(slotMetricsModel(slot), cfg.Effort, slot.spilled)
 	activeStart := time.Now()
 	res, err := runAgent(ctx, slot.Client, cfg, initial)
 	obs.RecordTiming(activeStart, time.Now())
