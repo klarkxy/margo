@@ -5,7 +5,7 @@ func init() {
 		"overview.excluded":     {"排除 %d 个仓库", "%d excluded", "除外 %d 件"},
 		"overview.forks":        {"含 Fork", "Including forks", "フォークを含む"},
 		"overview.disconnected": {"尚未连接账号", "No account connected", "アカウント未接続"},
-		"overview.advanced":     {"调查上限 %d 轮  ·  Worker 并发 %d  ·  %s", "%d survey turns  ·  %d workers  ·  %s", "調査上限 %d ターン  ·  ワーカー %d  ·  %s"},
+		"overview.advanced":     {"调查上限 %d 轮  ·  Worker 并发 %d", "%d survey turns  ·  %d workers", "調査上限 %d ターン  ·  ワーカー %d"},
 		"overview.repoName":     {"选择或输入 owner/repo", "Select or enter owner/repo", "owner/repo を選択または入力"},
 		"overview.noReview":     {"没有规则会启动自动审查", "No rule starts an automatic review", "自動レビューを開始するルールがありません"},
 		"set.overview":          {"概览", "Overview", "概要"},

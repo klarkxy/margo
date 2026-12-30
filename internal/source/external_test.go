@@ -37,7 +37,7 @@ func (f *diffFixture) Call(_ context.Context, _ []byte, out any, args ...string)
 }
 func TestLayerFSExternal(t *testing.T) {
 	f := &diffFixture{t: t, pages: []string{
-		`{"from":"12345678","to":"abcdef12","items":[{"path":"/x.go","change":"modified","hunks":[{"op":" ","text":"package x"},{"op":"-","text":"old"},{"op":"+","text":"new"}]}],"next_cursor":"next"}`,
+		`{"from":"12345678","to":"abcdef12","items":[{"path":"/x.go","change":"modified","type":"file","hunks":[{"op":" ","text":"package x"},{"op":"-","text":"old"},{"op":"+","text":"new"}]},{"path":"/touched.go","change":"mtime","type":"file"},{"path":"/rewritten.go","change":"identity","type":"file"},{"path":"/newdir","change":"added","type":"dir"}],"next_cursor":"next"}`,
 		`{"from":"12345678","to":"abcdef12","items":[{"path":"/.env","change":"added","hunks":[{"op":"+","text":"private"}]},{"path":"/b","change":"added","no_text":"binary"}]}`}}
 	in, err := externalDiff(t.Context(), f, "/home/a", Options{LayerFSProject: "shop/api", LayerFSBranch: "feature"})
 	if err != nil {

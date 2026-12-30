@@ -35,7 +35,7 @@ func TestSettingsIndependentDisclosures(t *testing.T) {
 		{"overview.watch", "repo.owners"}, {"overview.which", "rule.add"}, {"overview.model", "model.providers"},
 		{"overview.review", "field.intensity"}, {"overview.when", "set.concurrent"}, {"overview.post", "field.auto"},
 		{"overview.limits", "field.tokens"}, {"set.github", "gh.verify"}, {"set.general", "set.theme"},
-		{"set.advanced", "set.surveyMax"}, {"set.about", "set.configPath"},
+		{"set.backend", "set.fs.localTitle"}, {"set.advanced", "set.surveyMax"}, {"set.about", "set.configPath"},
 	} {
 		title, field := a.T(tc.title), a.T(tc.field)
 		if settingsDisclosure(t, tt, title).Expanded || tt.HasExactText(field) {
@@ -108,7 +108,8 @@ func TestSettingsKeyboardAndDeepLinks(t *testing.T) {
 		{"rules", "overview.which", "rule.add"}, {"review", "overview.review", "field.intensity"},
 		{"schedule", "overview.when", "set.debounce"}, {"post", "overview.post", "field.auto"},
 		{"limits", "overview.limits", "service.hourStarts"}, {"github", "set.github", "gh.verify"},
-		{"general", "set.general", "set.uiLang"}, {"advanced", "set.advanced", "set.surveyFirst"},
+		{"general", "set.general", "set.uiLang"}, {"fs", "set.backend", "set.fs.localTitle"},
+		{"advanced", "set.advanced", "set.surveyFirst"},
 		{"about", "set.about", "set.configPath"}, {"watch", "overview.watch", "repo.owners"},
 		{"limits", "overview.limits", "service.hourStarts"},
 	} {
@@ -192,7 +193,7 @@ func TestSettingsSearchPathsAndUniqueEditors(t *testing.T) {
 		{"watch.include_forks", "overview.watch", "repo.forks"},
 		{"watch.limits.per_day", "overview.limits", "service.dayStarts"},
 		{"watch.max_retries", "set.advanced", "set.retries"},
-		{"fs.layerfs.root", "set.advanced", "set.backend"},
+		{"fs.layerfs.root", "set.backend", "set.fs.layerfsTitle"},
 		{a.T("set.labels"), "overview.post", "set.reviewer"},
 		{a.T("rule.addPerson"), "overview.which", "rule.addPerson"},
 		{a.T("set.defaultModel"), "overview.model", "model.providers"},

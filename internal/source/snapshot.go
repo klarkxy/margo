@@ -172,6 +172,12 @@ func syncSnapshot(parent context.Context, input *ReviewInput, opts PROptions) (*
 	return &layerfs.Snapshot{Client: c.snapshotClient, Project: c.project, Base: base, Head: head, GitDir: c.dir, BaseSHA: input.Base, HeadSHA: input.Head, Root: c.Root(), Backend: opts.FSBackend}, release, nil
 }
 
+// randomBranchName generates a LayerFS v2 HistoryName-compliant branch name
+// (1-63 ASCII bytes, lowercase letters, digits, '.', '_', '-', alphanumeric ends).
+func randomBranchName(prefix string) string {
+	return prefix + strings.ToLower(rand.Text())
+}
+
 func syncWorktreeSnapshot(parent context.Context, input *ReviewInput, head string, hasHead bool, opts Options) (*layerfs.Snapshot, func(), error) {
 	ctx, cancel := context.WithTimeout(parent, opts.LayerFS.SyncDuration())
 	defer cancel()
@@ -208,7 +214,7 @@ func syncWorktreeSnapshot(parent context.Context, input *ReviewInput, head strin
 		}
 	}
 
-	wtBranch := "wt_" + rand.Text()
+	wtBranch := randomBranchName("wt_")
 	// Record the ephemeral branch before forking so a crash or kill -9 after
 	// fork is always visible to collect once no live readers remain.
 	c.ephemeral[wtBranch] = time.Now().UTC()
@@ -228,7 +234,7 @@ func syncWorktreeSnapshot(parent context.Context, input *ReviewInput, head strin
 			rmCtx, rmCancel := context.WithTimeout(context.Background(), 15*time.Second)
 			rmErr := c.Call(rmCtx, nil, nil, "branch", "remove", c.project, wtBranch)
 			rmCancel()
-			if rmErr == nil || layerfs.IsCode(rmErr, "NotFound") {
+			if rmErr == nil || layerfs.IsCode(rmErr, "NotFound") || layerfs.IsCode(rmErr, "InvalidInput") {
 				delete(c.ephemeral, wtBranch)
 				c.pendingCompact++
 				_ = c.save()
@@ -254,7 +260,7 @@ func syncWorktreeSnapshot(parent context.Context, input *ReviewInput, head strin
 			rmCtx, rmCancel := context.WithTimeout(context.Background(), 15*time.Second)
 			rmErr := c.Call(rmCtx, nil, nil, "branch", "remove", c.project, wtBranch)
 			rmCancel()
-			removed := rmErr == nil || layerfs.IsCode(rmErr, "NotFound")
+			removed := rmErr == nil || layerfs.IsCode(rmErr, "NotFound") || layerfs.IsCode(rmErr, "InvalidInput")
 			_ = readers.Unlock()
 			if c.recordEphemeralRelease(wtBranch, removed) {
 				go c.collect(opts.LayerFS.SyncDuration())
@@ -427,7 +433,7 @@ func (c *snapshotCache) publish(ctx context.Context, ancestor, sha, name string)
 		from = c.entries[ancestor].Branch
 	}
 	// Only the final fork exposes a c_* name. A failed batch cannot poison retries.
-	staging := "tmp_" + rand.Text()
+	staging := randomBranchName("tmp_")
 	if err := c.Call(ctx, nil, nil, "branch", "fork", c.project, staging, from); err != nil {
 		return err
 	}
@@ -521,7 +527,7 @@ func (c snapshotCache) collect(timeout time.Duration) {
 		sort.Strings(branches)
 		for _, branch := range branches {
 			err := c.Call(ctx, nil, nil, "branch", "remove", c.project, branch)
-			if err != nil && !layerfs.IsCode(err, "NotFound") {
+			if err != nil && !layerfs.IsCode(err, "NotFound") && !layerfs.IsCode(err, "InvalidInput") {
 				break
 			}
 			delete(c.ephemeral, branch)

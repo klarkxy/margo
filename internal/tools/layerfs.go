@@ -515,7 +515,7 @@ func (b *layerfsBackend) PeekFirstNonBlankLine(ctx context.Context, rel string, 
 	if branch != "" {
 		callCtx, cancel := context.WithTimeout(ctx, filepeek.GitTimeout)
 		defer cancel()
-		args := append(b.args("read", "/"+clean, base), "--start-line", "1", "--max-lines", "32")
+		args := append(b.args("read", "/"+clean, base), "--line", "1", "--limit", "32")
 		var page struct {
 			Text   *string
 			Binary bool
