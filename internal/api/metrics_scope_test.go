@@ -110,7 +110,7 @@ func TestRetryMetricsDistinguishRecoveryFromCancellation(t *testing.T) {
 	if status := DescribePull(view, &store.DraftSummary{ID: "unpublished", Status: store.DraftOpen}); status.State != "draft" || status.Attention != "draft" || status.Reason != string(policy.ReasonCanceled) {
 		t.Fatalf("canceled with open draft: %+v", status)
 	}
-	if status := DescribePull(view, &store.DraftSummary{ID: "posted", Status: store.DraftPosted}); status.State != "done" || status.Attention != "" || status.Reason != string(policy.ReasonCanceled) {
+	if status := DescribePull(view, &store.DraftSummary{ID: "posted", Status: store.DraftPosted}); status.State != "skipped" || status.Attention != "" || status.Reason != string(policy.ReasonCanceled) {
 		t.Fatalf("canceled with posted draft: %+v", status)
 	}
 

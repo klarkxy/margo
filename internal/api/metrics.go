@@ -65,8 +65,8 @@ type Metrics struct {
 	TotalJobs         int                  `json:"total_jobs"`
 	DoneJobs          int                  `json:"done_jobs"`
 	ErrorJobs         int                  `json:"error_jobs"`
-	RetryJobs         int                  `json:"retry_jobs,omitempty"`
-	RetrySucceeded    int                  `json:"retry_succeeded,omitempty"`
+	RetryJobs         int                  `json:"retry_jobs,omitempty"`      // Finished automatic retries (Retry > 0).
+	RetrySucceeded    int                  `json:"retry_succeeded,omitempty"` // Finished automatic retries that succeeded.
 	RunningJobs       int                  `json:"running_jobs"`
 	QueuedJobs        int                  `json:"queued_jobs"`
 	CanceledJobs      int                  `json:"canceled_jobs"`

@@ -60,11 +60,8 @@ func DescribePull(v engine.PRView, d *store.DraftSummary) ReviewState {
 		r.State, r.Attention = "failed", "publish"
 	case st == "failed" && canceledRun(v.Current):
 		r.Reason = string(policy.ReasonCanceled)
-		switch {
-		case d != nil && d.Status == store.DraftOpen:
+		if d != nil && d.Status == store.DraftOpen {
 			r.State, r.Attention = "draft", "draft"
-		case d != nil && d.Status == store.DraftPosted:
-			r.State = "done"
 		}
 	case st == "failed":
 		r.State, r.Attention = "failed", "failed"
