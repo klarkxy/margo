@@ -701,7 +701,7 @@ func runRecheckWithCheckpoint(
 		if ownsTurn {
 			resetFailedRecheck(cp, attemptErr, report.Stats)
 		}
-		if shouldStepDownWorkerRetryEffort(attemptErr) {
+		if shouldStepDownWorkerRetryEffort(slot.Client, slot.Model, attemptErr) {
 			forceLowEffort = true
 		}
 		if logger != nil {

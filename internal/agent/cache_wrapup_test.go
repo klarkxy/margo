@@ -3,6 +3,7 @@ package agent
 import (
 	"strings"
 	"testing"
+	"testing/synctest"
 	"unicode/utf8"
 
 	"github.com/klarkxy/margo/internal/llm"
@@ -97,4 +98,102 @@ func TestTrimLatestResultsLeavesFrozenHistoryAndPairingIntact(t *testing.T) {
 	if got := trimToolResultsForWrapUp(msgs, 1, 1200); got < 1200 || len(msgs[0].Parts[0].ToolResult.Content) != 5200 {
 		t.Fatalf("fallback saved %d", got)
 	}
+}
+
+type effortScopedStreamer struct {
+	*fakeStreamer
+	scoped bool
+}
+
+func (s effortScopedStreamer) EffortScopedCache(string) bool { return s.scoped }
+
+func TestEffortScopedWrapUpPreservesEffortAndCachePrefix(t *testing.T) {
+	big := strings.Repeat("first cached tool output\n", 200)
+	newer := strings.Repeat("second tool result\n", 200)
+	first := toolEvents("earlier", `{}`)
+	next := toolEvents("later", `{}`)
+	addUsage := func(events []llm.Event, tokens int) []llm.Event {
+		return append([]llm.Event{{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: tokens}}}, events...)
+	}
+	base := &fakeStreamer{responses: [][]llm.Event{addUsage(first, 1000), addUsage(next, 8800), textEvents("ok", "stop")}}
+	stream := effortScopedStreamer{fakeStreamer: base, scoped: true}
+	cfg := RunConfig{
+		Model: "gpt-5", CheckpointModel: "provider/gpt-5",
+		Effort: "medium", ContextWindow: 11000, MaxTurns: 8,
+		Tools: []Tool{testTool{name: "earlier", schema: `{"type":"object"}`, out: big}, testTool{name: "later", schema: `{"type":"object"}`, out: newer}},
+	}
+	res, err := Run(t.Context(), stream, cfg, []llm.Part{{Text: "review"}})
+	if err != nil || res.Stats.StopReason != StopReasonContextWindow || len(base.requests) != 3 {
+		t.Fatalf("stats=%+v requests=%d err=%v", res.Stats, len(base.requests), err)
+	}
+	last := base.requests[2]
+	if last.Effort != "medium" || last.ToolChoice != llm.ToolChoiceNone || last.MaxTokens != wrapUpMaxTokens(cfg.ContextWindow) {
+		t.Fatalf("effort-scoped wrap-up changed effort=%q choice=%q max=%d", last.Effort, last.ToolChoice, last.MaxTokens)
+	}
+	if got := last.Messages[2].Parts[0].ToolResult.Content; got != big {
+		t.Fatal("rewrote cached first response")
+	}
+}
+
+func TestEffortScopedStreamDropRetryPreservesEffortAndAvoidsDegradedLatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var saved []TurnCheckpoint
+		base := &fakeStreamer{responses: [][]llm.Event{
+			{{Kind: llm.EventDone, StopReason: "stop"}}, // empty drop on turn 1
+			toolEvents("read_file", `{"path":"a.go"}`),  // retry succeeds
+			textEvents("done", "stop"),                  // turn 2 must still keep "high"
+		}}
+		stream := effortScopedStreamer{fakeStreamer: base, scoped: true}
+		cfg := runCfg()
+		cfg.Model = "claude-sonnet-4-5"
+		cfg.Effort = "high"
+		cfg.OnCheckpoint = func(cp TurnCheckpoint) { saved = append(saved, cp) }
+		res, err := Run(t.Context(), stream, cfg, []llm.Part{{Text: "review"}})
+		if err != nil || res.Text != "done" || res.Stats.StreamDrops != 1 || len(base.requests) != 3 {
+			t.Fatalf("requests=%d stats=%+v err=%v", len(base.requests), res.Stats, err)
+		}
+		for i, req := range base.requests {
+			if req.Effort != "high" {
+				t.Fatalf("req[%d].Effort = %q, want high", i, req.Effort)
+			}
+		}
+		if len(saved) == 0 || saved[len(saved)-1].DegradedEffortCap != "" {
+			t.Fatalf("expected empty DegradedEffortCap on effort-scoped checkpoint, got %+v", saved)
+		}
+
+		// Legacy checkpoint with DegradedEffortCap="low" must not downgrade an effort-scoped endpoint.
+		resumeBase := &fakeStreamer{responses: [][]llm.Event{textEvents("resumed", "stop")}}
+		resumeStream := effortScopedStreamer{fakeStreamer: resumeBase, scoped: true}
+		cp := saved[len(saved)-1]
+		cp.DegradedEffortCap = "low"
+		cfg.OnCheckpoint = nil
+		cfg.Resume = &cp
+		res, err = Run(t.Context(), resumeStream, cfg, []llm.Part{{Text: "review"}})
+		if err != nil || res.Text != "resumed" || len(resumeBase.requests) != 1 || resumeBase.requests[0].Effort != "high" {
+			t.Fatalf("resumed effort-scoped run downgraded effort: reqs=%+v err=%v", resumeBase.requests, err)
+		}
+	})
+}
+
+func TestEffortScopedTextCompletionRetryPreservesEffort(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		base := &fakeStreamer{responses: [][]llm.Event{
+			textEvents("cut", "stop"),
+			{{Kind: llm.EventDone, StopReason: "stop"}},
+			textEvents("complete", "stop"),
+		}}
+		stream := effortScopedStreamer{fakeStreamer: base, scoped: true}
+		cfg := runCfg()
+		cfg.Model, cfg.Effort = "gpt-5", "high"
+		cfg.TextCompletion = &TextCompletion{Prompt: "Finish.", Incomplete: func(text string, _ llm.Usage) bool { return text == "cut" }}
+		res, err := Run(t.Context(), stream, cfg, []llm.Part{{Kind: llm.PartText, Text: "Survey."}})
+		if err != nil || len(base.requests) != 3 || res.Text != "complete" || res.Stats.StreamDrops != 1 {
+			t.Fatalf("requests=%d stats=%+v err=%v", len(base.requests), res.Stats, err)
+		}
+		for i, req := range base.requests {
+			if req.Effort != "high" {
+				t.Fatalf("req[%d].Effort = %q, want high", i, req.Effort)
+			}
+		}
+	})
 }

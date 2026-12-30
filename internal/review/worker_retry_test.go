@@ -493,3 +493,72 @@ func TestRecheckWorkerRetriesInPassAndSucceeds(t *testing.T) {
 		t.Fatalf("rechecks = %+v", res.Rechecks)
 	}
 }
+
+type effortScopedWorkerStreamer struct {
+	*scriptedStreamer
+}
+
+func (effortScopedWorkerStreamer) EffortScopedCache(string) bool { return true }
+
+func TestEffortScopedWorkerRetryPreservesEffortAfterStreamBreaker(t *testing.T) {
+	restore := SetWorkerRetryDelaysForTest([]time.Duration{time.Millisecond})
+	defer restore()
+
+	breaker := &llm.StreamBreakerError{Drops: 3, Cause: &llm.StreamClosedError{Truncated: true}}
+	if shouldStepDownWorkerRetryEffort(&llm.Client{Provider: llm.Provider{Protocol: llm.ProtocolOpenAIResponses}}, "gpt-5", breaker) {
+		t.Fatal("Responses client must not step down effort on StreamBreakerError")
+	}
+	if shouldStepDownWorkerRetryEffort(&llm.Client{Provider: llm.Provider{Protocol: llm.ProtocolAnthropic}}, "claude-sonnet-4-5", breaker) {
+		t.Fatal("Anthropic client must not step down effort on StreamBreakerError")
+	}
+	if !shouldStepDownWorkerRetryEffort(&llm.Client{Provider: llm.Provider{Protocol: llm.ProtocolOpenAIChat}}, "gateway/model", breaker) {
+		t.Fatal("OpenAI Chat client should still step down effort on StreamBreakerError")
+	}
+
+	var mu sync.Mutex
+	var dirEfforts []string
+	var dirCalls int
+	client := effortScopedWorkerStreamer{&scriptedStreamer{fn: func(_ context.Context, req llm.Request) ([]llm.Event, error) {
+		var prompt strings.Builder
+		for _, msg := range req.Messages {
+			for _, p := range msg.Parts {
+				prompt.WriteString(p.Text)
+			}
+		}
+		switch {
+		case strings.Contains(prompt.String(), "plan the review"):
+			return terminalEvents("", `{"directions":[{"name":"d1","focus":"check x","questions":["q1?"]}]}`), nil
+		case strings.Contains(prompt.String(), "review direction 1"):
+			mu.Lock()
+			dirCalls++
+			call := dirCalls
+			dirEfforts = append(dirEfforts, req.Effort)
+			mu.Unlock()
+			if call == 1 {
+				return nil, breaker
+			}
+			return terminalEvents("", `{"findings":[]}`), nil
+		default:
+			return terminalEvents("", "1. Purpose\nCheck x.\n2. Facts\nx.go:1.\n3. Open questions\nNone."), nil
+		}
+	}}}
+
+	res, err := Run(t.Context(), Options{
+		Input:         surveyTestInput(t),
+		Client:        client,
+		Model:         "gpt-5",
+		EndpointModel: "openai/gpt-5",
+		Effort:        "high",
+		Plan:          "survey",
+		Checkpoints:   NewCheckpointStore(t.TempDir()),
+		WorkerRetries: 1,
+	})
+	if err != nil || len(res.IncompleteDirections) != 0 {
+		t.Fatalf("Run failed: err=%v incomplete=%v", err, res.IncompleteDirections)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(dirEfforts) != 2 || dirEfforts[0] != "high" || dirEfforts[1] != "high" {
+		t.Fatalf("dirEfforts = %v, want [high high]", dirEfforts)
+	}
+}

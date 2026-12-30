@@ -29,6 +29,13 @@ type Streamer interface {
 	Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error]
 }
 
+// EffortScopedCache reports whether this provider partitions cache entries
+// by reasoning effort. Other streamers keep the ordinary stage policy.
+func EffortScopedCache(client Streamer, model string) bool {
+	c, ok := client.(interface{ EffortScopedCache(string) bool })
+	return ok && c.EffortScopedCache(model)
+}
+
 // StableToolChoiceCache reports whether switching tool_choice to "none"
 // invalidates the provider's prompt cache. When true, the agent enforces
 // disabled tools client-side while keeping wire tool_choice stable.
@@ -314,6 +321,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 
 	defs := toolDefs(cfg.Tools)
 	outputLimit := defaultOutputLimit(client, cfg.ContextWindow, cfg.Model)
+	effortScoped := EffortScopedCache(client, cfg.Model)
 	stableToolChoice := StableToolChoiceCache(client, cfg.Model)
 	streamClient := client
 	if outputLimit > 0 {
@@ -349,17 +357,19 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			wireToolChoice = llm.ToolChoiceNone
 		}
 		turnEffort := cfg.Effort
-		if degradedEffortCap != "" {
+		if degradedEffortCap != "" && !effortScoped {
 			turnEffort = capEffortToLow(turnEffort)
 		}
 		turnMaxTokens := outputLimit
 		if contextFuseActive {
-			// Reduce effort during context-limit wrap-up while keeping bounded
-			// output limits.
-			if outputLimit > 0 {
-				turnEffort = capEffortToLow(turnEffort)
-			} else {
-				turnEffort = ""
+			// Preserve effort on effort-scoped caches; otherwise reduce it
+			// while keeping bounded output limits.
+			if !effortScoped {
+				if outputLimit > 0 {
+					turnEffort = capEffortToLow(turnEffort)
+				} else {
+					turnEffort = ""
+				}
 			}
 		}
 		if contextFuseActive || completingText {
@@ -454,6 +464,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			canFailover: cfg.CanFailover, first: fireFirstResp, event: onStreamEvent, retry: onStreamRetry,
 			failedUsage: onFailedUsage, logger: cfg.Logger, totalDrops: &stats.StreamDrops,
 			maxConsecutiveDrops: cfg.MaxConsecutiveStreamDrops, degradedEffortCap: &degradedEffortCap,
+			keepEffort: effortScoped,
 		})
 		deltaUsage.Add(retryUsage)
 
@@ -549,7 +560,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 				return Result{Messages: messages, Stats: resultStats()}, errRepairWindow
 			}
 			if cfg.TextCompletion != nil {
-				if degradedEffortCap != "" {
+				if degradedEffortCap != "" && !effortScoped {
 					req.Effort = capEffortToLow(req.Effort)
 				}
 				if reason := prepareTextCompletion(client, &cfg, turn, cumulativeUsage().Total(), lastPromptTokens, req, next); reason != StopReasonNone {
