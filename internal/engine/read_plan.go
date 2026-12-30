@@ -115,18 +115,18 @@ func (e *Engine) nextAction(pr *prState, d policy.Decision, now time.Time) polic
 	if pr.running != nil || d.Action == policy.ActionIdle || d.Action == policy.ActionWait && !d.NeedChecks && d.At.IsZero() && d.Reason != policy.ReasonVerificationPending {
 		return d
 	}
-	if d.Trigger == policy.TriggerManual && d.Action == policy.ActionRun {
+	if (d.Trigger == policy.TriggerManual || d.Trigger == policy.TriggerBatchRetry) && d.Action == policy.ActionRun {
 		// An account-bound request can outlive a queue wait or daemon restart.
 		req := e.book.Request(pr.key)
 		if req != nil && req.ID == d.RequestID && req.AwaitingAccount && !e.matchesRequestOwner(pr, req) {
 			d.Action, d.Reason, d.ClearRequest = policy.ActionIdle, policy.ReasonCanceled, true
 			return d
 		}
-		if req != nil && req.ID == d.RequestID && req.ReviewAccount() != "" {
+		if owner := confirmedReviewAccount(req); owner != "" && req.ID == d.RequestID {
 			if login := e.requestLogin(req); login == "" {
 				d.Action, d.Reason, d.At = policy.ActionWait, policy.ReasonIdentityUnknown, time.Time{}
 				return d
-			} else if !strings.EqualFold(req.ReviewAccount(), login) {
+			} else if !strings.EqualFold(owner, login) {
 				d.Action, d.Reason, d.ClearRequest = policy.ActionIdle, policy.ReasonCanceled, true
 				return d
 			}

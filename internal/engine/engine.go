@@ -74,6 +74,7 @@ type Progress struct{ Stage, Head string }
 type ExecResult struct {
 	retryIfTime    *review.IncompleteRetryableError
 	endpointLimits map[string]error
+	failoverLimits map[string]error
 	rejected       map[state.RecheckKey]bool
 	closedRequests map[int64]bool
 	RecheckInput   []followup.Recheck
@@ -98,7 +99,9 @@ type Executor interface {
 }
 
 type Publisher interface {
-	AutoPost(ctx context.Context, draftID string, allow func(gh.PR) bool) state.Publication
+	// Supply the live pull and a strict config read at the point of publication.
+	// Both must pass the engine's gate before creating an automatic intent.
+	AutoPost(ctx context.Context, draftID string, allow func(gh.PR, store.Config) bool) state.Publication
 	Reconcile(ctx context.Context, draftID, intentID string) error
 }
 
@@ -149,6 +152,8 @@ type runningAttempt struct {
 	target          *targetJob
 	lane            *review.PoolLane
 	version         pullVersion
+	pendingScope    uint64 // Only for the pending-reply read after review directions finish.
+	pendingRevoked  bool
 	attempt         Attempt
 	cancel          context.CancelFunc
 	startedAt       time.Time

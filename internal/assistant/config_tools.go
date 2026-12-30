@@ -634,14 +634,7 @@ func (s *toolSession) toolManageModels(ctx context.Context, msgID, toolID string
 			return errOutcome(fmt.Errorf("invalid model reference %q", p.Model))
 		}
 		hasEdits := p.MaxConcurrency != nil || p.Effort != nil || p.IdleTimeout != nil || p.Protocol != nil
-		base, exists := next.Models[m]
-		if !exists && hasEdits {
-			// Follow store's runtime lookup so creating an exact key preserves
-			// effective string overrides unless the fallback key is also being removed.
-			if inherited, source := store.EffectiveModelSettings(next, m); source != "" && source != remove {
-				base.Protocol, base.Effort, base.IdleTimeout = inherited.Protocol, inherited.Effort, inherited.IdleTimeout
-			}
-		}
+		base := next.Models[m]
 		settings := base
 		if p.MaxConcurrency != nil {
 			settings.MaxConcurrency = *p.MaxConcurrency
@@ -660,8 +653,9 @@ func (s *toolSession) toolManageModels(ctx context.Context, msgID, toolID string
 			delete(next.Models, remove)
 		}
 		if p.MaxConcurrency != nil && *p.MaxConcurrency == 0 {
-			// Check the candidate config with store's runtime resolver so an
-			// explicit clear never silently falls back to another active key.
+			// For qualified/escaped selections, block clearing when another active
+			// key would still cap concurrency (bare keys may clear their shared cap
+			// independently of provider-specific overrides).
 			if limit, source := store.ModelConcurrencyFallback(next, m); limit > 0 {
 				return errOutcome(fmt.Errorf("cannot clear max_concurrency for %q: models[%q] would still limit it to %d; changing that key may affect other models", m, source, limit))
 			}

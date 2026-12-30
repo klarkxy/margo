@@ -66,6 +66,8 @@ type Metrics struct {
 	TotalJobs         int                  `json:"total_jobs"`
 	DoneJobs          int                  `json:"done_jobs"`
 	ErrorJobs         int                  `json:"error_jobs"`
+	RetryJobs         int                  `json:"retry_jobs,omitempty"`      // Finished automatic retries (Retry > 0).
+	RetrySucceeded    int                  `json:"retry_succeeded,omitempty"` // Finished automatic retries that succeeded.
 	RunningJobs       int                  `json:"running_jobs"`
 	QueuedJobs        int                  `json:"queued_jobs"`
 	CanceledJobs      int                  `json:"canceled_jobs"`
@@ -94,13 +96,19 @@ type PerfTotals struct {
 	SysCPUPeak    float64 `json:"sys_cpu_peak"`
 }
 
-func outcomeClass(outcome string) string {
-	switch outcome {
+func outcomeClass(attempt *engine.AttemptView) string {
+	if attempt == nil {
+		return "running"
+	}
+	if attempt.Canceled() {
+		return "canceled"
+	}
+	switch attempt.Outcome {
 	case state.OutcomeSucceeded:
 		return "done"
 	case state.OutcomeFailed, state.OutcomeTimedOut:
 		return "error"
-	case state.OutcomeStopped, state.OutcomeSuperseded, state.OutcomeInterrupted:
+	case state.OutcomeSuperseded, state.OutcomeInterrupted:
 		return "canceled"
 	default:
 		return "running"
@@ -280,7 +288,7 @@ func buildMetricsForWindow(attempts []engine.AttemptView, snap *engine.Snapshot,
 	var recent []RunMetric
 
 	for _, a := range attempts {
-		class := outcomeClass(a.Outcome)
+		class := outcomeClass(&a)
 		m.TotalJobs++
 		switch class {
 		case "done":
@@ -293,6 +301,12 @@ func buildMetricsForWindow(attempts []engine.AttemptView, snap *engine.Snapshot,
 			m.RunningJobs++
 		}
 		finished := class == "done" || class == "error"
+		if finished && a.Retry > 0 {
+			m.RetryJobs++
+			if class == "done" {
+				m.RetrySucceeded++
+			}
+		}
 		if a.Usage != nil {
 			m.UsageJobs++
 			if finished {

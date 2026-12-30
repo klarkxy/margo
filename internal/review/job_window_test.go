@@ -8,6 +8,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/klarkxy/margo/internal/agent"
 	"github.com/klarkxy/margo/internal/llm"
 )
 
@@ -164,4 +165,32 @@ func TestServiceWindowDoesNotRestoreActiveTime(t *testing.T) {
 		}
 		b.stop()
 	})
+}
+
+func TestActiveBudgetExhaustedMapsToReviewTimeout(t *testing.T) {
+	parent, cancelParent := context.WithCancel(t.Context())
+	defer cancelParent()
+	ctx, cancel := context.WithCancelCause(parent)
+	defer cancel(nil)
+	b := newTimeBudget(parent, 30*time.Second, cancel)
+	defer b.close()
+	budgetCtx := context.WithValue(ctx, budgetKey{}, b)
+
+	// Even before the budget timer's cancellation callback runs, an active
+	// budget exhaustion from silent retry backoff must map to ErrReviewTimeout
+	// so completed directions can be kept as a fallback draft.
+	mapped := timeoutError(budgetCtx, agent.ErrActiveBudgetExhausted, 30*time.Second)
+	if !errors.Is(mapped, ErrReviewTimeout) || errors.Is(mapped, context.DeadlineExceeded) {
+		t.Fatalf("mapped = %v, want ErrReviewTimeout", mapped)
+	}
+	if !canKeepCompletedDirections([]reviewerOutcome{{}, {err: mapped}}) {
+		t.Fatalf("expected mapped error %v to allow keeping completed directions", mapped)
+	}
+
+	// If the caller's parent context was canceled, preserve the original error.
+	cancelParent()
+	preserved := timeoutError(budgetCtx, agent.ErrActiveBudgetExhausted, 30*time.Second)
+	if !errors.Is(preserved, agent.ErrActiveBudgetExhausted) || errors.Is(preserved, ErrReviewTimeout) {
+		t.Fatalf("preserved = %v, want original ErrActiveBudgetExhausted", preserved)
+	}
 }

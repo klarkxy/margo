@@ -92,14 +92,14 @@ func (a *App) trialScope(t *reviewTrial) {
 	if t.key == "" {
 		return
 	}
-	ui.DynamicOn(func() [2]bool { a.watch(); return [2]bool{t.target.AttemptID != "", t.rule >= 0} }, func(opts [2]bool) {
+	ui.DynamicOn(func() [3]bool { a.watch(); return [3]bool{t.baseReady, t.target.AttemptID != "", t.rule >= 0} }, func(opts [3]bool) {
 		ui.Row().Style(fillW, s.Wrap(true), s.Gap(sp2), s.Align(s.Center)).Children(func() {
 			var labels, modes []string
 			for _, v := range []struct {
 				mode, label string
 				show        bool
 			}{
-				{trialInspect, "trial.effective", true}, {trialOnce, "trial.once", opts[0]}, {trialRepo, "trial.repo", true}, {trialRule, "trial.rule", opts[1]},
+				{trialInspect, "trial.effective", true}, {trialOnce, "trial.once", opts[0] && opts[1]}, {trialRepo, "trial.repo", opts[0]}, {trialRule, "trial.rule", opts[0] && opts[2]},
 			} {
 				if !v.show {
 					continue

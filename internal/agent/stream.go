@@ -34,8 +34,9 @@ func (r *retryInfo) observe(next func(llm.Event)) func(llm.Event) {
 		case llm.EventReasoningDelta:
 			delta := ev.Text
 			if block := ev.Reasoning; block != nil {
+				output = block.SignatureDelta != "" || block.EncryptedContent != ""
 				if block.Complete {
-					output = block.Text != ""
+					output = output || block.Text != "" || block.Signature != ""
 					delta = ""
 				} else if block.TextDelta != "" {
 					delta = block.TextDelta
@@ -44,7 +45,8 @@ func (r *retryInfo) observe(next func(llm.Event)) func(llm.Event) {
 			r.reasoningBytes += len(delta)
 			output = output || delta != ""
 		case llm.EventToolCallStart:
-			output = ev.ToolCall != nil
+			c := ev.ToolCall
+			output = c != nil && (c.ID != "" || c.Name != "" || c.Args != "")
 		case llm.EventToolCallArgsDelta:
 			if ev.ToolCall != nil && ev.ToolCall.Args != "" {
 				r.argBytes += len(ev.ToolCall.Args)

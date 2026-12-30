@@ -541,6 +541,31 @@ func TestExplainConfigUnknownWhenAuthorOrRoleOmitted(t *testing.T) {
 	if byKey["review.decision"].Value != "unknown" || byKey["review.decision"].Source != "role_unknown" {
 		t.Fatalf("missing role should report unknown, got %+v", byKey["review.decision"])
 	}
+
+	// Action is decided (rule 0 definitively fails who: me, rule 2 matches),
+	// while rule 1 is an actionless auto_post override with missing role.
+	cfgOverride := DefaultConfig()
+	cfgOverride.GitHub.User = "reviewer"
+	cfgOverride.Watch.AutoPost = true
+	cfgOverride.Routes = []RouteConfig{
+		{Authors: []string{"MEMBER"}, Who: []string{RouteWhoMe}, Action: RouteActionSkip},
+		{Authors: []string{"MEMBER"}, AutoPost: boolPtr(false)},
+		{Action: RouteActionReview},
+	}
+	rows, err = ExplainConfig(cfgOverride, ExplainScope{RepoName: "acme/app", Author: "contributor", Me: "reviewer"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	byKey = map[string]EffectiveSetting{}
+	for _, r := range rows {
+		byKey[r.Key] = r
+	}
+	if byKey["review.decision"].Value != RouteActionReview {
+		t.Fatalf("review.decision = %+v, want review", byKey["review.decision"])
+	}
+	if byKey["review.auto_post"].Value != "unknown" || byKey["review.auto_post"].Source != "role_unknown" {
+		t.Fatalf("uncertain actionless auto_post override should report unknown (role_unknown), got %+v", byKey["review.auto_post"])
+	}
 }
 
 func TestAutoPostMayExpandModelOnlyRuleAndWhoUnknownFallthrough(t *testing.T) {

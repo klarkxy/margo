@@ -98,7 +98,7 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 		e.indexFinishedAttempt(pr, view)
 		pr.summaries = append(pr.summaries, policy.AttemptSummary{
 			ID: view.ID, Head: view.Head, Trigger: view.Trigger, Retry: view.Retry,
-			RequestID: view.RequestID, FreshPending: ev.FreshPending,
+			RequestID: view.RequestID, FreshPending: ev.FreshPending, RetryNotBefore: ev.RetryNotBefore,
 			Outcome: view.Outcome, UserCanceled: ev.UserCanceled, ErrorClass: view.ErrorClass,
 			StartedAt: view.StartedAt, FinishedAt: view.FinishedAt, JobTimeout: view.jobTimeout,
 		})

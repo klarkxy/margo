@@ -62,6 +62,9 @@ func TestProbePRsRequiresPositiveClosureEvidence(t *testing.T) {
 	if p := ClassifyPR(k1, gh.PR{}, context.DeadlineExceeded); p.State != ProbeUnknown || p.Reason != "timeout" {
 		t.Fatalf("timeout: %+v", p)
 	}
+	if p := ClassifyPR(k1, gh.PR{BaseRepo: "o/r", Number: 1, State: "open", HeadSHA: "abc def"}, nil); p.State != ProbeUnknown || p.Reason != "invalid_state" {
+		t.Fatalf("whitespace head sha: %+v, want unknown invalid_state", p)
+	}
 
 	for key, want := range map[state.PRKey]ProbeState{k1: ProbeClosed, k2: ProbeUnknown, k3: ProbeOpen, k4: ProbeUnknown} {
 		if p := probed[key]; p.State != want || p.Reason == "" {
