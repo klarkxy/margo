@@ -383,3 +383,290 @@ func TestRemoveFilteredFailuresAndNeighbor(t *testing.T) {
 		t.Fatalf("failed to restore all: removed=%d failed=%d", len(app.snap.removed), app.snap.queueStats().counts[queueFailed])
 	}
 }
+
+func TestRemovePreservesMarkerAcrossRestartFallbackAndRequestCompletion(t *testing.T) {
+	client := sampleClient()
+	// PR moved to head bbb222 while Last still points to older failed attempt on aaa111.
+	client.prs[1].Head = "bbb222"
+	client.prs[1].Last.Head = "aaa111"
+	app := newTestApp(client)
+	app.drain()
+	var target PRItem
+	for _, it := range app.snap.Items {
+		if it.Key == client.prs[1].Key.String() {
+			target = it
+			break
+		}
+	}
+	if err := app.saveRemoval(app.identity(), []PRItem{target}, false); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate service restart before re-observing PR: View.Head is empty, Last still points to att-fail.
+	client.mu.Lock()
+	client.prs[1].Head = ""
+	client.mu.Unlock()
+	if _, err := app.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	app.drain()
+	if !app.snap.isRemoved(target) || len(app.snap.removed) == 0 {
+		t.Fatalf("restart fallback cleared removal marker: %+v", app.snap.removed)
+	}
+
+	// Simulate removing a PR while a follow-up recheck is running alongside Last,
+	// then the recheck finishes leaving Last intact.
+	recheckItem := target
+	recheckItem.View.Head = "bbb222"
+	recheckItem.View.Running = &engine.AttemptView{ID: "att-recheck", Head: "bbb222"}
+	if err := app.saveRemoval(app.identity(), []PRItem{recheckItem}, false); err != nil {
+		t.Fatal(err)
+	}
+	afterRecheck := recheckItem
+	afterRecheck.View.Running = nil
+	if !app.snap.isRemoved(afterRecheck) {
+		t.Fatal("finishing recheck invalidated removal of PR with prior Last attempt")
+	}
+
+	// Simulate removing a queued request R, then R completes as Last with RequestID=R.
+	queued := target
+	queued.View.Head = "ccc333"
+	queued.View.Last = nil
+	queued.View.Request = &state.Request{ID: "req-42"}
+	if err := app.saveRemoval(app.identity(), []PRItem{queued}, false); err != nil {
+		t.Fatal(err)
+	}
+	finished := queued
+	finished.View.Request = nil
+	finished.View.Last = &engine.AttemptView{ID: "att-from-req-42", Head: "ccc333", RequestID: "req-42"}
+	if !app.snap.isRemoved(finished) {
+		t.Fatal("same request completion resurfaced removed PR")
+	}
+}
+
+func TestResurfacedDraftEmitsPostedNotificationAndRestoreSuppressesOldDuringPartialPoll(t *testing.T) {
+	client := sampleClient()
+	app := newTestApp(client)
+	app.drain()
+	var draftItem PRItem
+	for _, it := range app.snap.Items {
+		if it.Key == "example/chat#7" {
+			draftItem = it
+			break
+		}
+	}
+	if err := app.saveRemoval(app.identity(), []PRItem{draftItem}, false); err != nil {
+		t.Fatal(err)
+	}
+	// Draft is published with reconciliation needed -> resurfaces and must emit EventDraftPosted.
+	client.mu.Lock()
+	client.drafts[0].Status = store.DraftPosted
+	client.drafts[0].HasPublishIntent = true
+	client.drafts[0].PublishIntentID = "intent-posted"
+	client.mu.Unlock()
+	events, err := app.Refresh(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	app.drain()
+	foundPosted := false
+	for _, ev := range events {
+		if _, ok := ev.(EventDraftPosted); ok {
+			foundPosted = true
+		}
+	}
+	if !foundPosted {
+		t.Fatalf("expected EventDraftPosted on resurfaced draft, got %v", events)
+	}
+
+	// Restart with a removed open draft, then restore while a concurrent partial poll made a.last non-current.
+	client2 := sampleClient()
+	path := filepath.Join(t.TempDir(), "tray.json")
+	if err := SavePrefs(path, Prefs{
+		Theme: "system",
+		Removed: map[string]map[string]removedPR{
+			"reviewer": {"example/chat#7": {Head: "aaa111", Attempt: "att-ready", Draft: "draft-chat-7", At: time.Now().Add(-time.Minute)}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	app2 := NewApp(client2)
+	app2.BindPrefsFile(path)
+	app2.SetWindowVisible(true)
+	if _, err := app2.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	app2.drain()
+	var removedDraft PRItem
+	for _, it := range app2.snap.Items {
+		if it.Key == "example/chat#7" {
+			removedDraft = it
+			break
+		}
+	}
+	// Simulate concurrent partial poll failure making a.last non-current right before restore saves.
+	app2.mu.Lock()
+	partial := *app2.last
+	partial.DraftErr = errors.New("transient")
+	app2.last = &partial
+	app2.mu.Unlock()
+	if err := app2.saveRemoval(app2.identity(), []PRItem{removedDraft}, true); err != nil {
+		t.Fatal(err)
+	}
+	if events, err := app2.Refresh(t.Context()); err != nil || len(events) != 0 {
+		t.Fatalf("restoring during partial poll replayed old notification: events=%v err=%v", events, err)
+	}
+}
+
+func TestRemoveHistoryVisibilityAndOwnedManualReviewAfterRestart(t *testing.T) {
+	client := sampleClient()
+	path := filepath.Join(t.TempDir(), "tray.json")
+	app := NewApp(client)
+	app.BindPrefsFile(path)
+	app.SetWindowVisible(true)
+	if _, err := app.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	app.drain()
+
+	// 1. Unattributed history row in acme/web-app must be hidden from Trash when repo loses access.
+	unownedKey := mustKey("acme/web-app#901")
+	unowned := PRItem{Historical: true, Key: unownedKey.String(), Repo: unownedKey.FullName(), Number: unownedKey.Number,
+		View: engine.PRView{Key: unownedKey, Head: "h1", Last: &engine.AttemptView{ID: "old-1"}}}
+	app.prs.history.rows = []PRItem{unowned}
+	if err := app.saveRemoval(app.identity(), []PRItem{unowned}, false); err != nil {
+		t.Fatal(err)
+	}
+	// 2. Owned out-of-inventory manual review must survive restart in Trash.
+	manualKey := mustKey("other/manual#7")
+	manual := PRItem{Historical: true, Key: manualKey.String(), Repo: manualKey.FullName(), Number: manualKey.Number,
+		View: engine.PRView{Key: manualKey, Head: "h2", Last: &engine.AttemptView{ID: "man-1", ReviewLogin: "reviewer"}}}
+	if err := app.saveRemoval(app.identity(), []PRItem{manual}, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Revoke access to Acme/Web-App on same login without resetting history cache.
+	client.mu.Lock()
+	client.inventory.Repos[0].ReadPulls = "no_access"
+	client.mu.Unlock()
+	if _, err := app.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	app.drain()
+	got := app.removedItems()
+	if len(got) != 1 || got[0].Key != manual.Key {
+		t.Fatalf("expected only owned manual item in trash after repo revoke, got %v", got)
+	}
+
+	// Restart fresh (history cache empty): owned out-of-inventory manual review must still appear in Trash.
+	restarted := NewApp(client)
+	restarted.BindPrefsFile(path)
+	restarted.SetWindowVisible(true)
+	if _, err := restarted.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	restarted.drain()
+	got = restarted.removedItems()
+	if len(got) != 1 || got[0].Key != manual.Key {
+		t.Fatalf("owned manual review lost from trash after restart: %v", got)
+	}
+}
+
+func TestRemoveInvalidatesBatchPreviewAndHandlesPrefsConflictAndUnavailable(t *testing.T) {
+	client := sampleClient()
+	app, window := newWindow(t, client)
+	b := sampleBatch(app)
+	// Match att-fail on acme/web-app#4616.
+	b.preview.Items[0].AttemptID = "att-fail"
+	app.prs.batch = b
+	if !app.batchValid(app.prs.batch) {
+		t.Fatal("expected batch preview valid before removal")
+	}
+	var failedItem PRItem
+	for _, it := range app.snap.Items {
+		if it.Key == "acme/web-app#4616" {
+			failedItem = it
+			break
+		}
+	}
+	if err := app.saveRemoval(app.identity(), []PRItem{failedItem}, false); err != nil {
+		t.Fatal(err)
+	}
+	if app.batchValid(app.prs.batch) {
+		t.Fatal("batch preview stayed valid after selected PR was removed")
+	}
+
+	// Trash query with no matches must not claim entire Trash is empty in detail pane.
+	showScope(app, queueRemoved)
+	app.prs.query = "nonexistent-pr"
+	syncFrame(app, window)
+	if window.HasText(app.T("remove.empty")) {
+		t.Fatalf("filtered empty trash wrongly displayed remove.empty: %q", window.Texts())
+	}
+
+	// Concurrent prefs file change during restore must not falsely report restored.
+	path := filepath.Join(t.TempDir(), "tray.json")
+	app2, window2 := newWindow(t, sampleClient())
+	app2.BindPrefsFile(path)
+	item, _ := app2.selectedPR()
+	if err := app2.saveRemoval(app2.identity(), []PRItem{item}, false); err != nil {
+		t.Fatal(err)
+	}
+	showScope(app2, queueRemoved)
+	syncFrame(app2, window2)
+	app2.askRemoval([]PRItem{item}, true)
+	dialog := app2.prs.removal
+	// Externally update marker timestamp in tray.json before confirming restore.
+	prefs, err := LoadPrefs(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mark := prefs.Removed["reviewer"][item.Key]
+	mark.At = mark.At.Add(time.Minute)
+	prefs.Removed["reviewer"][item.Key] = mark
+	if err := SavePrefs(path, prefs); err != nil {
+		t.Fatal(err)
+	}
+	app2.applyRemoval(dialog)
+	if !app2.snap.isRemoved(item) {
+		t.Fatal("conflicting newer marker was deleted")
+	}
+
+	// BindPrefsUnavailable must fail removal instead of silently succeeding in memory.
+	app3 := newTestApp(sampleClient())
+	app3.drain()
+	app3.BindPrefsUnavailable(errors.New("config dir unavailable"))
+	if err := app3.saveRemoval(app3.identity(), []PRItem{failedItem}, false); err == nil {
+		t.Fatal("expected error when prefs storage is unavailable")
+	}
+	if app3.snap.isRemoved(failedItem) {
+		t.Fatal("unavailable prefs mutated memory state")
+	}
+}
+
+func TestRemoveCancelPersistsAcrossTransientAccountEpochChange(t *testing.T) {
+	client := sampleClient()
+	app, window := newWindow(t, client)
+	path := filepath.Join(t.TempDir(), "tray.json")
+	app.BindPrefsFile(path)
+	showScope(app, queueRunning)
+	syncFrame(app, window)
+	item, _ := app.selectedPR()
+	app.askRemoval([]PRItem{item}, false)
+	dialog := app.prs.removal
+	dialog.stop = true
+	app.prs.removal = removalDialog{}
+	app.applyRemoval(dialog)
+	// Bump accountEpoch transiently before the action callback drains.
+	next := *app.snap
+	next.accountEpoch++
+	next.accountPending = true
+	app.snap = &next
+	settle(t, app, func() bool { return !app.isBusy("pr.action") })
+	prefs, err := LoadPrefs(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := prefs.Removed["reviewer"][item.Key]; !ok {
+		t.Fatalf("canceled PR was not saved to Trash after transient accountEpoch bump: %+v", prefs.Removed)
+	}
+}

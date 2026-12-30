@@ -17,10 +17,12 @@ const queueRemoved queueScope = "queue.removed"
 type removedPR struct {
 	Head             string    `json:"head,omitempty"`
 	Attempt          string    `json:"attempt,omitempty"`
+	LastAttempt      string    `json:"last_attempt,omitempty"`
 	Request          string    `json:"request,omitempty"`
 	Draft            string    `json:"draft,omitempty"`
 	Receipt          string    `json:"receipt,omitempty"`
 	PublicationError bool      `json:"publication_error,omitempty"`
+	Owned            bool      `json:"owned,omitempty"`
 	At               time.Time `json:"at"`
 }
 
@@ -33,6 +35,9 @@ func removalKey(item PRItem) removedPR {
 		}
 	}
 	if running := item.View.Running; running != nil {
+		if mark.Attempt != "" && mark.Attempt != running.ID {
+			mark.LastAttempt = mark.Attempt
+		}
 		mark.Attempt = running.ID
 	}
 	if request := item.View.Request; request != nil {
@@ -49,6 +54,22 @@ func removalKey(item PRItem) removedPR {
 	return mark
 }
 
+func itemLogin(item PRItem) string {
+	if login := attemptLogin(item.View.Running); login != "" {
+		return login
+	}
+	if login := attemptLogin(item.View.Last); login != "" {
+		return login
+	}
+	if item.Draft != nil && item.Draft.ReviewLogin != "" {
+		return item.Draft.ReviewLogin
+	}
+	if item.View.Request != nil && item.View.Request.BatchAccount != "" {
+		return item.View.Request.BatchAccount
+	}
+	return ""
+}
+
 func (s *Snapshot) withRemoved(all map[string]map[string]removedPR) *Snapshot {
 	var current map[string]removedPR
 	if login := s.login(); login != "" && !s.accountPending {
@@ -62,13 +83,25 @@ func (s *Snapshot) withRemoved(all map[string]map[string]removedPR) *Snapshot {
 	return &copy
 }
 
+func (mark removedPR) matchesAttempt(id string) bool {
+	return id != "" && (id == mark.Attempt || id == mark.LastAttempt)
+}
+
 func (s *Snapshot) isRemoved(item PRItem) bool {
 	mark, found := s.removed[item.Key]
 	if !found {
 		return false
 	}
 	key := removalKey(item)
-	if key.Head != "" && mark.Head != "" && mark.Head != key.Head {
+	observedHead := strings.ToLower(item.View.Head)
+	if observedHead == "" && item.Draft != nil {
+		observedHead = strings.ToLower(item.Draft.HeadSHA)
+	}
+	// If the service restarted before re-observing the PR, View.Head can be
+	// empty while Last still points to the already-recorded older attempt.
+	// Do not treat that fallback attempt head as a newly observed commit.
+	fallbackSameAttempt := observedHead == "" && item.View.Last != nil && mark.matchesAttempt(item.View.Last.ID)
+	if !fallbackSameAttempt && key.Head != "" && mark.Head != "" && mark.Head != key.Head {
 		return false
 	}
 	if key.Request != "" && key.Request != mark.Request {
@@ -80,10 +113,38 @@ func (s *Snapshot) isRemoved(item PRItem) bool {
 	if key.PublicationError && (!mark.PublicationError || key.Receipt != mark.Receipt) {
 		return false
 	}
-	if key.Attempt != "" && key.Attempt != mark.Attempt {
-		return key.Request != "" && key.Request == mark.Request || item.Historical && !item.Activity.After(mark.At)
+	if key.Attempt != "" && !mark.matchesAttempt(key.Attempt) {
+		attemptReq := ""
+		if item.View.Running != nil {
+			attemptReq = item.View.Running.RequestID
+		} else if item.View.Last != nil {
+			attemptReq = item.View.Last.RequestID
+		}
+		return key.Request != "" && key.Request == mark.Request ||
+			mark.Request != "" && attemptReq == mark.Request ||
+			item.Historical && !item.Activity.After(mark.At)
 	}
 	return true
+}
+
+func (s *Snapshot) isRemovedAttempt(key state.PRKey, attemptID, head string) bool {
+	if len(s.removed) == 0 {
+		return false
+	}
+	id := strings.ToLower(key.String())
+	for _, item := range s.Items {
+		if item.Key == id {
+			return s.isRemoved(item)
+		}
+	}
+	mark, found := s.removed[id]
+	if !found {
+		return false
+	}
+	if head != "" && mark.Head != "" && !strings.EqualFold(mark.Head, head) {
+		return false
+	}
+	return attemptID == "" || mark.matchesAttempt(attemptID)
 }
 
 func (s *Snapshot) activeItems() []PRItem {
@@ -97,8 +158,16 @@ func (s *Snapshot) activeDrafts() []store.DraftSummary {
 	if len(s.removed) == 0 {
 		return s.Drafts
 	}
+	byKey := make(map[string]PRItem, len(s.Items))
+	for _, item := range s.Items {
+		byKey[item.Key] = item
+	}
 	return slices.DeleteFunc(slices.Clone(s.Drafts), func(draft store.DraftSummary) bool {
-		mark, found := s.removed[prKey(draft.Owner+"/"+draft.Repo, draft.Number)]
+		key := prKey(draft.Owner+"/"+draft.Repo, draft.Number)
+		if item, ok := byKey[key]; ok {
+			return s.isRemoved(item)
+		}
+		mark, found := s.removed[key]
 		return found && mark.Draft == draft.ID
 	})
 }
@@ -108,9 +177,10 @@ func (a *App) removedItems() []PRItem {
 	if snap.accountPending || !snap.Online || len(snap.removed) == 0 || snap.login() == "" {
 		return nil
 	}
+	scope := snap.reviewScope()
 	available := make(map[string]PRItem, len(snap.removed))
 	for _, item := range a.prs.history.rows {
-		if _, removed := snap.removed[item.Key]; removed {
+		if _, removed := snap.removed[item.Key]; removed && scope.includes(item.Repo, attemptLogin(item.View.Last)) {
 			available[item.Key] = item
 		}
 	}
@@ -119,16 +189,16 @@ func (a *App) removedItems() []PRItem {
 			available[item.Key] = item
 		}
 	}
-	var scope reviewScope
-	if len(available) < len(snap.removed) {
-		scope = snap.reviewScope()
-	}
 	var rows []PRItem
 	for id, mark := range snap.removed {
 		item, ok := available[id]
 		if !ok {
 			key, err := state.ParsePRKey(id)
-			if err != nil || !scope.includes(key.FullName(), "") {
+			owner := ""
+			if mark.Owned {
+				owner = snap.login()
+			}
+			if err != nil || !scope.includes(key.FullName(), owner) {
 				continue
 			}
 			item = PRItem{Key: id, Repo: key.FullName(), Number: key.Number, Title: id, Historical: true, Activity: mark.At, View: engine.PRView{Key: key, Head: mark.Head}}
@@ -158,7 +228,7 @@ func (a *App) clearReplacedRemovals() {
 		}
 	}
 	if len(replaced) > 0 {
-		if err := a.saveRemoval(snap.login(), replaced, true); err != nil {
+		if _, _, err := a.saveRemovalState(snap.login(), replaced, true, false); err != nil {
 			a.toastErr(err)
 		}
 	}
@@ -247,43 +317,59 @@ func (a *App) removalCurrent(dialog removalDialog) ([]PRItem, bool) {
 }
 
 func (a *App) saveRemoval(account string, items []PRItem, restore bool) error {
+	_, _, err := a.saveRemovalState(account, items, restore, restore)
+	return err
+}
+
+func (a *App) saveRemovalState(account string, items []PRItem, restore, seedNotify bool) ([]PRItem, bool, error) {
 	account = strings.ToLower(account)
 	a.mu.Lock()
-	base := a.removed[account]
+	base := maps.Clone(a.removed[account])
 	a.mu.Unlock()
 	now := time.Now().UTC()
-	apply := func(existing map[string]removedPR) map[string]removedPR {
+	apply := func(existing map[string]removedPR) (map[string]removedPR, []PRItem, bool) {
 		updated := maps.Clone(existing)
 		if updated == nil {
 			updated = map[string]removedPR{}
 		}
+		var changed []PRItem
+		conflict := false
 		for _, item := range items {
 			if restore {
-				if updated[item.Key] == base[item.Key] {
+				cur, exists := updated[item.Key]
+				if !exists {
+					continue
+				}
+				if cur == base[item.Key] {
 					delete(updated, item.Key)
+					changed = append(changed, item)
+				} else {
+					conflict = true
 				}
 			} else {
 				mark := removalKey(item)
+				mark.Owned = sameLogin(itemLogin(item), account)
 				mark.At = now
 				updated[item.Key] = mark
+				changed = append(changed, item)
 			}
 		}
-		return updated
+		return updated, changed, conflict
 	}
-	updated := apply(base)
+	updated, applied, conflict := apply(base)
 	if err := a.prefs.update(func(prefs *Prefs) {
 		prefs.Removed = maps.Clone(prefs.Removed)
 		if prefs.Removed == nil {
 			prefs.Removed = make(map[string]map[string]removedPR)
 		}
-		updated = apply(prefs.Removed[account])
+		updated, applied, conflict = apply(prefs.Removed[account])
 		if len(updated) > 0 {
 			prefs.Removed[account] = updated
 		} else {
 			delete(prefs.Removed, account)
 		}
 	}); err != nil {
-		return err
+		return nil, false, err
 	}
 	a.mu.Lock()
 	a.removed = maps.Clone(a.removed)
@@ -299,17 +385,27 @@ func (a *App) saveRemoval(account string, items []PRItem, restore bool) error {
 	if a.last != nil {
 		a.last = a.last.withRemoved(a.removed)
 		a.summary = summarize(a.last)
-		if restore && a.last.workbenchCurrent() && sameLogin(account, a.last.login()) {
-			a.notify.observe(a.last.activeItems(), a.last.activeDrafts())
+	}
+	if restore && seedNotify && len(applied) > 0 && a.notify.seeded && (a.last == nil || sameLogin(account, a.last.login())) {
+		var restoredDrafts []store.DraftSummary
+		for _, item := range applied {
+			if item.Draft != nil {
+				restoredDrafts = append(restoredDrafts, *item.Draft)
+			}
 		}
+		a.notify.observe(applied, restoredDrafts)
 	}
 	a.mu.Unlock()
-	return nil
+	return applied, conflict, nil
 }
 
 func (a *App) afterRemoval(dialog removalDialog, items []PRItem) {
 	page := &a.prs
-	if dialog.targetEpoch != a.targetEpoch || dialog.scope != page.scope || dialog.wait != page.wait || !dialog.selected[page.selected] {
+	if len(items) == 0 || dialog.targetEpoch != a.targetEpoch || dialog.scope != page.scope || dialog.wait != page.wait {
+		return
+	}
+	affectsSelected := slices.ContainsFunc(items, func(item PRItem) bool { return item.Key == page.selected })
+	if !affectsSelected {
 		return
 	}
 	if dialog.restore && (page.scope != queueRemoved || len(a.removedItems()) == 0) {
@@ -334,30 +430,47 @@ func (a *App) applyRemoval(dialog removalDialog) {
 		return
 	}
 	save := func(err error) {
+		sameEpoch := dialog.epoch == a.snap.accountEpoch && a.currentAccount(dialog.epoch)
 		if err != nil {
-			a.targetError(err)
-			return
-		}
-		if dialog.discard {
-			delete(a.prs.exclusions, items[0].Draft.ID)
-		}
-		if err := a.saveRemoval(dialog.account, items, dialog.restore); err != nil {
-			switch {
-			case dialog.discard:
-				a.toast(a.T("remove.discardedNotMoved"))
-			case dialog.stop:
-				a.toast(a.T("remove.stoppedNotMoved"))
-			default:
-				a.toastErr(err)
+			if sameEpoch {
+				a.targetError(err)
 			}
 			return
 		}
-		a.afterRemoval(dialog, items)
-		key := "remove.moved"
-		if dialog.restore {
-			key = "remove.restored"
+		if dialog.discard && sameEpoch {
+			delete(a.prs.exclusions, items[0].Draft.ID)
 		}
-		a.toast(a.Tf(key, len(items)))
+		applied, conflict, saveErr := a.saveRemovalState(dialog.account, items, dialog.restore, dialog.restore)
+		if saveErr != nil {
+			if sameEpoch || sameLogin(dialog.account, a.identity()) || a.snap.accountPending {
+				switch {
+				case dialog.discard:
+					a.toast(a.T("remove.discardedNotMoved"))
+				case dialog.stop:
+					a.toast(a.T("remove.stoppedNotMoved"))
+				default:
+					a.toastErr(saveErr)
+				}
+			}
+			return
+		}
+		if sameEpoch {
+			if dialog.restore && len(applied) == 0 && conflict {
+				a.toast(a.T("pr.changed"))
+			} else {
+				a.afterRemoval(dialog, applied)
+				if len(applied) > 0 {
+					key := "remove.moved"
+					if dialog.restore {
+						key = "remove.restored"
+					}
+					a.toast(a.Tf(key, len(applied)))
+				}
+				if conflict {
+					a.toast(a.T("pr.changed"))
+				}
+			}
+		}
 		a.bump()
 		a.requestRedraw()
 	}
@@ -369,11 +482,13 @@ func (a *App) applyRemoval(dialog removalDialog) {
 			if item.View.Running != nil {
 				target.AttemptID = item.View.Running.ID
 			}
-			a.do("pr.action", func(ctx context.Context) error { return a.client.CancelReviewTarget(ctx, item.Key, target) }, save)
+			// Run without accountCallback so a completed cancel still persists
+			// the Trash marker even if accountEpoch bumps transiently.
+			a.runAction("pr.action", func(ctx context.Context) error { return a.client.CancelReviewTarget(ctx, item.Key, target) }, save, true)
 			return
 		}
 		if dialog.discard && canDiscardOnRemoval(item) {
-			a.do("pr.action", func(ctx context.Context) error { return a.client.DiscardDraft(ctx, item.Draft.ID) }, save)
+			a.runAction("pr.action", func(ctx context.Context) error { return a.client.DiscardDraft(ctx, item.Draft.ID) }, save, true)
 			return
 		}
 	}

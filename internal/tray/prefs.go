@@ -160,6 +160,15 @@ func (a *App) BindPrefsFile(path string) {
 	})
 }
 
+// BindPrefsUnavailable records that local preferences cannot be persisted so
+// actions requiring durability fail instead of silently succeeding in memory.
+func (a *App) BindPrefsUnavailable(err error) {
+	if err == nil {
+		err = errors.New("preferences storage unavailable")
+	}
+	a.BindPrefs(func() (Prefs, error) { return Prefs{Theme: "system"}, err }, func(Prefs) error { return err })
+}
+
 // BindPrefs installs preference storage. Call it before the window shows.
 func (a *App) BindPrefs(load func() (Prefs, error), save func(Prefs) error) {
 	prefs, _ := load()

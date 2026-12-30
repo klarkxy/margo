@@ -484,7 +484,7 @@ func (a *App) prsView() {
 			if a.snap.FetchedAt.IsZero() {
 				return "empty:loading"
 			}
-			if p.scope == queueRemoved {
+			if p.scope == queueRemoved && p.query == "" {
 				return "empty:removed"
 			}
 			if a.snap.workbenchCurrent() && len(a.snap.Items) == 0 && p.query == "" && p.scope == "" && p.wait == "" {

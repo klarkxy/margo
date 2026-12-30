@@ -597,6 +597,8 @@ func main() {
 	model := trayapp.NewApp(holder)
 	if prefsPath := trayapp.DefaultPrefsPath(); prefsPath != "" {
 		model.BindPrefsFile(prefsPath)
+	} else {
+		model.BindPrefsUnavailable(errors.New("preferences directory unavailable"))
 	}
 	model.OpenPath = mygo.Shell.OpenPath
 	model.OpenURL = mygo.Shell.OpenExternal
