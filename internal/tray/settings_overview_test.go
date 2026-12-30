@@ -202,6 +202,37 @@ func TestInlineContinuousTypingAndRetryReset(t *testing.T) {
 	}
 }
 
+func TestInlineRuleOrderPeopleAndCancel(t *testing.T) {
+	f := sampleClient()
+	f.config.Config.Watch.AutoPost = false
+	f.config.Config.Routes = append(f.config.Config.Routes, store.DefaultRoutes()...)
+	a, tt := newWindow(t, f)
+	a.jumpSettings("rules")
+	syncFrame(a, tt)
+	settleFrames(tt)
+	click(t, tt, a.T("rule.down"))
+	waitForApplied(t, a, tt)
+	if a.cfg.base.Routes[0].Action != store.RouteActionReview {
+		t.Fatal("rule reorder did not apply")
+	}
+	click(t, tt, a.T("common.edit"))
+	focusSetting(t, tt, a.T("rule.name"))
+	tt.Key(ui.Ctrl, ui.KeyA)
+	tt.Type("discarded rule")
+	click(t, tt, a.T("common.cancel"))
+	if a.cfg.dirty() || a.cfg.base.Routes[0].Name == "discarded rule" {
+		t.Fatal("cancel leaked a dialog edit")
+	}
+	click(t, tt, a.T("rule.addPerson"))
+	focusSetting(t, tt, a.T("rule.author"))
+	tt.Type("new-reviewer")
+	click(t, tt, a.T("common.done"))
+	waitForApplied(t, a, tt)
+	if len(a.cfg.base.People) != 1 || a.cfg.base.People[0].Login != "new-reviewer" || a.page != string(PageSettings) || a.settingsSummary("rules") != a.Tf("overview.ruleCount", 2, 1) {
+		t.Fatalf("person edit did not update summary: %s %q", a.cfg.saveErr, tt.Texts())
+	}
+}
+
 func TestInlineKnownRepositorySelection(t *testing.T) {
 	f := sampleClient()
 	f.config.Config.Watch.AutoPost = false

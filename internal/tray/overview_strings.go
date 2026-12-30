@@ -16,8 +16,6 @@ func init() {
 
 		"overview.watch": {"监控范围", "Watch scope", "監視範囲"},
 
-		"overview.rules": {"调整规则", "Edit rules", "ルールを編集"},
-
 		"overview.included": {"指定 %d 个仓库", "%d explicitly watched", "個別指定 %d 件"},
 		"overview.noWatch":  {"未指定账号或仓库", "No owners or repositories selected", "対象が未指定です"},
 		"overview.which":    {"哪些 PR", "Which PRs", "対象 PR"},

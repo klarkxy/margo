@@ -32,7 +32,7 @@ func TestSettingsIndependentDisclosures(t *testing.T) {
 		t.Fatalf("unexpected settings header or missing tools: %q", tt.Texts())
 	}
 	for _, tc := range []struct{ title, field string }{
-		{"overview.watch", "repo.owners"}, {"overview.model", "model.providers"},
+		{"overview.watch", "repo.owners"}, {"overview.which", "rule.add"}, {"overview.model", "model.providers"},
 		{"overview.review", "field.intensity"}, {"overview.when", "set.concurrent"}, {"overview.post", "field.auto"},
 		{"overview.limits", "field.tokens"}, {"set.github", "gh.verify"}, {"set.general", "set.theme"},
 		{"set.advanced", "set.surveyMax"}, {"set.about", "set.configPath"},
@@ -51,6 +51,15 @@ func TestSettingsIndependentDisclosures(t *testing.T) {
 		if settingsDisclosure(t, tt, title).Expanded || tt.HasExactText(field) {
 			t.Fatalf("%s did not close", title)
 		}
+	}
+	click(t, tt, a.T("overview.watch"))
+	click(t, tt, a.T("overview.which"))
+	if !tt.HasExactText(a.T("repo.owners")) || !tt.HasExactText(a.T("rule.add")) {
+		t.Fatal("opening the second editor closed the first")
+	}
+	click(t, tt, a.T("overview.watch"))
+	if !tt.HasExactText(a.T("rule.add")) || tt.HasExactText(a.T("repo.owners")) {
+		t.Fatal("closing one editor affected its sibling")
 	}
 	if a.cfg.dirty() || f.called("save config") {
 		t.Fatal("disclosure changed configuration")
@@ -96,7 +105,7 @@ func TestSettingsKeyboardAndDeepLinks(t *testing.T) {
 		t.Fatal("Home did not reach Watch scope")
 	}
 	for _, tc := range []struct{ id, title, field string }{
-		{"review", "overview.review", "field.intensity"},
+		{"rules", "overview.which", "rule.add"}, {"review", "overview.review", "field.intensity"},
 		{"schedule", "overview.when", "set.debounce"}, {"post", "overview.post", "field.auto"},
 		{"limits", "overview.limits", "service.hourStarts"}, {"github", "set.github", "gh.verify"},
 		{"general", "set.general", "set.uiLang"}, {"advanced", "set.advanced", "set.surveyFirst"},
@@ -184,6 +193,7 @@ func TestSettingsSearchPathsAndUniqueEditors(t *testing.T) {
 		{"watch.limits.per_day", "overview.limits", "service.dayStarts"},
 		{"watch.max_retries", "set.advanced", "set.retries"},
 		{a.T("set.labels"), "overview.post", "set.reviewer"},
+		{a.T("rule.addPerson"), "overview.which", "rule.addPerson"},
 		{a.T("set.defaultModel"), "overview.model", "model.providers"},
 	} {
 		a.settings.search = tc.query

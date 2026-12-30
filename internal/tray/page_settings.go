@@ -138,6 +138,7 @@ func (a *App) settingsLoadedView() {
 	})
 	a.accountDialogs()
 	a.modelDialogs()
+	a.ruleDialogs()
 }
 
 func (a *App) sections() []settingsSection {
@@ -178,6 +179,10 @@ func (a *App) sections() []settingsSection {
 		{id: "watch", title: "overview.watch", fields: []settingsField{
 			{"repo.scope repo.owners repo.forks repo.auto watch.owners watch.include_forks", func() { a.discoveryFields(&w.Owners, &w.IncludeForks) }},
 			{"repo.add repo.mode repo.follow repo.always repo.excluded overview.repoName repos[].name repos[].watch_mode", a.settingsWatchRepos},
+		}},
+		{id: "rules", title: "overview.which", fields: []settingsField{
+			{"repo.rules rule.ordered rule.add rule.preview rule.name rule.repos rule.authors rule.who rule.action routes", a.settingsRules},
+			{"repo.rules rule.people rule.addPerson rule.author people", a.peopleEditor},
 		}},
 		{id: "models", title: "overview.model", fields: []settingsField{
 			{"set.defaultModel field.model overview.modelOrPool", func() { a.modelField("settings.model", a.T("overview.modelOrPool"), &cfg.Model, "") }},
