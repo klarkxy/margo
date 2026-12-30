@@ -541,40 +541,127 @@ func TestQueueRechecksBoundedConcurrencyAndEarlyStopOnCoreRateLimit(t *testing.T
 		t.Fatalf("max_in_flight = %d, want in [2, %d]", got, defaultRecheckPRConcurrency)
 	}
 
-	// Subtest 2: When ReadBlockedUntil("core") becomes active, stop scheduling additional PRs.
-	var clockMu sync.Mutex
-	curTime := now
-	sched := gh.NewReadSchedulerWithClock(
-		func() time.Time {
-			clockMu.Lock()
-			defer clockMu.Unlock()
-			return curTime
-		},
-		func(d time.Duration) <-chan time.Time {
-			clockMu.Lock()
-			curTime = curTime.Add(d)
-			t := curTime
-			clockMu.Unlock()
-			ch := make(chan time.Time, 1)
-			ch <- t
-			return ch
-		},
-	)
-	defer sched.Close()
-	c2 := &gh.Client{BaseURL: server.URL, HTTP: server.Client(), Scheduler: sched}
-	if _, err := c2.CurrentUser(ctx); err != nil {
-		t.Fatal(err)
+	// Subtest 2: When ReadBlockedUntil("core") becomes active, stop scheduling additional PRs
+	// before they even reach ReadScheduler (verified via pre-scheduler HeadSeq dispatch count
+	// and returned error count, which would both equal numPRs without the recheck.go guard).
+	countJoinedErrors := func(err error) int {
+		var walk func(error) int
+		walk = func(e error) int {
+			if e == nil {
+				return 0
+			}
+			if j, ok := e.(interface{ Unwrap() []error }); ok {
+				n := 0
+				for _, sub := range j.Unwrap() {
+					n += walk(sub)
+				}
+				return n
+			}
+			return 1
+		}
+		return walk(err)
 	}
+	newRateLimitedClient := func(t *testing.T) (*gh.Client, func()) {
+		t.Helper()
+		var clockMu sync.Mutex
+		curTime := now
+		sched := gh.NewReadSchedulerWithClock(
+			func() time.Time {
+				clockMu.Lock()
+				defer clockMu.Unlock()
+				return curTime
+			},
+			func(d time.Duration) <-chan time.Time {
+				clockMu.Lock()
+				curTime = curTime.Add(d)
+				ts := curTime
+				clockMu.Unlock()
+				ch := make(chan time.Time, 1)
+				ch <- ts
+				return ch
+			},
+		)
+		cli := &gh.Client{BaseURL: server.URL, HTTP: server.Client(), Scheduler: sched}
+		if _, err := cli.CurrentUser(ctx); err != nil {
+			sched.Close()
+			t.Fatal(err)
+		}
+		return cli, sched.Close
+	}
+
+	// Subtest 2a: Concurrent worker pool (MaxConcurrency: 2) stops dispatching once core is blocked.
+	c2, closeSched2 := newRateLimitedClient(t)
+	defer closeSched2()
+	var dispatched atomic.Int32
 	getPRCalls.Store(0)
 	triggerRateLimit.Store(true)
 	seedPendingInbox(t, st, server.URL, 9, "o/r", enabled, replies)
 
-	err = QueueRechecksWithOptions(ctx, st, book, c2, "me", "o/r", idx, now, QueueOptions{MaxConcurrency: 2})
+	const maxConc = 2
+	err = QueueRechecksWithOptions(ctx, st, book, c2, "me", "o/r", idx, now, QueueOptions{
+		MaxConcurrency: maxConc,
+		HeadSeq: func() uint64 {
+			dispatched.Add(1)
+			return 0
+		},
+	})
 	if err == nil {
 		t.Fatal("expected rate limit error")
 	}
-	if got := getPRCalls.Load(); got >= numPRs {
-		t.Fatalf("scheduled %d/%d PR fetches despite ReadBlockedUntil(core) active", got, numPRs)
+	if got := dispatched.Load(); got < 1 || got > maxConc {
+		t.Fatalf("dispatched %d/%d PR fetches before ReadScheduler despite ReadBlockedUntil(core) active (want in [1, %d])", got, numPRs, maxConc)
+	}
+	if got := getPRCalls.Load(); got < 1 || got > maxConc {
+		t.Fatalf("HTTP getPRCalls = %d, want in [1, %d]", got, maxConc)
+	}
+	if got := countJoinedErrors(err); got < 1 || got > maxConc {
+		t.Fatalf("returned error count = %d, want in [1, %d] (err=%v)", got, maxConc, err)
+	}
+
+	// Subtest 2b: While core is already blocked, a subsequent pass dispatches 0 PRs.
+	dispatched.Store(0)
+	getPRCalls.Store(0)
+	seedPendingInbox(t, st, server.URL, 9, "o/r", enabled, replies)
+	if err := QueueRechecksWithOptions(ctx, st, book, c2, "me", "o/r", idx, now, QueueOptions{
+		MaxConcurrency: maxConc,
+		HeadSeq: func() uint64 {
+			dispatched.Add(1)
+			return 0
+		},
+	}); err != nil {
+		t.Fatalf("pre-blocked pass returned unexpected error: %v", err)
+	}
+	if got := dispatched.Load(); got != 0 {
+		t.Fatalf("pre-blocked pass dispatched %d PR fetches, want 0", got)
+	}
+	if got := getPRCalls.Load(); got != 0 {
+		t.Fatalf("pre-blocked pass made %d HTTP GetPR calls, want 0", got)
+	}
+
+	// Subtest 2c: Serial worker path (MaxConcurrency: 1) stops after the first 403.
+	c3, closeSched3 := newRateLimitedClient(t)
+	defer closeSched3()
+	dispatched.Store(0)
+	getPRCalls.Store(0)
+	seedPendingInbox(t, st, server.URL, 9, "o/r", enabled, replies)
+	err = QueueRechecksWithOptions(ctx, st, book, c3, "me", "o/r", idx, now, QueueOptions{
+		MaxConcurrency: 1,
+		HeadSeq: func() uint64 {
+			dispatched.Add(1)
+			return 0
+		},
+	})
+	if err == nil {
+		t.Fatal("expected rate limit error in serial pass")
+	}
+	if got := dispatched.Load(); got != 1 {
+		t.Fatalf("serial pass dispatched %d/%d PR fetches despite ReadBlockedUntil(core) active, want 1", got, numPRs)
+	}
+	if got := getPRCalls.Load(); got != 1 {
+		t.Fatalf("serial pass HTTP getPRCalls = %d, want 1", got)
+	}
+	if got := countJoinedErrors(err); got != 1 {
+		t.Fatalf("serial pass returned error count = %d, want 1 (err=%v)", got, err)
 	}
 }
 
