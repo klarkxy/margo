@@ -112,6 +112,9 @@ func (b *apiAssistantBackend) reviewDrafts(ctx context.Context, s assistantRevie
 		}
 	}
 	byID := b.h.engine.AttemptsByDraftIDs(ctx, ids)
+	if ctx.Err() != nil {
+		return nil
+	}
 	return slices.DeleteFunc(pending, func(d store.DraftSummary) bool {
 		at, ok := byID[d.ID]
 		return !ok || !IsReviewDraft(d.ID, d.Kind) || !strings.EqualFold(at.Head, d.HeadSHA) ||
@@ -143,7 +146,7 @@ func (s assistantReviewScope) pull(v engine.PRView, known bool) *engine.PRView {
 	if v.Current == nil || v.Current.State == "unknown" && v.Current.Reason == "" {
 		v.Action, v.Reason, v.At = "", "", time.Time{}
 	}
-	if !known && !s.readable[v.Key.FullName()] && v.Last == nil && v.Running == nil && v.Request == nil &&
+	if !known && !s.readable[store.RepoKey(v.Key.FullName())] && v.Last == nil && v.Running == nil && v.Request == nil &&
 		(v.Current == nil || v.Current.Latest == nil && v.Current.LastFailure == nil) {
 		return nil
 	}

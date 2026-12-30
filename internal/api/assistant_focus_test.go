@@ -174,21 +174,34 @@ func TestAssistantReviewEvidence(t *testing.T) {
 }
 
 func TestAssistantReviewUsesScopedDecisions(t *testing.T) {
-	s := assistantReviewScope{login: "me"}
+	s := assistantReviewScope{login: "me", readable: map[string]bool{store.RepoKey("acme/app"): true}}
 	posted := true
-	for _, reason := range []policy.Reason{policy.ReasonFailed, policy.ReasonRetryBackoff} {
-		row := engine.PRView{
-			Key: state.NewPRKey("acme", "app", 1), HasPostedDraft: &posted,
-			Action: policy.ActionWait, Reason: reason, At: time.Now(),
-			Current: &engine.RunStatus{State: "unknown"},
-		}
-		v := s.pull(row, true)
-		if v == nil || v.HasPostedDraft != nil || v.Reason != "" || v.Action != "" || !v.At.IsZero() {
-			t.Fatalf("inherited global draft or retry facts: %+v", v)
-		}
-		row.Current = &engine.RunStatus{State: "retry", Reason: string(reason)}
-		if v := s.pull(row, true); v == nil || v.Reason != reason || v.At.IsZero() {
-			t.Fatal("removed a scoped decision")
-		}
+	now := time.Now()
+	for _, tc := range []struct {
+		name   string
+		action policy.Action
+		reason policy.Reason
+		at     time.Time
+		state  string
+	}{
+		{"terminal failure", policy.ActionIdle, policy.ReasonFailed, time.Time{}, "failed"},
+		{"retry backoff", policy.ActionWait, policy.ReasonRetryBackoff, now, "retry"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			row := engine.PRView{
+				Key: state.NewPRKey("Acme", "App", 1), HasPostedDraft: &posted,
+				Action: tc.action, Reason: tc.reason, At: tc.at,
+				Current: &engine.RunStatus{State: "unknown"},
+			}
+			v := s.pull(row, true)
+			if v == nil || v.HasPostedDraft != nil || v.Reason != "" || v.Action != "" || !v.At.IsZero() {
+				t.Fatalf("inherited global draft or retry facts: %+v", v)
+			}
+			row.Current = &engine.RunStatus{State: tc.state, Reason: string(tc.reason)}
+			v = s.pull(row, false)
+			if v == nil || v.Action != tc.action || v.Reason != tc.reason || !v.At.Equal(tc.at) {
+				t.Fatalf("removed a scoped decision or missed case-folded readable repo: %+v", v)
+			}
+		})
 	}
 }
