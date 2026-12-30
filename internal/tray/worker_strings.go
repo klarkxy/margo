@@ -22,6 +22,7 @@ func init() {
 		"stream.bottom":       {"回到底部", "Jump to bottom", "末尾へ"},
 		"stream.ended":        {"输出已结束", "Stream ended", "出力終了"},
 		"stream.connecting":   {"正在连接 Worker…", "Connecting to worker…", "ワーカーに接続中…"},
+		"stream.reconnecting": {"正在重新连接输出（%d/%d），审查仍由后台管理。", "Reconnecting to output (%d/%d). The service still manages the review.", "出力に再接続しています（%d/%d）。レビューは引き続きサービスが管理します。"},
 		"stream.empty":        {"暂无输出", "No output yet", "出力はまだありません"},
 		"stream.interrupted":  {"连接中断，重试可重新加载最近的输出。", "Connection lost. Retry to reload recent output.", "接続が切れました。再試行すると直近の出力を読み込みます。"},
 		"stream.expired":      {"这段输出已过期或服务不支持回放。可在时间线中查看审查记录。", "The stream expired or replay is unavailable. Check the review timeline.", "出力の保存期限が切れたか、再生できません。タイムラインを確認してください。"},
