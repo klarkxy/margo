@@ -174,8 +174,12 @@ func waitWorkerRetry(ctx context.Context, delay time.Duration) error {
 	}
 }
 
-func shouldStepDownWorkerRetryEffort(err error) bool {
+func isStreamBreakerRetry(err error) bool {
 	return errors.As(err, new(*llm.StreamBreakerError))
+}
+
+func shouldStepDownWorkerRetryEffort(client agent.Streamer, model string, err error) bool {
+	return isStreamBreakerRetry(err) && !agent.EffortScopedCache(client, model)
 }
 
 func capWorkerRetryEffort(effort string) string {

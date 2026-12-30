@@ -46,15 +46,19 @@ func prepareTextCompletion(client Streamer, cfg *RunConfig, turn, tokens, report
 	}
 	// Some protocols raise the requested output limit to fit thinking.
 	// Use the effective effort, including any earlier stream downgrade.
+	// On effort-scoped routes, stream retries keep req.Effort stable, so only
+	// check the active effort and only clear it if keeping it would overflow
+	// the context window.
 	if wire, ok := client.(interface {
 		EffectiveMaxTokens(model, effort string, limit int) int
 	}); ok {
-		required := max(
-			wire.EffectiveMaxTokens(req.Model, req.Effort, limit),
+		scoped := EffortScopedCache(client, req.Model)
+		required := wire.EffectiveMaxTokens(req.Model, req.Effort, limit)
+		if !scoped {
 			// An ordinary stream retry can enable thinking by switching
 			// an unrecognized effort to low.
-			wire.EffectiveMaxTokens(req.Model, stepDownEffort(req.Effort), limit),
-		)
+			required = max(required, wire.EffectiveMaxTokens(req.Model, stepDownEffort(req.Effort), limit))
+		}
 		if required <= room {
 			return StopReasonNone
 		}
