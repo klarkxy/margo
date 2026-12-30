@@ -28,3 +28,32 @@ func TestButtonsInOneRowShareHeight(t *testing.T) {
 		}
 	}
 }
+
+func TestButtonsHaveFillBeforeHover(t *testing.T) {
+	for _, dark := range []bool{false, true} {
+		tt, done := newScopedTester(t, func() {
+			ui.Row().Style(s.Padding(sp3), s.Gap(sp2), s.Background(s.Palette.Background)).Children(func() {
+				actionButton("action", func() {})
+				ghostButton("neutral", func() {})
+				dangerButton("danger", func() {})
+				plainIcon("close", "x", func() {})
+			})
+		}, 500, 64, ui.TesterOptions{Dark: dark})
+		tt.MoveTo(ui.Point{X: 1, Y: 1})
+		settleFrames(tt)
+		img := tt.Image()
+		for _, label := range []string{"action", "neutral", "danger", "close"} {
+			button, ok := tt.AccessByRole(ui.RoleButton, label)
+			if !ok {
+				t.Fatalf("missing button %q", label)
+			}
+			// Sample inside the padding, clear of the border and label.
+			r := button.Bounds
+			y := int(r.Y + r.H/2)
+			if img.At(int(r.X)+4, y) == img.At(2, y) {
+				t.Errorf("dark=%t: %q blends into its background", dark, label)
+			}
+		}
+		done()
+	}
+}
