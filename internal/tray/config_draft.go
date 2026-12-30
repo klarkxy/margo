@@ -61,7 +61,7 @@ func (d *configDraft) sync(s *Snapshot) {
 			d.acceptSave(s.Config, receipt)
 			return
 		}
-		if s.FetchedAt.Before(receipt.completed) {
+		if !s.FetchedAt.After(receipt.completed) {
 			return
 		}
 		d.pendingSave = nil
@@ -81,6 +81,9 @@ func (d *configDraft) sync(s *Snapshot) {
 		d.remoteRev = rev
 	} else {
 		d.remoteRev = ""
+		if d.retainUndo && d.pendingSave == nil && reflect.DeepEqual(d.base, d.work) {
+			d.retainUndo = false
+		}
 	}
 }
 
@@ -156,6 +159,9 @@ func (a *App) saveBar() {
 					return a.T("common.retry")
 				}, func() {
 					if a.configReady() && !a.snap.accountPending {
+						if d.reconfirm && d.rollback == nil && affectsScope(d.base, d.work) && d.work.AnyAutoPostEnabled() {
+							d.rollback = &configEdit{work: cloneConfig(d.base), epoch: a.snap.accountEpoch}
+						}
 						d.reconfirm = false
 						a.applyConfigEdits()
 					}

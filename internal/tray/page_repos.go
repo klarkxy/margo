@@ -583,11 +583,12 @@ func (a *App) repoModals() {
 				a.bump()
 			})
 		actionButton(a.T("repo.authorRules"), func() {
-			cfg.Watch.Owners = slices.Clone(p.owners)
-			cfg.Watch.IncludeForks = p.forks
 			p.discovery = false
 			p.tab = 1
-			a.applyConfigEdits()
+			a.changeSetting(func() {
+				cfg.Watch.Owners = slices.Clone(p.owners)
+				cfg.Watch.IncludeForks = p.forks
+			})
 		}).Disabled(func() bool {
 			a.watch()
 			return slices.ContainsFunc(p.owners, func(owner string) bool { return !store.ValidOwner(owner) })

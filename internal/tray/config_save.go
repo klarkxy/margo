@@ -40,9 +40,9 @@ func (d *configDraft) acceptSave(saved api.ConfigSnapshot, receipt *configReceip
 		if d.queued != nil {
 			d.queued.work.DisableAllAutoPost()
 		}
-		if d.rollback != nil {
-			d.rollback.work.DisableAllAutoPost()
-		}
+		// An emergency stop closes any prior confirmation batch while keeping
+		// unrelated scope edits (e.g. IncludeForks) intact for later batches.
+		d.rollback = nil
 	} else if reflect.DeepEqual(cloneConfig(d.work), receipt.proposed) {
 		d.work = cloneConfig(saved.Config)
 	}
@@ -140,6 +140,17 @@ func (a *App) proposalCurrent(p *saveProposal) bool {
 	return a.configReady() && a.cfg.revision == p.revision && p.identity == a.identity() && reflect.DeepEqual(cloneConfig(a.cfg.work), p.config)
 }
 
+func restoreScope(dst *store.Config, src store.Config) {
+	saved := cloneConfig(src)
+	dst.Watch.Owners = saved.Watch.Owners
+	dst.Watch.IncludeForks = saved.Watch.IncludeForks
+	dst.Watch.AutoPost = saved.Watch.AutoPost
+	dst.Watch.Authors = saved.Watch.Authors
+	dst.Repos = saved.Repos
+	dst.Routes = saved.Routes
+	dst.People = saved.People
+}
+
 func (a *App) confirmConfig() {
 	d := &a.cfg
 	openSig := bindValue(a, func() bool {
@@ -152,7 +163,7 @@ func (a *App) confirmConfig() {
 			d.confirm = nil
 			if a.proposalCurrent(p) {
 				if before := d.rollback; before != nil && before.epoch == a.snap.accountEpoch {
-					d.work = cloneConfig(before.work)
+					restoreScope(&d.work, before.work)
 				}
 				d.rollback = nil
 				if d.dirty() {
@@ -301,7 +312,7 @@ func (a *App) commitConfig(p saveProposal, stop bool) {
 				d.sync(a.snap)
 			}
 		} else {
-			a.advanceEditors(p, saved)
+			a.advanceEditors(p, saved, stop)
 			d.keyCleanup.record(d.base, saved)
 			d.acceptSave(saved, receipt)
 			next := *a.snap

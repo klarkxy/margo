@@ -23,6 +23,14 @@ func (a *App) matchesEdit(edit *configEdit) bool {
 	return edit != nil && edit.epoch == a.snap.accountEpoch && reflect.DeepEqual(edit.work, cloneConfig(a.cfg.work))
 }
 
+func (a *App) recordScopeRollback(before *configEdit) {
+	// Edits coalesced during preview share one confirmation. A second
+	// expansion must not become the rollback point for the first one.
+	if a.cfg.rollback == nil && affectsScope(before.work, a.cfg.work) && a.cfg.work.AnyAutoPostEnabled() {
+		a.cfg.rollback = before
+	}
+}
+
 // Shared controls can also be editing an isolated dialog (a rule, a
 // provider, or parameters for just one review). Only a change to the actual
 // configuration is an instruction to update the service.
@@ -30,11 +38,7 @@ func (a *App) changeSetting(change func()) {
 	before := a.currentEdit()
 	change()
 	if !a.matchesEdit(before) {
-		// Edits coalesced during preview share one confirmation. A second
-		// expansion must not become the rollback point for the first one.
-		if a.cfg.rollback == nil && affectsScope(before.work, a.cfg.work) && a.cfg.work.AnyAutoPostEnabled() {
-			a.cfg.rollback = before
-		}
+		a.recordScopeRollback(before)
 		a.applyConfigEdits()
 	} else {
 		a.bump()
@@ -126,7 +130,7 @@ func (a *App) flushConfigEdits() {
 
 // Advance only an editor opened during our own successful write. Leave
 // credential operations, previews and unrelated service revisions pinned.
-func (a *App) advanceEditors(p saveProposal, saved api.ConfigSnapshot) {
+func (a *App) advanceEditors(p saveProposal, saved api.ConfigSnapshot, stop bool) {
 	if !reflect.DeepEqual(p.config, cloneConfig(saved.Config)) {
 		return
 	}
@@ -138,7 +142,21 @@ func (a *App) advanceEditors(p saveProposal, saved api.ConfigSnapshot) {
 		m.provider.rev = saved.Revision
 	}
 	if (r.rule.edit || r.rule.person) && r.rule.rev == p.revision {
-		r.rule.rev = saved.Revision
+		// An emergency stop disables auto-post on saved rules; keep an open
+		// rule editor pinned to the old revision if its draft or saved rule
+		// had auto-post enabled so submitting cannot silently re-introduce it.
+		ruleStopConflict := false
+		if stop && r.rule.edit {
+			if r.rule.draft.AutoPost != nil && *r.rule.draft.AutoPost {
+				ruleStopConflict = true
+			} else if i := r.rule.index; i >= 0 && i < len(a.cfg.base.Routes) && i < len(saved.Config.Routes) &&
+				!reflect.DeepEqual(a.cfg.base.Routes[i].AutoPost, saved.Config.Routes[i].AutoPost) {
+				ruleStopConflict = true
+			}
+		}
+		if !ruleStopConflict {
+			r.rule.rev = saved.Revision
+		}
 	}
 	if (r.discovery || r.adding) && r.editorRev == p.revision {
 		r.editorRev = saved.Revision

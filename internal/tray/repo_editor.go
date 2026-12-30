@@ -60,8 +60,10 @@ func (a *App) repoDetailFor(name string) {
 
 	ui.Watch(func() uint64 { return a.watch() }, func(_, _ uint64) {
 		if !store.EqualRepoConfig(draft, last) {
+			before := a.currentEdit()
 			a.storeRepo(store.CloneRepoConfig(draft))
 			last = store.CloneRepoConfig(draft)
+			a.recordScopeRollback(before)
 			if a.cfg.typing == nil {
 				a.applyConfigEdits()
 			} else {
@@ -184,8 +186,9 @@ func (a *App) repoDetailFor(name string) {
 									ui.Text(fmt.Sprintf("#%d   %s   %s   %s", i+1, r.Name, r.Model, a.overrideLabels(r))).Style(grow1)
 									dangerButton(a.T("common.remove"), func() {
 										if i < len(cfg.Repos) {
-											cfg.Repos = slices.Delete(cfg.Repos, i, i+1)
-											a.applyConfigEdits()
+											a.changeSetting(func() {
+												cfg.Repos = slices.Delete(cfg.Repos, i, i+1)
+											})
 											a.closeRepo()
 										}
 									})
@@ -264,8 +267,9 @@ func (a *App) repoDetailFor(name string) {
 						dangerButton(a.T("repo.reset"), func() {
 							ids := store.RepoIndices(*cfg, name)
 							if len(ids) == 1 {
-								cfg.Repos = slices.Delete(cfg.Repos, ids[0], ids[0]+1)
-								a.applyConfigEdits()
+								a.changeSetting(func() {
+									cfg.Repos = slices.Delete(cfg.Repos, ids[0], ids[0]+1)
+								})
 								a.closeRepo()
 							}
 						})
