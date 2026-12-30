@@ -164,11 +164,20 @@ func callWithRetries(ctx context.Context, client Streamer, req llm.Request, opts
 		if turnCause == nil {
 			return nil
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= 0 {
 			return context.DeadlineExceeded
 		}
 		if turnCtx.Err() == nil && time.Until(turnDeadline) > 0 {
 			return nil
+		}
+		if turnCtx.Err() != nil && !errors.Is(context.Cause(turnCtx), turnCause) {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return turnCtx.Err()
 		}
 		if !opts.activeBudgetFits(0) {
 			return ErrActiveBudgetExhausted

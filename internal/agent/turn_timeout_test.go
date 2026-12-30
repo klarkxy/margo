@@ -294,6 +294,25 @@ func TestLogicalTurnTimeoutStopsRunawayStreamAndChargesUsageOnce(t *testing.T) {
 		})
 	})
 
+	t.Run("parent cancellation with TurnTimeout never returns TurnTimeoutError", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			s := &ctxRetrySequenceStreamer{attempts: []func(context.Context, func(llm.Event, error) bool){
+				func(streamCtx context.Context, yield func(llm.Event, error) bool) {
+					time.AfterFunc(30*time.Second, cancel)
+					<-streamCtx.Done()
+					yield(llm.Event{}, streamCtx.Err())
+				},
+			}}
+			_, err := Run(ctx, s, RunConfig{Model: "test", TurnTimeout: 10 * time.Minute}, []llm.Part{{Text: "review"}})
+			var turnErr *llm.TurnTimeoutError
+			if !errors.Is(err, context.Canceled) || errors.As(err, &turnErr) || llm.IsFailoverEligibleError(err) || llm.IsTransientError(err) {
+				t.Fatalf("parent cancellation misclassified: err=%v", err)
+			}
+		})
+	})
+
 	t.Run("exhausted active budget is not misclassified as TurnTimeoutError", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			s := &ctxRetrySequenceStreamer{attempts: []func(context.Context, func(llm.Event, error) bool){
