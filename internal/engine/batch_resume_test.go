@@ -43,6 +43,11 @@ func TestProviderCooldownKeepsHealthyPoolMembersAvailable(t *testing.T) {
 	if due := current.providerRetryTime(policy.ErrClassProviderTransient, second, finalLater, nil, breakers, now); !due.Equal(now.Add(4 * time.Minute)) {
 		t.Fatalf("breaker-skipped candidate ignored: got %v", due)
 	}
+	// Joined 400 + 503 Retry-After on earlier failover candidate must not mask its cooldown.
+	mixedFailover := map[string]error{first: errors.Join(&llm.HTTPError{StatusCode: 400}, &llm.HTTPError{StatusCode: 503, RetryAfter: 8 * time.Minute})}
+	if due := current.providerRetryTime(policy.ErrClassProviderTransient, second, finalLater, mixedFailover, nil, now); !due.Equal(now.Add(6 * time.Minute)) {
+		t.Fatalf("sibling 400 masked failover 503 Retry-After: got %v", due)
+	}
 }
 
 func TestBatchRetryChecksAccountAgainAfterBackoff(t *testing.T) {
@@ -288,6 +293,9 @@ func TestStoppedRunningBatchPreservesClosedStateAndPartialDraft(t *testing.T) {
 		})
 		if view.Outcome != state.OutcomeSucceeded || view.DraftID == "" || view.Publish == nil || view.Publish.Reason != ReasonDraftIncomplete {
 			t.Fatalf("stopped batch discarded completed partial draft: %+v", view)
+		}
+		if len(view.Publish.Warnings) == 0 || view.Publish.Warnings[0] == "The job deadline expired. Completed directions are saved locally for manual review." {
+			t.Fatalf("stopped batch misreported partial draft warning as deadline expiry: %+v", view.Publish.Warnings)
 		}
 	})
 }

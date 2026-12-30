@@ -228,9 +228,11 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	// Decide whether the shortened job reached its deadline exactly once.
 	// While waiting for the inbox writer, a cancellation or push can still
 	// suppress publication of the completed draft.
+	var partialDraftDeadline bool
 	if !ra.awaitingHandoff && result.retryIfTime != nil && result.Err == nil {
 		spent := ra.attempt.JobTimeout > 0 && now.Sub(ra.startedAt) >= ra.attempt.JobTimeout
-		noFollowUp := spent || errors.Is(ra.causeCtx.Err(), context.DeadlineExceeded) ||
+		partialDraftDeadline = spent || errors.Is(ra.causeCtx.Err(), context.DeadlineExceeded)
+		noFollowUp := partialDraftDeadline ||
 			ra.attempt.Retry >= policy.EffectiveMaxRetries(e.settings) ||
 			ra.stopAfterHold && ra.attempt.Trigger == policy.TriggerBatchRetry
 		if !noFollowUp || ra.cause != "" || result.Draft == nil {
@@ -615,7 +617,11 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 			}
 			e.recordPublication(pr, id, draftID, state.Publication{Status: "skipped", Reason: why})
 		case result.retryIfTime != nil:
-			e.recordPublication(pr, id, draftID, state.Publication{Status: "skipped", Reason: ReasonDraftIncomplete, Warnings: []string{"The job deadline expired. Completed directions are saved locally for manual review."}})
+			msg := "Review ended without remaining retries. Completed directions are saved locally for manual review."
+			if partialDraftDeadline {
+				msg = "The job deadline expired. Completed directions are saved locally for manual review."
+			}
+			e.recordPublication(pr, id, draftID, state.Publication{Status: "skipped", Reason: ReasonDraftIncomplete, Warnings: []string{msg}})
 		case ev.Publish != nil:
 			e.queueDeferred(pr, id, draftID, head, delivery, *ev.Publish)
 		case result.Draft != nil && result.Draft.BlocksAutoPost():
@@ -679,11 +685,8 @@ func (ra *runningAttempt) endpointFailures(result ExecResult, outcome string) (s
 }
 
 func (ra *runningAttempt) providerRetryTime(class policy.ErrorClass, endpoint string, failures, failoverFailures map[string]error, breakers *policy.BreakerSet, now time.Time) time.Time {
-	if !store.IsPoolSyntax(ra.selection) {
+	if class != policy.ErrClassProviderTransient || !store.IsPoolSyntax(ra.selection) {
 		return policy.ProviderRetryTime(class, failures[endpoint], ra.attempt.Retry, now)
-	}
-	if class != policy.ErrClassProviderTransient && class != policy.ErrClassProviderStreamBreaker {
-		return time.Time{}
 	}
 	candidates, _, _, err := store.ExpandModelCandidates(ra.endpointConfig, ra.selection)
 	if err != nil {
@@ -695,7 +698,11 @@ func (ra *runningAttempt) providerRetryTime(class policy.ErrorClass, endpoint st
 		candErr := errors.Join(failures[key], failoverFailures[key])
 		var due time.Time
 		if candErr != nil {
-			due = policy.ProviderRetryTime(policy.ClassifyError(candErr), candErr, ra.attempt.Retry, now)
+			candClass := policy.ErrClassProviderTransient
+			if errors.As(candErr, new(*llm.StreamBreakerError)) {
+				candClass = policy.ErrClassProviderStreamBreaker
+			}
+			due = policy.ProviderRetryTime(candClass, candErr, ra.attempt.Retry, now)
 		}
 		if breakers != nil {
 			if openUntil := breakers.OpenUntil(key, now); openUntil.After(due) {

@@ -144,17 +144,19 @@ func TestBatchContinuationOutOfOrderReplayAndHandoffAfterRetry(t *testing.T) {
 		t.Fatalf("out-of-order replay lost batch continuation: %+v", wait)
 	}
 
-	// Handoff during retry 1 while waiting on quota preserves FailedAttemptID.
-	in.Settings.PerHour = 2
-	in.WatchStarts = []time.Time{in.Now.Add(-10 * time.Minute), in.Now.Add(-5 * time.Minute)}
+	// Handoff during retry 2 after out-of-order replay [b(retry=1), a(retry=0), c(retry=2)]
+	// preserves the driving failure b (retry=1) rather than replay-tail a.
+	in.Settings.PerHour = 3
+	in.WatchStarts = []time.Time{in.Now.Add(-15 * time.Minute), in.Now.Add(-10 * time.Minute), in.Now.Add(-5 * time.Minute)}
 	in.LastFinishedID = "c"
 	in.Attempts = []AttemptSummary{
-		{ID: "a", Trigger: TriggerBatchRetry, Head: "abc123", RequestID: "req", Retry: 0, Outcome: state.OutcomeFailed, ErrorClass: ErrClassProviderTransient, StartedAt: in.Now.Add(-10 * time.Minute), FinishedAt: in.Now.Add(-9 * time.Minute)},
-		{ID: "c", Trigger: TriggerBatchRetry, Head: "abc123", RequestID: "req", Retry: 1, Outcome: state.OutcomeInterrupted, ErrorClass: ErrClassHandoff, StartedAt: in.Now.Add(-5 * time.Minute), FinishedAt: in.Now.Add(-time.Minute)},
+		{ID: "b", Trigger: TriggerBatchRetry, Head: "abc123", RequestID: "req", Retry: 1, Outcome: state.OutcomeFailed, ErrorClass: ErrClassProviderTransient, StartedAt: in.Now.Add(-8 * time.Minute), FinishedAt: in.Now.Add(-7 * time.Minute)},
+		{ID: "a", Trigger: TriggerBatchRetry, Head: "abc123", RequestID: "req", Retry: 0, Outcome: state.OutcomeFailed, ErrorClass: ErrClassProviderTransient, StartedAt: in.Now.Add(-12 * time.Minute), FinishedAt: in.Now.Add(-11 * time.Minute)},
+		{ID: "c", Trigger: TriggerBatchRetry, Head: "abc123", RequestID: "req", Retry: 2, Outcome: state.OutcomeInterrupted, ErrorClass: ErrClassHandoff, StartedAt: in.Now.Add(-5 * time.Minute), FinishedAt: in.Now.Add(-time.Minute)},
 	}
 	quota := Decide(in)
-	if quota.Action != ActionWait || quota.ClearRequest || quota.Reason != ReasonQuotaHour || quota.Retry != 1 || quota.FailedAttemptID != "a" {
-		t.Fatalf("handoff after retry lost FailedAttemptID: %+v", quota)
+	if quota.Action != ActionWait || quota.ClearRequest || quota.Reason != ReasonQuotaHour || quota.Retry != 2 || quota.FailedAttemptID != "b" {
+		t.Fatalf("handoff after out-of-order retries lost driving FailedAttemptID: %+v", quota)
 	}
 }
 

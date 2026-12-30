@@ -64,7 +64,7 @@ func pendingBatch(in Input, initial Decision) (Decision, bool) {
 	decision.Retry = last.Retry
 	if handoff {
 		if last.Retry > 0 {
-			decision.FailedAttemptID = latestFailureID(attempts)
+			decision.FailedAttemptID = handoffFailureID(attempts, last.Retry)
 		}
 		return decision, true
 	}
@@ -75,4 +75,24 @@ func pendingBatch(in Input, initial Decision) (Decision, bool) {
 		decision.Action, decision.Reason, decision.At = ActionWait, ReasonRetryBackoff, due
 	}
 	return decision, true
+}
+
+func handoffFailureID(attempts []AttemptSummary, retry int) string {
+	var best AttemptSummary
+	found := false
+	for _, a := range attempts {
+		if a.Outcome != state.OutcomeFailed && a.Outcome != state.OutcomeTimedOut {
+			continue
+		}
+		if a.Retry >= retry {
+			continue
+		}
+		if !found || a.Retry > best.Retry || a.Retry == best.Retry && a.StartedAt.After(best.StartedAt) {
+			best, found = a, true
+		}
+	}
+	if found {
+		return best.ID
+	}
+	return latestFailureID(attempts)
 }
