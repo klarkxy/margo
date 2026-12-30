@@ -271,6 +271,7 @@ type prTimelineKey struct {
 	attemptCacheRev uint64
 	draftID         string
 	hasOpenPath     bool
+	online          bool
 	waitReason      string
 }
 
@@ -465,6 +466,8 @@ func (a *App) liveKey(st prDetailState) prLiveKey {
 		}
 	}
 	if at != nil {
+		h.writeString(at.Stage)
+		h.writeString(at.Model)
 		now := time.Now()
 		if !at.StartedAt.IsZero() && !at.StartedAt.After(now) {
 			h.writeUint64(uint64(now.Sub(at.StartedAt) / time.Second))
@@ -581,6 +584,7 @@ func (a *App) timelineKey(st prDetailState) prTimelineKey {
 		attemptCacheRev: d.cache.attemptRev,
 		draftID:         d.draftID,
 		hasOpenPath:     a.OpenPath != nil,
+		online:          a.snap.Online,
 		waitReason:      waitReason,
 	}
 }
@@ -813,7 +817,7 @@ func (a *App) conclusion(d *prDetails, it PRItem) {
 		ui.Text(a.Tf("delivery.assessment", a.stage(draft.Assessment.Verdict))).Style(fillW, s.FontWeight(s.Semibold))
 	}
 	if draft.Assessment != nil && draft.Assessment.Summary != "" {
-		renderMD(draft.Assessment.Summary)
+		a.renderDetailMD(draft.Assessment.Summary)
 	}
 	if len(draft.ReviewDirections) > 0 {
 		dirs := slices.Clone(draft.ReviewDirections)
@@ -873,7 +877,7 @@ func (a *App) conclusion(d *prDetails, it PRItem) {
 					muted(fmt.Sprintf("%s:%d", f.Path, f.StartLine)).Style(fillW).Selectable()
 					for _, body := range []string{f.Scenario, f.Example, f.Fix} {
 						if body != "" {
-							renderMD(body)
+							a.renderDetailMD(body)
 						}
 					}
 					ui.Row().Style(fillW, s.Align(s.Center), s.Wrap(true), s.Gap(sp2)).Children(func() {
@@ -913,9 +917,14 @@ func severityTone(severity string) tone {
 	return toneNeutral
 }
 
-var renderMD = defaultRenderMD
+func (a *App) renderDetailMD(text string) {
+	if a.prs.onRenderMD != nil {
+		a.prs.onRenderMD(text)
+	}
+	renderMD(text)
+}
 
-func defaultRenderMD(text string) {
+func renderMD(text string) {
 	// GitHub text remains inert; external navigation has its own explicit button.
 	markdown.View(text, &markdown.Options{OnLink: func(string) bool { return true }}).Style(fillW)
 }

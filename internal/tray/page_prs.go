@@ -33,6 +33,7 @@ type prsPage struct {
 	batchIndex       *batchIndexState
 	dialog           reviewDialog
 	removal          removalDialog
+	onRenderMD       func(string)
 }
 
 type prDetails struct {

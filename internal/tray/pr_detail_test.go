@@ -150,12 +150,6 @@ func BenchmarkPRDetailBump(b *testing.B) {
 
 func TestPRDetailUnrelatedBumpsSkipConclusionAndTimeline(t *testing.T) {
 	var mdCalls atomic.Int64
-	origRenderMD := renderMD
-	renderMD = func(text string) {
-		mdCalls.Add(1)
-		origRenderMD(text)
-	}
-	t.Cleanup(func() { renderMD = origRenderMD })
 
 	f := sampleClient()
 	draft := f.full["draft-chat-7"]
@@ -175,6 +169,7 @@ func TestPRDetailUnrelatedBumpsSkipConclusionAndTimeline(t *testing.T) {
 	f.full["draft-chat-7"] = draft
 
 	a, tt := newWindow(t, f)
+	a.prs.onRenderMD = func(string) { mdCalls.Add(1) }
 	a.OpenNotification(EventDraftReady{Repo: "example/chat", Number: 7})
 	group := a.T("severity.critical") + "   1"
 	framesUntil(t, tt, func() bool {
@@ -265,12 +260,6 @@ func (c *detailTransitionClient) Timeline(ctx context.Context, key state.PRKey, 
 
 func TestPRDetailStateTransitionsUpdateSections(t *testing.T) {
 	var mdCalls atomic.Int64
-	origRenderMD := renderMD
-	renderMD = func(text string) {
-		mdCalls.Add(1)
-		origRenderMD(text)
-	}
-	t.Cleanup(func() { renderMD = origRenderMD })
 
 	f := sampleClient()
 	now := time.Now()
@@ -293,6 +282,7 @@ func TestPRDetailStateTransitionsUpdateSections(t *testing.T) {
 	a := newTestApp(f)
 	a.drain()
 	a.client = tc
+	a.prs.onRenderMD = func(string) { mdCalls.Add(1) }
 	tt := openTester(t, a.View, 1180, 1400, ui.TesterOptions{})
 	a.OpenNotification(EventDraftReady{Repo: "example/chat", Number: 7})
 
@@ -349,4 +339,46 @@ func TestPRDetailStateTransitionsUpdateSections(t *testing.T) {
 		return a.prs.selected == "acme/web-app#4616" && tt.HasText("acme/web-app#4616")
 	})
 	settleFrames(tt)
+}
+
+func TestPRDetailKeySensitivity(t *testing.T) {
+	a := newTestApp(sampleClient())
+	now := time.Now()
+	d := &prDetails{key: "example/chat#7", opened: map[string]*bool{}}
+	at := &engine.AttemptView{
+		ID:        "att-live",
+		Stage:     "thinking",
+		Model:     "model-a",
+		StartedAt: now,
+		StageAt:   now,
+	}
+	st := prDetailState{
+		ok: true,
+		it: PRItem{
+			Key:  "example/chat#7",
+			Kind: kindRunning,
+			View: engine.PRView{Running: at},
+		},
+		detail: d,
+	}
+
+	k0 := a.liveKey(st)
+	at.Stage = "streaming"
+	kStage := a.liveKey(st)
+	if kStage == k0 {
+		t.Fatal("liveKey did not change when at.Stage changed")
+	}
+	at.Model = "model-b"
+	kModel := a.liveKey(st)
+	if kModel == kStage {
+		t.Fatal("liveKey did not change when at.Model changed")
+	}
+
+	a.snap.Online = true
+	tOnline := a.timelineKey(st)
+	a.snap.Online = false
+	tOffline := a.timelineKey(st)
+	if tOnline == tOffline {
+		t.Fatal("timelineKey did not change when Online flipped")
+	}
 }
