@@ -237,7 +237,7 @@ func (a *App) sections() []settingsSection {
 			}},
 		}},
 		{id: "github", fields: []settingsField{
-			{"gh.accounts gh.currentIdentity gh.verify gh.switch gh.default github.user", a.githubAccounts},
+			{"gh.accounts gh.currentIdentity gh.verify gh.switch gh.default github.user github.accounts", a.githubAccounts},
 			{"gh.accounts gh.browser gh.import gh.token github.accounts", a.githubConnect},
 		}},
 		{id: "general", fields: []settingsField{

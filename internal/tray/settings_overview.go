@@ -30,6 +30,14 @@ func (a *App) settingsOverview(groups []settingsSection, query, target string) {
 	if query == "" || showIntent {
 		a.settingsIntent()
 	}
+	ui.Show(func() bool {
+		a.watch()
+		d := &a.cfg
+		return d.dirty() && d.saveErr == "" && d.remoteRev == "" && d.typing == nil && d.confirm == nil &&
+			!a.isBusy("config.save") && !a.isBusy("config.preview")
+	}, func() {
+		banner(toneWarning, a.T("cfg.notApplied"), "", nil)
+	})
 	found := showIntent || showTrial
 	if query == "" {
 		ui.Dynamic(func() {
