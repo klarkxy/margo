@@ -660,6 +660,7 @@ func LoadConfigRevisionWithFallback(lastGood Config) (Config, string, error) {
 
 type configOnDisk struct {
 	*Config
+	Version                     int      `json:"config_version,omitempty"`
 	ModelSelectionsMigrated     bool     `json:"model_selections_migrated"`
 	RulesMigrated               bool     `json:"rules_migrated"`
 	RulesMigrationExcludedRepos []string `json:"rules_migration_excluded_repos,omitempty"`
@@ -688,6 +689,10 @@ func readConfigRevision(lastGood *Config) (Config, string, error) {
 	}
 	// Disk config is authoritative for routes (even when empty after migration).
 	cfg.Routes = nil
+	version, err := ConfigFileVersion(data)
+	if err != nil {
+		return invalid(fmt.Errorf("%w: parse %s: %w", ErrInvalidConfig, path, err))
+	}
 	parsed := &configOnDisk{Config: &cfg}
 	if err := unmarshalConfigJSON(data, &parsed); err != nil {
 		return invalid(fmt.Errorf("%w: parse %s: %w", ErrInvalidConfig, path, err))
@@ -696,7 +701,7 @@ func readConfigRevision(lastGood *Config) (Config, string, error) {
 		return invalid(fmt.Errorf("%w: parse %s: config must be a JSON object", ErrInvalidConfig, path))
 	}
 	currentData := data
-	if !parsed.ModelSelectionsMigrated {
+	if version == 0 && !parsed.ModelSelectionsMigrated {
 		var m []byte
 		m, err = migrateLegacyModelSelectionsWithPrevious(currentData, cfg.Providers, lastGood)
 		if err == nil && m != nil {
@@ -710,7 +715,7 @@ func readConfigRevision(lastGood *Config) (Config, string, error) {
 			return invalid(fmt.Errorf("%w: migrate %s: %w", ErrInvalidConfig, path, err))
 		}
 	}
-	if !parsed.RulesMigrated {
+	if version == 0 && !parsed.RulesMigrated {
 		var m []byte
 		m, _, err = migrateLegacyRules(currentData)
 		if err == nil && m != nil {
@@ -724,11 +729,20 @@ func readConfigRevision(lastGood *Config) (Config, string, error) {
 			return invalid(fmt.Errorf("%w: migrate rules %s: %w", ErrInvalidConfig, path, err))
 		}
 	}
+	if version != 0 && (cfg.Watch.Who != "" || cfg.Watch.Authors != nil || cfg.Watch.MaxJobs != 0) {
+		return invalid(fmt.Errorf("%w: use routes and concurrency instead of legacy watch.who, watch.authors or watch.max_jobs", ErrInvalidConfig))
+	}
 	cfg.Providers = normalizeLegacyDeepSeekProviders(cfg.Providers)
 	cfg.InlineMinSeverity = normalizeLegacyInlineMinSeverity(cfg.InlineMinSeverity)
 	repos := cfg.Repos[:0]
 	for _, repo := range cfg.Repos {
 		if strings.TrimSpace(repo.Name) != "" {
+			if version != 0 && repo.Watch {
+				return invalid(fmt.Errorf("%w: use repos[].watch_mode instead of repos[].watch", ErrInvalidConfig))
+			}
+			if repo.WatchMode == RepoWatchInclude {
+				repo.Watch = true
+			}
 			repo.InlineMinSeverity = normalizeLegacyInlineMinSeverity(repo.InlineMinSeverity)
 			repos = append(repos, repo)
 		}
@@ -1097,8 +1111,7 @@ func saveConfig(cfg Config, revision string, previousAuthors []string, keys *Pro
 	if err != nil {
 		return "", err
 	}
-	rulesMigrated := cfg.Watch.Who == "" && cfg.Watch.Authors == nil
-	data, err := encodeConfigData(configOnDisk{Config: &cfg, ModelSelectionsMigrated: true, RulesMigrated: rulesMigrated})
+	data, err := encodeConfigFile(cfg)
 	if err != nil {
 		return "", err
 	}
@@ -1122,6 +1135,10 @@ func writeConfigData(path string, data []byte, revision string, typedOverwrite b
 		return "", err
 	}
 	defer lock.Unlock()
+	target, info, err := configDestination(path)
+	if err != nil {
+		return "", err
+	}
 	if typedOverwrite {
 		raw, current, err := readConfigData(path)
 		if err != nil {
@@ -1149,13 +1166,15 @@ func writeConfigData(path string, data []byte, revision string, typedOverwrite b
 				}
 				return "", fmt.Errorf("%w: refusing to overwrite unrecognized config fields %s%s; run margo config validate and correct the file, or use a version that supports these fields", ErrInvalidConfig, strings.Join(paths, ", "), more)
 			}
+			if err := backupLegacyConfig(path, target, raw, current); err != nil {
+				return "", err
+			}
+			if err := verifyConfigReplacement(path, target, current); err != nil {
+				return "", err
+			}
 		}
 		// Also protect unconditional typed writes from an external edit after validation.
 		revision = current
-	}
-	target, info, err := configDestination(path)
-	if err != nil {
-		return "", err
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(target), "config-*.tmp")
 	if err != nil {
