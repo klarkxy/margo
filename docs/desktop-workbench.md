@@ -2,8 +2,8 @@
 
 Build the tray and service from the same checkout. The tray can start the
 service if it is offline. A running service stays on its original build
-until restarted. Check **Settings → About** and `margo serve status` when
-a newly installed control is unavailable. The tray can read PR history
+until restarted. If a new control is missing, expand **About** in **Settings**
+and check `margo serve status`. The tray can read PR history
 from the previous service. A warning appears when the service lacks
 workbench support. Update it to enable guarded publication, rule testing,
 follow-up and fork controls, and full trend data.
@@ -28,14 +28,17 @@ tray offline until you start or reconnect the service.
 
 ## Start a review
 
-1. Connect a GitHub account and configure a provider and default model.
-   Skipped steps are available again through **Settings → About**.
-2. Save the provider before setting a key or fetching its models. Use
-   **More** on the provider row for testing, editing, changing an existing
-   key or removing the provider. A missing key has a direct action. The OS
-   credential store holds keys. A provider test sends requests and can
-   incur charges. You can type a model ID when a provider does not list
-   its models. Use `provider/model` for a provider or `@name` for a pool.
+1. The setup wizard uses the same GitHub and model editors as **Settings**.
+   In **Settings**, expand **GitHub connection** to sign in or **Default model**
+   to configure a provider. To reopen the wizard, expand **About** and
+   choose **Setup**.
+2. Choose **Add provider**. Enter the provider details, including the API key
+   variable if you use one, then choose **Done**. Once the provider is
+   applied, you can set a key in its credential dialog or fetch models.
+   **More** offers testing, editing, changing an existing key and removal.
+   A provider test sends requests and can incur charges. You can type a
+   model ID if the provider does not list its models. Use `provider/model`
+   for a provider or `@name` for a pool.
 3. Open **PR reviews → Review a PR**. Paste a GitHub PR URL or
    `owner/repo#123`, or enter the repository and number separately.
    Requests initiated here produce a local draft. The inbox
@@ -62,17 +65,20 @@ tray offline until you start or reconnect the service.
 
 ## Follow a review
 
-Select **Active** and a running PR. **Directions and workers** shows the plan,
-including pending directions and work reused from checkpoints. Expand
-**Review focus** for the questions and relevant paths. Progress counts
-completed and reused directions from the review engine. A finished
-worker can disappear from the recent list while its direction remains.
+Select a running PR under **Active**. **Live progress** lists current tasks
+first, followed by queued and completed work. More than three waiting tasks
+are grouped under **Queued**. Expand **Completed** to see finished tasks
+and directions reused from checkpoints.
 
-Choose **View stream** beside a worker and use the picker to switch workers
-in the same attempt. **Steps only** hides model text. Scroll up to pause
-following and choose **Jump to bottom** to resume. **Copy transcript**
-copies the displayed mode. Reported input cache rates use all input tokens
-for the selected worker or turn, including new input and cache writes.
+Select a row with an arrow to see the review focus, questions, relevant
+files and reported token usage when available. A planned direction can
+remain visible after its worker's stream expires. If the worker is still
+available, choose **View stream** in the expanded row. Use the picker to
+switch workers in the same attempt. **Steps only** hides model text.
+Scroll up to pause following and choose **Jump to bottom** to resume.
+**Copy transcript** copies the displayed mode. Reported input cache rates
+use all input tokens for the selected worker or turn, including new input
+and cache writes.
 
 Replay uses the service's in-memory buffer of up to 250 events or about
 64 KiB per worker. The service normally retains up to 32 finished workers
@@ -82,20 +88,82 @@ New review drafts list planned directions separately from the design assessment.
 
 ## Edit safely
 
-**Settings → Overview** summarizes the working draft. Choose a PR to
-check the model, review decision, time limit and publication policy before
-saving. **More → Effective settings** opens the same preview from a PR. Expand
-the sources to see which rule supplied each value. A model override and
-a review decision can come from different rules. Up to three PRs illustrate
-the change. They do not enumerate every affected repository. The preview
-uses current facts, so it cannot establish which settings a past run used.
+In **Settings**, expand several rows at once. Search by label or a setting
+such as `watch.auto_post` to open matching fields in place. Shortcuts open
+the same editors. Row summaries update as you type, even before the
+service accepts a change.
 
-For a timeout, compare **This retry only**, **Repository default** and the
-rule supplying the time limit, when one applies. A repository change can
-leave this particular PR unchanged. One-off overrides use saved settings
-and open the existing retry form. Check the target and select **Start**
-to run it. The job deadline may end the attempt sooner. Persistent edits
-remain in the settings draft. Neither previewing nor saving starts a retry.
+| Row | What to change |
+| --- | --- |
+| **Watch scope** | Users and organizations to scan, whether to include forks, and each repository's monitoring mode. |
+| **Which PRs** | Ordered review rules and author overrides. |
+| **Default model** | Providers, pools, per-model settings and the default model. |
+| **Default review** | Review intensity, language, time limit and change size limit. |
+| **When to start** | Polling, delay after a push, parallel reviews and CI checks. |
+| **Publishing** | Default automatic posting, minimum inline severity and labels. |
+| **Review limits** | Hourly and daily review limits and the daily token budget. |
+
+Other rows cover **GitHub connection**, **General**, **Advanced** and
+**About**. For example, expand **Advanced** to adjust worker concurrency,
+turn reminders or the background job deadline.
+
+- Press Enter or leave an ordinary text field to apply it. Switches and
+  selections apply immediately.
+- In a dialog, finish editing a provider, model pool or rule with **Done**.
+  Use **Add** when offered to confirm a new entry. Confirm credentials
+  separately in the account or API key form.
+- If validation fails, correct the retained input. If the service is
+  offline, reconnect and choose **Retry**. A version conflict keeps local
+  input and protects the newer settings. Note the edits you want to keep
+  before choosing **Discard** to load the latest version, then reapply them.
+
+## Choose what to watch and publish
+
+In **Watch scope**, choose users and organizations for discovery. Forks
+are excluded unless you enable `watch.include_forks`. For one repository,
+select or enter `owner/repo`. Selecting a name alone leaves monitoring
+unchanged. Choose **Follow discovery**, **Always watch** or **Excluded**.
+Explicit exclusions take precedence over discovery.
+
+Edit rules and author settings in **Which PRs**. **Preview impact** checks
+the service inventory and flags incomplete discovery. Use **Repositories**
+to check actual watch status, run **Scan now** or edit review overrides.
+**Edit watch scope** and the repository's monitoring mode open **Watch scope**
+in **Settings**. **Rules and people** opens **Which PRs**.
+
+The **Publishing** switch changes only the global default. An explicit
+rule setting takes precedence over a repository setting, which takes
+precedence over the default. Turning off the default leaves those exceptions
+in effect. **Stop all now** turns off the default and clears all rule and
+repository opt-ins while preserving other edits. A failed stop leaves the
+previous settings in effect. Any change that could expand automatic posting
+requires a verified GitHub identity. Check the account, known scope and any
+gaps in discovery before confirming.
+
+## Preview a rule or time limit
+
+Use **Repositories → Test rules** to test a known PR URL or a repository
+and author. Missing reviewer and role information stays unknown. When
+there are known PRs, **Settings** also offers **Try a PR**. Choose one and
+select **Preview**. On a PR, choose **More → Effective settings**.
+
+Expand **Settings and sources** to check the review decision, model, time
+limit and publication policy. Different rules can supply different values.
+The preview uses current local facts for up to three example PRs. It
+cannot reconstruct a past run or list every affected repository. Previewing
+alone changes no settings, starts no review and posts nothing to GitHub.
+
+After a timeout, choose **Try a time limit**. Select a scope, enter a
+duration such as `15m` and choose **Preview** to check the effect.
+
+- **Repository default** and **Matching rule** change future reviews only
+  after you select **Apply changes**. A rule can override the repository
+  limit. Applying a change uses the same checks as a direct edit and
+  does not start a retry.
+- **This retry only** uses the applied settings with a one-time limit.
+  Choose **Review retry options**, check the target, then select **Start review**.
+  The job deadline still applies. The retry keeps its draft local and
+  never posts automatically.
 
 ## Ask from the current page
 
@@ -104,35 +172,23 @@ or usage window. Check the pinned target and edit the question before
 selecting **Send**. Opening a panel or choosing a suggestion does not
 contact a model. **Full chat** shows the same conversation, including other
 targets. The selected model can receive conversation history, identifiers
-and tool results, including settings from the unsaved draft. Keep credentials
-in the account and provider forms.
+and tool results, including any pending settings. Keep credentials in the
+account and provider forms.
 
-Each assistant turn can combine several edits into one proposal. Select
-**Add to settings draft** to keep editing, or **Dismiss proposal**. Review
-the diff with **Preview changes**. A new local edit or saved revision
-prevents a stale proposal from replacing it. Unaccepted proposals expire
-when the service restarts. The conversation can retain tool results and
-the proposed changes. Queue suggestions open native controls. Publication,
-discarding a review and accepting an invitation require a separate approval.
-Services without desktop drafts require an update before sending.
+A turn can propose several edits. Inspect the changes in the proposal.
+**Dismiss proposal** leaves settings untouched. Only **Apply changes** sends
+the proposed edits through the same validation and automatic application
+process as a direct edit, including the identity and scope check for
+expanded automatic posting. A newer edit or revision blocks a stale
+proposal. Request a fresh proposal if that happens.
 
-The service configuration has one unsaved draft across pages. **Done** in an
-editor updates this draft. **Save** sends the revision it was based on. A
-conflicting change leaves local edits intact. To use the newer revision,
-discard the local edits and apply the desired changes again.
+Unaccepted proposals expire when the service restarts. The conversation
+can retain tool results and proposed changes. Queue suggestions open
+native controls. Publication, discarding a review and accepting an
+invitation require separate approval. Services without desktop draft
+support require an update before sending.
 
-**Repositories** supports owner discovery, per-repository overrides,
-ordered rules and author settings. `watch.include_forks` defaults to false.
-Explicit repository exclusions take precedence over owner discovery.
-**Test rules** evaluates the draft against a known PR URL or a repository
-and author. Unknown reviewer or role facts stay unknown. **Preview impact**
-uses the service inventory and flags partial discovery.
-
-Changes that can expand automatic publication show the account and known
-scope before saving. **Stop all now** disables global, rule and repository
-opt-ins using the saved revision, preserving unrelated draft edits. A failed
-stop leaves the saved state visible. Credentials, GitHub account changes and
-local display preferences take effect independently of the draft.
+## Inspect usage
 
 **Usage** computes token and review trends over the selected range. Tooltips
 show individual buckets. The review count and success rate cover completed
@@ -175,4 +231,5 @@ For visual review, set `MARGO_SHOTS` and `MARGO_WORKBENCH_SHOTS` to a
 temporary directory and run
 `go test ./internal/tray -run 'TestShots|TestWorkbenchShots' -count=1`.
 Inspect light and dark screenshots at 1180 × 760 and 800 × 560, including
-PR detail, rules, setup, model dialogs and the shared save bar.
+expanded task rows, settings search, setup, model dialogs and recovery
+controls for edits that could not be applied.

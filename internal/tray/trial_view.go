@@ -243,10 +243,14 @@ func (a *App) ruleSummaryLine(row api.RuleEffect) {
 	ui.Text(strings.Join(labels, "  ·  ")).Style(fillW).Selectable()
 	for _, after := range row.After {
 		before := settingOf(row.Before, after.Key)
-		if before.Value == after.Value || after.Key == "review.rule" || after.Key == "repo.indices" {
+		if after.Key == "review.rule" || after.Key == "repo.indices" {
 			continue
 		}
-		text := fmt.Sprintf("%s   %s  →  %s", a.settingName(after.Key), a.settingValue(before), a.settingValue(after))
+		beforeVal, afterVal := a.settingValue(before), a.settingValue(after)
+		if before.Value == after.Value && beforeVal == afterVal {
+			continue
+		}
+		text := fmt.Sprintf("%s   %s  →  %s", a.settingName(after.Key), beforeVal, afterVal)
 		ui.Text(text).Style(fillW, s.FontSize(fsSmall), s.TextColor(colAccentInk)).Selectable()
 	}
 }
