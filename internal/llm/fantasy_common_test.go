@@ -516,3 +516,63 @@ func TestRunFantasyStreamNeverEmitsDoneAfterContextCancel(t *testing.T) {
 		t.Fatalf("usage = %+v, want billed usage preserved before cancel", usage)
 	}
 }
+
+func TestFantasyHTTPClientAnthropicBetaHeaderPassthrough(t *testing.T) {
+	var anthBeta []string
+	var anthLeaked string
+	srvAnth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		anthBeta = r.Header.Values("anthropic-beta")
+		anthLeaked = r.Header.Get("X-Unrelated")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srvAnth.Close()
+
+	var chatBeta []string
+	srvChat := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		chatBeta = r.Header.Values("anthropic-beta")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srvChat.Close()
+
+	cAnth := &Client{Provider: Provider{Name: "anth", Protocol: ProtocolAnthropic, BaseURL: srvAnth.URL, APIKey: "k"}, HTTPClient: srvAnth.Client()}
+	_, _, doerAnth, stateAnth, err := cAnth.prepareFantasyCall(t.Context(), ProtocolAnthropic, "sess", time.Second, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stateAnth.abort()
+	reqAnth, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, srvAnth.URL+"/v1/messages", nil)
+	reqAnth.Header.Add("anthropic-beta", "interleaved-thinking-2025-05-14")
+	reqAnth.Header.Add("anthropic-beta", "extended-cache-ttl-2025-04-11")
+	reqAnth.Header.Set("X-Unrelated", "blocked")
+	respAnth, err := doerAnth.Do(reqAnth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respAnth.Body.Close()
+
+	wantBeta := []string{"interleaved-thinking-2025-05-14", "extended-cache-ttl-2025-04-11"}
+	if !reflect.DeepEqual(anthBeta, wantBeta) {
+		t.Fatalf("anthropic-beta = %#v, want %#v", anthBeta, wantBeta)
+	}
+	if anthLeaked != "" {
+		t.Fatalf("unrelated header leaked: %q", anthLeaked)
+	}
+
+	cChat := &Client{Provider: Provider{Name: "chat", Protocol: ProtocolOpenAIChat, BaseURL: srvChat.URL, APIKey: "k"}, HTTPClient: srvChat.Client()}
+	_, _, doerChat, stateChat, err := cChat.prepareFantasyCall(t.Context(), ProtocolOpenAIChat, "sess", time.Second, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stateChat.abort()
+	reqChat, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, srvChat.URL+"/v1/chat/completions", nil)
+	reqChat.Header.Add("anthropic-beta", "should-not-forward")
+	respChat, err := doerChat.Do(reqChat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respChat.Body.Close()
+
+	if len(chatBeta) != 0 {
+		t.Fatalf("non-Anthropic protocol forwarded anthropic-beta: %#v", chatBeta)
+	}
+}

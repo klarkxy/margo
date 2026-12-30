@@ -56,8 +56,12 @@ func (c *Client) EffectiveMaxTokens(model, effort string, limit int) int {
 }
 
 // Anthropic allows at most 4 cache_control breakpoints per request; the system
-// prompt uses 1, leaving 3 for messages.
-const maxAnthropicMessageBreakpoints = 3
+// prompt uses 1 when present, leaving 3 for messages. Anthropic's cache lookup
+// checks up to 20 content blocks before each breakpoint.
+const (
+	maxAnthropicMessageBreakpoints = 3
+	anthropicCacheLookbackBlocks   = 20
+)
 
 func anthropicEphemeralCache() fantasy.ProviderOptions {
 	return anthropic.NewProviderCacheControlOptions(&anthropic.ProviderCacheControlOptions{
@@ -66,8 +70,13 @@ func anthropicEphemeralCache() fantasy.ProviderOptions {
 }
 
 type anthropicPartRef struct {
-	msgIdx  int
-	partIdx int
+	msgIdx   int
+	partIdx  int
+	blockPos int
+}
+
+func (r anthropicPartRef) samePart(o anthropicPartRef) bool {
+	return r.msgIdx == o.msgIdx && r.partIdx == o.partIdx
 }
 
 func setAnthropicPartCache(prompt fantasy.Prompt, ref anthropicPartRef) {
@@ -87,7 +96,9 @@ func setAnthropicPartCache(prompt fantasy.Prompt, ref anthropicPartRef) {
 
 func toAnthropicFantasyPrompt(req Request, includeThinking bool) fantasy.Prompt {
 	prompt := make(fantasy.Prompt, 0, len(req.Messages)+1)
+	maxMsgBreakpoints := maxAnthropicMessageBreakpoints + 1
 	if req.System != "" {
+		maxMsgBreakpoints = maxAnthropicMessageBreakpoints
 		prompt = append(prompt, fantasy.Message{
 			Role: fantasy.MessageRoleSystem,
 			Content: []fantasy.MessagePart{
@@ -96,19 +107,36 @@ func toAnthropicFantasyPrompt(req Request, includeThinking bool) fantasy.Prompt 
 		})
 	}
 
+	// Identify the exclusive message boundary of the previous turn's request so
+	// wide parallel tool turns (>20 content blocks) retain a breakpoint at the
+	// previous turn's cached tail within Anthropic's 20-block lookback window.
+	prevBoundaryMsgIdx := -1
+	if len(req.Messages) >= 3 && req.Messages[len(req.Messages)-1].Role != "assistant" && req.Messages[len(req.Messages)-2].Role == "assistant" {
+		prevBoundaryMsgIdx = len(req.Messages) - 2
+	} else if len(req.Messages) >= 2 {
+		prevBoundaryMsgIdx = len(req.Messages) - 1
+	}
+
 	var explicitCached []anthropicPartRef
 	hasLastCacheable := false
 	var lastCacheable anthropicPartRef
+	hasPrevTurnEnd := false
+	var prevTurnEnd anthropicPartRef
+	blockPos := 0
 
-	recordCacheable := func(ref anthropicPartRef, explicit bool) {
+	recordCacheable := func(reqMsgIdx int, ref anthropicPartRef, explicit bool) {
 		if explicit {
 			explicitCached = append(explicitCached, ref)
+		}
+		if prevBoundaryMsgIdx > 0 && reqMsgIdx < prevBoundaryMsgIdx {
+			prevTurnEnd = ref
+			hasPrevTurnEnd = true
 		}
 		lastCacheable = ref
 		hasLastCacheable = true
 	}
 
-	for _, m := range req.Messages {
+	for reqMsgIdx, m := range req.Messages {
 		if m.Role == "assistant" {
 			parts := make([]fantasy.MessagePart, 0, len(m.Parts))
 			var cacheFlags []bool
@@ -155,10 +183,12 @@ func toAnthropicFantasyPrompt(req Request, includeThinking bool) fantasy.Prompt 
 				Content: parts,
 			})
 			for i, part := range parts {
+				pos := blockPos
+				blockPos++
 				if part.GetType() == fantasy.ContentTypeReasoning {
 					continue
 				}
-				recordCacheable(anthropicPartRef{msgIdx: msgIdx, partIdx: i}, cacheFlags[i])
+				recordCacheable(reqMsgIdx, anthropicPartRef{msgIdx: msgIdx, partIdx: i, blockPos: pos}, cacheFlags[i])
 			}
 			continue
 		}
@@ -178,7 +208,9 @@ func toAnthropicFantasyPrompt(req Request, includeThinking bool) fantasy.Prompt 
 				Content: curParts,
 			})
 			for i := range curParts {
-				recordCacheable(anthropicPartRef{msgIdx: msgIdx, partIdx: i}, curFlags[i])
+				pos := blockPos
+				blockPos++
+				recordCacheable(reqMsgIdx, anthropicPartRef{msgIdx: msgIdx, partIdx: i, blockPos: pos}, curFlags[i])
 			}
 			curRole = ""
 			curParts = nil
@@ -221,15 +253,37 @@ func toAnthropicFantasyPrompt(req Request, includeThinking bool) fantasy.Prompt 
 		flushUserRun()
 	}
 
-	limit := maxAnthropicMessageBreakpoints
+	needLookbackBridge := hasLastCacheable && hasPrevTurnEnd &&
+		!prevTurnEnd.samePart(lastCacheable) &&
+		lastCacheable.blockPos-prevTurnEnd.blockPos > anthropicCacheLookbackBlocks
+
+	reserved := 0
 	if hasLastCacheable {
-		limit--
+		reserved++
 	}
-	if len(explicitCached) > limit {
-		explicitCached = explicitCached[len(explicitCached)-limit:]
+	if needLookbackBridge {
+		reserved++
 	}
+
+	filteredExplicit := make([]anthropicPartRef, 0, len(explicitCached))
 	for _, ref := range explicitCached {
+		if hasLastCacheable && ref.samePart(lastCacheable) {
+			continue
+		}
+		if needLookbackBridge && ref.samePart(prevTurnEnd) {
+			continue
+		}
+		filteredExplicit = append(filteredExplicit, ref)
+	}
+	limit := max(0, maxMsgBreakpoints-reserved)
+	if len(filteredExplicit) > limit {
+		filteredExplicit = filteredExplicit[len(filteredExplicit)-limit:]
+	}
+	for _, ref := range filteredExplicit {
 		setAnthropicPartCache(prompt, ref)
+	}
+	if needLookbackBridge {
+		setAnthropicPartCache(prompt, prevTurnEnd)
 	}
 	if hasLastCacheable {
 		setAnthropicPartCache(prompt, lastCacheable)
@@ -891,12 +945,12 @@ func (c *Client) streamAnthropic(ctx context.Context, req Request) iter.Seq2[Eve
 		return errorStreamSeq(&RequestError{Err: toolErr})
 	}
 	thinkingRejected := c.isFieldRejected(ProtocolAnthropic, "thinking", req.Model)
-	includeThinking := !thinkingRejected
 	budget := 0
-	if includeThinking {
+	if !thinkingRejected {
 		budget = effortBudget(req.Effort)
 	}
 	withThinking := budget > 0
+	includeThinking := withThinking
 
 	session := effectiveSessionID(req)
 	idle := c.idleTimeout(req.IdleTimeout)

@@ -111,7 +111,8 @@ func TestAnthropicRequestAndStream(t *testing.T) {
 
 func TestAnthropicReasoningRoundTripEncoding(t *testing.T) {
 	body := captureWireRequest(t, ProtocolAnthropic, Request{
-		Model: "claude-sonnet-4",
+		Model:  "claude-sonnet-4",
+		Effort: "low",
 		Messages: []Message{
 			TextMessage("user", "hi"),
 			{Role: "assistant", Parts: []Part{
@@ -126,6 +127,31 @@ func TestAnthropicReasoningRoundTripEncoding(t *testing.T) {
 	block := blocks[0].(map[string]any)
 	if block["type"] != "thinking" || block["thinking"] != "thinking text" || block["signature"] != "signature" {
 		t.Fatalf("thinking block not round-tripped: %#v", block)
+	}
+}
+
+func TestAnthropicEmptyEffortOmitsHistoricalThinkingBlocks(t *testing.T) {
+	body := captureWireRequest(t, ProtocolAnthropic, Request{
+		Model:  "claude-sonnet-4",
+		System: "sys",
+		Effort: "",
+		Messages: []Message{
+			TextMessage("user", "hi"),
+			{Role: "assistant", Parts: []Part{
+				{Kind: PartReasoning, Reasoning: &ReasoningBlock{Protocol: ProtocolAnthropic, Text: "prior thought", Signature: "sig1"}},
+				{Kind: PartReasoning, Reasoning: &ReasoningBlock{Protocol: ProtocolAnthropic, Raw: json.RawMessage(`{"type":"redacted_thinking","data":"opaque"}`)}},
+				{Kind: PartText, Text: "answer"},
+			}},
+			TextMessage("user", "follow up"),
+		},
+	})
+	if _, hasThinking := body["thinking"]; hasThinking {
+		t.Fatalf("empty effort must omit top-level thinking: %#v", body["thinking"])
+	}
+	messages := body["messages"].([]any)
+	blocks := messages[1].(map[string]any)["content"].([]any)
+	if len(blocks) != 1 || blocks[0].(map[string]any)["type"] != "text" || blocks[0].(map[string]any)["text"] != "answer" {
+		t.Fatalf("empty effort must omit historical thinking blocks, got %#v", blocks)
 	}
 }
 
@@ -165,7 +191,8 @@ func TestAnthropicRedactedThinkingAndEmptyMessages(t *testing.T) {
 func TestAnthropicRedactedThinkingRoundTrip(t *testing.T) {
 	raw := json.RawMessage(`{"type":"redacted_thinking","data":"opaque"}`)
 	body := captureWireRequest(t, ProtocolAnthropic, Request{
-		Model: "claude-sonnet-4",
+		Model:  "claude-sonnet-4",
+		Effort: "low",
 		Messages: []Message{{
 			Role: "assistant",
 			Parts: []Part{

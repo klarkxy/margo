@@ -28,21 +28,18 @@ func (c *Client) NeedsBoundedOutput(model string) bool {
 	return (c.Provider.Protocol == "" || c.Provider.Protocol == ProtocolOpenAIChat) && isDeepSeekFlash(model)
 }
 
-// ToolChoiceNoneBreaksCache identifies Chat models where sending
+// ToolChoiceNoneBreaksCache identifies endpoints where sending
 // tool_choice="none" strips historical reasoning_content or invalidates the
-// KV prefix on the server, so callers should enforce tool-free turns locally.
+// prompt cache on the server, so callers should enforce tool-free turns locally.
 func (c *Client) ToolChoiceNoneBreaksCache(model string) bool {
+	if c.Provider.Protocol == ProtocolAnthropic {
+		return true
+	}
 	return (c.Provider.Protocol == "" || c.Provider.Protocol == ProtocolOpenAIChat) && isDeepSeekFlash(model)
 }
 
 func isDeepSeekFlash(model string) bool {
 	return strings.EqualFold(model[strings.LastIndexByte(model, '/')+1:], "deepseek-v4.1-flash")
-}
-
-func supportsChatCacheKey(model string) bool {
-	base := model[strings.LastIndexByte(model, '/')+1:]
-	return strings.HasPrefix(strings.ToLower(base), "grok-") ||
-		isDeepSeekFlash(model)
 }
 
 const (
@@ -77,6 +74,7 @@ func toOpenAIChatFantasyPrompt(req Request) fantasy.Prompt {
 		if m.Role == "assistant" {
 			var text strings.Builder
 			var reasoning strings.Builder
+			var hasReasoning bool
 			var calls []fantasy.ToolCallPart
 			for _, p := range m.Parts {
 				switch p.Kind {
@@ -84,6 +82,7 @@ func toOpenAIChatFantasyPrompt(req Request) fantasy.Prompt {
 					text.WriteString(p.Text)
 				case PartReasoning:
 					if p.Reasoning != nil && (p.Reasoning.Protocol == "" || p.Reasoning.Protocol == ProtocolOpenAIChat) {
+						hasReasoning = true
 						reasoning.WriteString(p.Reasoning.Text)
 					}
 				case PartToolUse:
@@ -104,7 +103,7 @@ func toOpenAIChatFantasyPrompt(req Request) fantasy.Prompt {
 			if text.Len() > 0 {
 				parts = append(parts, fantasy.TextPart{Text: text.String()})
 			}
-			if reasoning.Len() > 0 {
+			if hasReasoning {
 				parts = append(parts, fantasy.ReasoningPart{Text: reasoning.String()})
 			}
 			for _, call := range calls {
@@ -372,10 +371,10 @@ func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Ev
 	session := effectiveSessionID(req)
 	idle := c.idleTimeout(req.IdleTimeout)
 
-	// Grok and DeepSeek Flash support prompt_cache_key for sticky cache
-	// affinity on Chat Completions. Other compatible endpoints can reject
-	// unknown fields, so keep their request shape intact.
-	withKey := supportsChatCacheKey(req.Model) && !c.isFieldRejected(ProtocolOpenAIChat, "prompt_cache_key", req.Model)
+	// Send prompt_cache_key generically for sticky KV-cache affinity on Chat
+	// Completions. Endpoints that reject unknown fields fall back via HTTP
+	// 400/422 retry and cache the rejection in rejectedFieldsCache.
+	withKey := session != "" && !c.isFieldRejected(ProtocolOpenAIChat, "prompt_cache_key", req.Model)
 	effort := req.Effort
 	if req.MaxTokens > 0 && isDeepSeekFlash(req.Model) && effort == "" {
 		// A stream replay can clear low effort. Omitting it would select the
@@ -446,11 +445,12 @@ func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Ev
 			}
 			cur := st.recordUsage(chatUsageFromSDK(chunk.Usage))
 			return fantasy.Usage{
-				InputTokens:     int64(cur.UncachedInput),
-				OutputTokens:    int64(cur.Output),
-				TotalTokens:     int64(cur.Total()),
-				ReasoningTokens: int64(cur.Reasoning),
-				CacheReadTokens: int64(cur.CacheRead),
+				InputTokens:         int64(cur.UncachedInput),
+				OutputTokens:        int64(cur.Output),
+				TotalTokens:         int64(cur.Total()),
+				ReasoningTokens:     int64(cur.Reasoning),
+				CacheReadTokens:     int64(cur.CacheRead),
+				CacheCreationTokens: int64(cur.CacheWrite),
 			}, metadata
 		}
 
@@ -814,12 +814,15 @@ func (s *chatToolStream) flush(finish bool, yield func(Event, error) bool) bool 
 }
 
 type chatUsage struct {
-	PromptTokens          int  `json:"prompt_tokens"`
-	CompletionTokens      int  `json:"completion_tokens"`
-	PromptCacheHitTokens  *int `json:"prompt_cache_hit_tokens"`
-	PromptCacheMissTokens *int `json:"prompt_cache_miss_tokens"`
-	PromptTokensDetails   struct {
-		CachedTokens *int `json:"cached_tokens"`
+	PromptTokens             int  `json:"prompt_tokens"`
+	CompletionTokens         int  `json:"completion_tokens"`
+	PromptCacheHitTokens     *int `json:"prompt_cache_hit_tokens"`
+	PromptCacheMissTokens    *int `json:"prompt_cache_miss_tokens"`
+	CacheReadInputTokens     *int `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens *int `json:"cache_creation_input_tokens"`
+	PromptTokensDetails      struct {
+		CachedTokens     *int `json:"cached_tokens"`
+		CacheWriteTokens *int `json:"cache_write_tokens"`
 	} `json:"prompt_tokens_details"`
 	CompletionTokensDetails struct {
 		ReasoningTokens int `json:"reasoning_tokens"`
@@ -827,14 +830,21 @@ type chatUsage struct {
 }
 
 func (u chatUsage) normalized() Usage {
-	// Gateways can expose both the OpenAI and DeepSeek counters. They
+	// Gateways can expose OpenAI, DeepSeek, or Anthropic-compat counters. They
 	// describe the same input and must never be added together.
-	var hit, miss int
+	var hit, miss, write int
 	if u.PromptCacheHitTokens != nil {
 		hit = max(0, *u.PromptCacheHitTokens)
+	} else if u.CacheReadInputTokens != nil {
+		hit = max(0, *u.CacheReadInputTokens)
 	}
 	if u.PromptCacheMissTokens != nil {
 		miss = max(0, *u.PromptCacheMissTokens)
+	}
+	if u.PromptTokensDetails.CacheWriteTokens != nil {
+		write = max(0, *u.PromptTokensDetails.CacheWriteTokens)
+	} else if u.CacheCreationInputTokens != nil {
+		write = max(0, *u.CacheCreationInputTokens)
 	}
 	total := u.PromptTokens
 	if total == 0 && u.PromptCacheHitTokens != nil && u.PromptCacheMissTokens != nil {
@@ -842,14 +852,21 @@ func (u chatUsage) normalized() Usage {
 	}
 	if cached := u.PromptTokensDetails.CachedTokens; cached != nil {
 		hit = max(0, *cached)
-	} else if u.PromptCacheHitTokens == nil && u.PromptCacheMissTokens != nil && *u.PromptCacheMissTokens >= 0 && total > 0 {
+	} else if u.PromptCacheHitTokens == nil && u.CacheReadInputTokens == nil && u.PromptCacheMissTokens != nil && *u.PromptCacheMissTokens >= 0 && total > 0 {
 		hit = max(0, total-miss)
 	}
 	if total > 0 {
 		hit = min(hit, total)
-		miss = total - hit
+		write = min(write, total-hit)
+		miss = total - hit - write
 	}
-	return Usage{UncachedInput: miss, CacheRead: hit, Output: u.CompletionTokens, Reasoning: u.CompletionTokensDetails.ReasoningTokens}
+	return Usage{
+		UncachedInput: miss,
+		CacheRead:     hit,
+		CacheWrite:    write,
+		Output:        u.CompletionTokens,
+		Reasoning:     u.CompletionTokensDetails.ReasoningTokens,
+	}
 }
 
 // Chat usage records are cumulative but may contain only some counters.
@@ -869,8 +886,17 @@ func (a *chatUsageAccumulator) add(u chatUsage) Usage {
 	if n := u.PromptCacheMissTokens; n != nil && (t.PromptCacheMissTokens == nil || *n > *t.PromptCacheMissTokens) {
 		t.PromptCacheMissTokens = n
 	}
+	if n := u.CacheReadInputTokens; n != nil && (t.CacheReadInputTokens == nil || *n > *t.CacheReadInputTokens) {
+		t.CacheReadInputTokens = n
+	}
+	if n := u.CacheCreationInputTokens; n != nil && (t.CacheCreationInputTokens == nil || *n > *t.CacheCreationInputTokens) {
+		t.CacheCreationInputTokens = n
+	}
 	if u.PromptTokensDetails.CachedTokens != nil {
-		t.PromptTokensDetails = u.PromptTokensDetails
+		t.PromptTokensDetails.CachedTokens = u.PromptTokensDetails.CachedTokens
+	}
+	if n := u.PromptTokensDetails.CacheWriteTokens; n != nil && (t.PromptTokensDetails.CacheWriteTokens == nil || *n > *t.PromptTokensDetails.CacheWriteTokens) {
+		t.PromptTokensDetails.CacheWriteTokens = n
 	}
 	t.CompletionTokens = max(t.CompletionTokens, u.CompletionTokens)
 	t.CompletionTokensDetails.ReasoningTokens = max(t.CompletionTokensDetails.ReasoningTokens, u.CompletionTokensDetails.ReasoningTokens)
@@ -879,6 +905,7 @@ func (a *chatUsageAccumulator) add(u chatUsage) Usage {
 	delta := Usage{
 		UncachedInput: current.UncachedInput - a.sent.UncachedInput,
 		CacheRead:     current.CacheRead - a.sent.CacheRead,
+		CacheWrite:    current.CacheWrite - a.sent.CacheWrite,
 		Output:        current.Output - a.sent.Output,
 		Reasoning:     current.Reasoning - a.sent.Reasoning,
 	}

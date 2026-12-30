@@ -317,7 +317,10 @@ func TestUsageTotalExcludesReasoning(t *testing.T) {
 	}
 }
 
-func TestStickySessionIDHeaderWithoutChatPromptCacheKey(t *testing.T) {
+func TestOpenAIChatGenericPromptCacheKeyAndStickyHeaders(t *testing.T) {
+	ResetRejectedFieldsForTest()
+	t.Cleanup(ResetRejectedFieldsForTest)
+
 	var gotHeader, gotXHeader string
 	var gotBody map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -330,7 +333,7 @@ func TestStickySessionIDHeaderWithoutChatPromptCacheKey(t *testing.T) {
 	defer srv.Close()
 
 	c := &Client{Provider: Provider{Name: "p", Protocol: ProtocolOpenAIChat, BaseURL: srv.URL}, HTTPClient: srv.Client()}
-	req := Request{Model: "m", System: "sys", SessionID: "sticky-group-1", Messages: []Message{TextMessage("user", "hi")}}
+	req := Request{Model: "gateway/model", System: "sys", SessionID: "sticky-group-1", Messages: []Message{TextMessage("user", "hi")}}
 	for _, err := range c.Stream(context.Background(), req) {
 		if err != nil {
 			t.Fatal(err)
@@ -342,8 +345,40 @@ func TestStickySessionIDHeaderWithoutChatPromptCacheKey(t *testing.T) {
 	if gotXHeader != "sticky-group-1" {
 		t.Fatalf("X-Session-Id header = %q, want sticky-group-1", gotXHeader)
 	}
-	if _, ok := gotBody["prompt_cache_key"]; ok {
-		t.Fatalf("openai-chat must not send prompt_cache_key, got %#v", gotBody["prompt_cache_key"])
+	if got := gotBody["prompt_cache_key"]; got != "sticky-group-1" {
+		t.Fatalf("prompt_cache_key = %#v, want sticky-group-1", got)
+	}
+
+	// Generic model 400 rejection falls back and caches rejection across clients.
+	var calls atomic.Int32
+	rejectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		if n == 1 {
+			if body["prompt_cache_key"] != "sticky-group-1" {
+				t.Errorf("first request missing prompt_cache_key: %#v", body)
+			}
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprint(w, `{"error":{"message":"unknown parameter prompt_cache_key"}}`)
+			return
+		}
+		if _, has := body["prompt_cache_key"]; has {
+			t.Errorf("request %d resent rejected prompt_cache_key", n)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer rejectSrv.Close()
+
+	c1 := &Client{Provider: Provider{Name: "strict", Protocol: ProtocolOpenAIChat, BaseURL: rejectSrv.URL}, HTTPClient: rejectSrv.Client()}
+	c2 := &Client{Provider: Provider{Name: "strict", Protocol: ProtocolOpenAIChat, BaseURL: rejectSrv.URL + "/v1"}, HTTPClient: rejectSrv.Client()}
+	collectEvents(t, c1, req)
+	collectEvents(t, c2, req)
+	if calls.Load() != 3 {
+		t.Fatalf("calls = %d, want 3 (400 + fallback + cached follow-up)", calls.Load())
 	}
 }
 
@@ -1311,4 +1346,95 @@ func TestOpenAIChatToolExecutionGatingOnAbnormalStreams(t *testing.T) {
 			t.Fatalf("usage = %+v, want non-negative UncachedInput summing to 100", usage)
 		}
 	})
+}
+
+func TestOpenAIChatPreservesEmptyReasoningContentAndSkipsNonReasoning(t *testing.T) {
+	body := captureWireRequest(t, ProtocolOpenAIChat, Request{
+		Model:  "gateway/reasoning-model",
+		System: "sys",
+		Messages: []Message{
+			TextMessage("user", "start"),
+			{
+				Role: "assistant",
+				Parts: []Part{
+					{Kind: PartReasoning, Reasoning: &ReasoningBlock{Protocol: ProtocolOpenAIChat, Text: ""}},
+					{Kind: PartToolUse, ToolUse: &ToolUse{ID: "c1", Name: "read_file", Args: json.RawMessage(`{"path":"a.go"}`)}},
+				},
+			},
+			{
+				Role:  "user",
+				Parts: []Part{{Kind: PartToolResult, ToolResult: &ToolResult{ToolUseID: "c1", Content: "body"}}},
+			},
+			{
+				Role: "assistant",
+				Parts: []Part{
+					{Kind: PartReasoning, Reasoning: &ReasoningBlock{Protocol: ProtocolAnthropic, Text: "foreign", Signature: "sig"}},
+					{Kind: PartText, Text: "plain reply"},
+				},
+			},
+			TextMessage("user", "next"),
+		},
+	})
+	msgs := body["messages"].([]any)
+	emptyReasonAsst := msgs[2].(map[string]any)
+	val, has := emptyReasonAsst["reasoning_content"]
+	if !has || val != "" {
+		t.Fatalf("assistant with empty chat reasoning_content = (%#v, %v), want (\"\", true)", val, has)
+	}
+	plainAsst := msgs[4].(map[string]any)
+	if _, has := plainAsst["reasoning_content"]; has {
+		t.Fatalf("non-chat reasoning leaked reasoning_content: %#v", plainAsst)
+	}
+}
+
+func TestChatUsageCompatCacheCounters(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		frames    []string
+		wantUsage Usage
+	}{
+		{
+			name:   "anthropic-style cache read and creation fields",
+			frames: []string{`{"usage":{"prompt_tokens":1000,"cache_read_input_tokens":600,"cache_creation_input_tokens":150,"completion_tokens":25}}`},
+			wantUsage: Usage{
+				UncachedInput: 250,
+				CacheRead:     600,
+				CacheWrite:    150,
+				Output:        25,
+			},
+		},
+		{
+			name: "prompt_tokens_details cache_write_tokens across frames",
+			frames: []string{
+				`{"usage":{"prompt_tokens":500,"prompt_tokens_details":{"cached_tokens":300,"cache_write_tokens":50},"completion_tokens":5}}`,
+				`{"usage":{"prompt_tokens":500,"prompt_tokens_details":{"cached_tokens":300,"cache_write_tokens":80},"completion_tokens":12}}`,
+			},
+			wantUsage: Usage{
+				UncachedInput: 120,
+				CacheRead:     300,
+				CacheWrite:    80,
+				Output:        12,
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				for _, f := range tc.frames {
+					writeSSE(w, f)
+				}
+				writeSSE(w, "[DONE]")
+			}))
+			defer srv.Close()
+			client := &Client{Provider: Provider{Protocol: ProtocolOpenAIChat, BaseURL: srv.URL, APIKey: "k"}}
+			var got Usage
+			for _, ev := range collectEvents(t, client, Request{Model: "gateway/model"}) {
+				if ev.Kind == EventUsage && ev.Usage != nil {
+					got.Add(*ev.Usage)
+				}
+			}
+			if got != tc.wantUsage {
+				t.Fatalf("usage = %+v, want %+v", got, tc.wantUsage)
+			}
+		})
+	}
 }

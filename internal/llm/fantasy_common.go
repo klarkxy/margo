@@ -136,6 +136,11 @@ func (d *fantasyHTTPClient) Do(req *http.Request) (*http.Response, error) {
 	}
 	if d.protocol == ProtocolAnthropic {
 		headers.Set("anthropic-version", "2023-06-01")
+		for _, beta := range req.Header.Values("anthropic-beta") {
+			if trimmed := strings.TrimSpace(beta); trimmed != "" {
+				headers.Add("anthropic-beta", trimmed)
+			}
+		}
 	}
 	out.Header = headers
 
