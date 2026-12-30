@@ -252,12 +252,12 @@ func TestLayerFSProgramSavesVisibleUndo(t *testing.T) {
 	click(t, tt, a.T("set.layerfs.edit"))
 	click(t, tt, a.T("set.layerfs.reveal"))
 	focusSetting(t, tt, a.T("set.layerfs.command"))
-	tt.Key(ui.Ctrl, ui.KeyA)
+	tt.Key(ui.Cmd, ui.KeyA)
 	tt.Type("updated-program")
 	focusSetting(t, tt, a.Tf("set.layerfs.arg", 1))
-	tt.Key(ui.Ctrl, ui.KeyA)
+	tt.Key(ui.Cmd, ui.KeyA)
 	tt.Type("updated-argument")
-	tt.Key(ui.Ctrl, ui.KeyZ)
+	tt.Key(ui.Cmd, ui.KeyZ)
 	if !tt.HasText(original.Args[0]) || tt.HasText("updated-argument") {
 		t.Fatal("undo did not restore the visible argument")
 	}
@@ -281,18 +281,24 @@ func TestLayerFSProgramUndoRedoRevokesConsent(t *testing.T) {
 	command := a.T("set.layerfs.command")
 	focusSetting(t, tt, command)
 	for _, value := range []string{"first-program", "second-program"} {
-		tt.Key(ui.Ctrl, ui.KeyA)
+		tt.Key(ui.Cmd, ui.KeyA)
 		tt.Type(value)
 	}
-	for _, key := range []ui.Key{ui.KeyZ, ui.KeyY} {
+	for _, step := range []struct {
+		mod ui.Modifiers
+		key ui.Key
+	}{
+		{ui.Cmd, ui.KeyZ},
+		{ui.Cmd | ui.Shift, ui.KeyZ},
+	} {
 		click(t, tt, a.T("set.layerfs.consent"))
 		focusSetting(t, tt, command)
-		tt.Key(ui.Ctrl, key)
+		tt.Key(step.mod, step.key)
 		if consent, ok := tt.AccessByRole(ui.RoleCheckBox, a.T("set.layerfs.consent")); !ok || consent.Checked || consent.Disabled {
 			t.Fatal("a changed command must require fresh consent")
 		}
-		tt.Key(ui.Ctrl, ui.KeyA)
-		tt.Key(ui.Ctrl, ui.KeyC)
+		tt.Key(ui.Cmd, ui.KeyA)
+		tt.Key(ui.Cmd, ui.KeyC)
 		state := tt.TextInputState()
 		field, ok := tt.AccessByRole(ui.RoleTextField, command)
 		if !ok || !field.Password || field.Value != "" || !state.Traits.Secure || state.Text != "" || tt.Clipboard() != "" ||
@@ -310,6 +316,26 @@ func TestLayerFSProgramUndoRedoRevokesConsent(t *testing.T) {
 	waitForApplied(t, a, tt)
 	if a.cfg.base.FS.LayerFS.Command != "second-program" || a.cfg.revision != "rev-1+1" || a.cfg.dirty() {
 		t.Fatal("Done did not commit the redone command once")
+	}
+}
+
+func TestLayerFSProgramReorderClearsStaleUndoHistory(t *testing.T) {
+	original := layerfs.Config{Command: "prog", Args: []string{"alpha", "beta"}}
+	f, a, tt := layerFSWindow(t, store.FSConfig{Backend: "layerfs", LayerFS: original}, "en", 1180, 760, false)
+	click(t, tt, a.T("set.layerfs.edit"))
+	click(t, tt, a.T("set.layerfs.reveal"))
+	focusSetting(t, tt, a.Tf("set.layerfs.arg", 1))
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Type("gamma")
+	click(t, tt, a.Tf("set.layerfs.down", 1))
+	focusSetting(t, tt, a.Tf("set.layerfs.arg", 1))
+	tt.Key(ui.Cmd, ui.KeyZ)
+	click(t, tt, a.T("set.layerfs.consent"))
+	click(t, tt, a.T("common.done"))
+	waitForApplied(t, a, tt)
+	got := a.cfg.base.FS.LayerFS.Args
+	if !f.called("save config") || !slices.Equal(got, []string{"beta", "gamma"}) {
+		t.Fatalf("undo after reorder corrupted moved argument: got %v, want [beta gamma]", got)
 	}
 }
 

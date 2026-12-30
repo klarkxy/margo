@@ -73,6 +73,7 @@ func (a *App) layerFSFields() {
 type layerFSProgramEdit struct {
 	original, next layerfs.Config
 	epoch          uint64
+	argsGen        uint64
 	approved       bool
 }
 
@@ -141,21 +142,30 @@ func (e *layerFSProgramEdit) fields(a *App) {
 		})
 	})
 	// Each row represents exactly one argument, including an empty string.
-	ui.DynamicOn(func() int { a.watch(); return len(e.next.Args) }, func(n int) {
+	// Rebuild argument inputs when order changes so undo history never crosses rows.
+	type argsKey struct {
+		n   int
+		gen uint64
+	}
+	ui.DynamicOn(func() argsKey { a.watch(); return argsKey{len(e.next.Args), e.argsGen} }, func(k argsKey) {
+		n := k.n
 		for i := range n {
 			label := a.Tf("set.layerfs.arg", i+1)
 			fieldRow(label, "", func() {
 				input("set.layerfs.args."+strconv.Itoa(i), label, a.T("set.layerfs.empty"), &e.next.Args[i])
 				plainIcon(a.Tf("set.layerfs.up", i+1), "chevron-up", func() {
 					moveItem(e.next.Args, i, i-1)
+					e.argsGen++
 					changed()
 				}).Disabled(i == 0)
 				plainIcon(a.Tf("set.layerfs.down", i+1), "chevron-down", func() {
 					moveItem(e.next.Args, i, i+1)
+					e.argsGen++
 					changed()
 				}).Disabled(i+1 == n)
 				plainIcon(a.Tf("set.layerfs.remove", i+1), "x", func() {
 					e.next.Args = slices.Delete(e.next.Args, i, i+1)
+					e.argsGen++
 					changed()
 				})
 			})
@@ -165,6 +175,7 @@ func (e *layerFSProgramEdit) fields(a *App) {
 		cuiChoice.Check(a.T("set.layerfs.reveal"), reveal)
 		ghostButton(a.T("set.layerfs.reset"), func() {
 			e.next.Command, e.next.Args = "", nil
+			e.argsGen++
 			changed()
 		})
 	})
@@ -188,7 +199,7 @@ func init() {
 		"set.layerfs.root":         {"根目录", "Root directory", "ルートディレクトリ"},
 		"set.layerfs.rootHint":     {"使用 Windows 默认命令时，请填写 WSL 2 中 /mnt 之外的 Linux 绝对路径。", "With the default Windows command, use an absolute Linux path outside /mnt in WSL 2.", "Windows の既定コマンドでは、WSL 2 内の /mnt 配下を除く Linux の絶対パスを指定します。"},
 		"set.layerfs.wsl_distro":   {"WSL 发行版", "WSL distribution", "WSL ディストロ"},
-		"set.layerfs.wslHint":      {"仅 Windows 默认命令使用。留空使用 WSL 默认发行版。", "Only used by the default Windows command. Leave blank for the default WSL distribution.", "Windows の既定コマンドでのみ使用します。空欄の場合は WSL の既定のディストリビューションを使います。"},
+		"set.layerfs.wslHint":      {"仅在 Windows 默认命令下用于选择 WSL 发行版（留空使用默认发行版）；修改此项也会改变托管快照的缓存标识。", "Selects the WSL distribution for the default Windows command (blank uses default); changing it also changes the managed snapshot cache key.", "Windows の既定コマンドでのみ WSL ディストリビューション選択に使われます（空欄で既定値）。変更すると管理スナップショットのキャッシュ識別子も変わります。"},
 		"set.layerfs.sync_timeout": {"同步超时", "Sync timeout", "同期タイムアウト"},
 		"set.layerfs.call_timeout": {"调用超时", "Call timeout", "呼出タイムアウト"},
 		"set.layerfs.command":      {"外部命令", "External command", "外部コマンド"},
