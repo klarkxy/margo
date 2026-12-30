@@ -64,6 +64,57 @@ func workerRetryMinBudget() time.Duration {
 	return workerRetryMinRemaining
 }
 
+// A resumed checkpoint and a failed turn both contribute to Stats.Turns.
+// Only a live TurnDone proves progress in this worker attempt.
+type workerTurnTiming struct {
+	started    time.Time
+	slowest    time.Duration
+	progressed bool
+}
+
+func (w *workerTurnTiming) observe(next func(agent.LiveEvent)) func(agent.LiveEvent) {
+	return func(ev agent.LiveEvent) {
+		switch ev.Kind {
+		case agent.LiveEventTurnStart:
+			w.started = time.Now()
+		case agent.LiveEventTurnDone:
+			w.progressed = true
+			w.slowest = max(w.slowest, time.Since(w.started))
+		}
+		if next != nil {
+			next(ev)
+		}
+	}
+}
+
+// The agent has already replayed this turn. Don't start the same stalled
+// worker from scratch after it spent an idle window and the full retry
+// reserve without completing a single new turn. Fast drops still recover.
+func (w workerTurnTiming) stalled(err error, idle time.Duration) bool {
+	var breaker *llm.StreamBreakerError
+	return !w.progressed && !w.started.IsZero() && errors.As(err, &breaker) && breaker.Drops >= 2 &&
+		breaker.FailedTime >= max(idle, workerRetryMinBudget())
+}
+
+// This is admission only. Backoff doesn't consume active time when all
+// slots are idle, but siblings and the service clock can keep running.
+func workerRetryFits(ctx context.Context, delay time.Duration) bool {
+	var reserve time.Duration
+	if budget, _ := ctx.Value(budgetKey{}).(*timeBudget); budget != nil {
+		left, total := budget.retryWindow()
+		// The first tool round inside the agent's last fifth forces a
+		// truncated answer. Keep the existing margin for shorter jobs.
+		reserve = max(total/5, min(workerRetryMinBudget(), total/4))
+		if left-delay <= reserve {
+			return false
+		}
+	}
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline)-delay <= reserve {
+		return false
+	}
+	return true
+}
+
 // shouldRetryWorkerInPass reports whether a failed direction or recheck worker
 // should release its slot, wait delay, and restart within the current pass.
 //
@@ -81,20 +132,6 @@ func shouldRetryWorkerInPass(ctx context.Context, opts Options, slot agentSlot, 
 	}
 	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrReviewTimeout) {
 		return 0, false
-	}
-	var rem time.Duration
-	hasRem := false
-	if budget, _ := ctx.Value(budgetKey{}).(*timeBudget); budget != nil {
-		if budget.fired() {
-			return 0, false
-		}
-		if r, total, ok := budget.remaining(); ok && total > 0 {
-			minRem := min(workerRetryMinBudget(), total/4)
-			if r <= minRem {
-				return 0, false
-			}
-			rem, hasRem = r, true
-		}
 	}
 	if errors.Is(err, llm.ErrMissingAPIKey) ||
 		errors.Is(err, errWorkerWindow) ||
@@ -151,7 +188,7 @@ func shouldRetryWorkerInPass(ctx context.Context, opts Options, slot agentSlot, 
 	if maxDelay > 0 && delay > maxDelay {
 		delay = maxDelay
 	}
-	if hasRem && delay >= rem {
+	if !workerRetryFits(ctx, delay) {
 		return 0, false
 	}
 	return delay, true
@@ -174,8 +211,12 @@ func waitWorkerRetry(ctx context.Context, delay time.Duration) error {
 	}
 }
 
-func shouldStepDownWorkerRetryEffort(err error) bool {
+func isStreamBreakerRetry(err error) bool {
 	return errors.As(err, new(*llm.StreamBreakerError))
+}
+
+func shouldStepDownWorkerRetryEffort(client agent.Streamer, model string, err error) bool {
+	return isStreamBreakerRetry(err) && !agent.EffortScopedCache(client, model)
 }
 
 func capWorkerRetryEffort(effort string) string {

@@ -24,7 +24,7 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
-func (a *App) collapsible(key, label string, open *bool, content func()) ui.Element {
+func (a *App) disclosureSignal(open *bool) *ui.Signal[bool] {
 	sig := bindSignal(a, open)
 	ui.Watch(sig.Get, func(v, prev bool) {
 		if v != prev && *open != v {
@@ -32,7 +32,11 @@ func (a *App) collapsible(key, label string, open *bool, content func()) ui.Elem
 			a.bump()
 		}
 	})
-	return ui.Collapsible(label, sig, content).Key(key).Style(fillW)
+	return sig
+}
+
+func (a *App) collapsible(key, label string, open *bool, content func()) ui.Element {
+	return ui.Collapsible(label, a.disclosureSignal(open), content).Key(key).Style(fillW)
 }
 
 func (a *App) loadTimeline(d *prDetails, key state.PRKey, before string) {
@@ -41,6 +45,9 @@ func (a *App) loadTimeline(d *prDetails, key state.PRKey, before string) {
 	}
 	d.loading = true
 	d.timelineErr = nil
+	if before == "" {
+		d.cache.entries = nil
+	}
 	var page api.Timeline
 	legacy := !a.snap.Status.Workbench
 	a.query("", func(ctx context.Context) error {
@@ -135,8 +142,9 @@ func (a *App) details(it PRItem) *prDetails {
 		sig += cur.NextAt.String()
 	}
 	p := a.prs.detail
-	if p == nil || p.key != it.Key || p.head != it.View.Head || p.draftID != id || p.account != a.identity() || p.signature != sig {
+	if p == nil || p.key != it.Key || p.head != it.View.Head || p.draftID != id || p.account != a.identity() || p.signature != sig || !p.cache.matches(a.snap) {
 		p = &prDetails{key: it.Key, head: it.View.Head, draftID: id, account: a.identity(), signature: sig, revision: it.View.AttemptsRevision, opened: map[string]*bool{}}
+		p.cache = prCacheState{key: it.View.Key, epoch: a.snap.accountEpoch, generation: a.snap.generation}
 		a.prs.detail = p
 		a.loadTimeline(p, it.View.Key, "")
 		a.loadDraft(p)
@@ -211,13 +219,14 @@ func (a *App) prDetail(key string) {
 				a.publicationStatus(it, d)
 				a.reviewGuidance(it, d)
 				a.prActions(it, d, menu)
+				a.prCacheSummary(it, d)
 				a.showReceipt(it)
 				if it.Kind == kindRunning {
 					a.liveReview(it, d)
 				} else if last := it.View.Last; last != nil && last.ID != "" && !last.FinishedAt.IsZero() && time.Since(last.FinishedAt) <= 90*time.Second {
 					if workers := a.attemptWorkers(it.Key, last.ID); len(workers) > 0 {
 						a.collapsible("recent", a.T("stream.recent"), d.expanded("recent"), func() {
-							a.directionRows(d, nil, workers)
+							a.directionRows(d, last.ID, nil, workers, false)
 						})
 					}
 				}
@@ -235,89 +244,67 @@ func (a *App) liveReview(it PRItem, d *prDetails) {
 	if at == nil {
 		return
 	}
-	sectionTitle(a.T("pr.live"), nil)
-	if a.snap.LiveErr != nil {
-		muted(a.T("pr.liveUnavailable")).Style(fillW, s.TextColor(s.Palette.Warning))
-	}
-	details := a.attemptWorkers(it.Key, at.ID)
+	workers := a.attemptWorkers(it.Key, at.ID)
 	plan := a.attemptPlan(it.Key, at.ID)
 	var tokens int64
 	active, waiting := 0, 0
-	for _, worker := range details {
-		if worker.State == review.WorkerQueued || worker.State == review.WorkerRetrying {
+	for _, w := range workers {
+		switch {
+		case w.State == review.WorkerQueued || w.State == review.WorkerRetrying:
 			waiting++
-		} else if !worker.State.Terminal() {
+		case !w.State.Terminal():
 			active++
 		}
-		if worker.Usage != nil {
-			tokens += int64(worker.Usage.Total())
+		if w.Usage != nil {
+			tokens += int64(w.Usage.Total())
 		}
 	}
-	// The live service evicts finished workers. Its current list is not
-	// a denominator for progress and its partial usage can shrink.
+	// The service evicts finished workers. Only the attempt has cumulative usage.
 	if at.Usage != nil && at.Usage.Total() > 0 {
 		tokens = at.Usage.Total()
 	}
 	now := time.Now()
-	ui.Row().Style(fillW, s.Wrap(true), s.Align(s.Center), s.Gap(sp2), s.Padding(sp2, sp3),
-		s.Background(s.Palette.Surface), s.Radius(radius)).Children(func() {
-		if len(details) > 0 {
-			chip(a.Tf("pr.progress", active, waiting), toneInfo)
+	ui.Row().Style(fillW, s.Wrap(true), s.Align(s.Center), s.Gap(sp3), s.Margin(sp3, 0, sp1, 0)).Children(func() {
+		ui.Text(a.T("pr.live")).Style(s.FontSize(fsSection), s.FontWeight(s.Semibold))
+		switch {
+		case active > 0 && waiting > 0:
+			muted(a.Tf("pr.progress", active, waiting))
+		case active > 0:
+			muted(a.Tf("pr.activeCount", active))
+		case waiting > 0:
+			muted(a.Tf("pr.waitingCount", waiting))
 		}
 		if !at.StartedAt.IsZero() && !at.StartedAt.After(now) {
-			muted(fmtDuration(now.Sub(at.StartedAt)))
+			elapsed := muted(fmtDuration(now.Sub(at.StartedAt)))
+			if at.StageAt.After(at.StartedAt) && !at.StageAt.After(now) {
+				stage := a.Tf("pr.stageElapsed", fmtDuration(now.Sub(at.StageAt)))
+				if a.snap.LiveErr != nil {
+					muted(stage)
+				} else {
+					elapsed.Tooltip(stage)
+				}
+			}
 		}
 		if tokens > 0 {
-			muted(fmtTokens(tokens) + " Token").Tooltip(a.T("pr.liveUsage"))
+			muted(a.Tf("pr.liveTokens", fmtTokens(tokens))).Tooltip(a.T("pr.liveUsage"))
 		}
 	})
-	if at.StageAt.After(at.StartedAt) && !at.StageAt.After(now) {
-		muted(a.Tf("pr.stageElapsed", fmtDuration(now.Sub(at.StageAt))))
+	if a.snap.LiveErr != nil {
+		muted(a.T("pr.liveUnavailable")).Style(fillW, s.TextColor(s.Palette.Warning))
+		return
 	}
-	sectionTitle(a.T("pr.directions"), nil)
-	if len(plan)+len(details) == 0 && a.snap.LiveErr == nil {
-		muted(a.T("stream.planning")).Style(fillW)
-	}
-	a.directionRows(d, plan, details)
-}
-
-func (a *App) workerRow(pr string, w review.LiveWorker) ui.Element {
-	status := a.workerStateLabel(w)
-	if w.Turn > 0 {
-		status = a.Tf("pr.workerTurn", w.Turn, status)
-	}
-	label := a.workerLabel(w)
-	worker := w
-	return ui.Column().Style(fillW, s.Gap(sp1)).Children(func() {
-		ui.Row().Style(fillW, s.Align(s.Center), s.Gap(sp2)).Children(func() {
-			ui.Text(label).Tooltip(label).Style(grow1, s.MaxLines(3), s.FontWeight(s.Semibold)).Selectable()
-			actionButton(a.T("stream.view"), func() {
-				a.openWorkerStream(pr, worker)
-			}).Label(a.Tf("stream.openWorker", label)).Disabled(func() bool {
-				a.watch()
-				return worker.ID == "" || !a.snap.Online
-			}).Style(s.NoShrink(true))
-		})
-		ui.Row().Style(fillW, s.Align(s.Center), s.Gap(sp2)).Children(func() {
-			chip(status, workerTone(worker.State)).Style(s.NoShrink(true))
-			model := fallback(worker.Model, worker.HomeModel)
-			muted(model).TruncateMiddle().Tooltip(model).Style(grow1, s.SingleLine(true))
-			if !worker.UpdatedAt.IsZero() {
-				muted(a.relTime(worker.UpdatedAt)).Tooltip(a.Tf("pr.updated", fmtClock(worker.UpdatedAt))).Style(s.NoShrink(true))
+	if len(plan)+len(workers) == 0 {
+		if d.liveReplay != "" {
+			if d.liveRow == d.liveReplay {
+				d.liveRow = ""
 			}
-		})
-		if len(worker.ActiveTools) > 0 {
-			muted(strings.Join(worker.ActiveTools, ", ")).Style(fillW).Selectable()
+			d.liveReplay = ""
+			d.liveReplayStarted = time.Time{}
 		}
-		if worker.State == review.WorkerRetrying && worker.LastActivity != "" {
-			muted(firstLine(worker.LastActivity)).Tooltip(worker.LastActivity).
-				Style(s.FontSize(fsSmall), fillW, s.MaxLines(2)).Selectable()
-		}
-		if worker.Error != "" {
-			ui.Text(firstLine(worker.Error)).Tooltip(worker.Error).
-				Style(s.FontSize(fsSmall), s.TextColor(colDangerInk), fillW, s.MaxLines(2)).Selectable()
-		}
-	})
+		muted(a.T("stream.planning")).Style(fillW)
+		return
+	}
+	a.directionRows(d, at.ID, plan, workers, true)
 }
 
 func (a *App) conclusion(d *prDetails, it PRItem) {
@@ -414,6 +401,10 @@ func (a *App) conclusion(d *prDetails, it PRItem) {
 							ui.Spacer()
 							a.askButton(a.T("guide.askFinding"), func() {
 								focus := reviewFocus(it)
+								if d.draft.HeadSHA != "" && !strings.EqualFold(d.draft.HeadSHA, focus.Head) {
+									focus.Head = d.draft.HeadSHA
+									focus.Attempt = ""
+								}
 								focus.Finding = f.ID
 								a.askAt(focus, a.T("guide.findingPrompt"))
 							})
@@ -446,6 +437,9 @@ func (a *App) timeline(d *prDetails, it PRItem) {
 	sectionTitle(a.T("pr.timeline"), func() {
 		ui.Spacer()
 		actionButton(a.T("common.refresh"), func() {
+			// Re-probe the cache endpoint on explicit refresh in case a
+			// transient identity-check 404 marked it unsupported.
+			d.cache.unsupported = false
 			a.loadTimeline(d, it.View.Key, "")
 			a.loadDraft(d)
 		}).Disabled(func() bool {
@@ -509,7 +503,9 @@ func (a *App) attemptRow(d *prDetails, at *engine.AttemptView) {
 	case "running":
 		t = toneInfo
 	}
-	values := []string{fmtClock(at.StartedAt), a.stage(outcome)}
+	usage := d.attemptCache(at)
+	label := strings.Join([]string{fmtClock(at.StartedAt), a.stage(outcome), a.cacheHit(usage)}, " · ")
+	var values []string
 	if at.Model != "" {
 		values = append(values, at.Model)
 	}
@@ -520,10 +516,15 @@ func (a *App) attemptRow(d *prDetails, at *engine.AttemptView) {
 		values = append(values, fmtTokens(at.Usage.Total())+" Token")
 	}
 	attempt := at
-	ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Center)).Children(func() {
-		dot(t)
-		a.collapsible(attempt.ID, strings.Join(values, "   "), d.expanded("attempt-"+attempt.ID), func() {
+	ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Start)).Children(func() {
+		dot(t).Style(s.Margin(sp2, 0, 0, 0))
+		a.cacheDisclosure(attempt.ID, label, strings.Join(values, " · "), d.expanded("attempt-"+attempt.ID), func() {
 			ui.Column().Style(s.Gap(sp2), fillW).Children(func() {
+				// Keep async cache loading/stage changes inside a stable
+				// container so sibling action buttons preserve focus paths.
+				ui.Column().Style(s.Gap(sp2), fillW).Children(func() {
+					a.attemptCacheDetails(d, attempt)
+				})
 				muted(strings.Join([]string{a.stage(string(attempt.Trigger)), shortHead(attempt.Head), attempt.ID}, "  ")).Style(fillW).Selectable()
 				if reason := a.failureText(attempt); reason != "" && reason != firstLine(attempt.Error) {
 					muted(reason).Style(fillW)
@@ -565,18 +566,21 @@ func (d *prDetails) drops() []string {
 
 func init() {
 	register(map[string]msg{
-		"pr.timeline":        {"时间线", "Timeline", "タイムライン"},
-		"pr.noEvents":        {"暂无审查记录", "No review history", "レビュー履歴なし"},
-		"pr.next":            {"下次检查", "Next check", "次回確認"},
-		"pr.conclusion":      {"审查结论", "Review", "レビュー結果"},
-		"pr.older":           {"查看历史版本", "View previous revision", "過去の版を表示"},
-		"pr.partial":         {"审查覆盖不完整", "Incomplete review coverage", "レビュー範囲が不完全です"},
-		"pr.clear":           {"没有审查意见", "No findings", "指摘なし"},
-		"pr.include":         {"发布这条意见", "Include in review", "この指摘を含める"},
-		"pr.logs":            {"打开日志目录", "Open log folder", "ログフォルダーを開く"},
-		"pr.live":            {"实时进度", "Live progress", "進捗"},
-		"pr.progress":        {"执行中 %d，等待中 %d", "%d active, %d waiting", "実行中 %d、待機中 %d"},
-		"pr.directions":      {"审查方向与 Worker", "Directions and workers", "レビュー観点とワーカー"},
+		"pr.timeline":   {"时间线", "Timeline", "タイムライン"},
+		"pr.noEvents":   {"暂无审查记录", "No review history", "レビュー履歴なし"},
+		"pr.next":       {"下次检查", "Next check", "次回確認"},
+		"pr.conclusion": {"审查结论", "Review", "レビュー結果"},
+		"pr.older":      {"查看历史版本", "View previous revision", "過去の版を表示"},
+		"pr.partial":    {"审查覆盖不完整", "Incomplete review coverage", "レビュー範囲が不完全です"},
+		"pr.clear":      {"没有审查意见", "No findings", "指摘なし"},
+		"pr.include":    {"发布这条意见", "Include in review", "この指摘を含める"},
+		"pr.logs":       {"打开日志目录", "Open log folder", "ログフォルダーを開く"},
+		"pr.live":       {"实时进度", "Live progress", "進捗"},
+		"pr.progress":   {"执行中 %d，等待中 %d", "%d active, %d waiting", "実行中 %d、待機中 %d"},
+
+		"pr.activeCount":     {"执行中 %d", "%d active", "実行中 %d"},
+		"pr.waitingCount":    {"等待中 %d", "%d waiting", "待機中 %d"},
+		"pr.liveTokens":      {"%s Token", "%s tokens", "%s トークン"},
 		"pr.stageElapsed":    {"当前阶段已用 %s", "Time in current stage: %s", "現在の段階の経過時間 %s"},
 		"pr.liveUnavailable": {"实时数据暂不可用，任务可能仍在运行。", "Live data unavailable. The review may still be running.", "進捗を取得できません。レビューが続いている可能性があります。"},
 		"pr.liveUsage":       {"实时用量可能只包含当前和最近的任务。", "Live usage may only include active and recent tasks.", "使用量は実行中と最近のタスクに限られる場合があります。"},

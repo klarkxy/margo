@@ -19,6 +19,10 @@ import (
 // configDraft keeps in-progress input separate from the last accepted state.
 type configDraft struct {
 	typing, queued *configEdit
+	inlineEdit     *configEdit
+	previewRevert  *store.Config
+	manualDraft    bool // work contains edits that require explicit Save (assistant/trial/dialog/prior-account)
+	pendingRevert  bool // work reverted an in-flight write before an external revision arrived
 	writing        bool
 	loaded         bool
 	base           store.Config // as last read or saved
@@ -58,8 +62,12 @@ func (d *configDraft) sync(s *Snapshot) {
 			d.acceptSave(s.Config, receipt)
 			return
 		}
-		if s.FetchedAt.Before(receipt.completed) {
+		if !s.FetchedAt.After(receipt.completed) {
 			return
+		}
+		if !receipt.stop && !reflect.DeepEqual(cloneConfig(d.work), receipt.proposed) && !reflect.DeepEqual(cloneConfig(d.work), cloneConfig(s.Config.Config)) {
+			d.pendingRevert = true
+			d.manualDraft = true
 		}
 		d.pendingSave = nil
 	}
@@ -69,6 +77,10 @@ func (d *configDraft) sync(s *Snapshot) {
 		d.revision = rev
 		d.remoteRev = ""
 		d.saveErr = ""
+		d.inlineEdit = nil
+		d.previewRevert = nil
+		d.manualDraft = false
+		d.pendingRevert = false
 		d.loaded = true
 		return
 	}
@@ -80,11 +92,13 @@ func (d *configDraft) sync(s *Snapshot) {
 }
 
 func (d *configDraft) dirty() bool {
-	return d.loaded && !reflect.DeepEqual(d.base, d.work)
+	return d.loaded && (d.pendingRevert || !reflect.DeepEqual(d.base, d.work))
 }
 
 func (d *configDraft) discard() {
-	d.typing, d.queued = nil, nil
+	d.typing, d.queued, d.inlineEdit = nil, nil, nil
+	d.previewRevert = nil
+	d.manualDraft, d.pendingRevert = false, false
 	d.pendingSave = nil
 	d.work = cloneConfig(d.base)
 	d.confirm = nil

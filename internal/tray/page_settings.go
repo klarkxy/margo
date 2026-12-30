@@ -298,7 +298,7 @@ func (a *App) sections() []settingsSection {
 			{"set.defaultModel", func() { a.modelField("settings.model", a.T("set.defaultModel"), &cfg.Model, "") }},
 			{"model.providers model.key model.url model.protocol model.test", func() { a.providersView() }},
 			{"model.pools model.strategy model.overflow", func() { a.poolsView() }},
-			{"model.individual model.concurrency", func() { a.individualView() }},
+			{"model.individual model.concurrency model.contextWindow model.maxOutput", func() { a.individualView() }},
 		}},
 		{id: "review", fields: []settingsField{
 			{"field.effort", func() { effortField(a, &cfg.Effort, "") }},
@@ -430,8 +430,7 @@ func (a *App) sections() []settingsSection {
 				debugSig := bindSignal(a, &cfg.Logs.Debug)
 				ui.Row().Style(fillW, s.Gap(sp2), s.Padding(sp2, 0), s.Align(s.Center)).Children(func() {
 					cuiChoice.Toggle(a.T("set.debug"), debugSig).OnChange(func() {
-						cfg.Logs.Debug = debugSig.Peek()
-						a.applyConfigEdits()
+						a.changeSetting(func() { cfg.Logs.Debug = debugSig.Peek() })
 					})
 				})
 			}},

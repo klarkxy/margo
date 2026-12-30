@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"iter"
+	"reflect"
 	"testing"
 	"time"
 
@@ -220,5 +221,143 @@ func TestAgentIgnoresCheckpointFromDifferentModel(t *testing.T) {
 	}
 	if seenMsgs != 1 || res.Stats.Turns != 1 {
 		t.Fatalf("seenMsgs=%d turns=%d, want 1/1 (foreign checkpoint ignored)", seenMsgs, res.Stats.Turns)
+	}
+}
+
+func TestCheckpointMessagesPreservesHistoricalRemindersAndStripsTrailing(t *testing.T) {
+	call1 := llm.ToolUse{ID: "c1", Name: "read_file", Args: json.RawMessage(`{"path":"a.go"}`)}
+	call2 := llm.ToolUse{ID: "c2", Name: "read_file", Args: json.RawMessage(`{"path":"b.go"}`)}
+
+	// Completed historical turn (msg 2) has an AttemptOnly reminder; trailing
+	// uncommitted user turn (msg 4) also has an AttemptOnly reminder.
+	msgs := []llm.Message{
+		{Role: "user", Parts: []llm.Part{{Kind: llm.PartText, Text: "task", Cache: true}}},
+		{Role: "assistant", Parts: []llm.Part{{Kind: llm.PartToolUse, ToolUse: &call1}}},
+		{Role: "user", Parts: []llm.Part{
+			toolResultPart(call1, "content-1", false),
+			{Kind: llm.PartText, Text: "turn-1 reminder", AttemptOnly: true},
+		}},
+		{Role: "assistant", Parts: []llm.Part{{Kind: llm.PartToolUse, ToolUse: &call2}}},
+		{Role: "user", Parts: []llm.Part{
+			toolResultPart(call2, "content-2", false),
+			{Kind: llm.PartText, Text: "uncommitted trailing reminder", AttemptOnly: true},
+		}},
+	}
+
+	clean, marks := CheckpointMessages(msgs)
+	if len(clean) != 5 || len(marks) != 1 || marks[0] != [2]int{0, 0} {
+		t.Fatalf("unexpected clean len=%d marks=%v", len(clean), marks)
+	}
+	if len(clean[2].Parts) != 2 || clean[2].Parts[1].Text != "turn-1 reminder" || clean[2].Parts[1].AttemptOnly {
+		t.Fatalf("historical reminder lost or still tagged AttemptOnly: %+v", clean[2].Parts)
+	}
+	if len(clean[4].Parts) != 1 || clean[4].Parts[0].ToolResult.Content != "content-2" {
+		t.Fatalf("uncommitted trailing reminder was not stripped: %+v", clean[4].Parts)
+	}
+	// Live slice must not be mutated.
+	if !msgs[2].Parts[1].AttemptOnly || len(msgs[4].Parts) != 2 || !msgs[4].Parts[1].AttemptOnly {
+		t.Fatal("CheckpointMessages mutated caller's live messages")
+	}
+
+	// Trailing standalone bridge + AttemptOnly user message is dropped cleanly.
+	bridged := []llm.Message{
+		llm.TextMessage("user", "task"),
+		llm.TextMessage("assistant", inlineBridgeAckText),
+		{Role: "user", Parts: []llm.Part{{Kind: llm.PartText, Text: "ephemeral", AttemptOnly: true}}},
+	}
+	cleanBridged, _ := CheckpointMessages(bridged)
+	if len(cleanBridged) != 1 || cleanBridged[0].Parts[0].Text != "task" {
+		t.Fatalf("bridged trailing reminder not dropped: %+v", cleanBridged)
+	}
+
+	// Completed transcript ending with assistant summary keeps all historical reminders.
+	completed := append(msgs[:4], llm.TextMessage("assistant", "final survey summary"))
+	cleanCompleted, _ := CheckpointMessages(completed)
+	if len(cleanCompleted) != 5 || len(cleanCompleted[2].Parts) != 2 || cleanCompleted[2].Parts[1].Text != "turn-1 reminder" {
+		t.Fatalf("completed transcript lost historical reminder: %+v", cleanCompleted)
+	}
+}
+
+func TestAgentResumePreservesHistoricalReminderPrefixByteIdentical(t *testing.T) {
+	prev := retryBaseDelay
+	retryBaseDelay = time.Millisecond
+	t.Cleanup(func() { retryBaseDelay = prev })
+
+	tool := &countingTool{name: "read_file"}
+	var saved *TurnCheckpoint
+	var interruptedReq llm.Request
+
+	run1Streamer := &scriptedTurnStreamer{
+		fn: func(call int, req llm.Request) ([]llm.Event, error) {
+			switch call {
+			case 1:
+				return toolEvents("read_file", `{"path":"a.go"}`), nil
+			case 2:
+				return toolEvents("read_file", `{"path":"b.go"}`), nil
+			default:
+				interruptedReq = req
+				return nil, &llm.HTTPError{StatusCode: 503, RetryAfter: time.Hour}
+			}
+		},
+	}
+
+	initial := []llm.Part{{Kind: llm.PartText, Text: "review task", Cache: true}}
+	turnReminder := func(completedTurn int) string {
+		if completedTurn == 1 {
+			return "turn-1 soft reminder"
+		}
+		return ""
+	}
+	_, err := Run(context.Background(), run1Streamer, RunConfig{
+		Model:           "m1",
+		CheckpointModel: "p/m1",
+		Tools:           []Tool{tool},
+		TurnReminder:    turnReminder,
+		OnCheckpoint: func(cp TurnCheckpoint) {
+			raw, merr := json.Marshal(cp)
+			if merr != nil {
+				t.Fatalf("marshal checkpoint: %v", merr)
+			}
+			var rt TurnCheckpoint
+			if uerr := json.Unmarshal(raw, &rt); uerr != nil {
+				t.Fatalf("unmarshal checkpoint: %v", uerr)
+			}
+			saved = &rt
+		},
+	}, initial)
+	if err == nil || saved == nil || saved.CompletedTurns != 2 {
+		t.Fatalf("run1 err=%v saved=%+v", err, saved)
+	}
+
+	var resumedReq llm.Request
+	run2Streamer := &scriptedTurnStreamer{
+		fn: func(call int, req llm.Request) ([]llm.Event, error) {
+			resumedReq = req
+			return textEvents(`{"ok":true}`, "stop"), nil
+		},
+	}
+	_, err = Run(context.Background(), run2Streamer, RunConfig{
+		Model:           "m1",
+		CheckpointModel: "p/m1",
+		Tools:           []Tool{tool},
+		TurnReminder:    turnReminder,
+		Resume:          saved,
+	}, initial)
+	if err != nil {
+		t.Fatalf("run2 failed: %v", err)
+	}
+	gotJSON, err := json.Marshal(resumedReq.Messages)
+	if err != nil {
+		t.Fatalf("marshal resumed messages: %v", err)
+	}
+	wantJSON, err := json.Marshal(interruptedReq.Messages)
+	if err != nil {
+		t.Fatalf("marshal interrupted messages: %v", err)
+	}
+	if string(gotJSON) != string(wantJSON) {
+		t.Fatalf("resumed serialized prefix drifted from interrupted turn:\ngot:  %s\nwant: %s", gotJSON, wantJSON)
+	}
+	if !reflect.DeepEqual(ExtractCacheMarks(resumedReq.Messages), ExtractCacheMarks(interruptedReq.Messages)) {
+		t.Fatalf("resumed cache marks drifted: got %v want %v", ExtractCacheMarks(resumedReq.Messages), ExtractCacheMarks(interruptedReq.Messages))
 	}
 }

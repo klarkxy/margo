@@ -289,6 +289,58 @@ func populateSampleAssistantChat(a *App) {
 	}
 }
 
+func TestWorkbenchShotsStatusMenu(t *testing.T) {
+	for _, lang := range []string{"zh", "en", "ja"} {
+		for _, dark := range []bool{false, true} {
+			a := newTestApp(sampleClient())
+			prepareMixedWaitingShot(a, prFilterAll, "", "")
+			a.lang = lang
+			a.prs.split = 242
+			width, height := float32(800), float32(560)
+			if lang == "zh" {
+				a.prs.split = 342
+				width, height = 1168, 720
+			}
+			tt := openTester(t, a.View, width, height, ui.TesterOptions{Dark: dark})
+			settleFrames(tt)
+			shot := func(mode string) {
+				if dir := os.Getenv("MARGO_WORKBENCH_SHOTS"); dir != "" {
+					if dark {
+						mode += "-dark"
+					}
+					writePNG(t, filepath.Join(dir, "status-"+lang+"-"+mode+".png"), tt)
+				}
+			}
+			shot("all")
+			status, ok := tt.AccessByRole(ui.RoleMenuButton, a.T("queue.filter"))
+			tab, found := tt.AccessByRole(ui.RoleTab, a.T("pr.all"))
+			if !ok || !found || status.Offscreen || status.Bounds.Center().Y != tab.Bounds.Center().Y || status.Bounds.X < tab.Bounds.X+tab.Bounds.W {
+				t.Fatalf("%s: status and tabs not on one row: %+v %+v", lang, status.Bounds, tab.Bounds)
+			}
+			tt.ClickAt(status.Bounds.Center())
+			tt.Frame()
+			settleFrames(tt)
+			shot("menu")
+			tt.Key(0, ui.KeyEscape)
+			tt.Frame()
+			settleFrames(tt)
+			if a.prs.scope != "" || !a.prs.showHistory() {
+				t.Fatal("dismissal changed filter")
+			}
+			pickStatus(t, tt, a, waitBucketButton(a, waitOther))
+			shot("selected")
+			q, ok := tt.AccessByRole(ui.RoleMenuButton, a.T("queue.filter"))
+			if !ok || q.Offscreen || a.prs.wait != waitOther || q.Bounds.X < tab.Bounds.X+tab.Bounds.W {
+				t.Fatalf("%s: active status clipped: %+v", lang, q.Bounds)
+			}
+			click(t, tt, a.T("pr.all"))
+			if !a.prs.showHistory() {
+				t.Fatal("All did not clear the specific status")
+			}
+		}
+	}
+}
+
 func prepareMixedWaitingShot(a *App, filter int, scope queueScope, bucket waitBucket) {
 	a.drain()
 	now := time.Now()

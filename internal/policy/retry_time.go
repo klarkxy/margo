@@ -7,6 +7,38 @@ import (
 	"github.com/klarkxy/margo/internal/state"
 )
 
+func ProviderRetryTime(class ErrorClass, err error, retry int, at time.Time) time.Time {
+	var due time.Time
+	switch class {
+	case ErrClassProviderStreamBreaker:
+		due = at.Add(time.Duration(1+min(2, max(0, retry))) * 5 * time.Minute)
+	case ErrClassProviderTransient:
+	default:
+		return time.Time{}
+	}
+	limits := endpointLimits(err, at, DefaultRateLimitCooldown)
+	if limits.retryUntil.After(due) && limits.retryUntil.After(at) {
+		due = limits.retryUntil
+	}
+	if limits.rateUntil.After(due) && limits.rateUntil.After(at) {
+		due = limits.rateUntil
+	}
+	return due
+}
+
+func (last AttemptSummary) resumableModelFailure() bool {
+	return last.ErrorClass == ErrClassProviderTransient || last.ErrorClass == ErrClassIncompleteRetry ||
+		last.ErrorClass == ErrClassProviderStreamBreaker && last.RetryNotBefore.After(last.FinishedAt)
+}
+
+func (last AttemptSummary) retryDue(next int) time.Time {
+	due := last.FinishedAt.Add(retryBackoff(last, next))
+	if last.RetryNotBefore.After(due) {
+		return last.RetryNotBefore
+	}
+	return due
+}
+
 // A short failure keeps the ordinary schedule. A long failure waits for
 // one sixth of its duration, up to a quarter hour.
 func retryBackoff(last AttemptSummary, next int) time.Duration {
@@ -62,8 +94,7 @@ func exhaustedManualAttempts(history []AttemptSummary, job time.Duration) []Atte
 	return nil
 }
 
-// A fresh manual request has its own allowance. An explicitly requested
-// batch retry gets one job. Before launching more automatic work, watch
+// A fresh manual or batch request has its own allowance. Before launching more automatic work, watch
 // counts failed, timed-out and interrupted PR reviews of the same head.
 // Targeted rechecks and time between attempts are outside this budget.
 func retryTimeLimit(seq []AttemptSummary, job time.Duration) (time.Duration, bool) {

@@ -860,3 +860,33 @@ func TestPartialDiscoveryGraceWindow(t *testing.T) {
 		t.Fatalf("past grace window hold = %q, want %q", got, policy.ReasonPartialDiscovery)
 	}
 }
+
+func TestScopeUsesCurrentConfigExplicitExemption(t *testing.T) {
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	w := roundWatcher(t, Options{Now: func() time.Time { return now }}, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/user":
+			fmt.Fprint(w, `{"login":"o"}`)
+		case "/user/repos":
+			fmt.Fprint(w, `[{"full_name":"o/r"}]`)
+		case "/graphql":
+			w.WriteHeader(503)
+		default:
+			fmt.Fprint(w, "[]")
+		}
+	})
+	explicitCfg := store.Config{
+		Watch: store.WatchConfig{Owners: []string{"o"}},
+		Repos: []store.RepoConfig{{Name: "o/r", WatchMode: store.RepoWatchInclude}},
+	}
+	roundPoll(t, w, explicitCfg)
+	// Advance past owner discovery TTL + grace without polling again.
+	now = now.Add(ownerRefreshTTL + ownerRefreshGrace + time.Minute)
+	if got := w.Scope(explicitCfg, "o/r").AutoHoldReason; got != "" {
+		t.Fatalf("explicit config should stay exempt from expired owner discovery, got %q", got)
+	}
+	ownerOnlyCfg := store.Config{Watch: store.WatchConfig{Owners: []string{"o"}}}
+	if got := w.Scope(ownerOnlyCfg, "o/r").AutoHoldReason; got != string(policy.ReasonPartialDiscovery) {
+		t.Fatalf("removing explicit include must apply expired owner discovery hold, got %q", got)
+	}
+}

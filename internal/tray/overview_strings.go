@@ -2,6 +2,11 @@ package tray
 
 func init() {
 	register(map[string]msg{
+		"overview.excluded":     {"排除 %d 个仓库", "%d excluded", "除外 %d 件"},
+		"overview.forks":        {"含 Fork", "Including forks", "フォークを含む"},
+		"overview.disconnected": {"尚未连接账号", "No account connected", "アカウント未接続"},
+		"overview.advanced":     {"调查上限 %d 轮  ·  Worker 并发 %d  ·  %s", "%d survey turns  ·  %d workers  ·  %s", "調査上限 %d ターン  ·  ワーカー %d  ·  %s"},
+
 		"overview.noReview":   {"没有规则会启动自动审查", "No rule starts an automatic review", "自動レビューを開始するルールがありません"},
 		"set.overview":        {"概览", "Overview", "概要"},
 		"overview.intent":     {"你想让 Margo 怎么审查？", "How should Margo review your PRs?", "希望するレビュー方法は？"},
@@ -12,7 +17,7 @@ func init() {
 		"overview.unsaved":    {"未保存", "Unsaved", "未保存"},
 		"overview.watch":      {"监控范围", "Watch scope", "監視範囲"},
 		"overview.choose":     {"选择仓库", "Repositories", "リポジトリ"},
-		"overview.included":   {"另指定 %d 个仓库", "%d explicit repositories", "個別指定 %d 件"},
+		"overview.included":   {"指定 %d 个仓库", "%d explicitly watched", "個別指定 %d 件"},
 		"overview.noWatch":    {"未指定账号或仓库", "No owners or repositories selected", "対象が未指定です"},
 		"overview.which":      {"哪些 PR", "Which PRs", "対象 PR"},
 		"overview.rules":      {"调整规则", "Edit rules", "ルールを編集"},

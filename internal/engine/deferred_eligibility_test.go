@@ -118,7 +118,7 @@ func TestDeferredAutoPostRestoresConfiguredAccountAcrossRestart(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("deferred publication with configured account was not resumed after restart")
 	}
-	h.barrier()
+	h.waitPubsIdle()
 	v, _ := h.engine.Attempt(id)
 	if v.Publish == nil || v.Publish.Status != "posted" {
 		t.Fatalf("publication after restart = %+v, want posted", v.Publish)
@@ -159,7 +159,7 @@ func TestDeferredAutoPostKeepsAccountAcrossRestart(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("a deferred publication with a matching account was not resumed")
 	}
-	h.barrier()
+	h.waitPubsIdle()
 	v, _ := h.engine.Attempt(id)
 	if v.Publish == nil || v.Publish.Status != "posted" {
 		t.Fatalf("publication after restart = %+v, want posted", v.Publish)
@@ -291,7 +291,7 @@ func TestRunnerPublisherDefersReadFailureThenPublishesOnce(t *testing.T) {
 	}
 
 	// The read fails before the write phase: keep the draft and record why.
-	res := pub.AutoPost(context.Background(), draft.ID, func(gh.PR) bool { return true })
+	res := pub.AutoPost(context.Background(), draft.ID, func(gh.PR, store.Config) bool { return true })
 	if res.Status != PublicationDeferred || res.Reason != "github_read_server" {
 		t.Fatalf("publication while the read fails = %+v, want deferred(github_read_server)", res)
 	}
@@ -307,7 +307,7 @@ func TestRunnerPublisherDefersReadFailureThenPublishesOnce(t *testing.T) {
 
 	// The read recovers: exactly one review, no second model run.
 	broken.Store(false)
-	res = pub.AutoPost(context.Background(), draft.ID, func(gh.PR) bool { return true })
+	res = pub.AutoPost(context.Background(), draft.ID, func(gh.PR, store.Config) bool { return true })
 	if res.Status != "posted" || res.ReviewID != 4242 {
 		t.Fatalf("publication after recovery = %+v, want posted(4242)", res)
 	}
@@ -316,7 +316,7 @@ func TestRunnerPublisherDefersReadFailureThenPublishesOnce(t *testing.T) {
 	}
 
 	// The receipt is final: a third call finds the draft posted.
-	res = pub.AutoPost(context.Background(), draft.ID, func(gh.PR) bool { return true })
+	res = pub.AutoPost(context.Background(), draft.ID, func(gh.PR, store.Config) bool { return true })
 	if got := reviews.Load(); got != 1 {
 		t.Fatalf("a posted draft was published again: %d reviews", got)
 	}
@@ -353,7 +353,7 @@ func TestRunnerPublisherDefersWhileManualPublishHoldsDraft(t *testing.T) {
 		Book:        h.book,
 		LoadForPost: func() (store.Config, error) { return cfg, nil },
 	}
-	res := pub.AutoPost(context.Background(), draft.ID, func(gh.PR) bool { return true })
+	res := pub.AutoPost(context.Background(), draft.ID, func(gh.PR, store.Config) bool { return true })
 	if res.Status != PublicationDeferred || res.Reason != ReasonDraftBusy {
 		t.Fatalf("publication while a manual publish holds the draft = %+v, want deferred(draft_busy)", res)
 	}

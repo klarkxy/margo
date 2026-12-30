@@ -22,6 +22,8 @@ type modelsState struct {
 	editing, rev, name, member string
 	pool                       store.PoolConfig
 	single                     store.ModelSettings
+	pickerCommit               func() bool
+	pickerBlocked              bool
 }
 
 func moveItem[T any](rows []T, from, to int) {

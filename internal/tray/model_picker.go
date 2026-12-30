@@ -4,6 +4,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"time"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -23,7 +24,7 @@ func (a *App) rejectedModels() map[string]bool {
 		if a.providerMatches(name) {
 			for _, m := range list {
 				if m.ProviderRejectsTools() {
-					rejected[modelRef(name, m.ID)] = true
+					rejected[store.CanonicalModelEndpoint(a.cfg.work, modelRef(name, m.ID))] = true
 				}
 			}
 		}
@@ -106,7 +107,11 @@ func (a *App) modelOptionsFor(cfg store.Config, pools bool) []string {
 		endpoint := store.CanonicalModelEndpoint(cfg, name)
 		if !seen[endpoint] {
 			seen[endpoint] = true
-			opts = append(opts, endpoint)
+			opt := endpoint
+			if store.IsPoolSyntax(opt) {
+				opt = "//" + opt
+			}
+			opts = append(opts, opt)
 		}
 	}
 	for name, list := range a.models.catalog {
@@ -162,29 +167,55 @@ func (a *App) modelPicker(key string, value *string, inherited string) {
 		}
 	})
 
-	// The text may still be only a search prefix. A hidden window, a new
-	// revision or a different session must never turn that into a write.
+	// The text may still be only a search prefix. A hidden window, a remote
+	// conflict or a different session must never turn that into a write. A
+	// local save of unrelated fields keeps the in-progress edit alive as long
+	// as the bound model value and session remain unchanged.
 	type version struct {
-		revision          string
+		revision, val     string
+		savedAt           time.Time
 		epoch, generation uint64
 	}
 	current := func() version {
-		return version{a.cfg.revision, a.snap.accountEpoch, a.snap.generation}
+		return version{a.cfg.revision, *value, a.cfg.savedAt, a.snap.accountEpoch, a.snap.generation}
 	}
 	var edit *version
+	var pickerToken struct{}
+	var pickerOwner *struct{}
+	clearPicker := func() {
+		if pickerOwner == &pickerToken {
+			pickerOwner = nil
+			a.models.pickerCommit = nil
+		}
+	}
 	hidden := ui.Current().WindowHidden()
 	stale := func() bool {
+		if edit != nil && edit.revision != a.cfg.revision && a.cfg.remoteRev == "" &&
+			!a.cfg.savedAt.IsZero() && a.cfg.savedAt.After(edit.savedAt) &&
+			*value == edit.val && a.snap.accountEpoch == edit.epoch && a.snap.generation == edit.generation {
+			edit.revision = a.cfg.revision
+			edit.savedAt = a.cfg.savedAt
+		}
 		return hidden.Get() || !a.WindowVisible() || a.exiting || !a.snap.Online ||
 			!a.cfg.loaded || !a.snap.ConfigLoaded || a.snap.ConfigErr != nil || a.cfg.remoteRev != "" ||
 			a.snap.Config.Revision != a.cfg.revision || edit != nil && *edit != current()
 	}
 	cancel := func() {
 		edit = nil
+		clearPicker()
 		text.Set(*value)
 		box.Close()
 	}
+	ui.OnCleanup(func() {
+		if pickerOwner == &pickerToken {
+			pickerOwner = nil
+			a.models.pickerCommit = nil
+			a.models.pickerBlocked = false
+		}
+	})
 	input.OnKey(func(k ui.KeyEvent) bool {
 		if k.Key == ui.KeyEscape && edit != nil {
+			a.models.pickerBlocked = false
 			cancel()
 			return true
 		}
@@ -195,60 +226,108 @@ func (a *App) modelPicker(key string, value *string, inherited string) {
 			cancel()
 		}
 	})
-	input.OnChange(func() {
-		if edit == nil {
-			v := current()
-			edit = &v
-		}
-	})
-	commit := func(name string) {
-		if stale() || !a.currentAccount(a.snap.accountEpoch) || name == *value {
+	commit := func(name string) bool {
+		if stale() || !a.currentAccount(a.snap.accountEpoch) {
 			cancel()
-			return
+			return false
+		}
+		if name == *value {
+			cancel()
+			return true
 		}
 		if name != "" {
 			if issue := modelSelectionIssue(config(), name, a.rejectedModels()); issue != "" {
 				cancel()
 				a.toast(a.T(issue))
-				return
+				return false
 			}
 		}
 		edit = nil
+		clearPicker()
+		a.models.pickerBlocked = false
 		box.Close()
 		a.changeSetting(func() { *value = name })
+		return true
 	}
-	finish := func() {
+	finishCommit := func() bool {
+		if edit == nil {
+			return true
+		}
+		return commit(text.Peek())
+	}
+	input.OnChange(func() {
+		a.models.pickerBlocked = false
+		if edit == nil {
+			v := current()
+			edit = &v
+		}
+		pickerOwner = &pickerToken
+		a.models.pickerCommit = finishCommit
+	})
+	input.OnSubmit(func() {
 		if edit != nil {
 			commit(text.Peek())
 		}
+	}).OnFocusLeave(func() {
+		if edit != nil && !commit(text.Peek()) {
+			a.models.pickerBlocked = true
+		}
+	})
+	type pickerOption struct {
+		name  string
+		exact bool
 	}
-	input.OnSubmit(finish).OnFocusLeave(finish)
 	box.Popup(func(panel ui.Element) {
 		panel.Style(s.Padding(sp1), s.MaxHeight(260), s.Overflow(s.Scroll), s.Radius(radius),
 			s.Background(s.Palette.Background), s.BorderWidth(1), s.BorderColor(s.Palette.Border))
-		matches := func() []string {
+		matches := func() []pickerOption {
 			a.watch()
 			cfg := config()
 			options := a.modelOptionsFor(cfg, true)
 			if !box.Filtering() {
-				return options
+				out := make([]pickerOption, len(options))
+				for i, o := range options {
+					out[i] = pickerOption{name: o}
+				}
+				return out
 			}
 			query := box.Filter()
 			if query == "" {
 				return nil
 			}
-			// Prefer a matching endpoint over another provider's same ID.
+			// Prefer a matching endpoint (or case-folded pool) over another
+			// provider's same ID, and key the promoted exact match distinctly
+			// so ComboboxBase recalculates its highlight to index 0.
 			exact := store.CanonicalModelEndpoint(cfg, query)
+			if store.IsPoolSyntax(exact) && strings.HasPrefix(strings.TrimSpace(query), "//") {
+				exact = "//" + exact
+			}
 			q := strings.ToLower(query)
 			filtered := slices.DeleteFunc(options, func(o string) bool {
 				return !strings.Contains(strings.ToLower(o), q)
 			})
-			if i := slices.Index(filtered, exact); i > 0 {
-				moveItem(filtered, i, 0)
+			exactIdx := slices.IndexFunc(filtered, func(o string) bool {
+				if store.IsPoolSyntax(exact) {
+					return strings.EqualFold(o, exact)
+				}
+				return o == exact
+			})
+			if exactIdx > 0 {
+				moveItem(filtered, exactIdx, 0)
 			}
-			return filtered
+			out := make([]pickerOption, len(filtered))
+			for i, o := range filtered {
+				out[i] = pickerOption{name: o, exact: i == 0 && exactIdx >= 0}
+			}
+			return out
 		}
-		ui.For(matches, func(name string) string { return name }, func(name string) {
+		ui.For(matches, func(it pickerOption) string {
+			if it.exact {
+				return "exact:" + it.name
+			}
+			return it.name
+		}, func(it pickerOption) {
+			name := it.name
 			box.Item(name).Label(name).Style(fillW, s.Padding(6, sp2), s.Radius(radius),
 				s.Checked(s.Background(colAccentSoft), s.TextColor(colAccentInk)),
 			).OnClick(func() { commit(name) }).Children(func() {
@@ -256,4 +335,15 @@ func (a *App) modelPicker(key string, value *string, inherited string) {
 			})
 		})
 	})
+}
+
+func (a *App) commitActiveModelPicker() bool {
+	if a.models.pickerBlocked {
+		a.models.pickerBlocked = false
+		return false
+	}
+	if fn := a.models.pickerCommit; fn != nil {
+		return fn()
+	}
+	return true
 }
