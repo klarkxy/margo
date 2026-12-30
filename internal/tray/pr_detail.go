@@ -163,7 +163,7 @@ func (a *App) prDetail(key string) {
 	ui.Effect(func() {
 		a.watch()
 		needLive := false
-		if it, ok := a.selectedPR(); ok && it.Key == key {
+		if it, ok := a.selectedPR(); ok && it.Key == key && !a.snap.isRemoved(it) {
 			if it.Kind == kindRunning && it.View.Running != nil && it.View.Running.ID != "" {
 				needLive = true
 			} else if last := it.View.Last; last != nil && last.ID != "" && !last.FinishedAt.IsZero() && time.Since(last.FinishedAt) <= 90*time.Second {
@@ -188,10 +188,6 @@ func (a *App) prDetail(key string) {
 				if !ok || it.Key != key {
 					return
 				}
-				d := a.details(it)
-				if menuFor != d {
-					menuFor, menu = d, ui.NewSignal(false)
-				}
 				title := it.Title
 				if title == "" {
 					title = prID(it.View.Key)
@@ -205,6 +201,15 @@ func (a *App) prDetail(key string) {
 					ref += " · " + shortHead(it.View.Head)
 				}
 				muted(ref).Style(fillW).Selectable()
+				if a.snap.isRemoved(it) {
+					a.prs.detail = nil
+					a.removedDetail(it)
+					return
+				}
+				d := a.details(it)
+				if menuFor != d {
+					menuFor, menu = d, ui.NewSignal(false)
+				}
 				ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Center), s.Margin(sp2, 0, sp1, 0)).Children(func() {
 					label, statusTone := a.itemStatusChip(it)
 					if it.Kind == kindDone && it.Draft != nil && it.Draft.Status == store.DraftPosted {

@@ -71,9 +71,19 @@ func (a *App) canPreviewBatch() bool {
 }
 
 func (a *App) batchValid(b batchView) bool {
-	return a.batchOnline() && a.canAct() && a.snap.ConfigErr == nil && b.revision == a.snap.Config.Revision &&
-		b.preview.ID != "" && b.id != "" && strings.EqualFold(b.preview.Account, a.identity()) &&
-		(b.preview.ExpiresAt.IsZero() || time.Now().Before(b.preview.ExpiresAt))
+	if !a.batchOnline() || !a.canAct() || a.snap.ConfigErr != nil || b.revision != a.snap.Config.Revision ||
+		b.preview.ID == "" || b.id == "" || !strings.EqualFold(b.preview.Account, a.identity()) ||
+		(!b.preview.ExpiresAt.IsZero() && !time.Now().Before(b.preview.ExpiresAt)) {
+		return false
+	}
+	if b.pending.BatchID == "" {
+		for _, item := range b.preview.Items {
+			if batchEligible(item) && !b.excluded[item.AttemptID] && a.snap.isRemovedAttempt(item.Key, item.AttemptID, item.Head) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func (a *App) previewRetry(ids []string) {
@@ -104,6 +114,12 @@ func (a *App) previewRetry(ids []string) {
 		if preview.ID == "" || !strings.EqualFold(preview.Account, login) {
 			a.toast(a.T("pr.changed"))
 			return
+		}
+		for _, item := range preview.Items {
+			if batchEligible(item) && a.snap.isRemovedAttempt(item.Key, item.AttemptID, item.Head) {
+				a.toast(a.T("pr.changed"))
+				return
+			}
 		}
 		a.prs.batch = batchView{open: true, preview: preview, id: "tray-" + preview.ID, revision: rev, excluded: map[string]bool{}, others: a.prs.batch.others}
 	})

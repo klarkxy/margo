@@ -64,7 +64,7 @@ func (a *App) inboxBrief() {
 			}
 			var rows []PRItem
 			for _, it := range snap.Items {
-				if !it.Historical && it.Kind == kindDone {
+				if !it.Historical && !snap.isRemoved(it) && it.Kind == kindDone {
 					rows = append(rows, it)
 				}
 			}

@@ -40,6 +40,7 @@ type Snapshot struct {
 	Drafts   []store.DraftSummary
 	DraftErr error
 	Items    []PRItem // classified pull requests, newest activity first
+	removed  map[string]removedPR
 
 	Config       api.ConfigSnapshot
 	ConfigErr    error
@@ -378,10 +379,11 @@ func (a *App) publish(s *Snapshot) []Event {
 			}
 		}
 	}
+	s = s.withRemoved(a.removed)
 	a.last = s
 	var events []Event
 	if s.workbenchCurrent() {
-		events = a.notify.observe(s.Items, s.Drafts)
+		events = a.notify.observe(s.activeItems(), s.activeDrafts())
 	}
 	a.summary = summarize(s)
 	if s.Online {
@@ -412,7 +414,11 @@ func (a *App) publish(s *Snapshot) []Event {
 			a.models.provider.selected = ""
 			a.models.provider.testedModel = ""
 		}
+		a.mu.Lock()
+		next = next.withRemoved(a.removed)
+		a.mu.Unlock()
 		a.snap = next
+		a.clearReplacedRemovals()
 		hadPendingSave := a.cfg.pendingSave != nil
 		if a.cfg.pendingSave == nil || a.currentAccount(next.accountEpoch) {
 			a.cfg.sync(next)

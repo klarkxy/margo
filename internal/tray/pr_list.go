@@ -29,6 +29,9 @@ func (a *App) visiblePRs() []PRItem {
 	p := &a.prs
 	q := normalizePRQuery(p.query)
 	items := a.snap.Items
+	if p.scope == queueRemoved {
+		items = a.removedItems()
+	}
 	if p.showHistory() && len(p.history.rows) > 0 {
 		seen := make(map[string]bool, len(items))
 		for _, it := range items {
@@ -44,7 +47,10 @@ func (a *App) visiblePRs() []PRItem {
 	}
 	out := make([]PRItem, 0, len(items))
 	for _, it := range items {
-		if p.scope != "" && queueFor(it) != p.scope {
+		if p.scope != queueRemoved && a.snap.isRemoved(it) && (p.target != it.Key || !p.showHistory()) {
+			continue
+		}
+		if p.scope != "" && p.scope != queueRemoved && queueFor(it) != p.scope {
 			continue
 		}
 		if p.wait != "" && waitBucketFor(it) != p.wait {
@@ -59,8 +65,10 @@ func (a *App) visiblePRs() []PRItem {
 		out = append(out, it)
 	}
 	if p.target != "" && p.showHistory() && q == "" {
-		if slices.ContainsFunc(out, func(it PRItem) bool { return it.Key == p.target }) {
-			p.target = ""
+		if index := slices.IndexFunc(out, func(it PRItem) bool { return it.Key == p.target }); index >= 0 {
+			if !a.snap.isRemoved(out[index]) {
+				p.target = ""
+			}
 		} else if it, ok := a.pendingTarget(); ok {
 			out = append([]PRItem{it}, out...)
 		}
@@ -182,38 +190,7 @@ func (a *App) prList() {
 			})
 		})
 
-		ui.Show(func() bool {
-			a.watch()
-			if p.scope != queueFailed && !(p.scope == "" && p.filter == prFilterAttention) {
-				return false
-			}
-			return len(failedIDs(listMemo.Get())) > 1
-		}, func() {
-			ui.Row().Style(fillW, s.Padding(sp1, sp3, sp2, sp3), s.Align(s.Center), s.Gap(sp2)).Children(func() {
-				muted(func() string {
-					return a.Tf("pr.failures", len(failedIDs(listMemo.Get())))
-				}).Style(grow1)
-				actionButton(a.T("pr.retryAll"), func() {
-					ids := failedIDs(listMemo.Peek())
-					if len(ids) > 1 {
-						a.previewRetry(ids)
-					}
-				}).Disabled(func() bool {
-					a.watch()
-					return !a.canPreviewBatch()
-				})
-			})
-		})
-
-		ui.Show(func() bool {
-			a.watch()
-			return p.batch.tracking()
-		}, func() {
-			actionButton(a.T("pr.batch"), func() {
-				p.batch.open = true
-				a.bump()
-			}).Style(s.Margin(0, sp3, sp2, sp3))
-		})
+		a.listTools(listMemo)
 
 		ui.Show(func() bool {
 			return len(listMemo.Get()) == 0
@@ -221,11 +198,18 @@ func (a *App) prList() {
 			ui.Column().Style(fillW, growV).Children(func() {
 				ui.Show(func() bool {
 					a.watch()
-					return a.snap.workbenchCurrent() && p.scope == "" && p.wait == "" && p.filter == prFilterAttention && p.query == ""
+					return p.scope == queueRemoved && p.query == ""
 				}, func() {
-					emptyState(a.T("pr.caughtUp"), a.T("pr.caughtUpHint"))
+					emptyStateWith("trash-2", a.T("remove.empty"), "", "", nil)
 				}, func() {
-					emptyState(a.T("pr.noMatches"), "")
+					ui.Show(func() bool {
+						a.watch()
+						return a.snap.workbenchCurrent() && p.scope == "" && p.wait == "" && p.filter == prFilterAttention && p.query == ""
+					}, func() {
+						emptyState(a.T("pr.caughtUp"), a.T("pr.caughtUpHint"))
+					}, func() {
+						emptyState(a.T("pr.noMatches"), "")
+					})
 				})
 			})
 		}, func() {
@@ -320,6 +304,14 @@ func (a *App) prList() {
 }
 
 func (a *App) selectedPR() (PRItem, bool) {
+	if a.prs.scope == queueRemoved {
+		for _, item := range a.removedItems() {
+			if item.Key == a.prs.selected {
+				return item, true
+			}
+		}
+		return PRItem{}, false
+	}
 	for _, it := range a.snap.Items {
 		if it.Key == a.prs.selected {
 			return it, true
@@ -432,7 +424,7 @@ func (a *App) chooseDefaultFilter() {
 			return
 		}
 		p.filter = prFilterAll
-		for _, it := range a.snap.Items {
+		for _, it := range a.snap.activeItems() {
 			if needsDecision(it) {
 				p.filter = prFilterAttention
 				break
@@ -496,6 +488,9 @@ func (a *App) prsView() {
 			if a.snap.FetchedAt.IsZero() {
 				return "empty:loading"
 			}
+			if p.scope == queueRemoved && p.query == "" {
+				return "empty:removed"
+			}
 			if a.snap.workbenchCurrent() && len(a.snap.Items) == 0 && p.query == "" && p.scope == "" && p.wait == "" {
 				return "empty:start"
 			}
@@ -512,6 +507,8 @@ func (a *App) prsView() {
 			switch mode {
 			case "empty:loading":
 				emptyState(a.T("common.loading"), "")
+			case "empty:removed":
+				emptyStateWith("trash-2", a.T("remove.empty"), "", "", nil)
 			case "empty:brief":
 				a.inboxBrief()
 			case "empty:start":
@@ -529,6 +526,7 @@ func (a *App) prsView() {
 	a.manualDialog()
 	a.batchDialog()
 	a.prDialogs()
+	a.removalPrompt()
 }
 
 func prID(v state.PRKey) string { return fmt.Sprintf("%s#%d", v.FullName(), v.Number) }

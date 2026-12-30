@@ -29,6 +29,9 @@ func (a *App) prActions(it PRItem, d *prDetails, menu *ui.Signal[bool]) {
 	ui.Row().Style(fillW, s.Wrap(true), s.Gap(sp2), s.Align(s.Center)).Children(func() {
 		showDiscard := false
 		switch {
+		case a.snap.isRemoved(it):
+			a.removalAction(it)
+			return
 		case it.Attention == attnReconcile:
 			primaryButton(a.T("pr.reconcile"), func() {
 				a.askReview(it, "reconcile")
@@ -92,6 +95,7 @@ func (a *App) prActions(it PRItem, d *prDetails, menu *ui.Signal[bool]) {
 			}})
 		}
 		a.moreActions(menu, other)
+		a.removalAction(it)
 	})
 }
 
@@ -374,7 +378,7 @@ func (a *App) previewPublication(it PRItem, d *prDetails) {
 
 func (a *App) reviewValid(q reviewDialog) bool {
 	it, ok := a.selectedPR()
-	if !ok || it.Key != q.key || it.View.Head != q.head || a.identity() != q.identity || a.snap.Config.Revision != q.revision || !a.canAct() {
+	if !ok || a.snap.isRemoved(it) || it.Key != q.key || it.View.Head != q.head || a.identity() != q.identity || a.snap.Config.Revision != q.revision || !a.canAct() {
 		return false
 	}
 	if q.action == "stop" {

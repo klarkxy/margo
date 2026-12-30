@@ -32,6 +32,7 @@ type prsPage struct {
 	batch            batchView
 	batchIndex       *batchIndexState
 	dialog           reviewDialog
+	removal          removalDialog
 }
 
 type prDetails struct {

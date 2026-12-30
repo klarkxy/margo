@@ -125,6 +125,7 @@ type App struct {
 	uiCtx           *ui.Context
 	redrawQueued    bool
 	workerFeed      *workerFeed
+	removed         map[string]map[string]removedPR
 	lang            string
 	uiLang          string
 	notifyOn        bool
