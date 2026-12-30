@@ -31,6 +31,7 @@ type recheckAuthCache struct {
 	mu       sync.Mutex
 	resolved map[recheckAuthKey]bool
 	inflight map[recheckAuthKey]*recheckAuthCall
+	onWait   func() // optional test hook called after attaching to an in-flight call
 }
 
 func (a *recheckAuthCache) canRecheck(ctx context.Context, c *gh.Client, pr gh.PR, reply gh.PullComment) (bool, error) {
@@ -60,7 +61,11 @@ func (a *recheckAuthCache) canRecheck(ctx context.Context, c *gh.Client, pr gh.P
 		return allowed, nil
 	}
 	if call, active := a.inflight[key]; active {
+		onWait := a.onWait
 		a.mu.Unlock()
+		if onWait != nil {
+			onWait()
+		}
 		select {
 		case <-call.done:
 			return call.allowed, call.err

@@ -1174,7 +1174,15 @@ func TestRecheckAuthCachePanicPropagatesErrorToWaiters(t *testing.T) {
 		},
 	}
 
-	var cache recheckAuthCache
+	waiterAttached := make(chan struct{}, 1)
+	cache := recheckAuthCache{
+		onWait: func() {
+			select {
+			case waiterAttached <- struct{}{}:
+			default:
+			}
+		},
+	}
 	pr := gh.PR{BaseRepo: "o/r", Author: "author", AuthorID: 42}
 	reply := gh.PullComment{Author: "maint", AuthorID: 43, AuthorType: "User"}
 
@@ -1198,9 +1206,8 @@ func TestRecheckAuthCachePanicPropagatesErrorToWaiters(t *testing.T) {
 		waiterDone <- waiterResult{allowed: allowed, err: err}
 	}()
 
-	// Wait until the waiter has registered on the in-flight call (or at least been scheduled),
-	// then release the leader to panic.
-	time.Sleep(10 * time.Millisecond)
+	// Wait until the waiter has attached to the in-flight call before releasing the leader to panic.
+	<-waiterAttached
 	close(release)
 
 	if recovered := <-leaderDone; recovered == nil {
