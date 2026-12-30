@@ -329,7 +329,7 @@ func (a *App) do(key string, fn func(ctx context.Context) error, done func(err e
 // query loads one panel without starting another poll on every response.
 func (a *App) query(key string, fn func(context.Context) error, done func(error)) {
 	switch key {
-	case "history", "batch", "batch.index", "pr.preview", "config.preview", "rule.preview", "rule.test",
+	case "history", "batch", "batch.index", "pr.preview", "rule.preview", "rule.test",
 		"assistant.send", "assistant.proposal", "assistant.confirm", "assistant.clear", "assistant.model", "assistant.stop":
 		done = a.accountCallback(done)
 	}

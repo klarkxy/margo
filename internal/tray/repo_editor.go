@@ -60,11 +60,14 @@ func (a *App) repoDetailFor(name string) {
 
 	ui.Watch(func() uint64 { return a.watch() }, func(_, _ uint64) {
 		if !store.EqualRepoConfig(draft, last) {
-			a.storeRepo(store.CloneRepoConfig(draft))
-			last = store.CloneRepoConfig(draft)
 			if a.cfg.typing == nil {
-				a.applyConfigEdits()
+				a.changeSetting(func() {
+					a.storeRepo(store.CloneRepoConfig(draft))
+					last = store.CloneRepoConfig(draft)
+				})
 			} else {
+				a.storeRepo(store.CloneRepoConfig(draft))
+				last = store.CloneRepoConfig(draft)
 				a.bump()
 			}
 			return

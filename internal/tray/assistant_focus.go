@@ -348,6 +348,9 @@ func (a *App) resolveAssistant(id string, accept bool) {
 			return
 		}
 		a.cfg.work = cloneConfig(*out.Config)
+		a.cfg.manualDraft = true
+		a.cfg.inlineEdit = nil
+		a.cfg.queued = nil
 		a.cfg.saveErr = ""
 		a.repos.rule.result = nil
 		a.repos.rule.showPreview = false

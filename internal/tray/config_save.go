@@ -19,6 +19,7 @@ import (
 type saveProposal struct {
 	open               bool
 	config             store.Config
+	revert             *store.Config
 	revision, identity string
 	preview            api.WatchPreview
 }
@@ -37,11 +38,56 @@ func (d *configDraft) acceptSave(saved api.ConfigSnapshot, receipt *configReceip
 	d.base = cloneConfig(saved.Config)
 	if receipt.stop {
 		d.work.DisableAllAutoPost()
+		if d.queued != nil {
+			d.queued.work.DisableAllAutoPost()
+		}
+		if d.inlineEdit != nil {
+			d.inlineEdit.work.DisableAllAutoPost()
+		}
+		if d.typing != nil {
+			d.typing.work.DisableAllAutoPost()
+		}
 	} else if reflect.DeepEqual(cloneConfig(d.work), receipt.proposed) {
 		d.work = cloneConfig(saved.Config)
 	}
 	d.revision, d.remoteRev, d.saveErr = saved.Revision, "", ""
-	d.confirm, d.pendingSave = nil, nil
+	d.confirm, d.pendingSave, d.previewRevert = nil, nil, nil
+	if !d.dirty() {
+		d.manualDraft = false
+		d.pendingRevert = false
+		d.inlineEdit = nil
+	}
+}
+
+// advanceUnchangedFormRevisions keeps revision-pinned complex dialogs open
+// across an in-flight inline save when that save did not modify the data those
+// forms depend on. External revisions still trigger the stale-form watchers.
+func (a *App) advanceUnchangedFormRevisions(prevRev string, prevBase, next store.Config) {
+	if prevRev == "" || prevRev == a.cfg.revision {
+		return
+	}
+	nextRev := a.cfg.revision
+	if g := &a.models.provider; g.rev == prevRev && reflect.DeepEqual(prevBase.Providers, next.Providers) {
+		g.rev = nextRev
+	}
+	if m := &a.models; m.rev == prevRev &&
+		reflect.DeepEqual(prevBase.Providers, next.Providers) &&
+		reflect.DeepEqual(prevBase.Pools, next.Pools) &&
+		reflect.DeepEqual(prevBase.Models, next.Models) {
+		m.rev = nextRev
+	}
+	if p := &a.repos; p.editorRev == prevRev &&
+		reflect.DeepEqual(prevBase.Repos, next.Repos) &&
+		slices.Equal(prevBase.Watch.Owners, next.Watch.Owners) &&
+		prevBase.Watch.IncludeForks == next.Watch.IncludeForks {
+		p.editorRev = nextRev
+	}
+	if e := &a.repos.rule; e.rev == prevRev &&
+		reflect.DeepEqual(prevBase.Routes, next.Routes) &&
+		reflect.DeepEqual(prevBase.People, next.People) &&
+		reflect.DeepEqual(prevBase.Pools, next.Pools) {
+		e.rev = nextRev
+	}
 }
 
 func (a *App) configReady() bool {
@@ -76,6 +122,10 @@ func affectsScope(base, next store.Config) bool {
 // saveConfig validates and previews the exact draft before a possible expansion.
 // A preview does not confer permission to save subsequent edits.
 func (a *App) saveConfig() {
+	a.saveConfigWithRevert(nil)
+}
+
+func (a *App) saveConfigWithRevert(revert *store.Config) {
 	d := &a.cfg
 	if !a.configReady() || !d.dirty() || a.isBusy("config.preview") {
 		return
@@ -95,17 +145,24 @@ func (a *App) saveConfig() {
 		a.bump()
 		return
 	}
-	p := saveProposal{config: cloneConfig(d.work), revision: d.revision, identity: a.identity()}
+	p := saveProposal{config: cloneConfig(d.work), revert: revert, revision: d.revision, identity: a.identity()}
 	d.saveErr = ""
 	if !affectsScope(d.base, p.config) || !p.config.AnyAutoPostEnabled() {
 		a.commitConfig(p, false)
 		return
 	}
+	epoch := a.snap.accountEpoch
+	d.previewRevert = revert
 	a.query("config.preview", func(ctx context.Context) error {
 		var err error
 		p.preview, err = a.client.PreviewWatch(ctx, p.config, p.revision)
 		return err
 	}, func(err error) {
+		if epoch != a.snap.accountEpoch || !a.currentAccount(epoch) {
+			a.flushConfigEdits()
+			return
+		}
+		d.previewRevert = nil
 		if !a.proposalCurrent(&p) {
 			if d.queued != nil {
 				a.flushConfigEdits()
@@ -143,8 +200,16 @@ func (a *App) confirmConfig() {
 		if !v && prev && d.confirm != nil {
 			p := d.confirm
 			d.confirm = nil
-			if a.proposalCurrent(p) {
-				d.discard()
+			if a.proposalCurrent(p) && p.revert != nil {
+				d.typing, d.queued = nil, nil
+				revertScopeEdit(&d.work, *p.revert)
+				if !d.dirty() {
+					d.saveErr = ""
+					d.inlineEdit = nil
+					d.manualDraft = false
+				} else if !d.manualDraft {
+					d.inlineEdit = a.currentEdit()
+				}
 			}
 			a.bump()
 		}
@@ -254,16 +319,19 @@ func (a *App) commitConfig(p saveProposal, stop bool) {
 		d.writing = false
 		current := epoch == a.snap.accountEpoch && a.currentAccount(epoch)
 		if err != nil {
-			d.queued = nil
 			if !current {
+				a.flushConfigEdits()
 				return
 			}
+			d.queued = nil
 			d.saveErr = a.configErrorText(err)
 			a.toast(d.saveErr)
 			return
 		}
 		if !current || d.remoteRev != "" && d.remoteRev != saved.Revision {
-			d.queued = nil
+			if current {
+				d.queued = nil
+			}
 			// Never adopt another session's retry authorization. Keep just
 			// the provider names that may need checking after a late save.
 			saved.KeyCleanup = nil
@@ -273,8 +341,10 @@ func (a *App) commitConfig(p saveProposal, stop bool) {
 				d.sync(a.snap)
 			}
 		} else {
+			prevRev, prevBase := d.revision, d.base
 			d.keyCleanup.record(d.base, saved)
 			d.acceptSave(saved, receipt)
+			a.advanceUnchangedFormRevisions(prevRev, prevBase, saved.Config)
 			next := *a.snap
 			next.Config = saved
 			a.snap = &next
