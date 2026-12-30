@@ -538,7 +538,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		_ = e.closePull(key)
 	} else if errClass == policy.ErrClassUnverified && (current || (ra.version.requested && ra.version.requestID == e.pullVersion(key).requestID)) {
 		pr.requireVerification("execution_unverified")
-	} else if current && result.Pull != nil && result.Pull.Number == key.Number && result.Pull.State == "open" && result.Pull.HeadSHA != "" {
+	} else if current && !pr.verificationPending && result.Pull != nil && result.Pull.Number == key.Number && result.Pull.State == "open" && result.Pull.HeadSHA != "" {
 		// Preparation fetched this pull before the model ran. A different
 		// process may already have observed and checkpointed a newer push.
 		e.updateOpenPull(key, *result.Pull, now)

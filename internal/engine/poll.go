@@ -119,6 +119,7 @@ type probeCandidate struct {
 	confirmDetail bool
 	key           state.PRKey
 	active        bool
+	ready         bool
 	localWork     bool
 	explicit      bool
 }
@@ -156,7 +157,7 @@ func (e *Engine) probeSnapshot(now time.Time) ([]probeCandidate, map[state.PRKey
 			// Failure reasons change on retry. Cancellation and fresh observations
 			// advance the sequence and retire the original verification request.
 			explicit := pr.verificationPending && pr.explicitProbeSeq != 0 && pr.explicitProbeSeq == pr.observationSeq
-			keys = append(keys, probeCandidate{key: key, active: active, localWork: local, explicit: explicit, confirmDetail: e.needsDetailConfirmation(pr)})
+			keys = append(keys, probeCandidate{key: key, active: active, ready: pr.ready, localWork: local, explicit: explicit, confirmDetail: e.needsDetailConfirmation(pr)})
 		}
 	}
 	sort.Slice(keys, func(i, j int) bool {
@@ -189,7 +190,7 @@ func matchingList(res watch.RepoPulls, login string) bool {
 		(res.Reviewer == "" || login == "" || strings.EqualFold(res.Reviewer, login))
 }
 
-func missingPulls(result watch.Result, candidates []probeCandidate) []state.PRKey {
+func missingPulls(result watch.Result, candidates []probeCandidate) []probeCandidate {
 	listed := make(map[string]bool, len(result.Repos))
 	seen := make(map[state.PRKey]bool)
 	for _, res := range result.Repos {
@@ -205,7 +206,7 @@ func missingPulls(result watch.Result, candidates []probeCandidate) []state.PRKe
 			seen[state.NewPRKey(res.Owner, res.RepoName, p.Number)] = true
 		}
 	}
-	var missing []state.PRKey
+	var missing []probeCandidate
 	for _, candidate := range candidates {
 		key := candidate.key
 		if seen[key] && !candidate.confirmDetail {
@@ -217,7 +218,7 @@ func missingPulls(result watch.Result, candidates []probeCandidate) []state.PRKe
 		repo := key.FullName()
 		complete, attempted := listed[repo]
 		if candidate.active || candidate.explicit || complete || (!attempted && !result.Watched[repo] && candidate.localWork) {
-			missing = append(missing, key)
+			missing = append(missing, candidate)
 		}
 	}
 	return missing
@@ -225,7 +226,7 @@ func missingPulls(result watch.Result, candidates []probeCandidate) []state.PRKe
 
 // The list may have been in flight while the actor observed a new head or
 // replaced a request. Only spend probe budget on the surviving candidates.
-func (e *Engine) planProbes(missing []state.PRKey, versions map[state.PRKey]pullVersion, result watch.Result) []state.PRKey {
+func (e *Engine) planProbes(missing []probeCandidate, versions map[state.PRKey]pullVersion, result watch.Result) []state.PRKey {
 	var approved []state.PRKey
 	emptyRepos := make(map[string]bool)
 	for _, list := range result.Repos {
@@ -236,7 +237,8 @@ func (e *Engine) planProbes(missing []state.PRKey, versions map[state.PRKey]pull
 	}
 	var closure *prState
 	probeSelected := e.readProbe != nil
-	for _, key := range missing {
+	for _, candidate := range missing {
+		key := candidate.key
 		version, ok := versions[key]
 		pr := e.prs[key]
 		if !ok || pr == nil || pr.detail != nil || version != e.pullVersion(key) || (pr.obs != nil && pr.obs.State == "closed") {
@@ -254,10 +256,10 @@ func (e *Engine) planProbes(missing []state.PRKey, versions map[state.PRKey]pull
 			e.watchRead(s)
 			continue
 		}
-		// A verification hold clears ready. Keep retrying this queued
-		// revision across incomplete scans until a fresh observation or
-		// cancellation advances the sequence.
-		if pr.ready {
+		// A verification hold or shared read backoff during the scan clears
+		// ready. Keep retrying this queued revision across incomplete scans
+		// until a fresh observation or cancellation advances the sequence.
+		if pr.ready || candidate.ready {
 			pr.explicitProbeSeq = pr.observationSeq
 		}
 		if !pr.verificationPending {
@@ -473,7 +475,11 @@ func (e *Engine) handlePollResult(ctx context.Context, result watch.Result, prob
 				pr.preflight = &preparedPull{version: e.pullVersion(key), detail: p.Detail, receivedAt: p.Started}
 			}
 		default:
-			e.probeFailed(pr, p.Reason, now)
+			reason := p.Reason
+			if p.State == watch.ProbeOpen && (reason == "" || reason == "confirmed_open") {
+				reason = "invalid_state"
+			}
+			e.probeFailed(pr, reason, now)
 		}
 	}
 	unwatchedSet := map[string]bool{}

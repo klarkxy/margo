@@ -193,3 +193,108 @@ func TestIncompletePollRetriesUnconfirmedReviews(t *testing.T) {
 	}
 	h.expectNoStart()
 }
+
+func TestIncompletePollPreservesQueuedRetryWhenReadyClearedDuringScan(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Concurrency = 1
+	h.cfg.Watch.Debounce = "1ms"
+	h.watcher.results = []watch.Result{
+		pullResult("o/r", "o", "r", openPull(1, "me", "a"), openPull(2, "me", "b")),
+	}
+	h.start()
+	defer h.stop()
+	h.releasePoll()
+	h.advance(2 * time.Millisecond)
+	first := h.awaitStarted()
+	queued := state.NewPRKey("o", "r", 3-first.PR.Number)
+
+	incomplete := watch.Result{Me: "me", Watched: map[string]bool{"o/r": true}}
+	if err := h.engine.call(h.ctx, func() error {
+		candidates, versions := h.engine.probeSnapshot(h.clock.Now())
+		// Simulate a shared read backoff clearing pr.ready while the list scan is in flight.
+		h.engine.prs[queued].ready = false
+		missing := missingPulls(incomplete, candidates)
+		approved := h.engine.planProbes(missing, versions, incomplete)
+		if !slices.Contains(approved, queued) {
+			return errors.New("queued PR was not approved for probe")
+		}
+		pr := h.engine.prs[queued]
+		if pr.explicitProbeSeq == 0 || pr.explicitProbeSeq != pr.observationSeq {
+			return errors.New("explicitProbeSeq not preserved when ready cleared during scan")
+		}
+		// Next incomplete poll snapshot must still treat it as an explicit candidate.
+		nextCandidates, _ := h.engine.probeSnapshot(h.clock.Now())
+		nextMissing := missingPulls(incomplete, nextCandidates)
+		found := false
+		for _, c := range nextMissing {
+			if c.key == queued {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return errors.New("queued PR lost retry eligibility on next incomplete poll")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.finishAndWait(first.ID, ExecResult{Draft: draftFor("o", "r", first.PR.Number, first.Head)})
+}
+
+func TestProbeInvalidOpenHeadReportsInvalidState(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Watch.Debounce = "1ms"
+	incomplete := watch.Result{Me: "me", Watched: map[string]bool{"o/r": true}}
+	h.watcher.results = []watch.Result{
+		pullResult("o/r", "o", "r", openPull(1, "me", "abc")),
+		incomplete,
+	}
+	pw := &probingFakeWatcher{fakeWatcher: h.watcher, probed: make(map[state.PRKey]watch.ProbedPR)}
+	h.engine.watcher = pw
+	h.start()
+	defer h.stop()
+	h.releasePoll()
+	h.advance(2 * time.Millisecond)
+	first := h.awaitStarted()
+	pw.probeMu.Lock()
+	pw.probed[first.PR] = watch.ProbedPR{
+		State:  watch.ProbeOpen,
+		Reason: "confirmed_open",
+		Pull:   openPull(1, "me", "abc def"),
+	}
+	pw.probeMu.Unlock()
+	h.advance(10 * time.Minute)
+	h.releasePoll()
+	if v, ok := findPRView(h.engine.Snapshot(), first.PR); !ok || !v.VerificationPending || v.VerificationReason != "invalid_state" {
+		t.Fatalf("invalid open head view = %+v, want verification_pending=true reason=invalid_state", v)
+	}
+	h.finishAndWait(first.ID, ExecResult{Draft: draftFor("o", "r", first.PR.Number, first.Head)})
+}
+
+func TestRunningReviewCompletionDoesNotDropInFlightCloseProbe(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Watch.Debounce = "1ms"
+	h.watcher.results = []watch.Result{
+		pullResult("o/r", "o", "r", openPull(1, "me", "abc")),
+	}
+	h.start()
+	defer h.stop()
+	h.releasePoll()
+	h.advance(2 * time.Millisecond)
+	first := h.awaitStarted()
+	if err := h.engine.call(h.ctx, func() error {
+		h.engine.prs[first.PR].awaitVerification("awaiting_probe")
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	staleOpen := openPull(1, "me", "abc")
+	h.finishAndWait(first.ID, ExecResult{
+		Draft: draftFor("o", "r", first.PR.Number, first.Head),
+		Pull:  &staleOpen,
+	})
+	if v, ok := findPRView(h.engine.Snapshot(), first.PR); !ok || !v.VerificationPending {
+		t.Fatalf("stale pre-review pull cleared verificationPending: %+v", v)
+	}
+}
