@@ -120,6 +120,39 @@ func TestValidationErrors(t *testing.T) {
 	}
 }
 
+func TestRunCancelsPlainExecCommand(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	// Created with plain exec.Command (no embedded context); proc.Run must still
+	// terminate the subprocess when ctx cancels on all platforms.
+	cmd := exec.Command(os.Args[0], "-test.run=^TestProcHelper$")
+	cmd.Env = append(os.Environ(), "MARGO_TEST_PROC_COMMON_ROLE=stream-block")
+	var out bytes.Buffer
+	cmd.Stdout = &out
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- Run(ctx, cmd)
+	}()
+
+	time.Sleep(150 * time.Millisecond)
+	start := time.Now()
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if elapsed := time.Since(start); elapsed > 5*time.Second {
+			t.Fatalf("Run took %v after cancel", elapsed)
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run err = %v, want context.Canceled", err)
+		}
+	case <-time.After(6 * time.Second):
+		t.Fatal("Run with plain exec.Command hung after ctx cancel")
+	}
+}
+
 func TestStartStdoutPipeCancellationUnblocksRead(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()

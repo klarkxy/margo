@@ -320,8 +320,12 @@ func startManaged(ctx context.Context, cmd *exec.Cmd, withStdoutPipe bool) (*Man
 		if f == nil {
 			return 0, nil
 		}
+		fd := windows.Handle(f.Fd())
+		if fd == 0 || fd == windows.InvalidHandle {
+			return 0, nil
+		}
 		var h windows.Handle
-		if err := windows.DuplicateHandle(curProc, windows.Handle(f.Fd()), curProc, &h, 0, true, windows.DUPLICATE_SAME_ACCESS); err != nil {
+		if err := windows.DuplicateHandle(curProc, fd, curProc, &h, 0, true, windows.DUPLICATE_SAME_ACCESS); err != nil {
 			return 0, err
 		}
 		dupHandles = append(dupHandles, h)

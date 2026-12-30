@@ -33,7 +33,7 @@ type ManagedProcess struct {
 	waitCalled  atomic.Bool
 }
 
-// Start launches cmd with bounded WaitDelay.
+// Start launches cmd with bounded WaitDelay and context-driven termination.
 func Start(ctx context.Context, cmd *exec.Cmd) (*ManagedProcess, error) {
 	if cmd == nil {
 		return nil, errors.New("exec: nil command")
@@ -49,7 +49,16 @@ func Start(ctx context.Context, cmd *exec.Cmd) (*ManagedProcess, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-	return &ManagedProcess{cmd: cmd, ctx: ctx}, nil
+	mp := &ManagedProcess{cmd: cmd, ctx: ctx}
+	if ctx != nil && ctx.Done() != nil {
+		mp.ctxDone = make(chan struct{})
+		mp.ctxStop = context.AfterFunc(ctx, func() {
+			defer close(mp.ctxDone)
+			mp.ctxCanceled.Store(true)
+			_ = mp.Terminate()
+		})
+	}
+	return mp, nil
 }
 
 // StartStdoutPipe launches cmd with a readable stdout pipe that is closed on

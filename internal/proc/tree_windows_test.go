@@ -502,6 +502,23 @@ func TestWindowsDegradedFallbackObservableAndBounded(t *testing.T) {
 	})
 }
 
+func TestWindowsInvalidStdioHandlesDoNotFailLaunch(t *testing.T) {
+	// Detached/GUI Windows processes can have 0 or INVALID_HANDLE_VALUE for stdio.
+	zeroFile := os.NewFile(0, "zero-stdin")
+	invalidFile := os.NewFile(uintptr(windows.InvalidHandle), "invalid-stderr")
+
+	cmd := commonHelperCmd(t.Context(), "echo")
+	cmd.Stdin = zeroFile
+	cmd.Stderr = invalidFile
+	out, err := Output(t.Context(), cmd)
+	if err != nil {
+		t.Fatalf("Output with zero/invalid stdio handles: %v", err)
+	}
+	if string(out) != "hello-stdout" {
+		t.Fatalf("Output = %q, want hello-stdout", string(out))
+	}
+}
+
 func TestWindowsNonStdioHandlesNotInherited(t *testing.T) {
 	f, err := os.Create(filepath.Join(t.TempDir(), "secret-lock.txt"))
 	if err != nil {
