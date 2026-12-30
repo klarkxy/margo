@@ -3,7 +3,6 @@ package layerfs
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"os/exec"
 	"strings"
@@ -20,11 +19,6 @@ func init() {
 	switch os.Args[2] {
 	case "hang":
 		time.Sleep(30 * time.Second)
-	case "delay300":
-		time.Sleep(300 * time.Millisecond)
-		fmt.Print(`{"version":"2.1.0","state":"Ready"}`)
-	case "ok":
-		fmt.Print(`{"version":"2.1.0","state":"Ready"}`)
 	default:
 		os.Exit(2)
 	}
@@ -38,11 +32,13 @@ func resetProbeCacheForTest(t *testing.T) {
 	probes.entries = make(map[probeKey]*probeResult)
 	probes.Unlock()
 	origNow := probeNow
+	origCheck := probeCheck
 	t.Cleanup(func() {
 		probes.Lock()
 		probes.entries = saved
 		probes.Unlock()
 		probeNow = origNow
+		probeCheck = origCheck
 	})
 }
 
@@ -206,30 +202,59 @@ func TestProbeNegativeTimeoutCacheNoSpinAndStrictIsolation(t *testing.T) {
 		clockMu.Unlock()
 	}
 
-	var mode atomic.Value
-	mode.Store("hang")
-	calls := stubResilienceExec(t, func(int32) string {
-		return mode.Load().(string)
-	})
+	var calls atomic.Int32
+	var shouldFail atomic.Bool
+	shouldFail.Store(true)
+	leaderStarted := make(chan struct{})
+	releaseLeader := make(chan struct{})
 
-	c, err := OpenExisting(Config{Command: "fake-layerfs", CallTimeout: "500ms"}, t.TempDir())
+	probeCheck = func(c *Client, ctx context.Context) error {
+		n := calls.Add(1)
+		if n == 1 {
+			close(leaderStarted)
+			<-releaseLeader
+		}
+		if shouldFail.Load() {
+			return &OpError{
+				Op:      "probe",
+				Source:  TimeoutCall,
+				Limit:   c.timeout,
+				Elapsed: c.timeout,
+				Err:     context.DeadlineExceeded,
+			}
+		}
+		return nil
+	}
+
+	c, err := OpenExisting(Config{Command: "fake-layerfs", CallTimeout: "15s"}, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// Launch leader + 6 concurrent non-strict waiters. All must coalesce onto 1 exec
+	// Launch leader + 6 concurrent non-strict waiters. All must coalesce onto 1 check
 	// and return promptly without spinning once the leader hits call_timeout.
 	const workers = 7
 	errs := make([]error, workers)
 	var wg sync.WaitGroup
 	wg.Add(workers)
 	doneCh := make(chan struct{})
-	for i := range workers {
+
+	// Start leader first so all waiters reliably join the in-flight probe.
+	go func() {
+		defer wg.Done()
+		errs[0] = c.Probe(t.Context())
+	}()
+	<-leaderStarted
+	for i := 1; i < workers; i++ {
 		go func(idx int) {
 			defer wg.Done()
 			errs[idx] = c.Probe(t.Context())
 		}(i)
 	}
+	// Let waiters park on <-p.done before releasing the leader.
+	time.Sleep(20 * time.Millisecond)
+	close(releaseLeader)
+
 	go func() {
 		wg.Wait()
 		close(doneCh)
@@ -242,7 +267,7 @@ func TestProbeNegativeTimeoutCacheNoSpinAndStrictIsolation(t *testing.T) {
 	}
 
 	if got := calls.Load(); got != 1 {
-		t.Fatalf("expected 1 coalesced probe exec, got %d", got)
+		t.Fatalf("expected 1 coalesced probe check, got %d", got)
 	}
 	for i, perr := range errs {
 		if !errors.Is(perr, context.DeadlineExceeded) || !IsCallTimeout(perr) {
@@ -250,14 +275,14 @@ func TestProbeNegativeTimeoutCacheNoSpinAndStrictIsolation(t *testing.T) {
 		}
 	}
 
-	// Within 60s TTL, another non-strict Probe hits the negative cache with 0 new execs.
+	// Within 60s TTL, another non-strict Probe hits the negative cache with 0 new checks.
 	advance(30 * time.Second)
-	mode.Store("ok")
+	shouldFail.Store(false)
 	if err := c.Probe(t.Context()); !IsCallTimeout(err) {
 		t.Fatalf("expected cached call_timeout at +30s, got %v", err)
 	}
 	if got := calls.Load(); got != 1 {
-		t.Fatalf("cached non-strict Probe unexpectedly invoked exec (calls=%d)", got)
+		t.Fatalf("cached non-strict Probe unexpectedly invoked check (calls=%d)", got)
 	}
 
 	// Strict mode on the exact same client must NOT skip probing due to the non-strict cache.
@@ -265,8 +290,8 @@ func TestProbeNegativeTimeoutCacheNoSpinAndStrictIsolation(t *testing.T) {
 		t.Fatalf("ProbeStrict should bypass non-strict negative timeout cache and succeed, got %v", err)
 	}
 	callsAfterStrict := calls.Load()
-	if callsAfterStrict <= 1 {
-		t.Fatalf("expected ProbeStrict to run live exec calls, got total calls=%d", callsAfterStrict)
+	if callsAfterStrict != 2 {
+		t.Fatalf("expected ProbeStrict to run 1 live check, got total calls=%d", callsAfterStrict)
 	}
 
 	// Non-strict cache remains intact until 60s TTL elapses.
@@ -274,7 +299,7 @@ func TestProbeNegativeTimeoutCacheNoSpinAndStrictIsolation(t *testing.T) {
 		t.Fatalf("expected non-strict Probe still cached at +30s, got %v", err)
 	}
 	if calls.Load() != callsAfterStrict {
-		t.Fatalf("non-strict Probe at +30s unexpectedly invoked exec")
+		t.Fatalf("non-strict Probe at +30s unexpectedly invoked check")
 	}
 
 	// After 60s TTL expires, non-strict Probe re-probes and succeeds.
@@ -282,22 +307,35 @@ func TestProbeNegativeTimeoutCacheNoSpinAndStrictIsolation(t *testing.T) {
 	if err := c.Probe(t.Context()); err != nil {
 		t.Fatalf("expected non-strict Probe to recover after 60s TTL, got %v", err)
 	}
-	if calls.Load() <= callsAfterStrict {
-		t.Fatalf("expected fresh exec after negative cache expiry")
+	if calls.Load() != 3 {
+		t.Fatalf("expected fresh check after negative cache expiry, got calls=%d", calls.Load())
 	}
 }
 
 func TestProbeStrictTimeoutNotCachedAndWaiterRecovers(t *testing.T) {
 	resetProbeCacheForTest(t)
 
-	calls := stubResilienceExec(t, func(n int32) string {
-		if n == 1 {
-			return "hang"
-		}
-		return "ok"
-	})
+	var calls atomic.Int32
+	leaderStarted := make(chan struct{})
+	releaseLeader := make(chan struct{})
 
-	c, err := OpenExisting(Config{Command: "fake-layerfs", CallTimeout: "500ms"}, t.TempDir())
+	probeCheck = func(c *Client, _ context.Context) error {
+		n := calls.Add(1)
+		if n == 1 {
+			close(leaderStarted)
+			<-releaseLeader
+			return &OpError{
+				Op:      "probe",
+				Source:  TimeoutCall,
+				Limit:   c.timeout,
+				Elapsed: c.timeout,
+				Err:     context.DeadlineExceeded,
+			}
+		}
+		return nil
+	}
+
+	c, err := OpenExisting(Config{Command: "fake-layerfs", CallTimeout: "15s"}, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -310,14 +348,12 @@ func TestProbeStrictTimeoutNotCachedAndWaiterRecovers(t *testing.T) {
 	go func() {
 		leaderErrCh <- c.ProbeStrict(t.Context())
 	}()
-	// Wait until leader has registered and started call #1.
-	deadline := time.Now().Add(2 * time.Second)
-	for calls.Load() == 0 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
+	<-leaderStarted
 	go func() {
 		waiterErrCh <- c.ProbeStrict(t.Context())
 	}()
+	time.Sleep(20 * time.Millisecond)
+	close(releaseLeader)
 
 	select {
 	case err := <-leaderErrCh:
@@ -336,19 +372,34 @@ func TestProbeStrictTimeoutNotCachedAndWaiterRecovers(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("strict waiter hung or spun")
 	}
+
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("expected 2 strict probe checks (leader timeout + waiter retry), got %d", got)
+	}
 }
 
 func TestProbeCallerDeadlineAndCancelDoNotPoisonCache(t *testing.T) {
 	t.Run("leader caller deadline does not poison non-strict cache", func(t *testing.T) {
 		resetProbeCacheForTest(t)
-		calls := stubResilienceExec(t, func(int32) string { return "delay300" })
 
-		c, err := OpenExisting(Config{Command: "fake-layerfs", CallTimeout: "5s"}, t.TempDir())
+		var calls atomic.Int32
+		leaderStarted := make(chan struct{})
+		probeCheck = func(_ *Client, ctx context.Context) error {
+			n := calls.Add(1)
+			if n == 1 {
+				close(leaderStarted)
+				<-ctx.Done()
+				return wrapCallerContextErr("probe", 40*time.Millisecond, ctx.Err())
+			}
+			return nil
+		}
+
+		c, err := OpenExisting(Config{Command: "fake-layerfs", CallTimeout: "15s"}, t.TempDir())
 		if err != nil {
 			t.Fatal(err)
 		}
 
-		shortCtx, cancel := context.WithTimeout(t.Context(), 80*time.Millisecond)
+		shortCtx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 		defer cancel()
 
 		leaderErrCh := make(chan error, 1)
@@ -356,10 +407,7 @@ func TestProbeCallerDeadlineAndCancelDoNotPoisonCache(t *testing.T) {
 		go func() {
 			leaderErrCh <- c.Probe(shortCtx)
 		}()
-		deadline := time.Now().Add(2 * time.Second)
-		for calls.Load() == 0 && time.Now().Before(deadline) {
-			time.Sleep(5 * time.Millisecond)
-		}
+		<-leaderStarted
 		go func() {
 			waiterErrCh <- c.Probe(t.Context())
 		}()
@@ -384,9 +432,20 @@ func TestProbeCallerDeadlineAndCancelDoNotPoisonCache(t *testing.T) {
 
 	t.Run("leader cancellation does not poison non-strict cache", func(t *testing.T) {
 		resetProbeCacheForTest(t)
-		calls := stubResilienceExec(t, func(int32) string { return "delay300" })
 
-		c, err := OpenExisting(Config{Command: "fake-layerfs", CallTimeout: "5s"}, t.TempDir())
+		var calls atomic.Int32
+		leaderStarted := make(chan struct{})
+		probeCheck = func(_ *Client, ctx context.Context) error {
+			n := calls.Add(1)
+			if n == 1 {
+				close(leaderStarted)
+				<-ctx.Done()
+				return wrapCallerContextErr("probe", 20*time.Millisecond, ctx.Err())
+			}
+			return nil
+		}
+
+		c, err := OpenExisting(Config{Command: "fake-layerfs", CallTimeout: "15s"}, t.TempDir())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -397,14 +456,11 @@ func TestProbeCallerDeadlineAndCancelDoNotPoisonCache(t *testing.T) {
 		go func() {
 			leaderErrCh <- c.Probe(cancelCtx)
 		}()
-		deadline := time.Now().Add(2 * time.Second)
-		for calls.Load() == 0 && time.Now().Before(deadline) {
-			time.Sleep(5 * time.Millisecond)
-		}
+		<-leaderStarted
 		go func() {
 			waiterErrCh <- c.Probe(t.Context())
 		}()
-		time.Sleep(25 * time.Millisecond)
+		time.Sleep(20 * time.Millisecond)
 		cancel()
 
 		select {

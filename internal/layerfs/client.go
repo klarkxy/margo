@@ -191,6 +191,7 @@ var (
 	probeCacheTTL        = time.Minute
 	probeTimeoutCacheTTL = time.Minute
 	probeNow             = time.Now
+	probeCheck           = func(c *Client, ctx context.Context) error { return c.check(ctx) }
 )
 
 var probes = struct {
@@ -271,7 +272,7 @@ func (c *Client) probe(ctx context.Context, strict bool) error {
 		probes.entries[key] = p
 		probes.Unlock()
 
-		err := c.check(ctx)
+		err := probeCheck(c, ctx)
 		cache, ttl := shouldCacheProbeResult(err, strict)
 
 		probes.Lock()
