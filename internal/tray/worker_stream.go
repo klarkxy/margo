@@ -60,6 +60,10 @@ func (app *App) closeWorkerStream() {
 	app.mu.Unlock()
 }
 
+func sameLiveWorker(a, b review.LiveWorker) bool {
+	return a.ID == b.ID && a.AttemptID == b.AttemptID && a.PassID == b.PassID
+}
+
 func (app *App) openWorkerStream(pr string, worker review.LiveWorker) {
 	if worker.ID == "" || worker.AttemptID == "" || !app.snap.Online || app.snap.accountPending || app.exiting ||
 		worker.PR != "" && !strings.EqualFold(worker.PR, pr) {
@@ -126,7 +130,7 @@ func (app *App) followWorker(ctx context.Context, feed *workerFeed, worker revie
 			}
 			meta := packet.Worker
 			if expectReplay && (packet.Op != "worker" || meta == nil) ||
-				meta != nil && (meta.ID != worker.ID || meta.AttemptID != worker.AttemptID || meta.PR != "" && !strings.EqualFold(meta.PR, feed.pr)) {
+				meta != nil && (!sameLiveWorker(*meta, worker) || meta.PR != "" && !strings.EqualFold(meta.PR, feed.pr)) {
 				feed.err = errStreamChanged
 				feed.reconnecting = 0
 				feed.cancel()

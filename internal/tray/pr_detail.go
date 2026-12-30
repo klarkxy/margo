@@ -294,6 +294,13 @@ func (a *App) liveReview(it PRItem, d *prDetails) {
 		return
 	}
 	if len(plan)+len(workers) == 0 {
+		if d.liveReplay != "" {
+			if d.liveRow == d.liveReplay {
+				d.liveRow = ""
+			}
+			d.liveReplay = ""
+			d.liveReplayStarted = time.Time{}
+		}
 		muted(a.T("stream.planning")).Style(fillW)
 		return
 	}

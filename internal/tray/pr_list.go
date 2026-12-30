@@ -317,6 +317,10 @@ func (a *App) prList() {
 					}).RowHeight(height).Select(selSig).RowLabel(func(it PRItem) string {
 						return it.Key + " " + it.Title + " " + a.T(kindKey(it.Kind))
 					}).Style(fillW, growV)
+					// A scope change can consume the scroll request on the old list.
+					if pos := slices.IndexFunc(listMemo.Peek(), func(it PRItem) bool { return it.Key == p.selected }); pos >= 0 {
+						listEl.ScrollTo(pos, s.Center)
+					}
 				})
 			})
 		})
