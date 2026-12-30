@@ -1069,18 +1069,20 @@ type Breaker struct {
 	QuotaCooldown     time.Duration
 	RateLimitCooldown time.Duration
 
-	failures      []time.Time
-	authCooldown  time.Duration
-	authUntil     time.Time
-	lastAuth      time.Time
-	lastFailure   time.Time
-	open          bool
-	openUntil     time.Time
-	tripCooldown  time.Duration
-	cooldownUntil time.Time
-	halfOpen      bool
-	authHalfOpen  bool
-	probeID       string
+	failures           []time.Time
+	generation         uint64
+	authCooldown       time.Duration
+	authUntil          time.Time
+	lastAuth           time.Time
+	lastFailure        time.Time
+	open               bool
+	openUntil          time.Time
+	tripCooldown       time.Duration
+	cooldownUntil      time.Time
+	authoritativeUntil time.Time
+	halfOpen           bool
+	authHalfOpen       bool
+	probeID            string
 }
 
 func NewBreaker() *Breaker {
@@ -1094,13 +1096,20 @@ func NewBreaker() *Breaker {
 	}
 }
 
-func (b *Breaker) resetFailures() {
+func (b *Breaker) resetFailures(now time.Time) {
 	b.failures = nil
 	b.lastFailure = time.Time{}
 	b.open = false
 	b.openUntil = time.Time{}
 	b.tripCooldown = 0
+	if !b.authoritativeUntil.IsZero() && (now.IsZero() || now.Before(b.authoritativeUntil)) {
+		b.cooldownUntil = b.authoritativeUntil
+		b.halfOpen = true
+		b.probeID = ""
+		return
+	}
 	b.cooldownUntil = time.Time{}
+	b.authoritativeUntil = time.Time{}
 	b.halfOpen = false
 	if !b.authHalfOpen {
 		b.probeID = ""
@@ -1109,7 +1118,7 @@ func (b *Breaker) resetFailures() {
 
 func (b *Breaker) Record(class ErrorClass, at time.Time) {
 	if class == "" {
-		b.resetFailures()
+		b.resetFailures(at)
 		b.recordAuthSuccess(at)
 		return
 	}
@@ -1118,6 +1127,7 @@ func (b *Breaker) Record(class ErrorClass, at time.Time) {
 		if cd <= 0 {
 			cd = DefaultQuotaCooldown
 		}
+		b.generation++
 		b.lastFailure = at
 		b.open = true
 		b.halfOpen = true
@@ -1134,6 +1144,7 @@ func (b *Breaker) Record(class ErrorClass, at time.Time) {
 }
 
 func (b *Breaker) recordTransient(at time.Time, allowEscalation bool) {
+	b.generation++
 	b.failures = append(b.failures, at)
 	b.lastFailure = at
 	cutoff := at.Add(-b.Window)
@@ -1201,11 +1212,14 @@ func clampRateLimitCooldown(retryAfter, fallback time.Duration) time.Duration {
 // hide another worker's authentication failure, quota or rate limit.
 type providerLimits struct {
 	auth, undatedQuota, rateLimited   bool
+	reportedQuota, reportedRateLimit  bool
+	expiredDatedQuota                 bool
 	transient                         bool
 	rateUntil, quotaUntil, retryUntil time.Time
+	authoritativeUntil                time.Time
 }
 
-func endpointLimits(err error, at time.Time, defaultCooldown time.Duration) providerLimits {
+func endpointLimits(err error, at time.Time, defaultCooldown time.Duration, skipReported bool) providerLimits {
 	var (
 		limits providerLimits
 		walk   func(error)
@@ -1214,8 +1228,27 @@ func endpointLimits(err error, at time.Time, defaultCooldown time.Duration) prov
 		if e == nil {
 			return
 		}
-		if _, reported := e.(*review.ReportedAuthError); reported {
-			return // Counted at response time, potentially long before this aggregate.
+		if reported, ok := e.(*review.ReportedAuthError); ok {
+			if skipReported {
+				return // Counted at response time, potentially long before this aggregate.
+			}
+			walk(reported.Unwrap())
+			return
+		}
+		if reported, ok := e.(*review.ReportedLimitError); ok {
+			if skipReported {
+				var httpErr *llm.HTTPError
+				if errors.As(reported.Unwrap(), &httpErr) {
+					if httpErr.IsQuotaExhausted() {
+						limits.reportedQuota = true
+					} else if httpErr.StatusCode == http.StatusTooManyRequests {
+						limits.reportedRateLimit = true
+					}
+				}
+				return // Counted live when observed; do not replay or resurrect on settlement.
+			}
+			walk(reported.Unwrap())
+			return
 		}
 		if httpErr, ok := e.(*llm.HTTPError); ok && httpErr != nil {
 			if httpErr.StatusCode == http.StatusUnauthorized {
@@ -1232,8 +1265,15 @@ func endpointLimits(err error, at time.Time, defaultCooldown time.Duration) prov
 				if d := httpErr.RetryAfter; d > 0 && d < MinRateLimitCooldown {
 					until = until.Add(MinRateLimitCooldown - d)
 				}
+				if !until.After(at) {
+					limits.expiredDatedQuota = true
+					return
+				}
 				if until.After(limits.quotaUntil) {
 					limits.quotaUntil = until
+				}
+				if httpErr.ExplicitReset && until.After(limits.authoritativeUntil) {
+					limits.authoritativeUntil = until
 				}
 				return
 			}
@@ -1241,19 +1281,32 @@ func endpointLimits(err error, at time.Time, defaultCooldown time.Duration) prov
 			if !rateLimited && (httpErr.RetryAfter <= 0 || !httpErr.Retryable()) {
 				return
 			}
-			cooldown := clampRateLimitCooldown(httpErr.RetryAfter, defaultCooldown)
-			if httpErr.UsageWindowLimited() {
-				cooldown = MaxRateLimitCooldown
+			var until time.Time
+			var authoritative bool
+			if sched := httpErr.ScheduledResetAt(at); !sched.IsZero() {
+				until = sched
+				if d := httpErr.RetryAfter; d > 0 && d < MinRateLimitCooldown {
+					until = until.Add(MinRateLimitCooldown - d)
+				}
+				authoritative = true
+			} else {
+				cooldown := clampRateLimitCooldown(httpErr.RetryAfter, defaultCooldown)
+				if httpErr.UsageWindowLimited() {
+					cooldown = MaxRateLimitCooldown
+				}
+				origin := at
+				if received := httpErr.RetryAfterAt.Add(-httpErr.RetryAfter); !httpErr.RetryAfterAt.IsZero() && httpErr.RetryAfter > 0 && received.Before(at) {
+					origin = received
+				}
+				until = origin.Add(cooldown)
 			}
-			origin := at
-			if received := httpErr.RetryAfterAt.Add(-httpErr.RetryAfter); !httpErr.RetryAfterAt.IsZero() && httpErr.RetryAfter > 0 && received.Before(at) {
-				origin = received
-			}
-			until := origin.Add(cooldown)
 			if rateLimited {
 				limits.rateLimited = true
 				if until.After(limits.rateUntil) {
 					limits.rateUntil = until
+				}
+				if authoritative && until.After(limits.authoritativeUntil) {
+					limits.authoritativeUntil = until
 				}
 			} else if until.After(limits.retryUntil) {
 				limits.retryUntil = until
@@ -1262,6 +1315,12 @@ func endpointLimits(err error, at time.Time, defaultCooldown time.Duration) prov
 		}
 		if multi, ok := e.(interface{ Unwrap() []error }); ok {
 			for _, child := range multi.Unwrap() {
+				if skipReported {
+					if _, reported := child.(*review.ReportedLimitError); reported {
+						walk(child)
+						continue
+					}
+				}
 				// Quota has its own deadline and can be reported twice, by
 				// both the worker and the review. Count independent transient
 				// failures at most once per endpoint and attempt.
@@ -1289,10 +1348,10 @@ func endpointLimits(err error, at time.Time, defaultCooldown time.Duration) prov
 // elapsed Retry-After deadline neither re-cools nor escalates the endpoint.
 func (b *Breaker) RecordRateLimit(at time.Time, retryAfter time.Duration) {
 	cooldown := clampRateLimitCooldown(retryAfter, b.RateLimitCooldown)
-	b.recordRateLimitUntil(at, at.Add(cooldown))
+	b.recordRateLimitUntil(at, at.Add(cooldown), time.Time{})
 }
 
-func (b *Breaker) recordRateLimitUntil(at, until time.Time) {
+func (b *Breaker) recordRateLimitUntil(at, until, authUntil time.Time) {
 	if !until.After(at) {
 		return
 	}
@@ -1300,6 +1359,9 @@ func (b *Breaker) recordRateLimitUntil(at, until time.Time) {
 		b.cooldownUntil = until
 		b.halfOpen = true
 		b.probeID = ""
+	}
+	if authUntil.After(at) && authUntil.After(b.authoritativeUntil) {
+		b.authoritativeUntil = authUntil
 	}
 	b.recordTransient(at, false)
 }
@@ -1335,6 +1397,9 @@ func (b *Breaker) OpenUntil(now time.Time) time.Time {
 	if !b.cooldownUntil.IsZero() && now.Before(b.cooldownUntil) && b.cooldownUntil.After(until) {
 		until = b.cooldownUntil
 	}
+	if !b.authoritativeUntil.IsZero() && now.Before(b.authoritativeUntil) && b.authoritativeUntil.After(until) {
+		until = b.authoritativeUntil
+	}
 	return until
 }
 
@@ -1355,6 +1420,42 @@ func normalizeEndpointKey(endpoint string) string {
 	return key
 }
 
+// Generation returns the current monotonic failure generation for endpoint.
+func (s *BreakerSet) Generation(endpoint string) uint64 {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if b := s.breakers[normalizeEndpointKey(endpoint)]; b != nil {
+		return b.generation
+	}
+	return 0
+}
+
+// Generations captures the current monotonic failure generation for each
+// candidate endpoint at request admission.
+func (s *BreakerSet) Generations(endpoints []string) map[string]uint64 {
+	if s == nil {
+		return nil
+	}
+	if len(endpoints) == 0 {
+		endpoints = []string{""}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[string]uint64, len(endpoints))
+	for _, ep := range endpoints {
+		key := normalizeEndpointKey(ep)
+		if b := s.breakers[key]; b != nil {
+			out[key] = b.generation
+		} else {
+			out[key] = 0
+		}
+	}
+	return out
+}
+
 // RecordReviewSuccess closes the ordinary breaker. A successful review
 // may have reused checkpoints or skipped the model entirely.
 func (s *BreakerSet) RecordReviewSuccess(endpoint string) {
@@ -1364,8 +1465,30 @@ func (s *BreakerSet) RecordReviewSuccess(endpoint string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if b := s.breakers[normalizeEndpointKey(endpoint)]; b != nil {
-		b.resetFailures()
+		b.resetFailures(time.Time{})
 	}
+}
+
+// RecordReviewSuccessForGeneration closes the ordinary breaker only if no newer
+// failure has advanced the endpoint's generation since request admission. It
+// never clears an unexpired authoritative scheduled reset deadline.
+func (s *BreakerSet) RecordReviewSuccessForGeneration(endpoint string, admissionGen uint64, now time.Time) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b := s.breakers[normalizeEndpointKey(endpoint)]
+	if b == nil {
+		return false
+	}
+	if admissionGen != b.generation {
+		return false
+	}
+	before := b.OpenUntil(now)
+	wasHalfOpen := b.halfOpen
+	b.resetFailures(now)
+	return !before.Equal(b.OpenUntil(now)) || (wasHalfOpen && !b.halfOpen)
 }
 
 func (s *BreakerSet) Record(endpoint string, class ErrorClass, at time.Time) {
@@ -1401,11 +1524,28 @@ func (s *BreakerSet) RecordRateLimit(endpoint string, at time.Time, retryAfter t
 	b.RecordRateLimit(at, retryAfter)
 }
 
+// RecordLimit records a live rate-limit or quota observation immediately and
+// reports whether endpoint availability changed.
+func (s *BreakerSet) RecordLimit(endpoint string, err error, at time.Time) bool {
+	if s == nil || err == nil {
+		return false
+	}
+	class := ClassifyError(err)
+	if !TripsBreaker(class) {
+		return false
+	}
+	return s.recordError(endpoint, err, class, at)
+}
+
 // RecordError cools down a rejected login without scheduling a retry of the
 // rejected request. Rate limits keep their response-time anchor when known.
 func (s *BreakerSet) RecordError(endpoint string, err error, class ErrorClass, at time.Time) {
+	s.recordError(endpoint, err, class, at)
+}
+
+func (s *BreakerSet) recordError(endpoint string, err error, class ErrorClass, at time.Time) bool {
 	if s == nil {
-		return
+		return false
 	}
 	key := normalizeEndpointKey(endpoint)
 	s.mu.Lock()
@@ -1415,31 +1555,44 @@ func (s *BreakerSet) RecordError(endpoint string, err error, class ErrorClass, a
 		b = NewBreaker()
 		s.breakers[key] = b
 	}
-	limits := endpointLimits(err, at, b.RateLimitCooldown)
+	before := b.OpenUntil(at)
+	wasHalfOpen := b.halfOpen
+	wasProbe := b.probeID != ""
+	limits := endpointLimits(err, at, b.RateLimitCooldown, true)
+	changed := func() bool {
+		return !before.Equal(b.OpenUntil(at)) || wasHalfOpen != b.halfOpen || (wasProbe && b.probeID == "")
+	}
 	// A delayed report must not restart an elapsed wait or hide another
 	// worker's independent rejection on this endpoint.
-	if limits.quotaUntil.After(at) && limits.quotaUntil.After(b.cooldownUntil) {
-		b.cooldownUntil = limits.quotaUntil
-		b.halfOpen = true
-		b.probeID = ""
+	if limits.quotaUntil.After(at) {
+		b.generation++
+		if limits.quotaUntil.After(b.cooldownUntil) {
+			b.cooldownUntil = limits.quotaUntil
+			b.halfOpen = true
+			b.probeID = ""
+		}
+		if limits.authoritativeUntil.After(b.authoritativeUntil) {
+			b.authoritativeUntil = limits.authoritativeUntil
+		}
 	}
-	if limits.undatedQuota || class == ErrClassProviderQuota && limits.quotaUntil.IsZero() {
+	if limits.undatedQuota || (class == ErrClassProviderQuota && limits.quotaUntil.IsZero() && !limits.reportedQuota && !limits.expiredDatedQuota) {
 		b.Record(ErrClassProviderQuota, at)
-		return
+		return changed()
 	}
 	if limits.auth {
 		b.recordAuthFailure(at)
 	}
 	if limits.rateLimited {
-		b.recordRateLimitUntil(at, limits.rateUntil)
-		return
+		b.recordRateLimitUntil(at, limits.rateUntil, limits.authoritativeUntil)
+		return changed()
 	}
-	if limits.transient && (class == ErrClassProviderRejected || class == ErrClassProviderQuota) {
-		// A terminal job can still have a separate failure on this endpoint.
+	if limits.transient && (class == ErrClassProviderRejected || class == ErrClassProviderQuota || limits.reportedRateLimit || limits.reportedQuota) {
+		// A terminal or already-reported job can still have a separate failure on this endpoint.
 		b.Record(ErrClassProviderTransient, at)
-	} else if limits.quotaUntil.IsZero() {
+	} else if limits.quotaUntil.IsZero() && !limits.reportedQuota && !limits.reportedRateLimit && !limits.expiredDatedQuota {
 		b.Record(class, at)
 	}
+	return changed()
 }
 
 func (s *BreakerSet) OpenUntil(endpoint string, now time.Time) time.Time {

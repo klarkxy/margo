@@ -231,10 +231,52 @@ func WithStreamAuth(ctx context.Context, accepted, denied func()) context.Contex
 	return context.WithValue(ctx, streamAuthKey{}, streamAuth{accepted: accepted, denied: denied})
 }
 
+type streamLimitKey struct{}
+type streamLimit struct {
+	mu      sync.Mutex
+	seen    map[*HTTPError]struct{}
+	observe func(*HTTPError, time.Time)
+}
+
+// WithStreamLimit attaches a live observer for endpoint-wide rate-limit and
+// quota rejections (HTTP 429, 402/403 exhaustion, and equivalent SSE stream
+// errors). Each physical *HTTPError observation is delivered at most once.
+func WithStreamLimit(ctx context.Context, observe func(*HTTPError, time.Time)) context.Context {
+	if observe == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, streamLimitKey{}, &streamLimit{
+		seen:    make(map[*HTTPError]struct{}),
+		observe: observe,
+	})
+}
+
+func isEndpointLimitHTTPError(e *HTTPError) bool {
+	return e != nil && (e.StatusCode == http.StatusTooManyRequests || e.IsQuotaExhausted())
+}
+
 func notifyUnauthorized(ctx context.Context) {
 	if auth, ok := ctx.Value(streamAuthKey{}).(streamAuth); ok && auth.denied != nil {
 		auth.denied()
 	}
+}
+
+func notifyStreamLimit(ctx context.Context, e *HTTPError, at time.Time) {
+	if !isEndpointLimitHTTPError(e) {
+		return
+	}
+	lim, ok := ctx.Value(streamLimitKey{}).(*streamLimit)
+	if !ok || lim == nil || lim.observe == nil {
+		return
+	}
+	lim.mu.Lock()
+	if _, dup := lim.seen[e]; dup {
+		lim.mu.Unlock()
+		return
+	}
+	lim.seen[e] = struct{}{}
+	lim.mu.Unlock()
+	lim.observe(e, at)
 }
 
 // ObserveStreamResult also covers streamers that do not use Client.doModelRequest.
@@ -242,8 +284,13 @@ func notifyUnauthorized(ctx context.Context) {
 func ObserveStreamResult(ctx context.Context, err error) {
 	if err != nil {
 		var rejection *HTTPError
-		if errors.As(err, &rejection) && rejection.StatusCode == http.StatusUnauthorized {
-			notifyUnauthorized(ctx)
+		if errors.As(err, &rejection) {
+			if rejection.StatusCode == http.StatusUnauthorized {
+				notifyUnauthorized(ctx)
+			}
+			if isEndpointLimitHTTPError(rejection) {
+				notifyStreamLimit(ctx, rejection, time.Now())
+			}
 		}
 		return
 	}
@@ -293,6 +340,7 @@ func (c *Client) doModelRequest(ctx context.Context, protocol string, req *http.
 		}
 		e := newProviderHTTPError(resp.StatusCode, resp.Header, received, string(b), apiKey(c.Provider))
 		classifyHTTPFieldRejection(e, protocol, b)
+		notifyStreamLimit(ctx, e, received)
 		return nil, nil, e
 	}
 	resp.Body = &streamBody{ReadCloser: resp.Body, cancel: cancel}

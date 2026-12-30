@@ -94,3 +94,63 @@ func TestStreamAuthObservedBeforeCanceledFailureUsage(t *testing.T) {
 		}
 	}
 }
+
+func TestStreamLimitReportedOncePerPhysicalErrorAcrossHTTPAndSSE(t *testing.T) {
+	t.Run("http 403 exhaustion reported live once and wrapped", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `{"error":{"type":"permission_error","code":"billing_error","message":"Insufficient user balance"}}`)
+		}))
+		defer srv.Close()
+
+		var observations []error
+		ctx := WithEndpointLimit(t.Context(), func(endpoint string, err error) {
+			if endpoint != "p/model" {
+				t.Errorf("unexpected endpoint %q", endpoint)
+			}
+			observations = append(observations, err)
+		})
+		client := &llm.Client{
+			Provider:   llm.Provider{Protocol: llm.ProtocolOpenAIChat, BaseURL: srv.URL},
+			HTTPClient: srv.Client(),
+		}
+		_, err := runAgent(ctx, client, agent.RunConfig{Model: "model", CheckpointModel: "p/model", MaxTurns: 2}, []llm.Part{{Kind: llm.PartText, Text: "test"}})
+		var reported *ReportedLimitError
+		var httpErr *llm.HTTPError
+		if !errors.As(err, &reported) || !errors.As(err, &httpErr) || !httpErr.IsQuotaExhausted() {
+			t.Fatalf("expected wrapped ReportedLimitError quota error, got %v", err)
+		}
+		if len(observations) != 1 {
+			t.Fatalf("live limit observations = %d, want 1 (must deduplicate doModelRequest + ObserveStreamResult + runAgent)", len(observations))
+		}
+	})
+
+	t.Run("sse permission_error exhaustion reported live once and wrapped", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, `data: {"type":"response.failed","response":{"error":{"type":"permission_error","code":"billing_error","message":"Insufficient user balance"}}}`+"\n\n")
+		}))
+		defer srv.Close()
+
+		var observations []error
+		ctx := WithEndpointLimit(t.Context(), func(endpoint string, err error) {
+			if endpoint != "p/model" {
+				t.Errorf("unexpected endpoint %q", endpoint)
+			}
+			observations = append(observations, err)
+		})
+		client := &llm.Client{
+			Provider:   llm.Provider{Protocol: llm.ProtocolOpenAIResponses, BaseURL: srv.URL},
+			HTTPClient: srv.Client(),
+		}
+		_, err := runAgent(ctx, client, agent.RunConfig{Model: "model", CheckpointModel: "p/model", MaxTurns: 2}, []llm.Part{{Kind: llm.PartText, Text: "test"}})
+		var reported *ReportedLimitError
+		var httpErr *llm.HTTPError
+		if !errors.As(err, &reported) || !errors.As(err, &httpErr) || !httpErr.IsQuotaExhausted() {
+			t.Fatalf("expected wrapped ReportedLimitError SSE quota error, got %v", err)
+		}
+		if len(observations) != 1 {
+			t.Fatalf("SSE live limit observations = %d, want 1", len(observations))
+		}
+	})
+}

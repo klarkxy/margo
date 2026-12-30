@@ -53,10 +53,12 @@ func TestPassTrackerStopsSiblingsOnHardEndpointFailure(t *testing.T) {
 		{"unauthorized", &llm.HTTPError{StatusCode: http.StatusUnauthorized, Body: "invalid key"}},
 		{"not_found", &llm.HTTPError{StatusCode: http.StatusNotFound, Body: "model not found"}},
 		{"quota", &llm.HTTPError{StatusCode: http.StatusTooManyRequests, Body: "usage_limit_reached"}},
+		{"quota_403_balance", &llm.HTTPError{StatusCode: http.StatusForbidden, Body: `{"error":{"type":"permission_error","code":"billing_error","message":"Insufficient user balance"}}`}},
 		{"long_retry_after", &llm.HTTPError{StatusCode: http.StatusTooManyRequests, RetryAfter: 5 * time.Minute}},
 		{"stream_not_found", &llm.StreamError{Type: "not_found_error", Summary: "model missing"}},
 		{"stream_auth", &llm.StreamError{Code: "authentication_error", Summary: "invalid key"}},
 		{"stream_quota", &llm.StreamError{Code: "insufficient_quota", Summary: "quota exceeded"}},
+		{"stream_credits_exhausted", &llm.StreamError{Code: "credits_exhausted", Summary: "no credits"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var dirCalls atomic.Int32
@@ -469,5 +471,62 @@ func TestPassTrackerTerminal400DoesNotSerializeSiblings(t *testing.T) {
 	})
 	if err == nil || errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected clean 400 failure with concurrent d2/d3, got %v", err)
+	}
+}
+
+func TestPassTrackerDoesNotTripOnNonExhaustion403(t *testing.T) {
+	restore := SetWorkerRetryDelaysForTest([]time.Duration{time.Millisecond})
+	defer restore()
+
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"bare_403", &llm.HTTPError{StatusCode: http.StatusForbidden, Body: "Forbidden"}},
+		{"bare_billing_error", &llm.HTTPError{StatusCode: http.StatusForbidden, Body: `{"error":{"type":"billing_error","code":"billing_error","message":"Verify payment method"}}`}},
+		{"bare_permission_stream", &llm.StreamError{Type: "permission_error", Summary: "Access denied"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if isHardEndpointFailure(tc.err) {
+				t.Fatalf("non-exhaustion %s must not be hard endpoint failure", tc.name)
+			}
+			var d2Calls atomic.Int32
+			client := &scriptedStreamer{fn: func(_ context.Context, req llm.Request) ([]llm.Event, error) {
+				var prompt strings.Builder
+				for _, msg := range req.Messages {
+					for _, p := range msg.Parts {
+						prompt.WriteString(p.Text)
+					}
+				}
+				text := prompt.String()
+				switch {
+				case strings.Contains(text, "plan the review"):
+					return terminalEvents("", directionsJSON(2)), nil
+				case strings.Contains(text, "review direction 1"):
+					return nil, tc.err
+				case strings.Contains(text, "review direction 2"):
+					d2Calls.Add(1)
+					return terminalEvents("", `{"findings":[{"kind":"bug","severity":"warning","path":"x.go","start_line":1,"end_line":1,"title":"d2 ok","scenario":"real bug","evidence":[]}]}`), nil
+				default:
+					return terminalEvents("", "survey overview"), nil
+				}
+			}}
+			res, err := Run(t.Context(), Options{
+				Input:           surveyTestInput(t),
+				Client:          client,
+				Model:           "model",
+				EndpointModel:   "gateway/model",
+				Plan:            "survey",
+				Pool:            NewWorkerPool(2),
+				WorkerRetries:   DefaultWorkerRetries,
+				RetryIncomplete: true,
+			})
+			if err == nil {
+				t.Fatal("expected error from d1")
+			}
+			if d2Calls.Load() != 1 || len(res.Findings) != 1 {
+				t.Fatalf("d2Calls=%d findings=%d; non-exhaustion 403 must not trip healthy sibling", d2Calls.Load(), len(res.Findings))
+			}
+		})
 	}
 }

@@ -235,17 +235,44 @@ func runAgent(ctx context.Context, client agent.Streamer, cfg agent.RunConfig, i
 	if budget, _ := ctx.Value(budgetKey{}).(*timeBudget); budget != nil && cfg.RemainingTime == nil {
 		cfg.RemainingTime = budget.remaining
 	}
-	observe, _ := ctx.Value(endpointAuthKey{}).(func(string, bool))
-	if observe == nil {
+	observeAuth, _ := ctx.Value(endpointAuthKey{}).(func(string, bool))
+	observeLimit, _ := ctx.Value(endpointLimitKey{}).(func(string, error))
+	if observeAuth == nil && observeLimit == nil {
 		return agent.Run(ctx, client, cfg, initial)
 	}
-	// The header, SSE decoder and stream consumer can all report one 401.
-	denied := sync.OnceFunc(func() { observe(cfg.CheckpointModel, false) })
-	accepted := func() { observe(cfg.CheckpointModel, true) }
-	res, err := agent.Run(llm.WithStreamAuth(ctx, accepted, denied), client, cfg, initial)
-	if isUnauthorized(err) {
+	runCtx := ctx
+	var denied func()
+	if observeAuth != nil {
+		// The header, SSE decoder and stream consumer can all report one 401.
+		denied = sync.OnceFunc(func() { observeAuth(cfg.CheckpointModel, false) })
+		accepted := func() { observeAuth(cfg.CheckpointModel, true) }
+		runCtx = llm.WithStreamAuth(runCtx, accepted, denied)
+	}
+	var reportedLimits sync.Map // map[*llm.HTTPError]struct{}
+	reportLimit := func(e *llm.HTTPError) {
+		if observeLimit == nil || e == nil {
+			return
+		}
+		if _, loaded := reportedLimits.LoadOrStore(e, struct{}{}); loaded {
+			return
+		}
+		observeLimit(cfg.CheckpointModel, e)
+	}
+	if observeLimit != nil {
+		runCtx = llm.WithStreamLimit(runCtx, func(e *llm.HTTPError, _ time.Time) {
+			reportLimit(e)
+		})
+	}
+	res, err := agent.Run(runCtx, client, cfg, initial)
+	if denied != nil && isUnauthorized(err) {
 		denied()
 		err = &ReportedAuthError{err}
+	} else if observeLimit != nil && isEndpointLimit(err) && !errors.As(err, new(*ReportedLimitError)) {
+		var httpErr *llm.HTTPError
+		if errors.As(err, &httpErr) {
+			reportLimit(httpErr)
+		}
+		err = &ReportedLimitError{Err: err}
 	}
 	return res, err
 }

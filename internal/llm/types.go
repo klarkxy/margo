@@ -3,6 +3,7 @@ package llm
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 )
@@ -168,10 +169,11 @@ type Event struct {
 }
 
 type HTTPError struct {
-	StatusCode   int
-	Body         string
-	RetryAfter   time.Duration
-	RetryAfterAt time.Time
+	StatusCode    int
+	Body          string
+	RetryAfter    time.Duration
+	RetryAfterAt  time.Time
+	ExplicitReset bool // True when RetryAfter/RetryAfterAt came from a provider Retry-After header or dated reset timestamp.
 
 	chatCacheKeyRejected        bool
 	chatCacheKeyUnsupported     bool
@@ -198,9 +200,10 @@ func (e *HTTPError) Error() string {
 }
 
 // IsQuotaExhausted requires an explicit billing or usage allowance signal.
-// A request-specific paid feature or a short rate limit is not enough.
+// A request-specific paid feature, bare 403 permission denial, bare billing_error,
+// or a short rate limit is not enough.
 func (e *HTTPError) IsQuotaExhausted() bool {
-	if e == nil || (e.StatusCode != 402 && e.StatusCode != 429) {
+	if e == nil || (e.StatusCode != http.StatusPaymentRequired && e.StatusCode != http.StatusForbidden && e.StatusCode != http.StatusTooManyRequests) {
 		return false
 	}
 	return e.quotaExhausted || !e.quotaChecked && isQuotaExhaustedBody(e.Body)
@@ -220,38 +223,20 @@ func quotaCode(typ, code, body string) bool {
 	return false
 }
 
-func isQuotaExhaustedBody(body string) bool {
-	trimmed := strings.TrimSpace(body)
-	if trimmed == "" {
-		return false
-	}
-	if strings.HasPrefix(trimmed, "{") {
-		var top map[string]any
-		if json.Unmarshal([]byte(trimmed), &top) == nil {
-			hasQuotaCode := func(fields map[string]any) bool {
-				return quotaCode(stringField(fields, "type"), codeField(fields, "code"), trimmed)
-			}
-			if respObj, ok := top["response"].(map[string]any); ok {
-				if nested, ok := respObj["error"].(map[string]any); ok {
-					if hasQuotaCode(nested) {
-						return true
-					}
-				}
-			}
-			if nested, ok := top["error"].(map[string]any); ok {
-				if hasQuotaCode(nested) {
-					return true
-				}
-			}
-			if hasQuotaCode(top) {
-				return true
-			}
-		}
-	}
-	if isUsageLimitSummary(trimmed) && !shortUsageRate.MatchString(trimmed) {
+func isDefinitiveRequestErrorToken(token string) bool {
+	switch strings.ToLower(strings.TrimSpace(token)) {
+	case "content_policy_violation", "context_length_exceeded", "bad_request":
 		return true
 	}
-	lower := strings.ToLower(trimmed)
+	return false
+}
+
+func isInvalidRequestToken(token string) bool {
+	return strings.ToLower(strings.TrimSpace(token)) == "invalid_request_error"
+}
+
+func hasExplicitExhaustionPhrase(text, fullRaw string) bool {
+	lower := strings.ToLower(text)
 	for _, phrase := range []string{
 		"insufficient_quota",
 		"billing_hard_limit_reached",
@@ -259,14 +244,23 @@ func isQuotaExhaustedBody(body string) bool {
 		"credits exhausted",
 		"insufficient balance",
 		"insufficient_balance",
+		"insufficient user balance",
+		"insufficient account balance",
+		"insufficient credit",
+		"credit balance is too low",
+		"account balance is insufficient",
+		"balance is insufficient",
 		"out of credits",
+		"no remaining credits",
+		"no remaining balance",
 		"billing hard limit",
 	} {
 		if strings.Contains(lower, phrase) {
 			return true
 		}
 	}
-	if strings.Contains(lower, "exceeded your current quota") && !shortUsageRate.MatchString(lower) {
+	if (strings.Contains(lower, "exceeded your current quota") || strings.Contains(lower, "quota_exhausted") || strings.Contains(lower, "quota exhausted")) &&
+		!shortUsageRate.MatchString(fullRaw) && !shortUsageRate.MatchString(lower) {
 		for _, rateHint := range []string{"requests per", "tokens per", "retry in "} {
 			if strings.Contains(lower, rateHint) {
 				return false
@@ -275,6 +269,83 @@ func isQuotaExhaustedBody(body string) bool {
 		return true
 	}
 	return false
+}
+
+func isQuotaExhaustedBody(body string) bool {
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" {
+		return false
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		var top map[string]any
+		if json.Unmarshal([]byte(trimmed), &top) == nil {
+			var objs []map[string]any
+			var errMsgs []string
+			hasStructured := false
+			if respObj, ok := top["response"].(map[string]any); ok {
+				if nested, ok := respObj["error"].(map[string]any); ok {
+					objs = append(objs, nested)
+					hasStructured = true
+				}
+			}
+			if nested, ok := top["error"].(map[string]any); ok {
+				objs = append(objs, nested)
+				hasStructured = true
+			} else if s, ok := top["error"].(string); ok && strings.TrimSpace(s) != "" {
+				errMsgs = append(errMsgs, strings.TrimSpace(s))
+				hasStructured = true
+			}
+			objs = append(objs, top)
+			if stringField(top, "message") != "" || stringField(top, "type") != "" || codeField(top, "code") != "" {
+				hasStructured = true
+			}
+
+			// Precedence 1: definitive request-specific errors never map to quota exhaustion.
+			invalidReq := false
+			for _, obj := range objs {
+				typ, code := stringField(obj, "type"), codeField(obj, "code")
+				if isDefinitiveRequestErrorToken(typ) || isDefinitiveRequestErrorToken(code) {
+					return false
+				}
+				if isInvalidRequestToken(typ) || isInvalidRequestToken(code) {
+					invalidReq = true
+				}
+			}
+
+			// Precedence 2: structured quota codes across response.error, error, and top-level.
+			for _, obj := range objs {
+				if quotaCode(stringField(obj, "type"), codeField(obj, "code"), trimmed) {
+					return true
+				}
+			}
+			if invalidReq {
+				return false
+			}
+
+			// Precedence 3: explicit exhaustion wording inside structured error message(s)
+			// only (avoid scanning echoed request fields or arbitrary outer JSON).
+			if hasStructured {
+				for _, obj := range objs {
+					if msg := stringField(obj, "message"); msg != "" {
+						errMsgs = append(errMsgs, msg)
+					}
+				}
+				for _, msg := range errMsgs {
+					if hasExplicitExhaustionPhrase(msg, trimmed) {
+						return true
+					}
+				}
+				return false
+			}
+			if detail := stringField(top, "detail"); detail != "" {
+				return hasExplicitExhaustionPhrase(detail, trimmed)
+			}
+		}
+	}
+	if isUsageLimitSummary(trimmed) && !shortUsageRate.MatchString(trimmed) {
+		return true
+	}
+	return hasExplicitExhaustionPhrase(trimmed, trimmed)
 }
 
 func (e *HTTPError) Retryable() bool {
@@ -400,19 +471,23 @@ func (e *StreamError) Retryable() bool {
 		return false
 	}
 	if e.status != nil {
+		if e.status.UsageWindowLimited() || e.status.hasLongReset(time.Now()) {
+			return false
+		}
 		return e.status.Retryable()
 	}
 	for _, token := range []string{e.Code, e.Type} {
 		switch strings.ToLower(strings.TrimSpace(token)) {
 		case "invalid_request_error", "context_length_exceeded", "authentication_error",
 			"permission_error", "not_found_error", "invalid_api_key",
-			"insufficient_quota", "billing_hard_limit_reached", "model_not_found",
-			"bad_request", "content_policy_violation":
+			"insufficient_quota", "billing_hard_limit_reached", "credits_exhausted", "insufficient_balance",
+			"model_not_found", "bad_request", "content_policy_violation":
 			return false
 		case "server_error", "api_error", "overloaded_error", "internal_error",
+			"internal_server_error", "upstream_error", "timeout_error",
 			"service_unavailable", "rate_limit_exceeded", "rate_limit_error", "rate_limit",
 			"timeout", "bad_gateway", "gateway_timeout", "stream_error",
-			"500", "502", "503", "504", "429", "408":
+			"500", "502", "503", "504", "529", "429", "408":
 			return true
 		}
 	}

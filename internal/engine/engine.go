@@ -146,7 +146,8 @@ const (
 type runningAttempt struct {
 	endpointConfig  store.Config // Resolve shorthand against the provider selected at dispatch.
 	selection       string
-	obsoleteAt      time.Time // First observation superseding this worker, never its exit time.
+	admissionGens   map[string]uint64 // Monotonic breaker generations captured at request admission.
+	obsoleteAt      time.Time         // First observation superseding this worker, never its exit time.
 	stopAfterHold   bool
 	awaitingHandoff bool
 	target          *targetJob
@@ -567,6 +568,12 @@ func (e *Engine) healthyKeyForAttempt(key, attemptID string) bool {
 
 func (e *Engine) recordEndpointAuth(key string, success bool) {
 	if e.breakers.RecordAuth(key, success, e.clock.Now()) {
+		e.send(func() { e.decideAndDispatch(nil) })
+	}
+}
+
+func (e *Engine) recordEndpointLimit(key string, err error) {
+	if e.breakers.RecordLimit(key, err, e.clock.Now()) {
 		e.send(func() { e.decideAndDispatch(nil) })
 	}
 }

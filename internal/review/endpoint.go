@@ -38,6 +38,9 @@ func endpointBlocksFallback(err error) bool {
 	if !errors.As(err, &e) {
 		return false
 	}
+	if e.IsQuotaExhausted() {
+		return true
+	}
 	switch e.StatusCode {
 	case http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusNotFound, http.StatusTooManyRequests:
 		return true
@@ -87,15 +90,48 @@ func WithEndpointAuth(ctx context.Context, observe func(endpoint string, success
 	return context.WithValue(ctx, endpointAuthKey{}, observe)
 }
 
+type endpointLimitKey struct{}
+
+// WithEndpointLimit reports endpoint-wide rate-limit and quota rejections
+// (HTTP 429, 402/403 exhaustion, and equivalent SSE stream errors) as each
+// worker receives them, including overflow workers. Calls may overlap.
+func WithEndpointLimit(ctx context.Context, observe func(endpoint string, err error)) context.Context {
+	return context.WithValue(ctx, endpointLimitKey{}, observe)
+}
+
 // ReportedAuthError preserves the original rejection for classification and
 // failover without counting it a second time when the review finishes.
 type ReportedAuthError struct{ error }
 
 func (e *ReportedAuthError) Unwrap() error { return e.error }
 
+// ReportedLimitError preserves the original rate-limit or quota rejection
+// for classification, retry-time scheduling, and failover without counting
+// it a second time in the live breaker when the review finishes.
+type ReportedLimitError struct{ Err error }
+
+func (e *ReportedLimitError) Error() string {
+	if e == nil || e.Err == nil {
+		return ""
+	}
+	return e.Err.Error()
+}
+
+func (e *ReportedLimitError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
 func isUnauthorized(err error) bool {
 	var e *llm.HTTPError
 	return errors.As(err, &e) && e.StatusCode == http.StatusUnauthorized
+}
+
+func isEndpointLimit(err error) bool {
+	var e *llm.HTTPError
+	return errors.As(err, &e) && (e.StatusCode == http.StatusTooManyRequests || e.IsQuotaExhausted())
 }
 
 type EndpointError struct {
@@ -111,9 +147,12 @@ func (report *AgentReport) fail(err error) {
 		report.Stats.StopReason = agent.StopReasonDeadline
 	}
 	var reported *ReportedAuthError
+	var reportedLimit *ReportedLimitError
 	var e *llm.HTTPError
 	if errors.As(err, &reported) {
 		report.limit = reported
+	} else if errors.As(err, &reportedLimit) {
+		report.limit = reportedLimit
 	} else if errors.As(err, &e) && (e.StatusCode == http.StatusUnauthorized || e.StatusCode == http.StatusTooManyRequests || e.IsQuotaExhausted()) {
 		report.limit = e
 	}
