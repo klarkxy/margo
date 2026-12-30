@@ -498,13 +498,27 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		}
 		reqMsgCount := len(req.Messages)
 		streamObserver, _ := cfg.Observer.(StreamObserver)
-		reply, retryUsage, err := callWithRetries(ctx, streamClient, req, streamOptions{
+		callCtx := ctx
+		var wireFPMu sync.Mutex
+		var turnWireFP *llm.WireFingerprint
+		if cfg.Observer != nil {
+			callCtx = llm.WithWireFingerprintObserver(ctx, func(fp llm.WireFingerprint) {
+				wireFPMu.Lock()
+				copied := fp
+				turnWireFP = &copied
+				wireFPMu.Unlock()
+			})
+		}
+		reply, retryUsage, err := callWithRetries(callCtx, streamClient, req, streamOptions{
 			observer: streamObserver, remainingTime: cfg.RemainingTime, turnTimeout: cfg.TurnTimeout,
 			canFailover: cfg.CanFailover, first: fireFirstResp, event: onStreamEvent, retry: onStreamRetry,
 			failedUsage: onFailedUsage, logger: cfg.Logger, totalDrops: &stats.StreamDrops,
 			maxConsecutiveDrops: cfg.MaxConsecutiveStreamDrops, degradedEffortCap: &degradedEffortCap,
 			keepEffort: effortScoped,
 		})
+		wireFPMu.Lock()
+		observedWireFP := turnWireFP
+		wireFPMu.Unlock()
 		deltaUsage.Add(retryUsage)
 
 		if elapsed := time.Since(reqStart); elapsed > slowest {
@@ -572,6 +586,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 						EstimatedPromptTokens: estPromptTokens,
 						StopReason:            stats.StopReason,
 						InjectedCause:         injected,
+						WireFingerprint:       observedWireFP,
 						Timestamp:             time.Now(),
 					})
 				}
@@ -772,6 +787,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 				ToolCalls:             ExtractToolCallRecords(calls, results, toolDurations),
 				StopReason:            stats.StopReason,
 				InjectedCause:         injectedCause,
+				WireFingerprint:       observedWireFP,
 				Timestamp:             time.Now(),
 			})
 		}

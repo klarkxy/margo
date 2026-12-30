@@ -121,7 +121,7 @@ func consumeStream(ctx context.Context, client Streamer, req llm.Request, onFirs
 		if err != nil {
 			return streamReply{usage: reply.usage}, err
 		}
-		if onFirstEvent != nil {
+		if onFirstEvent != nil && isMeaningfulStreamProgress(ev) {
 			onFirstEvent()
 			onFirstEvent = nil
 		}
@@ -335,6 +335,31 @@ func hasAnswer(parts []llm.Part) bool {
 	return slices.ContainsFunc(parts, func(p llm.Part) bool {
 		return p.Kind == llm.PartToolUse || p.Kind == llm.PartText && strings.TrimSpace(p.Text) != ""
 	})
+}
+
+// isMeaningfulStreamProgress reports whether ev represents real post-prefill
+// stream progress rather than an empty metadata-only frame.
+func isMeaningfulStreamProgress(ev llm.Event) bool {
+	switch ev.Kind {
+	case llm.EventTextDelta:
+		return ev.Text != ""
+	case llm.EventReasoningDelta:
+		if ev.Text != "" {
+			return true
+		}
+		if r := ev.Reasoning; r != nil {
+			return r.TextDelta != "" || r.Text != "" || r.SignatureDelta != "" || r.Signature != "" || r.EncryptedContent != ""
+		}
+		return false
+	case llm.EventToolCallStart, llm.EventToolCallArgsDelta, llm.EventToolCallEnd:
+		return ev.ToolCall != nil
+	case llm.EventUsage:
+		return ev.Usage != nil && (*ev.Usage != (llm.Usage{}))
+	case llm.EventDone:
+		return true
+	default:
+		return false
+	}
 }
 
 // Malformed arguments can make the entire JSONL record unencodable. Keep

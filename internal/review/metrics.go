@@ -44,13 +44,17 @@ type AgentMeta struct {
 // CacheDrop records a significant drop in KV prompt-cache reuse on a turn and
 // attributes its likely cause.
 type CacheDrop struct {
-	Turn             int    `json:"turn"`
-	PrevPromptTokens int    `json:"prev_prompt_tokens"`
-	CacheRead        int    `json:"cache_read"`
-	UncachedInput    int    `json:"uncached_input"`
-	GapMs            int64  `json:"gap_ms"`
-	IdleGapMs        int64  `json:"idle_gap_ms"`
-	Cause            string `json:"cause"`
+	Turn               int      `json:"turn"`
+	PrevPromptTokens   int      `json:"prev_prompt_tokens"`
+	CacheRead          int      `json:"cache_read"`
+	UncachedInput      int      `json:"uncached_input"`
+	GapMs              int64    `json:"gap_ms"`
+	IdleGapMs          int64    `json:"idle_gap_ms"`
+	Cause              string   `json:"cause"`
+	WirePrefixChanged  *bool    `json:"wire_prefix_changed,omitempty"`
+	WireControlChanged *bool    `json:"wire_control_changed,omitempty"`
+	WirePrefixDrift    string   `json:"wire_prefix_drift,omitempty"`
+	WireControlDiff    []string `json:"wire_control_diff,omitempty"`
 }
 
 // AgentMetrics holds compact per-agent telemetry persisted in metrics.json.
@@ -67,6 +71,11 @@ type AgentMetrics struct {
 	Turn1UsageMissing    bool        `json:"turn1_usage_missing,omitempty"`
 	PromptReuse          PromptReuse `json:"prompt_reuse,omitzero"`
 	CacheDrops           []CacheDrop `json:"cache_drops,omitempty"`
+	WireSystemToolsHash  string      `json:"wire_system_tools_hash,omitempty"`
+	WireSharedPrefixHash string      `json:"wire_shared_prefix_hash,omitempty"`
+	WireControlHash      string      `json:"wire_control_hash,omitempty"`
+	WirePrefixDrifts     int         `json:"wire_prefix_drifts,omitempty"`
+	WireControlDrifts    int         `json:"wire_control_drifts,omitempty"`
 	QueuedMs             int64       `json:"queued_ms"`
 	TTFTMs               int64       `json:"ttft_ms"`
 	ActiveMs             int64       `json:"active_ms"`
@@ -418,6 +427,12 @@ type AgentMetricsCollector struct {
 	maxIdleGap         time.Duration
 	pendingCause       string
 
+	firstWireFP        *llm.WireFingerprint
+	prevWireFP         *llm.WireFingerprint
+	prevReportedWireFP *llm.WireFingerprint
+	wirePrefixDrifts   int
+	wireControlDrifts  int
+
 	queuedWait     time.Duration
 	ttft           time.Duration
 	hasTTFT        bool
@@ -581,6 +596,23 @@ func (a *AgentMetricsCollector) OnTurn(ev agent.TurnEvent) {
 		}
 	}
 
+	if ev.WireFingerprint != nil && ev.WireFingerprint.PrefixHash != "" {
+		if a.firstWireFP == nil {
+			fp := *ev.WireFingerprint
+			a.firstWireFP = &fp
+		}
+		if a.prevWireFP != nil {
+			if drift := ev.WireFingerprint.ComparePrev(*a.prevWireFP); drift.Comparable {
+				if drift.PrefixChanged {
+					a.wirePrefixDrifts++
+				}
+				if drift.ControlChanged {
+					a.wireControlDrifts++
+				}
+			}
+		}
+	}
+
 	if a.prevReportedPrompt >= cacheDropMinPrevTokens && reportedPrompt > 0 {
 		lost := a.prevReportedPrompt - ev.Usage.CacheRead
 		if lost >= cacheDropMinLostTokens && float64(ev.Usage.CacheRead) < cacheDropRetainRatio*float64(a.prevReportedPrompt) {
@@ -596,7 +628,7 @@ func (a *AgentMetricsCollector) OnTurn(ev agent.TurnEvent) {
 			if hasIdleGap {
 				idleGapMs = durationToMs(idleGap)
 			}
-			a.cacheDrops = append(a.cacheDrops, CacheDrop{
+			drop := CacheDrop{
 				Turn:             turnNum,
 				PrevPromptTokens: a.prevReportedPrompt,
 				CacheRead:        ev.Usage.CacheRead,
@@ -604,7 +636,20 @@ func (a *AgentMetricsCollector) OnTurn(ev agent.TurnEvent) {
 				GapMs:            gapMs,
 				IdleGapMs:        idleGapMs,
 				Cause:            cause,
-			})
+			}
+			if ev.WireFingerprint != nil && a.prevReportedWireFP != nil {
+				if drift := ev.WireFingerprint.ComparePrev(*a.prevReportedWireFP); drift.Comparable {
+					prefixChanged := drift.PrefixChanged
+					controlChanged := drift.ControlChanged
+					drop.WirePrefixChanged = &prefixChanged
+					drop.WireControlChanged = &controlChanged
+					drop.WirePrefixDrift = drift.PrefixDriftScope
+					if len(drift.ControlDiff) > 0 {
+						drop.WireControlDiff = append([]string(nil), drift.ControlDiff...)
+					}
+				}
+			}
+			a.cacheDrops = append(a.cacheDrops, drop)
 		}
 	}
 	if ev.InjectedCause != "" {
@@ -614,6 +659,15 @@ func (a *AgentMetricsCollector) OnTurn(ev agent.TurnEvent) {
 	}
 	if reportedPrompt > 0 {
 		a.prevReportedPrompt = reportedPrompt
+	}
+	if ev.WireFingerprint != nil && ev.WireFingerprint.PrefixHash != "" {
+		fp := *ev.WireFingerprint
+		a.prevWireFP = &fp
+		if reportedPrompt > 0 {
+			a.prevReportedWireFP = &fp
+		}
+	} else if reportedPrompt > 0 {
+		a.prevReportedWireFP = nil
 	}
 	if !ev.Timestamp.IsZero() {
 		a.prevTimestamp = ev.Timestamp
@@ -715,6 +769,13 @@ func (a *AgentMetricsCollector) snapshot() agentSnapshot {
 		drops = append([]CacheDrop(nil), a.cacheDrops...)
 	}
 
+	var wireSysToolsHash, wireSharedPrefixHash, wireControlHash string
+	if a.firstWireFP != nil {
+		wireSysToolsHash = a.firstWireFP.SystemToolsHash
+		wireSharedPrefixHash = a.firstWireFP.SharedPrefixHash()
+		wireControlHash = a.firstWireFP.ControlHash
+	}
+
 	return agentSnapshot{
 		metrics: AgentMetrics{
 			Name:                 a.meta.Name,
@@ -729,6 +790,11 @@ func (a *AgentMetricsCollector) snapshot() agentSnapshot {
 			Turn1UsageMissing:    a.turn1UsageMissing,
 			PromptReuse:          a.promptReuse.metrics,
 			CacheDrops:           drops,
+			WireSystemToolsHash:  wireSysToolsHash,
+			WireSharedPrefixHash: wireSharedPrefixHash,
+			WireControlHash:      wireControlHash,
+			WirePrefixDrifts:     a.wirePrefixDrifts,
+			WireControlDrifts:    a.wireControlDrifts,
 			Stream:               a.stream,
 			QueuedMs:             durationToMs(a.queuedWait),
 			TTFTMs:               durationToMs(a.ttft),

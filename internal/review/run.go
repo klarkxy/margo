@@ -1735,6 +1735,22 @@ func runDirectionReviewersWithCheckpoint(
 		reviewed = opts.Input.Diff.Reviewed()
 	}
 	progress(fmt.Sprintf("directions %d/%d", done, len(directions)))
+	// Bound concurrent large initial reviewer prefills on the home endpoint
+	// per review (covering both gate != nil and the warm-Planner gate == nil
+	// path) while keeping small reviews (<=2 live directions) and small prompts
+	// zero-overhead. Prompt size is intentionally estimated against the home
+	// endpoint history because spilled overflow workers release the home
+	// prefill permit once assigned to an overflow endpoint.
+	var prefill *prefillGate
+	var prefillBaseTokens int
+	var prefillHomeHistory []llm.Message
+	if liveCount > defaultMaxConcurrentLargePrefills {
+		prefill = newPrefillGate(defaultMaxConcurrentLargePrefills)
+		if historyFor != nil {
+			prefillHomeHistory = historyFor(opts.homeEndpoint())
+		}
+		prefillBaseTokens = agent.EstimatePromptTokens(common.System, toolDefsForEstimate(toolset), prefillHomeHistory)
+	}
 	firstLiveDir := -1
 	var firstGateLease launchGateLease
 	var firstGateErr error
@@ -1831,6 +1847,16 @@ func runDirectionReviewersWithCheckpoint(
 			var retryErr error
 			streamBreakerRetry := false
 			var retryProgress workerRetryProgress
+			usePrefillGate := false
+			if prefill != nil {
+				estTokens := prefillBaseTokens
+				if estTokens < defaultLargePrefillMinTokens {
+					homeChecklists := snap.directionChecklistForHistory(directions[k-1], reviewed, prefillHomeHistory)
+					taskText := directionTaskWithBudget(directions, k, opts.Language, homeChecklists, opts.Experiments.ReasoningFirst, turns)
+					estTokens += agent.EstimateTextTokens(taskText)
+				}
+				usePrefillGate = estTokens >= defaultLargePrefillMinTokens
+			}
 
 			for attempt := 0; ; attempt++ {
 				if trippedErr := opts.passTracker.trippedError(opts.checkpointEndpoint()); trippedErr != nil {
@@ -1841,51 +1867,69 @@ func runDirectionReviewersWithCheckpoint(
 					}
 					return
 				}
-				slotPrio := priorityFanout
-				if attempt == 0 && gateLease.isLeader {
-					slotPrio = priorityCritical
-				}
-				slotStart := time.Now()
-				slot, err := acquireAgentSlot(ctx, opts, cp, name, slotPrio, true)
-				obs.RecordQueueWait(time.Since(slotStart))
-				if err != nil {
-					fail(fmt.Errorf("direction %d: %w", k, err))
-					return
-				}
-				if trippedErr := opts.passTracker.trippedError(slot.Name); trippedErr != nil {
-					slot.release()
-					if slot.spilled && !opts.passTracker.isTripped(opts.checkpointEndpoint()) {
-						// Only the spilled overflow endpoint tripped while queued;
-						// re-acquire so this worker can run on the healthy home
-						// endpoint instead of failing or blaming home.
-						attempt--
-						continue
-					}
-					if retryErr != nil {
-						reports[i].Model = ""
-						var epErr *EndpointError
-						if errors.As(retryErr, &epErr) {
-							reports[i].Model = epErr.Endpoint
-						}
-						fail(fmt.Errorf("direction %d: %w", k, retryErr))
-						return
-					}
-					reports[i].Model = ""
-					slot.report(&reports[i])
-					fail(fmt.Errorf("direction %d: %w", k, slot.wrap(trippedErr)))
-					return
-				}
-				if retryErr != nil && !workerRetryFits(ctx, 0) {
-					slot.release()
-					fail(fmt.Errorf("direction %d: %w", k, retryErr))
-					return
-				}
-				wrapUpEntered = true
 				var timing workerTurnTiming
-				slotName := slot.Name
-
-				found, res, attemptErr := func() ([]finding.Candidate, agent.Result, error) {
+				slot, found, res, attemptErr, retrySpill, handled := func() (agentSlot, []finding.Candidate, agent.Result, error, bool, bool) {
+					// Acquire prefillGate AFTER launchGate and BEFORE WorkerPool slot so
+					// waiting large prefillers never hold WorkerPool capacity.
+					releasePrefill := noopPrefillRelease
+					if usePrefillGate {
+						prefillStart := time.Now()
+						var prefillErr error
+						releasePrefill, prefillErr = prefill.Acquire(ctx, opts.passTracker.trippedCh(opts.checkpointEndpoint()))
+						obs.RecordQueueWait(time.Since(prefillStart))
+						if prefillErr != nil {
+							fail(fmt.Errorf("direction %d: %w", k, prefillErr))
+							return agentSlot{}, nil, agent.Result{}, nil, false, true
+						}
+						defer releasePrefill()
+						if trippedErr := opts.passTracker.trippedError(opts.checkpointEndpoint()); trippedErr != nil {
+							if retryErr != nil {
+								fail(fmt.Errorf("direction %d: %w", k, retryErr))
+							} else {
+								fail(fmt.Errorf("direction %d: %w", k, trippedErr))
+							}
+							return agentSlot{}, nil, agent.Result{}, nil, false, true
+						}
+					}
+					slotPrio := priorityFanout
+					if attempt == 0 && gateLease.isLeader {
+						slotPrio = priorityCritical
+					}
+					slotStart := time.Now()
+					slot, err := acquireAgentSlot(ctx, opts, cp, name, slotPrio, true)
+					obs.RecordQueueWait(time.Since(slotStart))
+					if err != nil {
+						fail(fmt.Errorf("direction %d: %w", k, err))
+						return agentSlot{}, nil, agent.Result{}, nil, false, true
+					}
 					defer slot.release()
+					if trippedErr := opts.passTracker.trippedError(slot.Name); trippedErr != nil {
+						if slot.spilled && !opts.passTracker.isTripped(opts.checkpointEndpoint()) {
+							// Only the spilled overflow endpoint tripped while queued;
+							// re-acquire so this worker can run on the healthy home
+							// endpoint instead of failing or blaming home.
+							return agentSlot{}, nil, agent.Result{}, nil, true, false
+						}
+						if retryErr != nil {
+							reports[i].Model = ""
+							var epErr *EndpointError
+							if errors.As(retryErr, &epErr) {
+								reports[i].Model = epErr.Endpoint
+							}
+							fail(fmt.Errorf("direction %d: %w", k, retryErr))
+							return agentSlot{}, nil, agent.Result{}, nil, false, true
+						}
+						reports[i].Model = ""
+						slot.report(&reports[i])
+						fail(fmt.Errorf("direction %d: %w", k, slot.wrap(trippedErr)))
+						return agentSlot{}, nil, agent.Result{}, nil, false, true
+					}
+					if retryErr != nil && !workerRetryFits(ctx, 0) {
+						fail(fmt.Errorf("direction %d: %w", k, retryErr))
+						return agentSlot{}, nil, agent.Result{}, nil, false, true
+					}
+					wrapUpEntered = true
+					slotName := slot.Name
 					liveWorker.SlotAcquired(slot.Name, slot.spilled)
 					if attempt == 0 {
 						if slot.spilled {
@@ -1893,6 +1937,12 @@ func runDirectionReviewersWithCheckpoint(
 						} else if gateLease.isLeader {
 							gateLease.arm()
 						}
+					}
+					if slot.spilled {
+						// Spilled workers do not prefill the home endpoint (mirroring
+						// launchGate.handoff above) and are bounded by the overflow
+						// endpoint's own WorkerPool limit.
+						releasePrefill()
 					}
 					reports[i].Model = ""
 					slot.report(&reports[i])
@@ -1907,8 +1957,16 @@ func runDirectionReviewersWithCheckpoint(
 						history = historyFor(slot.Endpoint)
 					}
 					var onFirstResponse func()
-					if attempt == 0 {
+					switch {
+					case attempt == 0 && usePrefillGate:
+						onFirstResponse = func() {
+							gateLease.release()
+							releasePrefill()
+						}
+					case attempt == 0:
 						onFirstResponse = gateLease.release
+					case usePrefillGate:
+						onFirstResponse = releasePrefill
 					}
 					cfg := agent.RunConfig{
 						Model:                 slot.Model,
@@ -1950,7 +2008,7 @@ func runDirectionReviewersWithCheckpoint(
 					checklistsSection := snap.directionChecklistForHistory(directions[k-1], reviewed, history)
 					initial := []llm.Part{{Kind: llm.PartText, Text: directionTaskWithBudget(directions, k, opts.Language, checklistsSection, opts.Experiments.ReasoningFirst, turns)}}
 					if err := opts.fitRestoredWorker(&cfg, initial); err != nil {
-						return nil, agent.Result{}, err
+						return slot, nil, agent.Result{}, err, false, false
 					}
 					activeStart := time.Now()
 					res, err := workerCP.runAgent(ctx, name, slot.Client, cfg, initial, nil)
@@ -1962,14 +2020,21 @@ func runDirectionReviewersWithCheckpoint(
 					outcomes[i].usage.Add(res.Usage)
 					addUsage(name, res.Usage)
 					if err != nil {
-						return nil, res, err
+						return slot, nil, res, err, false, false
 					}
 					found, err := finding.DecodeFindings(res.Raw)
 					if err != nil {
-						return nil, res, fmt.Errorf("returned invalid findings JSON: %w", err)
+						return slot, nil, res, fmt.Errorf("returned invalid findings JSON: %w", err), false, false
 					}
-					return found, res, nil
+					return slot, found, res, nil, false, false
 				}()
+				if handled {
+					return
+				}
+				if retrySpill {
+					attempt--
+					continue
+				}
 				if attemptErr == nil {
 					opts.passTracker.recordSuccess(slot.Name)
 					for j := range found {

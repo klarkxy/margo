@@ -145,6 +145,22 @@ func (d *fantasyHTTPClient) Do(req *http.Request) (*http.Response, error) {
 	}
 	out.Header = headers
 
+	if wireFingerprintObserverFrom(parentCtx) != nil && out.Body != nil {
+		rawBody, err := io.ReadAll(out.Body)
+		_ = out.Body.Close()
+		if err != nil {
+			reqErr := &RequestError{Err: fmt.Errorf("read model request body: %w", err)}
+			d.lastErr = reqErr
+			return nil, reqErr
+		}
+		observeWireFingerprint(parentCtx, d.protocol, rawBody)
+		out.Body = io.NopCloser(bytes.NewReader(rawBody))
+		out.ContentLength = int64(len(rawBody))
+		out.GetBody = func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(rawBody)), nil
+		}
+	}
+
 	resp, cancel, err := d.client.doModelRequest(parentCtx, d.protocol, out, d.idle)
 	if err != nil {
 		d.lastErr = err
