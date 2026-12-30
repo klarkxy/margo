@@ -212,8 +212,9 @@ func (a *App) resetAccountUI(login string) {
 	p.rule.preview, p.rule.showPreview = api.WatchPreview{}, false
 	p.rule.result, p.rule.resultConfig, p.rule.errorText = nil, nil, ""
 	a.cfg.confirm = nil
-	a.cfg.typing, a.cfg.queued, a.cfg.inlineEdit = nil, nil, nil
-	a.cfg.previewRevert = nil
+	a.cfg.typing, a.cfg.queued = nil, nil
+	a.cfg.rollback = nil
+	a.cfg.reconfirm = a.cfg.dirty()
 	if a.cfg.dirty() {
 		a.cfg.manualDraft = true
 	}

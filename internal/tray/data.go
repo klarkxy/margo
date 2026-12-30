@@ -431,6 +431,9 @@ func (a *App) publish(s *Snapshot) []Event {
 				a.flushConfigEdits()
 			}
 		}
+		if a.cfg.queued != nil && !a.isBusy("config.save") && !a.isBusy("config.preview") && a.cfg.pendingSave == nil {
+			a.flushConfigEdits()
+		}
 		a.syncBatch()
 	}
 	// A hidden window may not draw a frame for days. Keep the most recent

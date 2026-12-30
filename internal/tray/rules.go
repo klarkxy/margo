@@ -167,12 +167,10 @@ func (a *App) orderedRules() {
 					})
 					if len(cfg.Routes) > 1 {
 						plainIcon(a.T("rule.up"), "chevron-up", func() {
-							moveItem(cfg.Routes, idx, idx-1)
-							a.applyConfigEdits()
+							a.changeSetting(func() { moveItem(cfg.Routes, idx, idx-1) })
 						}).Disabled(idx == 0)
 						plainIcon(a.T("rule.down"), "chevron-down", func() {
-							moveItem(cfg.Routes, idx, idx+1)
-							a.applyConfigEdits()
+							a.changeSetting(func() { moveItem(cfg.Routes, idx, idx+1) })
 						}).Disabled(idx == len(cfg.Routes)-1)
 					}
 					actionButton(a.T("common.edit"), func() {
@@ -180,8 +178,9 @@ func (a *App) orderedRules() {
 					})
 					dangerButton(a.T("common.remove"), func() {
 						if idx < len(cfg.Routes) {
-							cfg.Routes = slices.Delete(cfg.Routes, idx, idx+1)
-							a.applyConfigEdits()
+							a.changeSetting(func() {
+								cfg.Routes = slices.Delete(cfg.Routes, idx, idx+1)
+							})
 						}
 					})
 				})
@@ -216,8 +215,9 @@ func (a *App) peopleEditor() {
 					})
 					dangerButton(a.T("common.remove"), func() {
 						if idx < len(cfg.People) {
-							cfg.People = slices.Delete(cfg.People, idx, idx+1)
-							a.applyConfigEdits()
+							a.changeSetting(func() {
+								cfg.People = slices.Delete(cfg.People, idx, idx+1)
+							})
 						}
 					})
 				})

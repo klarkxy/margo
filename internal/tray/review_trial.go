@@ -371,13 +371,8 @@ func (a *App) acceptTrial(t *reviewTrial) {
 		a.prs.manual.params.Timeout = strings.TrimSpace(t.duration)
 		a.prs.manual.params.FollowAutoPost = false
 	} else {
-		a.cfg.work = cloneConfig(t.candidate)
-		a.cfg.manualDraft = false
-		a.cfg.inlineEdit = nil
-		a.cfg.queued = nil
-		a.cfg.saveErr = ""
 		a.repos.rule.showPreview = false
-		a.applyConfigEdits()
+		a.changeSetting(func() { a.cfg.work = cloneConfig(t.candidate) })
 	}
 	t.open = false
 	a.bump()

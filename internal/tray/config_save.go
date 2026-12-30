@@ -19,7 +19,6 @@ import (
 type saveProposal struct {
 	open               bool
 	config             store.Config
-	revert             *store.Config
 	revision, identity string
 	preview            api.WatchPreview
 }
@@ -41,21 +40,23 @@ func (d *configDraft) acceptSave(saved api.ConfigSnapshot, receipt *configReceip
 		if d.queued != nil {
 			d.queued.work.DisableAllAutoPost()
 		}
-		if d.inlineEdit != nil {
-			d.inlineEdit.work.DisableAllAutoPost()
-		}
 		if d.typing != nil {
 			d.typing.work.DisableAllAutoPost()
 		}
+		// An emergency stop closes any prior confirmation batch while keeping
+		// unrelated scope edits (e.g. IncludeForks) intact for later batches.
+		d.rollback = nil
 	} else if reflect.DeepEqual(cloneConfig(d.work), receipt.proposed) {
 		d.work = cloneConfig(saved.Config)
 	}
 	d.revision, d.remoteRev, d.saveErr = saved.Revision, "", ""
-	d.confirm, d.pendingSave, d.previewRevert = nil, nil, nil
+	d.confirm, d.pendingSave = nil, nil
+	d.retainUndo = false
 	if !d.dirty() {
+		d.reconfirm = false
+		d.rollback = nil
 		d.manualDraft = false
 		d.pendingRevert = false
-		d.inlineEdit = nil
 	}
 }
 
@@ -63,6 +64,10 @@ func (d *configDraft) acceptSave(saved api.ConfigSnapshot, receipt *configReceip
 // across an in-flight inline save when that save did not modify the data those
 // forms depend on. External revisions still trigger the stale-form watchers.
 func (a *App) advanceUnchangedFormRevisions(prevRev string, prevBase, next store.Config) {
+	a.advanceFormRevisions(prevRev, prevBase, next, false)
+}
+
+func (a *App) advanceFormRevisions(prevRev string, prevBase, next store.Config, stop bool) {
 	if prevRev == "" || prevRev == a.cfg.revision {
 		return
 	}
@@ -86,7 +91,8 @@ func (a *App) advanceUnchangedFormRevisions(prevRev string, prevBase, next store
 		reflect.DeepEqual(prevBase.Routes, next.Routes) &&
 		reflect.DeepEqual(prevBase.People, next.People) &&
 		reflect.DeepEqual(prevBase.Pools, next.Pools) &&
-		(!e.showPreview || !affectsScope(prevBase, next)) {
+		(!e.showPreview || !affectsScope(prevBase, next)) &&
+		!(stop && e.edit && e.draft.AutoPost != nil && *e.draft.AutoPost) {
 		e.rev = nextRev
 	}
 }
@@ -96,17 +102,6 @@ func (a *App) configReady() bool {
 	return a.cfg.loaded && a.cfg.pendingSave == nil && a.cfg.remoteRev == "" &&
 		s.Online && s.ConfigLoaded && s.ConfigErr == nil && s.Config.Revision == a.cfg.revision &&
 		!a.isBusy("provider.cleanup") && !a.isBusy("config.save") && !a.isBusy("github.action") && a.currentAccount(s.accountEpoch) && a.schemaCompatible()
-}
-
-func (d *configDraft) changes() int {
-	x, y := reflect.ValueOf(d.base), reflect.ValueOf(d.work)
-	count := 0
-	for i := 0; i < x.NumField(); i++ {
-		if !reflect.DeepEqual(x.Field(i).Interface(), y.Field(i).Interface()) {
-			count++
-		}
-	}
-	return count
 }
 
 func (a *App) resetEditors() {
@@ -123,12 +118,8 @@ func affectsScope(base, next store.Config) bool {
 // saveConfig validates and previews the exact draft before a possible expansion.
 // A preview does not confer permission to save subsequent edits.
 func (a *App) saveConfig() {
-	a.saveConfigWithRevert(nil)
-}
-
-func (a *App) saveConfigWithRevert(revert *store.Config) {
 	d := &a.cfg
-	if !a.configReady() || !d.dirty() || a.isBusy("config.preview") {
+	if !a.configReady() || d.reconfirm || !d.dirty() || a.isBusy("config.preview") {
 		return
 	}
 	if d.work.SurveyTurns.Validate() != nil {
@@ -146,24 +137,24 @@ func (a *App) saveConfigWithRevert(revert *store.Config) {
 		a.bump()
 		return
 	}
-	p := saveProposal{config: cloneConfig(d.work), revert: revert, revision: d.revision, identity: a.identity()}
+	p := saveProposal{config: cloneConfig(d.work), revision: d.revision, identity: a.identity()}
 	d.saveErr = ""
 	if !affectsScope(d.base, p.config) || !p.config.AnyAutoPostEnabled() {
 		a.commitConfig(p, false)
 		return
 	}
 	epoch := a.snap.accountEpoch
-	d.previewRevert = revert
 	a.query("config.preview", func(ctx context.Context) error {
 		var err error
 		p.preview, err = a.client.PreviewWatch(ctx, p.config, p.revision)
 		return err
 	}, func(err error) {
 		if epoch != a.snap.accountEpoch || !a.currentAccount(epoch) {
+			// An obsolete read can only release the slot. An explicit
+			// edit from the current connection needs its own fresh preview.
 			a.flushConfigEdits()
 			return
 		}
-		d.previewRevert = nil
 		if !a.proposalCurrent(&p) {
 			if d.queued != nil {
 				a.flushConfigEdits()
@@ -191,6 +182,18 @@ func (a *App) proposalCurrent(p *saveProposal) bool {
 	return a.configReady() && a.cfg.revision == p.revision && p.identity == a.identity() && reflect.DeepEqual(cloneConfig(a.cfg.work), p.config)
 }
 
+func restoreScope(dst *store.Config, src store.Config) {
+	saved := cloneConfig(src)
+	dst.GitHub.User = saved.GitHub.User
+	dst.Watch.Owners = saved.Watch.Owners
+	dst.Watch.IncludeForks = saved.Watch.IncludeForks
+	dst.Watch.AutoPost = saved.Watch.AutoPost
+	dst.Watch.Authors = saved.Watch.Authors
+	dst.Watch.Who = saved.Watch.Who
+	dst.Repos = saved.Repos
+	dst.Routes = saved.Routes
+}
+
 func (a *App) confirmConfig() {
 	d := &a.cfg
 	openSig := bindValue(a, func() bool {
@@ -201,15 +204,16 @@ func (a *App) confirmConfig() {
 		if !v && prev && d.confirm != nil {
 			p := d.confirm
 			d.confirm = nil
-			if a.proposalCurrent(p) && p.revert != nil {
-				d.typing, d.queued = nil, nil
-				revertScopeEdit(&d.work, *p.revert)
-				if !d.dirty() {
+			if a.proposalCurrent(p) {
+				if before := d.rollback; before != nil && before.epoch == a.snap.accountEpoch {
+					restoreScope(&d.work, before.work)
+				}
+				d.rollback = nil
+				if d.dirty() {
+					d.saveErr = a.T("cfg.notApplied")
+				} else {
 					d.saveErr = ""
-					d.inlineEdit = nil
 					d.manualDraft = false
-				} else if !d.manualDraft {
-					d.inlineEdit = a.currentEdit()
 				}
 			}
 			a.bump()
@@ -295,6 +299,12 @@ func (a *App) commitConfig(p saveProposal, stop bool) {
 	receipt := &configReceipt{proposed: p.config, stop: stop}
 	changed := errors.New(a.T("cfg.changed"))
 	confirmed := p.preview.RequiresConfirmation || store.AutoPostMayExpand(d.base, p.config)
+	// Start a separate batch for edits made during this write. An emergency
+	// stop uses the saved config and leaves the current draft pending.
+	var rollback *configEdit
+	if !stop {
+		rollback, d.rollback = d.rollback, nil
+	}
 	d.writing = true
 	a.do("config.save", func(ctx context.Context) error {
 		if confirmed {
@@ -324,13 +334,19 @@ func (a *App) commitConfig(p saveProposal, stop bool) {
 				a.flushConfigEdits()
 				return
 			}
+			if rollback != nil {
+				d.rollback = rollback
+			}
 			d.queued = nil
 			d.saveErr = a.configErrorText(err)
 			a.toast(d.saveErr)
 			return
 		}
 		if !current || d.remoteRev != "" && d.remoteRev != saved.Revision {
-			if current {
+			if d.queued != nil && d.queued.epoch == epoch && reflect.DeepEqual(d.work, d.base) && !reflect.DeepEqual(receipt.proposed, cloneConfig(d.work)) {
+				d.retainUndo = true
+			}
+			if d.queued != nil && (current || d.queued.epoch == epoch) {
 				d.queued = nil
 			}
 			// Never adopt another session's retry authorization. Keep just
@@ -345,7 +361,9 @@ func (a *App) commitConfig(p saveProposal, stop bool) {
 			prevRev, prevBase := d.revision, d.base
 			d.keyCleanup.record(d.base, saved)
 			d.acceptSave(saved, receipt)
-			a.advanceUnchangedFormRevisions(prevRev, prevBase, saved.Config)
+			if reflect.DeepEqual(p.config, cloneConfig(saved.Config)) {
+				a.advanceFormRevisions(prevRev, prevBase, saved.Config, stop)
+			}
 			next := *a.snap
 			next.Config = saved
 			a.snap = &next
@@ -367,13 +385,12 @@ func (a *App) commitConfig(p saveProposal, stop bool) {
 
 func init() {
 	register(map[string]msg{
-		"cfg.changes":    {"%d 项配置已更改", "%d changed settings", "設定変更 %d 件"},
-		"cfg.changed":    {"配置或监控范围有变化，请重新保存并核对。", "Configuration or scope changed. Review and save again.", "設定または範囲が変わりました。再確認してください。"},
+		"cfg.changed":    {"设置或监控范围有变化，请重新核对。", "Settings or watch scope changed. Review the changes again.", "設定または対象範囲が変わりました。再度確認してください。"},
 		"cfg.confirm":    {"确认自动发布范围", "Confirm automatic publication", "自動公開の範囲を確認"},
 		"cfg.impact":     {"发布身份 @%s，变更后监控 %d 个已知仓库，新增 %d 个，移除 %d 个。匹配的审查会直接发布到 GitHub。", "Publishing as @%s. %d known repositories in scope, %d added, %d removed. Matching reviews will be posted to GitHub.", "@%s として公開。対象は既知の %d 件、追加 %d 件、削除 %d 件。一致するレビューは GitHub に公開されます。"},
 		"cfg.unknown":    {"以下账号的仓库范围尚未确定，后续发现的仓库也可能自动发布。%s", "Future repositories may also be included for %s", "今後検出されるリポジトリも含まれる可能性があります。%s"},
 		"cfg.incomplete": {"部分 PR 的匹配结果尚未确定。", "Some PR matches are still unknown.", "一部の PR の適用結果は未確定です。"},
 		"cfg.identity":   {"请先核实 GitHub 发布身份。", "Verify the GitHub account first.", "先に GitHub アカウントを確認してください。"},
-		"cfg.approve":    {"确认并保存", "Confirm and save", "確認して保存"},
+		"cfg.approve":    {"确认应用", "Confirm and apply", "確認して適用"},
 	})
 }

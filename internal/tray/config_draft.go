@@ -19,9 +19,10 @@ import (
 // configDraft keeps in-progress input separate from the last accepted state.
 type configDraft struct {
 	typing, queued *configEdit
-	inlineEdit     *configEdit
-	previewRevert  *store.Config
-	manualDraft    bool // work contains edits that require explicit Save (assistant/trial/dialog/prior-account)
+	rollback       *configEdit
+	reconfirm      bool
+	retainUndo     bool
+	manualDraft    bool // work contains edits that require explicit apply (prior-account/manual)
 	pendingRevert  bool // work reverted an in-flight write before an external revision arrived
 	writing        bool
 	loaded         bool
@@ -67,18 +68,17 @@ func (d *configDraft) sync(s *Snapshot) {
 		}
 		if !receipt.stop && !reflect.DeepEqual(cloneConfig(d.work), receipt.proposed) && !reflect.DeepEqual(cloneConfig(d.work), cloneConfig(s.Config.Config)) {
 			d.pendingRevert = true
-			d.manualDraft = true
 		}
 		d.pendingSave = nil
 	}
-	if !d.loaded || (!d.writing && !d.dirty() && rev != d.revision) {
+	if !d.loaded || (!d.writing && d.queued == nil && !d.dirty() && rev != d.revision) {
 		d.base = cloneConfig(s.Config.Config)
 		d.work = cloneConfig(s.Config.Config)
 		d.revision = rev
 		d.remoteRev = ""
 		d.saveErr = ""
-		d.inlineEdit = nil
-		d.previewRevert = nil
+		d.reconfirm = false
+		d.rollback = nil
 		d.manualDraft = false
 		d.pendingRevert = false
 		d.loaded = true
@@ -88,16 +88,20 @@ func (d *configDraft) sync(s *Snapshot) {
 		d.remoteRev = rev
 	} else {
 		d.remoteRev = ""
+		if (d.retainUndo || d.pendingRevert) && d.pendingSave == nil && reflect.DeepEqual(d.base, d.work) {
+			d.retainUndo = false
+			d.pendingRevert = false
+		}
 	}
 }
 
 func (d *configDraft) dirty() bool {
-	return d.loaded && (d.pendingRevert || !reflect.DeepEqual(d.base, d.work))
+	return d.loaded && (d.retainUndo || d.pendingRevert || !reflect.DeepEqual(d.base, d.work))
 }
 
 func (d *configDraft) discard() {
-	d.typing, d.queued, d.inlineEdit = nil, nil, nil
-	d.previewRevert = nil
+	d.typing, d.queued = nil, nil
+	d.rollback, d.reconfirm, d.retainUndo = nil, false, false
 	d.manualDraft, d.pendingRevert = false, false
 	d.pendingSave = nil
 	d.work = cloneConfig(d.base)
@@ -128,13 +132,16 @@ func (a *App) saveBar() {
 	ui.Show(func() bool {
 		a.watch()
 		d := &a.cfg
-		return d.dirty() && (d.saveErr != "" || d.remoteRev != "") && !a.isBusy("config.save") && !a.isBusy("config.preview")
+		return d.dirty() && (d.reconfirm || d.saveErr != "" || d.remoteRev != "") && !a.isBusy("config.save") && !a.isBusy("config.preview")
 	}, func() {
 		d := &a.cfg
 		reason := func() string {
 			a.watch()
 			if d.remoteRev != "" {
 				return a.T("cfg.remoteChanged")
+			}
+			if d.reconfirm {
+				return a.T("cfg.reviewConnection")
 			}
 			return d.saveErr
 		}
@@ -153,9 +160,24 @@ func (a *App) saveBar() {
 				return a.isBusy("config.save")
 			})
 			ui.Show(func() bool { a.watch(); return d.remoteRev == "" }, func() {
-				actionButton(a.T("common.retry"), a.applyConfigEdits).Disabled(func() bool {
+				actionButton(func() string {
 					a.watch()
-					return !a.configReady()
+					if d.reconfirm {
+						return a.T("cfg.applyPending")
+					}
+					return a.T("common.retry")
+				}, func() {
+					if a.configReady() && !a.snap.accountPending {
+						if d.reconfirm && affectsScope(d.base, d.work) && d.work.AnyAutoPostEnabled() {
+							d.rollback = &configEdit{work: cloneConfig(d.base), epoch: a.snap.accountEpoch}
+						}
+						d.reconfirm = false
+						d.manualDraft = false
+						a.applyConfigEdits()
+					}
+				}).Disabled(func() bool {
+					a.watch()
+					return !a.configReady() || a.snap.accountPending
 				})
 			})
 		})
@@ -314,9 +336,10 @@ func optBoolLabel(a *App, label, help string, value **bool, inheritLabel string)
 
 func init() {
 	register(map[string]msg{
-		"cfg.unsaved":       {"有未保存的更改", "You have unsaved changes", "未保存の変更があります"},
-		"cfg.remoteChanged": {"设置已在别处更改。保留了本地输入，放弃后可载入最新设置。", "Settings changed elsewhere. Discard local edits to load the latest settings.", "別の場所で設定が変更されました。手元の編集を破棄すると最新の設定を読み込みます。"},
-		"cfg.conflict":      {"设置版本有变化，未覆盖其他更改。请重新载入。", "Settings changed elsewhere. Reload to see the latest version.", "設定が変更されたため上書きしていません。再読み込みしてください。"},
-		"cfg.notApplied":    {"设置暂未生效。已保留输入，可在服务就绪后重试。", "Settings have not been applied. Retry when the service is ready.", "入力を保持しています。サービスの準備が整ったら再試行してください。"},
+		"cfg.reviewConnection": {"连接或账号已变化。请核对之前未生效的设置。", "The connection or account changed. Review your pending settings.", "接続またはアカウントが変わりました。未適用の設定を確認してください。"},
+		"cfg.applyPending":     {"应用待处理更改", "Apply pending edits", "保留中の変更を適用"},
+		"cfg.remoteChanged":    {"设置已在别处更改。保留了本地输入，放弃后可载入最新设置。", "Settings changed elsewhere. Discard local edits to load the latest settings.", "別の場所で設定が変更されました。手元の編集を破棄すると最新の設定を読み込みます。"},
+		"cfg.conflict":         {"设置版本有变化，未覆盖其他更改。请重新载入。", "Settings changed elsewhere. Reload to see the latest version.", "設定が変更されたため上書きしていません。再読み込みしてください。"},
+		"cfg.notApplied":       {"设置暂未生效。已保留输入，可在服务就绪后重试。", "Settings have not been applied. Retry when the service is ready.", "入力を保持しています。サービスの準備が整ったら再試行してください。"},
 	})
 }

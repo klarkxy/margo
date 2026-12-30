@@ -38,6 +38,7 @@ func (a *App) discoveryFields(owners *[]string, forks *bool) {
 					before := batchBefore
 					batchBefore = nil
 					if before != nil && !a.matchesEdit(before) {
+						a.recordScopeRollback(before)
 						a.applyConfigEdits()
 					} else {
 						a.bump()
@@ -165,11 +166,12 @@ func (a *App) repoConflicts(name string) {
 				ui.Text(fmt.Sprintf("#%d   %s   %s   %s   %s", i+1, r.Name, a.watchModeLabel(r.EffectiveWatchMode()), r.Model, a.overrideLabels(r))).Style(grow1)
 				dangerButton(a.T("common.remove"), func() {
 					if i < len(cfg.Repos) && store.EqualRepoConfig(cfg.Repos[i], r) {
-						cfg.Repos = slices.Delete(cfg.Repos, i, i+1)
-						if rem := store.RepoIndices(*cfg, name); len(rem) == 1 && store.ValidRepoName(cfg.Repos[rem[0]].Name) {
-							a.repos.name = cfg.Repos[rem[0]].Name
-						}
-						a.applyConfigEdits()
+						a.changeSetting(func() {
+							cfg.Repos = slices.Delete(cfg.Repos, i, i+1)
+							if rem := store.RepoIndices(*cfg, name); len(rem) == 1 && store.ValidRepoName(cfg.Repos[rem[0]].Name) {
+								a.repos.name = cfg.Repos[rem[0]].Name
+							}
+						})
 					}
 				})
 			})
