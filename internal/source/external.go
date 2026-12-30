@@ -30,7 +30,7 @@ func prepareExternal(ctx context.Context, o Options) (*ReviewInput, func(), erro
 	if err != nil {
 		return nil, nil, err
 	}
-	if err = c.Probe(ctx); err != nil {
+	if err = c.ProbeStrict(ctx); err != nil {
 		return nil, nil, err
 	}
 	in, err := externalDiff(ctx, c, c.Root(), o)

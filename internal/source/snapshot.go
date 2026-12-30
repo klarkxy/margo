@@ -22,10 +22,13 @@ import (
 type snapshotClient interface {
 	layerfs.Caller
 	Probe(context.Context) error
+	ProbeStrict(context.Context) error
 	InitProject(context.Context, string) error
 	Root() string
 	IsRemote() bool
 }
+
+var nonStrictLockTimeout = 5 * time.Second
 
 var newSnapshotClient = func(cfg layerfs.Config) (snapshotClient, error) { return layerfs.New(cfg, "") }
 
@@ -71,7 +74,54 @@ func checkSnapshotCache(repo, cache string) error {
 	return nil
 }
 
-func openSnapshotCache(ctx context.Context, input *ReviewInput, cfg layerfs.Config) (snapshotCache, func(), error) {
+func wrapSnapshotOpError(parent, syncCtx context.Context, op string, syncTimeout, elapsed time.Duration, err error) error {
+	if err == nil {
+		return nil
+	}
+	var opErr *layerfs.OpError
+	if errors.As(err, &opErr) {
+		if opErr.Source == layerfs.TimeoutCaller && syncCtx.Err() != nil && parent.Err() == nil {
+			opName := opErr.Op
+			if opName == "" || opName == "call" {
+				opName = op
+			}
+			upgraded := &layerfs.OpError{
+				Op:      opName,
+				Source:  layerfs.TimeoutSync,
+				Limit:   syncTimeout,
+				Elapsed: elapsed,
+				Err:     syncCtx.Err(),
+			}
+			if op != "" && op != opName {
+				return fmt.Errorf("layerfs %s: %w", op, upgraded)
+			}
+			return upgraded
+		}
+		if op == "" || opErr.Op == op {
+			return err
+		}
+		return fmt.Errorf("layerfs %s: %w", op, err)
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		if parent.Err() != nil {
+			var src layerfs.TimeoutSource
+			if errors.Is(parent.Err(), context.DeadlineExceeded) {
+				src = layerfs.TimeoutCaller
+			}
+			return &layerfs.OpError{Op: op, Source: src, Elapsed: elapsed, Err: parent.Err()}
+		}
+		if syncCtx.Err() != nil {
+			return &layerfs.OpError{Op: op, Source: layerfs.TimeoutSync, Limit: syncTimeout, Elapsed: elapsed, Err: syncCtx.Err()}
+		}
+		return &layerfs.OpError{Op: op, Elapsed: elapsed, Err: err}
+	}
+	if op == "" {
+		return err
+	}
+	return fmt.Errorf("layerfs %s: %w", op, err)
+}
+
+func openSnapshotCache(parent, ctx context.Context, input *ReviewInput, cfg layerfs.Config, strict bool, syncTimeout time.Duration) (snapshotCache, func(), error) {
 	client, err := newSnapshotClient(cfg)
 	if err != nil {
 		return snapshotCache{}, nil, err
@@ -93,8 +143,14 @@ func openSnapshotCache(ctx context.Context, input *ReviewInput, cfg layerfs.Conf
 			}
 		}
 	}
-	if err := client.Probe(ctx); err != nil {
-		return snapshotCache{}, nil, err
+	probeStart := time.Now()
+	if strict {
+		err = client.ProbeStrict(ctx)
+	} else {
+		err = client.Probe(ctx)
+	}
+	if err != nil {
+		return snapshotCache{}, nil, wrapSnapshotOpError(parent, ctx, "probe", syncTimeout, time.Since(probeStart), err)
 	}
 	indexDir := filepath.Join(cache, "layerfs-index")
 	if err := ensurePrivateDir(indexDir); err != nil {
@@ -107,22 +163,45 @@ func openSnapshotCache(ctx context.Context, input *ReviewInput, cfg layerfs.Conf
 	slug := fmt.Sprintf("repo_%x", key[:16])
 	c := snapshotCache{snapshotClient: client, dir: input.MainDir, project: "margo/" + slug, indexPath: filepath.Join(indexDir, slug+".json"), sensitive: sensitive}
 	writer := flock.New(c.indexPath + ".lock")
-	ok, err := writer.TryLockContext(ctx, 25*time.Millisecond)
+	lockCtx := ctx
+	var lockCancel context.CancelFunc
+	var lockLimit time.Duration
+	if !strict {
+		lockLimit = nonStrictLockTimeout
+		lockCtx, lockCancel = context.WithTimeout(ctx, lockLimit)
+	}
+	lockStart := time.Now()
+	ok, err := writer.TryLockContext(lockCtx, 25*time.Millisecond)
+	lockElapsed := time.Since(lockStart)
+	lockCtxErr := lockCtx.Err()
+	if lockCancel != nil {
+		lockCancel()
+	}
 	if err != nil {
-		return snapshotCache{}, nil, err
+		if !strict && ctx.Err() == nil && errors.Is(lockCtxErr, context.DeadlineExceeded) {
+			return snapshotCache{}, nil, &layerfs.OpError{
+				Op:      "writer_lock",
+				Source:  layerfs.TimeoutLockWait,
+				Limit:   lockLimit,
+				Elapsed: lockElapsed,
+				Err:     lockCtxErr,
+			}
+		}
+		return snapshotCache{}, nil, wrapSnapshotOpError(parent, ctx, "writer_lock", syncTimeout, lockElapsed, err)
 	}
 	if !ok {
-		return snapshotCache{}, nil, errors.New("snapshot cache busy")
+		return snapshotCache{}, nil, errors.New("layerfs writer_lock: snapshot cache busy")
 	}
 	unlock := func() { _ = writer.Unlock() }
 	if err := c.load(); err != nil {
 		unlock()
-		return snapshotCache{}, nil, err
+		return snapshotCache{}, nil, fmt.Errorf("layerfs snapshot_load: %w", err)
 	}
+	initStart := time.Now()
 	initialized, err := c.exists(ctx, "main")
 	if err != nil {
 		unlock()
-		return snapshotCache{}, nil, err
+		return snapshotCache{}, nil, wrapSnapshotOpError(parent, ctx, "project_init", syncTimeout, time.Since(initStart), err)
 	}
 	if !initialized {
 		clear(c.entries)
@@ -130,46 +209,51 @@ func openSnapshotCache(ctx context.Context, input *ReviewInput, cfg layerfs.Conf
 		c.pendingCompact = 0
 		if err := client.InitProject(ctx, c.project); err != nil && !layerfs.IsCode(err, "Exists") {
 			unlock()
-			return snapshotCache{}, nil, err
+			return snapshotCache{}, nil, wrapSnapshotOpError(parent, ctx, "project_init", syncTimeout, time.Since(initStart), err)
 		}
 	}
 	return c, unlock, nil
 }
 
 func syncSnapshot(parent context.Context, input *ReviewInput, opts PROptions) (*layerfs.Snapshot, func(), error) {
-	ctx, cancel := context.WithTimeout(parent, opts.LayerFS.SyncDuration())
+	syncTimeout := opts.LayerFS.SyncDuration()
+	strict := opts.FSBackend == "layerfs-strict"
+	ctx, cancel := context.WithTimeout(parent, syncTimeout)
 	defer cancel()
-	c, unlock, err := openSnapshotCache(ctx, input, opts.LayerFS)
+	c, unlock, err := openSnapshotCache(parent, ctx, input, opts.LayerFS, strict, syncTimeout)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer unlock()
+	baseStart := time.Now()
 	base, err := c.syncCommit(ctx, input.Base, "")
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, wrapSnapshotOpError(parent, ctx, "base_sync", syncTimeout, time.Since(baseStart), err)
 	}
+	headStart := time.Now()
 	head, err := c.syncCommit(ctx, input.Head, input.Base)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, wrapSnapshotOpError(parent, ctx, "head_sync", syncTimeout, time.Since(headStart), err)
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, nil, err
+		return nil, nil, wrapSnapshotOpError(parent, ctx, "head_sync", syncTimeout, time.Since(headStart), err)
 	}
 	if err := c.save(); err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("layerfs snapshot_save: %w", err)
 	}
 	// Multiple reviews can read concurrently. An exclusive lease is needed only for GC.
 	readers := flock.New(c.indexPath + ".readers")
+	readerStart := time.Now()
 	if ok, err := readers.TryRLockContext(ctx, 25*time.Millisecond); err != nil {
-		return nil, nil, err
+		return nil, nil, wrapSnapshotOpError(parent, ctx, "reader_lock", syncTimeout, time.Since(readerStart), err)
 	} else if !ok {
-		return nil, nil, errors.New("snapshot reader lease busy")
+		return nil, nil, errors.New("layerfs reader_lock: snapshot reader lease busy")
 	}
 	shouldCollect := c.needsCollect()
 	release := func() {
 		_ = readers.Unlock()
 		if shouldCollect {
-			go c.collect(opts.LayerFS.SyncDuration())
+			go c.collect(syncTimeout)
 		}
 	}
 	return &layerfs.Snapshot{Client: c.snapshotClient, Project: c.project, Base: base, Head: head, GitDir: c.dir, BaseSHA: input.Base, HeadSHA: input.Head, Root: c.Root(), Backend: opts.FSBackend}, release, nil
@@ -182,9 +266,11 @@ func randomBranchName(prefix string) string {
 }
 
 func syncWorktreeSnapshot(parent context.Context, input *ReviewInput, head string, hasHead bool, opts Options) (*layerfs.Snapshot, func(), error) {
-	ctx, cancel := context.WithTimeout(parent, opts.LayerFS.SyncDuration())
+	syncTimeout := opts.LayerFS.SyncDuration()
+	strict := opts.FSBackend == "layerfs-strict"
+	ctx, cancel := context.WithTimeout(parent, syncTimeout)
 	defer cancel()
-	c, unlock, err := openSnapshotCache(ctx, input, opts.LayerFS)
+	c, unlock, err := openSnapshotCache(parent, ctx, input, opts.LayerFS, strict, syncTimeout)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -194,26 +280,29 @@ func syncWorktreeSnapshot(parent context.Context, input *ReviewInput, head strin
 	fromBranch := "main"
 	if hasHead {
 		if input.Base != "" && input.Base != emptyTree {
+			baseStart := time.Now()
 			baseBranch, err = c.syncCommit(ctx, input.Base, "")
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, wrapSnapshotOpError(parent, ctx, "base_sync", syncTimeout, time.Since(baseStart), err)
 			}
 			if input.Base != head {
+				headStart := time.Now()
 				fromBranch, err = c.syncCommit(ctx, head, input.Base)
 				if err != nil {
-					return nil, nil, err
+					return nil, nil, wrapSnapshotOpError(parent, ctx, "head_sync", syncTimeout, time.Since(headStart), err)
 				}
 			} else {
 				fromBranch = baseBranch
 			}
 		} else {
+			headStart := time.Now()
 			fromBranch, err = c.syncCommit(ctx, head, "")
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, wrapSnapshotOpError(parent, ctx, "head_sync", syncTimeout, time.Since(headStart), err)
 			}
 		}
 		if err := c.save(); err != nil {
-			return nil, nil, err
+			return nil, nil, fmt.Errorf("layerfs snapshot_save: %w", err)
 		}
 	}
 
@@ -223,13 +312,14 @@ func syncWorktreeSnapshot(parent context.Context, input *ReviewInput, head strin
 	c.ephemeral[wtBranch] = time.Now().UTC()
 	if err := c.save(); err != nil {
 		delete(c.ephemeral, wtBranch)
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("layerfs snapshot_save: %w", err)
 	}
+	forkStart := time.Now()
 	if err := c.Call(ctx, nil, nil, "branch", "fork", c.project, wtBranch, fromBranch); err != nil {
 		// Keep c.ephemeral[wtBranch] on failure: a timeout, cancellation, or
 		// transport error can occur after the remote store created wtBranch,
 		// and collect treats NotFound on branch remove as success.
-		return nil, nil, err
+		return nil, nil, wrapSnapshotOpError(parent, ctx, "worktree_sync", syncTimeout, time.Since(forkStart), err)
 	}
 	committed := false
 	defer func() {
@@ -245,15 +335,17 @@ func syncWorktreeSnapshot(parent context.Context, input *ReviewInput, head strin
 		}
 	}()
 
+	wtStart := time.Now()
 	if err := c.applyWorktreeDelta(ctx, wtBranch, head, hasHead); err != nil {
-		return nil, nil, err
+		return nil, nil, wrapSnapshotOpError(parent, ctx, "worktree_sync", syncTimeout, time.Since(wtStart), err)
 	}
 
 	readers := flock.New(c.indexPath + ".readers")
+	readerStart := time.Now()
 	if ok, err := readers.TryRLockContext(ctx, 25*time.Millisecond); err != nil {
-		return nil, nil, err
+		return nil, nil, wrapSnapshotOpError(parent, ctx, "reader_lock", syncTimeout, time.Since(readerStart), err)
 	} else if !ok {
-		return nil, nil, errors.New("snapshot reader lease busy")
+		return nil, nil, errors.New("layerfs reader_lock: snapshot reader lease busy")
 	}
 	committed = true
 
@@ -266,7 +358,7 @@ func syncWorktreeSnapshot(parent context.Context, input *ReviewInput, head strin
 			removed := rmErr == nil || layerfs.IsCode(rmErr, "NotFound") || layerfs.IsCode(rmErr, "InvalidInput")
 			_ = readers.Unlock()
 			if c.recordEphemeralRelease(wtBranch, removed) {
-				go c.collect(opts.LayerFS.SyncDuration())
+				go c.collect(syncTimeout)
 			}
 		})
 	}

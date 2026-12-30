@@ -25,6 +25,7 @@ type fakeSnapshotStore struct {
 	probeErr                         error
 	timeout                          bool
 	writes, failAt, compacts, probes int
+	strictProbes                     int
 	projects                         []string
 	onFork                           func(branch, from string) error
 }
@@ -47,6 +48,10 @@ func (f *fakeSnapshotStore) Probe(ctx context.Context) error {
 		return ctx.Err()
 	}
 	return f.probeErr
+}
+func (f *fakeSnapshotStore) ProbeStrict(ctx context.Context) error {
+	f.strictProbes++
+	return f.Probe(ctx)
 }
 func (f *fakeSnapshotStore) InitProject(_ context.Context, project string) error {
 	f.projects = append(f.projects, project)
@@ -275,17 +280,19 @@ func TestSnapshotFallback(t *testing.T) {
 	f := fakeSnapshots(t)
 	opts := snapshotRange(t)
 	for _, tc := range []struct {
-		backend string
-		err     error
-		timeout bool
+		backend     string
+		err         error
+		timeout     bool
+		wantBackend string
+		wantSameDir bool
 	}{
-		{"", nil, false},
-		{"local", nil, false},
-		{"layerfs", os.ErrNotExist, false},
-		{"layerfs", errors.New("unsupported 1.x"), false},
-		{"layerfs", &layerfs.Error{Code: "Busy"}, false},
-		{"layerfs", &json.SyntaxError{}, false},
-		{"layerfs", nil, true},
+		{"", nil, false, "local", false},
+		{"local", nil, false, "local", false},
+		{"layerfs", os.ErrNotExist, false, "git-tree", true},
+		{"layerfs", errors.New("unsupported 1.x"), false, "git-tree", true},
+		{"layerfs", &layerfs.Error{Code: "Busy"}, false, "git-tree", true},
+		{"layerfs", &json.SyntaxError{}, false, "git-tree", true},
+		{"layerfs", nil, true, "git-tree", true},
 	} {
 		f.probeErr = tc.err
 		f.timeout = tc.timeout
@@ -295,10 +302,14 @@ func TestSnapshotFallback(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		data, err := os.ReadFile(filepath.Join(input.RepoDir, "after"))
+		if input.FS == nil || input.FS.Name() != tc.wantBackend || !input.IsFrozen() || (input.RepoDir == opts.RepoDir) != tc.wantSameDir {
+			cleanup()
+			t.Fatalf("fallback %v: repo=%q fs=%v frozen=%v", tc, input.RepoDir, input.FS, input.IsFrozen())
+		}
+		blob, err := input.FS.ReadHead(context.Background(), "after")
 		cleanup()
-		if err != nil || string(data) != "new" || input.RepoDir == opts.RepoDir || input.FS == nil || input.FS.Name() != "local" || !input.IsFrozen() {
-			t.Fatalf("fallback %v: err=%v repo=%q fs=%v", tc, err, input.RepoDir, input.FS)
+		if err != nil || blob.Content != "new" {
+			t.Fatalf("fallback %v ReadHead: err=%v blob=%+v", tc, err, blob)
 		}
 		if (tc.backend == "" || tc.backend == "local") && f.probes != 0 {
 			t.Fatalf("default/local backend probed LayerFS: %d", f.probes)
