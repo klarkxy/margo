@@ -30,6 +30,7 @@ type ReviewOptions struct {
 	ModelSource        string
 	IdleTimeout        time.Duration
 	IdleSource         string
+	TurnTimeout        time.Duration // 0 defaults to review.DefaultServiceTurnTimeout for service attempts; negative disables.
 	Timeout            time.Duration
 	shareTimeout       bool // Only service-derived defaults span all failover passes.
 	Stderr             io.Writer
@@ -305,6 +306,10 @@ func executeReviewPasses(ctx context.Context, cfg store.Config, opts ReviewOptio
 			} else if opts.WorkerRetries < 0 {
 				workerRetries = 0
 			}
+			turnTimeout := opts.TurnTimeout
+			if turnTimeout == 0 && opts.AttemptID != "" {
+				turnTimeout = review.DefaultServiceTurnTimeout
+			}
 			res, err := run(ctx, review.Options{
 				TargetOnly:         opts.TargetOnly,
 				RefreshPrior:       opts.RefreshPrior,
@@ -328,6 +333,7 @@ func executeReviewPasses(ctx context.Context, cfg store.Config, opts ReviewOptio
 				Overflow:           overflow,
 				ContextWindow:      resolved.ContextWindow,
 				IdleTimeout:        idleTimeout,
+				TurnTimeout:        turnTimeout,
 				Timeout:            passTimeout,
 				JobWindow:          jobWindow,
 				FailoverWait:       failoverWait,

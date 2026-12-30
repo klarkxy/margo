@@ -367,6 +367,27 @@ func (e *StreamIdleError) Error() string {
 	return fmt.Sprintf("model stream idle for %s", e.Idle)
 }
 
+// TurnTimeoutError reports that a single logical model turn (including any
+// stream retries and backoff within that turn) exceeded its wall-time ceiling
+// while the caller's context remained active. It intentionally does not unwrap
+// to context.DeadlineExceeded so failover, pass stop-loss, and error
+// classification distinguish a runaway/hung model turn from a caller deadline.
+type TurnTimeoutError struct {
+	Timeout time.Duration
+	Elapsed time.Duration
+	Retries int
+}
+
+func (e *TurnTimeoutError) Error() string {
+	if e == nil {
+		return "model turn timed out"
+	}
+	if e.Timeout > 0 {
+		return fmt.Sprintf("model turn timed out after %s", e.Timeout)
+	}
+	return "model turn timed out"
+}
+
 type StreamError struct {
 	Prefix  string
 	Type    string

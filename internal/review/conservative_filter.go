@@ -1089,6 +1089,9 @@ func runConservativeFilter(
 		}, &report, retErr
 	}
 
+	if trippedErr := opts.passTracker.trippedError(opts.checkpointEndpoint()); trippedErr != nil {
+		return failOpen(trippedErr)
+	}
 	logger, err := artifacts.Logger("conservative-filter")
 	if err != nil {
 		return failOpen(err)
@@ -1102,6 +1105,9 @@ func runConservativeFilter(
 		return failOpen(timeoutError(ctx, err, opts.Timeout))
 	}
 	defer slot.release()
+	if trippedErr := opts.passTracker.trippedError(slot.Name); trippedErr != nil {
+		return failOpen(slot.wrap(trippedErr))
+	}
 	liveWorker.SlotAcquired(slot.Name, slot.spilled)
 	slot.report(&report)
 	filterEffort := opts.filterEffort(slot)
@@ -1121,9 +1127,16 @@ func runConservativeFilter(
 		ToolOutputCap:   reviewToolOutputCap,
 		TurnOutputCap:   reviewTurnOutputCap,
 		IdleTimeout:     slot.IdleTimeout,
+		TurnTimeout:     opts.TurnTimeout,
+		CanFailover:     opts.canFailover,
 		Logger:          logger,
 		Observer:        agentObserverInterface(obs),
-		OnLiveEvent:     liveWorker.OnAgentEvent,
+		OnLiveEvent: func(ev agent.LiveEvent) {
+			if ev.Kind == agent.LiveEventTurnDone {
+				opts.passTracker.recordSuccess(slot.Name)
+			}
+			liveWorker.OnAgentEvent(ev)
+		},
 	}
 	var history []llm.Message
 	if historyFor != nil {
@@ -1197,8 +1210,16 @@ func runConservativeFilter(
 	report.Stats = res.Stats
 	addUsage("conservative-filter", res.Usage)
 	if err != nil {
+		// Record hard endpoint failures (auth, not-found, quota, long 429) so
+		// concurrent mandatory workers stop burning calls on a dead endpoint,
+		// without letting optional-filter-local timeouts or transient hiccups
+		// terminate a productive concurrent recheck.
+		if isHardEndpointFailure(err) {
+			opts.passTracker.recordFailure(slot.Name, "conservative-filter", err)
+		}
 		return failOpen(timeoutError(ctx, slot.wrap(err), opts.Timeout))
 	}
+	opts.passTracker.recordSuccess(slot.Name)
 	decision, err := decodeConservativeFilterDecision(res.Raw)
 	if err != nil {
 		return failOpen(fmt.Errorf("conservative filter returned invalid JSON: %w", err))

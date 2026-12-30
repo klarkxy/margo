@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/source"
+	"github.com/klarkxy/margo/internal/store"
 )
 
 type customPassStreamer struct {
@@ -470,4 +472,272 @@ func TestPassTrackerTerminal400DoesNotSerializeSiblings(t *testing.T) {
 	if err == nil || errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected clean 400 failure with concurrent d2/d3, got %v", err)
 	}
+}
+
+func TestTargetOnlyRecheckUsesPassTracker(t *testing.T) {
+	restore := SetWorkerRetryDelaysForTest([]time.Duration{time.Millisecond, time.Millisecond, time.Millisecond})
+	defer restore()
+
+	t.Run("hard failure and failover mode stop target-only recheck immediately", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			err      error
+			failover bool
+		}{
+			{"hard_401", &llm.HTTPError{StatusCode: http.StatusUnauthorized, Body: "bad key"}, false},
+			{"long_retry_after", &llm.HTTPError{StatusCode: http.StatusTooManyRequests, RetryAfter: 5 * time.Minute}, false},
+			{"failover_turn_timeout", &llm.TurnTimeoutError{Timeout: 10 * time.Minute}, true},
+			{"failover_stream_breaker", &llm.StreamBreakerError{Drops: 3, Cause: &llm.StreamClosedError{Truncated: true}}, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				input := testInput()
+				input.Prior = []source.PriorFinding{{Finding: findingForTest("f1")}}
+				var calls atomic.Int32
+				client := &scriptedStreamer{fn: func(_ context.Context, _ llm.Request) ([]llm.Event, error) {
+					calls.Add(1)
+					return nil, tc.err
+				}}
+				_, err := Run(t.Context(), Options{
+					Input:              input,
+					Client:             client,
+					Model:              "model",
+					EndpointModel:      "gateway/model",
+					TargetOnly:         true,
+					WorkerRetries:      DefaultWorkerRetries,
+					FailoverIncomplete: tc.failover,
+					FailoverAvailable:  func() bool { return tc.failover },
+				})
+				if err == nil {
+					t.Fatal("expected target-only recheck failure")
+				}
+				if got := calls.Load(); got != 1 {
+					t.Fatalf("target-only recheck calls = %d, want 1", got)
+				}
+			})
+		}
+	})
+
+	t.Run("replaying same turn without checkpoint does not reset no-progress streak", func(t *testing.T) {
+		input := testInput()
+		input.Prior = []source.PriorFinding{{Finding: findingForTest("f1")}}
+		var turn1Calls, turn2Fails atomic.Int32
+		client := &scriptedStreamer{fn: func(_ context.Context, req llm.Request) ([]llm.Event, error) {
+			hasToolResult := false
+			for _, msg := range req.Messages {
+				for _, p := range msg.Parts {
+					if p.Kind == llm.PartToolResult {
+						hasToolResult = true
+					}
+				}
+			}
+			if !hasToolResult {
+				turn1Calls.Add(1)
+				return toolCallEvents("call-1", "list_dir", `{"path":"."}`), nil
+			}
+			turn2Fails.Add(1)
+			return nil, &llm.StreamBreakerError{Drops: 3, Cause: &llm.StreamClosedError{Truncated: true}}
+		}}
+		_, err := Run(t.Context(), Options{
+			Input:         input,
+			Client:        client,
+			Model:         "model",
+			EndpointModel: "gateway/model",
+			TargetOnly:    true,
+			WorkerRetries: DefaultWorkerRetries,
+		})
+		var breaker *llm.StreamBreakerError
+		if !errors.As(err, &breaker) {
+			t.Fatalf("err = %v, want StreamBreakerError", err)
+		}
+		// Attempt 0 completes turn 1 (advanced -> streak=0), fails turn 2.
+		// Attempt 1 replays turn 1 (not new progress), fails turn 2 (streak=1).
+		// Attempt 2 replays turn 1 (not new progress), fails turn 2 (streak=2 -> stop).
+		if turn1Calls.Load() != 3 || turn2Fails.Load() != 3 {
+			t.Fatalf("turn1Calls=%d turn2Fails=%d, want 3/3 (not 4/4)", turn1Calls.Load(), turn2Fails.Load())
+		}
+	})
+}
+
+func TestPerWorkerNoProgressStreakIsolation(t *testing.T) {
+	restore := SetWorkerRetryDelaysForTest([]time.Duration{time.Millisecond, time.Millisecond, time.Millisecond})
+	defer restore()
+
+	t.Run("two consecutive no-progress failures stop failing worker without poisoning healthy sibling", func(t *testing.T) {
+		var d2Calls atomic.Int32
+		client := &scriptedStreamer{fn: func(_ context.Context, req llm.Request) ([]llm.Event, error) {
+			var prompt strings.Builder
+			for _, msg := range req.Messages {
+				for _, p := range msg.Parts {
+					prompt.WriteString(p.Text)
+				}
+			}
+			text := prompt.String()
+			switch {
+			case strings.Contains(text, "plan the review"):
+				return terminalEvents("", directionsJSON(2)), nil
+			case strings.Contains(text, "review direction 1"):
+				return terminalEvents("", `{"findings":[{"kind":"bug","severity":"error","path":"x.go","start_line":1,"end_line":1,"title":"d1 ok","scenario":"real bug","evidence":[]}]}`), nil
+			case strings.Contains(text, "review direction 2"):
+				d2Calls.Add(1)
+				return nil, &llm.StreamBreakerError{Drops: 3, Cause: &llm.StreamClosedError{Truncated: true}}
+			default:
+				return terminalEvents("", "survey overview"), nil
+			}
+		}}
+
+		res, err := Run(t.Context(), Options{
+			Input:           surveyTestInput(t),
+			Client:          client,
+			Model:           "model",
+			EndpointModel:   "gateway/model",
+			Plan:            "survey",
+			Pool:            NewWorkerPool(2),
+			WorkerRetries:   DefaultWorkerRetries,
+			RetryIncomplete: true,
+		})
+		var inc *IncompleteRetryableError
+		if !errors.As(err, &inc) {
+			t.Fatalf("err = %v, want IncompleteRetryableError", err)
+		}
+		if got := d2Calls.Load(); got != 2 {
+			t.Fatalf("d2Calls = %d, want 2 (1 initial + 1 retry before no-progress stop)", got)
+		}
+		if len(res.Findings) != 1 || res.Findings[0].Title != "d1 ok" {
+			t.Fatalf("healthy sibling finding lost: %+v", res.Findings)
+		}
+	})
+
+	t.Run("isolated TurnTimeout stops only that worker without tripping endpoint for healthy sibling", func(t *testing.T) {
+		var d1Calls, d2Calls atomic.Int32
+		d2TimedOut := make(chan struct{})
+		client := &scriptedStreamer{fn: func(_ context.Context, req llm.Request) ([]llm.Event, error) {
+			var prompt strings.Builder
+			for _, msg := range req.Messages {
+				for _, p := range msg.Parts {
+					prompt.WriteString(p.Text)
+				}
+			}
+			text := prompt.String()
+			switch {
+			case strings.Contains(text, "plan the review"):
+				return terminalEvents("", directionsJSON(2)), nil
+			case strings.Contains(text, "review direction 1"):
+				d1Calls.Add(1)
+				return terminalEvents("", `{"findings":[{"kind":"bug","severity":"error","path":"x.go","start_line":1,"end_line":1,"title":"d1 ok","scenario":"real bug","evidence":[]}]}`), nil
+			case strings.Contains(text, "review direction 2"):
+				if d2Calls.Add(1) == 1 {
+					close(d2TimedOut)
+				}
+				return nil, &llm.TurnTimeoutError{Timeout: 10 * time.Minute, Elapsed: 10 * time.Minute}
+			default:
+				return terminalEvents("", "survey overview"), nil
+			}
+		}}
+
+		res, err := Run(t.Context(), Options{
+			Input:           surveyTestInput(t),
+			Client:          client,
+			Model:           "model",
+			EndpointModel:   "gateway/model",
+			Plan:            "survey",
+			Pool:            NewWorkerPool(2),
+			WorkerRetries:   DefaultWorkerRetries,
+			RetryIncomplete: true,
+		})
+		var inc *IncompleteRetryableError
+		var turnErr *llm.TurnTimeoutError
+		if !errors.As(err, &inc) || !errors.As(err, &turnErr) {
+			t.Fatalf("err = %v, want IncompleteRetryableError wrapping TurnTimeoutError", err)
+		}
+		if d2Calls.Load() != 1 {
+			t.Fatalf("d2Calls = %d, want 1 (TurnTimeout must stop local replay immediately)", d2Calls.Load())
+		}
+		if d1Calls.Load() != 1 || len(res.Findings) != 1 || res.Findings[0].Title != "d1 ok" {
+			t.Fatalf("healthy sibling d1 did not complete: d1Calls=%d findings=%+v", d1Calls.Load(), res.Findings)
+		}
+		if classifyFailure(turnErr) != store.FailureTimeout || !providerFailure(turnErr) {
+			t.Fatalf("TurnTimeoutError classification mismatch: class=%q provider=%v", classifyFailure(turnErr), providerFailure(turnErr))
+		}
+	})
+
+	t.Run("two distinct workers hitting TurnTimeout trips endpoint and stops remaining siblings", func(t *testing.T) {
+		var dirCalls atomic.Int32
+		client := &scriptedStreamer{fn: func(_ context.Context, req llm.Request) ([]llm.Event, error) {
+			var prompt strings.Builder
+			for _, msg := range req.Messages {
+				for _, p := range msg.Parts {
+					prompt.WriteString(p.Text)
+				}
+			}
+			switch {
+			case strings.Contains(prompt.String(), "plan the review"):
+				return terminalEvents("", directionsJSON(4)), nil
+			case strings.Contains(prompt.String(), "review direction"):
+				dirCalls.Add(1)
+				return nil, &llm.TurnTimeoutError{Timeout: 10 * time.Minute, Elapsed: 10 * time.Minute}
+			default:
+				return terminalEvents("", "survey overview"), nil
+			}
+		}}
+
+		res, err := Run(t.Context(), Options{
+			Input:           surveyTestInput(t),
+			Client:          client,
+			Model:           "model",
+			EndpointModel:   "gateway/model",
+			Plan:            "survey",
+			Pool:            NewWorkerPool(4),
+			WorkerRetries:   DefaultWorkerRetries,
+			RetryIncomplete: true,
+		})
+		var turnErr *llm.TurnTimeoutError
+		if !errors.As(err, &turnErr) {
+			t.Fatalf("err = %v, want TurnTimeoutError", err)
+		}
+		if got := dirCalls.Load(); got != 2 {
+			t.Fatalf("dirCalls = %d, want 2 (d1+d2 trip endpoint before d3/d4 run)", got)
+		}
+		if len(res.IncompleteDirections) != 4 {
+			t.Fatalf("incomplete directions = %v, want all 4", res.IncompleteDirections)
+		}
+	})
+
+	t.Run("TurnTimeout trips immediately when failover backup is healthy", func(t *testing.T) {
+		var dirCalls atomic.Int32
+		client := &scriptedStreamer{fn: func(_ context.Context, req llm.Request) ([]llm.Event, error) {
+			var prompt strings.Builder
+			for _, msg := range req.Messages {
+				for _, p := range msg.Parts {
+					prompt.WriteString(p.Text)
+				}
+			}
+			switch {
+			case strings.Contains(prompt.String(), "plan the review"):
+				return terminalEvents("", directionsJSON(4)), nil
+			case strings.Contains(prompt.String(), "review direction"):
+				dirCalls.Add(1)
+				return nil, &llm.TurnTimeoutError{Timeout: 10 * time.Minute, Elapsed: 10 * time.Minute}
+			default:
+				return terminalEvents("", "survey overview"), nil
+			}
+		}}
+
+		_, err := Run(t.Context(), Options{
+			Input:              surveyTestInput(t),
+			Client:             client,
+			Model:              "model",
+			EndpointModel:      "gateway/model",
+			Plan:               "survey",
+			Pool:               NewWorkerPool(4),
+			FailoverIncomplete: true,
+			FailoverAvailable:  func() bool { return true },
+			WorkerRetries:      DefaultWorkerRetries,
+		})
+		if err == nil || !llm.IsFailoverEligibleError(err) {
+			t.Fatalf("expected failover-eligible error, got %v", err)
+		}
+		if got := dirCalls.Load(); got != 1 {
+			t.Fatalf("dirCalls = %d, want 1 in failover mode", got)
+		}
+	})
 }

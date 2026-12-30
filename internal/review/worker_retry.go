@@ -17,6 +17,11 @@ import (
 // recheck worker before marking it failed and releasing its pool slot.
 const DefaultWorkerRetries = 3
 
+// workerNoProgressFailureLimit caps consecutive in-pass transient endpoint
+// failures of a single worker without intervening checkpoint advancement so
+// one broken worker stops local replay without poisoning healthy siblings.
+const workerNoProgressFailureLimit = 2
+
 var (
 	workerRetryMu           sync.RWMutex
 	workerRetryDelays       = []time.Duration{5 * time.Second, 15 * time.Second, 30 * time.Second}
@@ -75,7 +80,9 @@ func workerRetryMaxWait() time.Duration {
 type workerTurnTiming struct {
 	started    time.Time
 	slowest    time.Duration
+	lastTurn   int
 	progressed bool
+	advanced   bool
 }
 
 func (w *workerTurnTiming) observe(next func(agent.LiveEvent)) func(agent.LiveEvent) {
@@ -85,12 +92,55 @@ func (w *workerTurnTiming) observe(next func(agent.LiveEvent)) func(agent.LiveEv
 			w.started = time.Now()
 		case agent.LiveEventTurnDone:
 			w.progressed = true
+			w.lastTurn = ev.Turn
 			w.slowest = max(w.slowest, time.Since(w.started))
 		}
 		if next != nil {
 			next(ev)
 		}
 	}
+}
+
+func (w *workerTurnTiming) markToolRound(p *workerRetryProgress) {
+	if p == nil || w.lastTurn <= p.maxCompletedTurn {
+		return
+	}
+	p.maxCompletedTurn = w.lastTurn
+	w.advanced = true
+}
+
+// workerRetryProgress tracks meaningful turn advancement across in-pass
+// retries of a single worker so repeated no-progress endpoint failures stop
+// local replay without tripping the endpoint for healthy siblings.
+type workerRetryProgress struct {
+	maxCompletedTurn   int
+	noProgressFailures int
+}
+
+func (p *workerRetryProgress) seed(cp *agent.TurnCheckpoint) {
+	if p != nil && cp != nil && cp.CompletedTurns > p.maxCompletedTurn {
+		p.maxCompletedTurn = cp.CompletedTurns
+	}
+}
+
+// recordAttempt updates the worker's consecutive no-progress streak after a
+// failed attempt and reports whether local replay should stop immediately.
+func (p *workerRetryProgress) recordAttempt(err error, advanced bool) bool {
+	if p == nil {
+		return false
+	}
+	if errors.As(err, new(*llm.TurnTimeoutError)) {
+		return true
+	}
+	if advanced {
+		p.noProgressFailures = 0
+		return false
+	}
+	if !isTransientEndpointFailure(err) {
+		return false
+	}
+	p.noProgressFailures++
+	return p.noProgressFailures >= workerNoProgressFailureLimit
 }
 
 // The agent has already replayed this turn. Don't start the same stalled
@@ -137,6 +187,9 @@ func shouldRetryWorkerInPass(ctx context.Context, opts Options, slot agentSlot, 
 		return 0, false
 	}
 	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrReviewTimeout) {
+		return 0, false
+	}
+	if errors.As(err, new(*llm.TurnTimeoutError)) {
 		return 0, false
 	}
 	if errors.Is(err, llm.ErrMissingAPIKey) ||
