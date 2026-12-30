@@ -470,6 +470,10 @@ func TestQueueRechecksBoundedConcurrencyAndEarlyStopOnCoreRateLimit(t *testing.T
 	var inFlight, maxInFlight atomic.Int32
 	var getPRCalls atomic.Int32
 	var rateLimitOnGetPR atomic.Int32
+	var waitForOverlap atomic.Bool
+	waitForOverlap.Store(true)
+	overlapReached := make(chan struct{})
+	var overlapOnce sync.Once
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Date", now.Format(http.TimeFormat))
@@ -486,7 +490,16 @@ func TestQueueRechecksBoundedConcurrencyAndEarlyStopOnCoreRateLimit(t *testing.T
 		}
 		defer inFlight.Add(-1)
 
-		time.Sleep(25 * time.Millisecond)
+		if waitForOverlap.Load() {
+			if cur >= 2 {
+				overlapOnce.Do(func() { close(overlapReached) })
+			}
+			select {
+			case <-overlapReached:
+			case <-r.Context().Done():
+			case <-time.After(5 * time.Second):
+			}
+		}
 
 		switch {
 		case strings.HasPrefix(r.URL.Path, "/repos/o/r/pulls/") && strings.HasSuffix(r.URL.Path, "/comments"):
@@ -540,6 +553,7 @@ func TestQueueRechecksBoundedConcurrencyAndEarlyStopOnCoreRateLimit(t *testing.T
 	if got := maxInFlight.Load(); got < 2 || got > defaultRecheckPRConcurrency {
 		t.Fatalf("max_in_flight = %d, want in [2, %d]", got, defaultRecheckPRConcurrency)
 	}
+	waitForOverlap.Store(false)
 
 	// Subtest 2: When ReadBlockedUntil("core") becomes active, stop scheduling additional PRs
 	// before they even reach ReadScheduler (verified via pre-scheduler HeadSeq dispatch count
