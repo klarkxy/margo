@@ -1128,3 +1128,552 @@ func TestChunkedHistoryTrimmingPreservesPrefixAcrossTurnsAndReload(t *testing.T)
 		t.Fatalf("turn 7 after reload did not preserve turn 6 trimmed prefix (len6=%d len7=%d)", len(req6), len(req7))
 	}
 }
+
+func TestFailoverDiscardsHiddenReasoningBeforeError(t *testing.T) {
+	llm.ResetPoolCursorsForTest()
+	b := newFakeBackend()
+	b.cfg.Model = "@rr"
+	b.cfg.Pools = map[string]store.PoolConfig{
+		"rr": {
+			Models:   []string{"provider-a/model-1", "provider-b/model-2"},
+			Strategy: store.PoolStrategyRoundRobin,
+		},
+	}
+
+	var (
+		mu       sync.Mutex
+		attempts []string
+		seenReqs [][]llm.Message
+		round    int
+	)
+	svc := NewService(Options{StateDir: t.TempDir(), Backend: b})
+	svc.candidateStream = func(_ context.Context, _ store.Config, candidate string, req llm.Request) (iter.Seq2[llm.Event, error], error) {
+		mu.Lock()
+		attempts = append(attempts, candidate)
+		curRound := round
+		if candidate == "provider-a/model-1" && curRound == 0 {
+			mu.Unlock()
+			return func(yield func(llm.Event, error) bool) {
+				// Emit only hidden reasoning before a failover-eligible error.
+				if !yield(llm.Event{Kind: llm.EventReasoningDelta, Reasoning: &llm.ReasoningBlock{
+					Index: 0, Protocol: llm.ProtocolOpenAIChat, TextDelta: "aborted reasoning from A",
+				}}, nil) {
+					return
+				}
+				yield(llm.Event{}, &llm.HTTPError{StatusCode: 503, Body: "overloaded"})
+			}, nil
+		}
+		seenReqs = append(seenReqs, slices.Clone(req.Messages))
+		round++
+		mu.Unlock()
+
+		if curRound == 0 {
+			return func(yield func(llm.Event, error) bool) {
+				yield(llm.Event{Kind: llm.EventReasoningDelta, Reasoning: &llm.ReasoningBlock{
+					Index: 0, Protocol: llm.ProtocolOpenAIChat, TextDelta: "clean reasoning from B",
+				}}, nil)
+				yield(llm.Event{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{
+					Index: 0, ID: "tc-1", Name: "get_status", Args: `{}`,
+				}}, nil)
+			}, nil
+		}
+		return func(yield func(llm.Event, error) bool) {
+			yield(llm.Event{Kind: llm.EventTextDelta, Text: "Done."}, nil)
+		}, nil
+	}
+
+	if _, err := svc.SendMessage("Check status", ""); err != nil {
+		t.Fatal(err)
+	}
+	snap := waitIdle(t, svc)
+	if snap.Error != "" {
+		t.Fatalf("unexpected error: %s", snap.Error)
+	}
+
+	mu.Lock()
+	gotAttempts := slices.Clone(attempts)
+	reqs := slices.Clone(seenReqs)
+	mu.Unlock()
+	if !slices.Equal(gotAttempts, []string{"provider-a/model-1", "provider-b/model-2", "provider-b/model-2"}) {
+		t.Fatalf("attempts = %v", gotAttempts)
+	}
+	if len(reqs) != 2 || len(reqs[1]) < 2 {
+		t.Fatalf("unexpected seenReqs: %+v", reqs)
+	}
+	asstParts := reqs[1][1].Parts
+	if len(asstParts) != 2 || asstParts[0].Kind != llm.PartReasoning || asstParts[0].Reasoning.Text != "clean reasoning from B" {
+		t.Fatalf("failed primary reasoning leaked or missing backup reasoning: %+v", asstParts)
+	}
+}
+
+func TestConfirmRespectsPoolSwitchWhileAwaitingConfirmation(t *testing.T) {
+	llm.ResetPoolCursorsForTest()
+	b := newFakeBackend()
+	b.cfg.Model = "@poolA"
+	b.cfg.Pools = map[string]store.PoolConfig{
+		"poolA": {Models: []string{"provider-a/model-1", "provider-b/model-2"}, Strategy: store.PoolStrategyFailover},
+		"poolB": {Models: []string{"provider-c/model-3", "provider-a/model-1"}, Strategy: store.PoolStrategyFailover},
+	}
+
+	var (
+		mu       sync.Mutex
+		attempts []string
+		step     int
+	)
+	svc := NewService(Options{StateDir: t.TempDir(), Backend: b})
+	svc.candidateStream = func(_ context.Context, _ store.Config, candidate string, _ llm.Request) (iter.Seq2[llm.Event, error], error) {
+		mu.Lock()
+		attempts = append(attempts, candidate)
+		cur := step
+		step++
+		mu.Unlock()
+		if cur == 0 {
+			return func(yield func(llm.Event, error) bool) {
+				yield(llm.Event{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{
+					Index: 0, ID: "tc-post", Name: "manage_draft", Args: `{"action":"post","draft_id":"draft-1"}`,
+				}}, nil)
+			}, nil
+		}
+		return func(yield func(llm.Event, error) bool) {
+			yield(llm.Event{Kind: llm.EventTextDelta, Text: "Posted."}, nil)
+		}, nil
+	}
+
+	if _, err := svc.SendMessage("Post draft-1", ""); err != nil {
+		t.Fatal(err)
+	}
+	snap := waitIdle(t, svc)
+	confirmID := snap.Messages[1].Blocks[0].Tool.Confirm.ID
+
+	// Switch to @poolB before approving confirmation: must prefer provider-c/model-3 over old provider-a/model-1.
+	svc.SetModel("@poolB")
+	if _, err := svc.Confirm(context.Background(), confirmID, true); err != nil {
+		t.Fatal(err)
+	}
+	snap = waitIdle(t, svc)
+	if snap.Error != "" {
+		t.Fatalf("post-confirm error: %s", snap.Error)
+	}
+	mu.Lock()
+	got := slices.Clone(attempts)
+	mu.Unlock()
+	if !slices.Equal(got, []string{"provider-a/model-1", "provider-c/model-3"}) {
+		t.Fatalf("attempts = %v, want [provider-a/model-1 provider-c/model-3]", got)
+	}
+}
+
+func TestPoolConfigEditMidTurnRefreshesPinnedCandidates(t *testing.T) {
+	llm.ResetPoolCursorsForTest()
+	b := newFakeBackend()
+	b.cfg.Model = "@rr"
+	b.cfg.Providers = []store.ProviderConfig{
+		{Name: "provider-a", BaseURL: "https://a.example"},
+		{Name: "provider-b", BaseURL: "https://b.example"},
+		{Name: "provider-c", BaseURL: "https://c.example"},
+	}
+	b.cfg.Pools = map[string]store.PoolConfig{
+		"rr": {Models: []string{"provider-a/model-1", "provider-b/model-2"}, Strategy: store.PoolStrategyRoundRobin},
+	}
+
+	var (
+		mu       sync.Mutex
+		attempts []string
+		step     int
+	)
+	svc := NewService(Options{StateDir: t.TempDir(), Backend: b})
+	svc.candidateStream = func(_ context.Context, _ store.Config, candidate string, _ llm.Request) (iter.Seq2[llm.Event, error], error) {
+		mu.Lock()
+		attempts = append(attempts, candidate)
+		cur := step
+		step++
+		mu.Unlock()
+		switch cur {
+		case 0:
+			// Update @rr to keep provider-a/model-1 and change backup to provider-c/model-3.
+			return func(yield func(llm.Event, error) bool) {
+				yield(llm.Event{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{
+					Index: 0, ID: "tc-1", Name: "manage_models",
+					Args: `{"upsert_pool":{"name":"rr","models":["provider-c/model-3","provider-a/model-1"],"strategy":"failover"}}`,
+				}}, nil)
+			}, nil
+		case 1:
+			// Now remove provider-a/model-1 from @rr altogether.
+			return func(yield func(llm.Event, error) bool) {
+				yield(llm.Event{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{
+					Index: 0, ID: "tc-2", Name: "manage_models",
+					Args: `{"upsert_pool":{"name":"rr","models":["provider-c/model-3"],"strategy":"failover"}}`,
+				}}, nil)
+			}, nil
+		default:
+			return func(yield func(llm.Event, error) bool) {
+				yield(llm.Event{Kind: llm.EventTextDelta, Text: "Pool updated."}, nil)
+			}, nil
+		}
+	}
+
+	if _, err := svc.SendMessage("Update pool rr", ""); err != nil {
+		t.Fatal(err)
+	}
+	snap := waitIdle(t, svc)
+	if snap.Error != "" {
+		t.Fatalf("unexpected error: %s", snap.Error)
+	}
+	mu.Lock()
+	got := slices.Clone(attempts)
+	mu.Unlock()
+	// Round 0: provider-a/model-1
+	// Round 1: provider-a/model-1 kept first since still in edited pool
+	// Round 2: provider-a/model-1 was removed -> switches immediately to provider-c/model-3
+	want := []string{"provider-a/model-1", "provider-a/model-1", "provider-c/model-3"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("attempts = %v, want %v", got, want)
+	}
+}
+
+func TestTextMessageIDPhaseMetadataAndInterleavedReasoning(t *testing.T) {
+	b := newFakeBackend()
+	var (
+		mu       sync.Mutex
+		seenReqs [][]llm.Message
+		round    int
+	)
+	svc := NewService(Options{
+		StateDir: t.TempDir(),
+		Backend:  b,
+		Stream: func(_ context.Context, _ store.Config, sel string, req llm.Request) (string, iter.Seq2[llm.Event, error], error) {
+			mu.Lock()
+			r := round
+			round++
+			seenReqs = append(seenReqs, slices.Clone(req.Messages))
+			mu.Unlock()
+			switch r {
+			case 0:
+				return sel, func(yield func(llm.Event, error) bool) {
+					// Two distinct Responses MessageIDs with delayed metadata on the first item.
+					yield(llm.Event{Kind: llm.EventTextDelta, MessageID: "m-1", Text: "first "}, nil)
+					yield(llm.Event{Kind: llm.EventTextDelta, MessageID: "m-2", Text: "second"}, nil)
+					yield(llm.Event{Kind: llm.EventTextDelta, MessageID: "m-1", Text: "item"}, nil)
+					yield(llm.Event{Kind: llm.EventTextDelta, MessageID: "m-1", Index: 1, HasIndex: true, Phase: "commentary"}, nil)
+					yield(llm.Event{Kind: llm.EventTextDelta, MessageID: "m-2", Index: 2, HasIndex: true, Phase: "final_answer"}, nil)
+					yield(llm.Event{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{Index: 3, ID: "tc-1", Name: "get_status", Args: `{}`}}, nil)
+				}, nil
+			case 1:
+				return sel, func(yield func(llm.Event, error) bool) {
+					// Interleaved unindexed text -> reasoning -> unindexed text.
+					yield(llm.Event{Kind: llm.EventTextDelta, Text: "before "}, nil)
+					yield(llm.Event{Kind: llm.EventReasoningDelta, Reasoning: &llm.ReasoningBlock{Index: 0, Protocol: llm.ProtocolAnthropic, TextDelta: "mid ", SignatureDelta: "s1"}}, nil)
+					yield(llm.Event{Kind: llm.EventReasoningDelta, Reasoning: &llm.ReasoningBlock{Index: 0, Protocol: llm.ProtocolAnthropic, TextDelta: "thought"}}, nil)
+					yield(llm.Event{Kind: llm.EventTextDelta, Text: "after"}, nil)
+					yield(llm.Event{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{Index: 1, ID: "tc-2", Name: "list_repos", Args: `{}`}}, nil)
+				}, nil
+			default:
+				return sel, func(yield func(llm.Event, error) bool) {
+					yield(llm.Event{Kind: llm.EventTextDelta, Text: "Done."}, nil)
+				}, nil
+			}
+		},
+	})
+
+	if _, err := svc.SendMessage("Run check", ""); err != nil {
+		t.Fatal(err)
+	}
+	_ = waitIdle(t, svc)
+
+	mu.Lock()
+	reqs := slices.Clone(seenReqs)
+	mu.Unlock()
+	if len(reqs) != 3 {
+		t.Fatalf("requests = %d, want 3", len(reqs))
+	}
+
+	// Round 1 sees two separate MessageID text parts with accurate delayed phases.
+	r0 := reqs[1][1]
+	if len(r0.Parts) != 3 ||
+		r0.Parts[0].Kind != llm.PartText || r0.Parts[0].Text != "first item" || r0.Parts[0].Phase != "commentary" || r0.Parts[0].Index != 1 ||
+		r0.Parts[1].Kind != llm.PartText || r0.Parts[1].Text != "second" || r0.Parts[1].Phase != "final_answer" || r0.Parts[1].Index != 2 {
+		t.Fatalf("round 0 distinct MessageID parts = %+v", r0.Parts)
+	}
+
+	// Round 2 sees interleaved [Text("before "), Reasoning("mid thought"), Text("after"), ToolUse].
+	r1 := reqs[2][3]
+	if len(r1.Parts) != 4 ||
+		r1.Parts[0].Kind != llm.PartText || r1.Parts[0].Text != "before " ||
+		r1.Parts[1].Kind != llm.PartReasoning || r1.Parts[1].Reasoning.Text != "mid thought" ||
+		r1.Parts[2].Kind != llm.PartText || r1.Parts[2].Text != "after" ||
+		r1.Parts[3].Kind != llm.PartToolUse {
+		t.Fatalf("round 1 interleaved parts = %+v", r1.Parts)
+	}
+}
+
+func TestHiddenReasoningFilteredAcrossProviderSwitchSameProtocol(t *testing.T) {
+	b := newFakeBackend()
+	b.cfg.Model = "provider-a/model-1"
+
+	var (
+		mu       sync.Mutex
+		seenReqs [][]llm.Message
+		step     int
+	)
+	svc := NewService(Options{
+		StateDir: t.TempDir(),
+		Backend:  b,
+		Stream: func(_ context.Context, _ store.Config, sel string, req llm.Request) (string, iter.Seq2[llm.Event, error], error) {
+			mu.Lock()
+			cur := step
+			step++
+			seenReqs = append(seenReqs, slices.Clone(req.Messages))
+			mu.Unlock()
+			if cur == 0 {
+				return sel, func(yield func(llm.Event, error) bool) {
+					yield(llm.Event{Kind: llm.EventReasoningDelta, Reasoning: &llm.ReasoningBlock{
+						Index: 0, Protocol: llm.ProtocolOpenAIChat, TextDelta: "secret provider-a thought",
+					}}, nil)
+					yield(llm.Event{Kind: llm.EventTextDelta, Text: "Visible reply from A."}, nil)
+				}, nil
+			}
+			return sel, func(yield func(llm.Event, error) bool) {
+				yield(llm.Event{Kind: llm.EventTextDelta, Text: "Reply from B."}, nil)
+			}, nil
+		},
+	})
+
+	if _, err := svc.SendMessage("Hello A", "provider-a/model-1"); err != nil {
+		t.Fatal(err)
+	}
+	_ = waitIdle(t, svc)
+
+	// Switch to provider-b/model-2 (same openai-chat protocol): hidden reasoning from provider-a must be filtered out.
+	if _, err := svc.SendMessage("Hello B", "provider-b/model-2"); err != nil {
+		t.Fatal(err)
+	}
+	_ = waitIdle(t, svc)
+
+	mu.Lock()
+	turn2 := slices.Clone(seenReqs[1])
+	mu.Unlock()
+	if len(turn2) != 3 {
+		t.Fatalf("turn 2 len = %d, want 3: %+v", len(turn2), turn2)
+	}
+	if len(turn2[1].Parts) != 1 || turn2[1].Parts[0].Kind != llm.PartText || turn2[1].Parts[0].Text != "Visible reply from A." {
+		t.Fatalf("provider-a hidden reasoning leaked to provider-b: %+v", turn2[1].Parts)
+	}
+}
+
+func TestLegacyRoundZeroConfirmationFollowedByPureToolRoundFlushes(t *testing.T) {
+	msgs := []Message{
+		{ID: "u-1", Role: "user", Blocks: []Block{{Kind: BlockText, Text: "do it"}}},
+		{ID: "a-1", Role: "assistant", Blocks: []Block{
+			// Two legacy Round==0 tool calls stay grouped.
+			{Kind: BlockTool, Round: 0, Tool: &ToolBlock{ID: "t0a", Name: "get_status", Args: json.RawMessage(`{}`), Output: `{"ok":1}`}},
+			{Kind: BlockTool, Round: 0, Tool: &ToolBlock{ID: "t0b", Name: "list_repos", Args: json.RawMessage(`{}`), Output: `{"ok":2}`}},
+			// Resumed pure tool round (Round==1) must flush into a new assistant + tool_result turn.
+			{Kind: BlockTool, Round: 1, Tool: &ToolBlock{ID: "t1", Name: "get_status", Args: json.RawMessage(`{}`), Output: `{"ok":3}`}},
+		}},
+	}
+	out := buildLLMMessages(msgs)
+	if len(out) != 5 {
+		t.Fatalf("len = %d, want 5 (user, asst[t0a,t0b], tool_res[t0a,t0b], asst[t1], tool_res[t1]): %+v", len(out), out)
+	}
+	if len(out[1].Parts) != 2 || len(out[2].Parts) != 2 || len(out[3].Parts) != 1 || len(out[4].Parts) != 1 {
+		t.Fatalf("unexpected round grouping: %+v", out)
+	}
+}
+
+func TestLLMMessageSizeCountsReasoningSignatureAndRawWithoutDoubleCount(t *testing.T) {
+	enc := "encrypted-blob-12345"
+	rawWithEnc := json.RawMessage(`{"type":"reasoning","encrypted_content":"` + enc + `"}`)
+	rawSeparate := json.RawMessage(`{"type":"redacted_thinking","data":"opaque"}`)
+
+	m1 := llm.Message{Role: "assistant", Parts: []llm.Part{{
+		Kind: llm.PartReasoning,
+		Reasoning: &llm.ReasoningBlock{
+			Text:             "thought",
+			Signature:        "sig-abcdef",
+			EncryptedContent: enc,
+			Raw:              rawWithEnc,
+		},
+	}}}
+	want1 := len("thought") + len("sig-abcdef") + len(rawWithEnc)
+	if got := llmMessageSize(m1); got != want1 {
+		t.Fatalf("size with embedded encrypted_content = %d, want %d", got, want1)
+	}
+
+	m2 := llm.Message{Role: "assistant", Parts: []llm.Part{{
+		Kind: llm.PartReasoning,
+		Reasoning: &llm.ReasoningBlock{
+			Text:             "thought",
+			Signature:        "sig-abcdef",
+			EncryptedContent: enc,
+			Raw:              rawSeparate,
+		},
+	}}}
+	want2 := len("thought") + len("sig-abcdef") + len(enc) + len(rawSeparate)
+	if got := llmMessageSize(m2); got != want2 {
+		t.Fatalf("size with separate raw = %d, want %d", got, want2)
+	}
+}
+
+func TestToolArgsAndReasoningRawPreserveExactBytesAcrossSaveReload(t *testing.T) {
+	dir := t.TempDir()
+	b := newFakeBackend()
+	var (
+		mu       sync.Mutex
+		seenReqs [][]llm.Message
+		round    int
+	)
+	spacedArgs := "{\n  \"repo\": \"acme/app\",\n  \"query\": \"a < b && c > d\"\n}"
+	spacedRaw := json.RawMessage("{\n  \"type\": \"redacted_thinking\",\n  \"data\": \"x < y & z > w\"\n}")
+
+	streamFn := func(_ context.Context, _ store.Config, sel string, req llm.Request) (string, iter.Seq2[llm.Event, error], error) {
+		mu.Lock()
+		r := round
+		round++
+		seenReqs = append(seenReqs, slices.Clone(req.Messages))
+		mu.Unlock()
+		switch r {
+		case 0:
+			return sel, func(yield func(llm.Event, error) bool) {
+				yield(llm.Event{Kind: llm.EventReasoningDelta, Reasoning: &llm.ReasoningBlock{
+					Index: 0, Protocol: llm.ProtocolAnthropic, Raw: spacedRaw, Complete: true,
+				}}, nil)
+				yield(llm.Event{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{
+					Index: 1, ID: "tc-html", Name: "list_repos", Args: spacedArgs,
+				}}, nil)
+			}, nil
+		case 1:
+			return sel, func(yield func(llm.Event, error) bool) {
+				yield(llm.Event{Kind: llm.EventTextDelta, Text: "Listed."}, nil)
+			}, nil
+		default:
+			return sel, func(yield func(llm.Event, error) bool) {
+				yield(llm.Event{Kind: llm.EventTextDelta, Text: "After reload."}, nil)
+			}, nil
+		}
+	}
+
+	svc := NewService(Options{StateDir: dir, Backend: b, Stream: streamFn})
+	if _, err := svc.SendMessage("Find repos", ""); err != nil {
+		t.Fatal(err)
+	}
+	_ = waitIdle(t, svc)
+
+	restarted := NewService(Options{StateDir: dir, Backend: b, Stream: streamFn})
+	if _, err := restarted.SendMessage("Follow up", ""); err != nil {
+		t.Fatal(err)
+	}
+	_ = waitIdle(t, restarted)
+
+	mu.Lock()
+	inMem := seenReqs[1][1]
+	reloaded := seenReqs[2][1]
+	mu.Unlock()
+
+	if string(inMem.Parts[0].Reasoning.Raw) != string(reloaded.Parts[0].Reasoning.Raw) {
+		t.Fatalf("reasoning raw drifted across reload:\ninMem:    %s\nreloaded: %s", inMem.Parts[0].Reasoning.Raw, reloaded.Parts[0].Reasoning.Raw)
+	}
+	if strings.Contains(string(reloaded.Parts[0].Reasoning.Raw), `\u003c`) {
+		t.Fatalf("reasoning raw HTML-escaped on reload: %s", reloaded.Parts[0].Reasoning.Raw)
+	}
+	if string(inMem.Parts[1].ToolUse.Args) != string(reloaded.Parts[1].ToolUse.Args) {
+		t.Fatalf("tool args drifted across reload:\ninMem:    %s\nreloaded: %s", inMem.Parts[1].ToolUse.Args, reloaded.Parts[1].ToolUse.Args)
+	}
+	if strings.Contains(string(reloaded.Parts[1].ToolUse.Args), `\u003c`) {
+		t.Fatalf("tool args HTML-escaped on reload: %s", reloaded.Parts[1].ToolUse.Args)
+	}
+}
+
+func TestInMemoryAndPersistedRetentionStayAlignedAcrossRestart(t *testing.T) {
+	dir := t.TempDir()
+	b := newFakeBackend()
+	var (
+		mu       sync.Mutex
+		captured [][]llm.Message
+	)
+	streamFn := func(_ context.Context, _ store.Config, sel string, req llm.Request) (string, iter.Seq2[llm.Event, error], error) {
+		mu.Lock()
+		captured = append(captured, slices.Clone(req.Messages))
+		mu.Unlock()
+		return sel, func(yield func(llm.Event, error) bool) {
+			yield(llm.Event{Kind: llm.EventTextDelta, Text: "ok"}, nil)
+		}, nil
+	}
+
+	svc := NewService(Options{StateDir: dir, Backend: b, Stream: streamFn})
+	// 41 turns = 82 messages > maxPersistedMessages (80), triggering chunked retention trim.
+	for i := 1; i <= 44; i++ {
+		if _, err := svc.SendMessage(fmt.Sprintf("msg-%02d", i), ""); err != nil {
+			t.Fatal(err)
+		}
+		_ = waitIdle(t, svc)
+	}
+	snapBefore := svc.Snapshot()
+	if len(snapBefore.Messages) > maxPersistedMessages {
+		t.Fatalf("in-memory messages = %d > maxPersistedMessages (%d)", len(snapBefore.Messages), maxPersistedMessages)
+	}
+
+	// Turns 42, 43, 44 after the retention trim on turn 41 must keep the exact same prefix.
+	mu.Lock()
+	req41, req42, req43, req44 := captured[40], captured[41], captured[42], captured[43]
+	mu.Unlock()
+	if !reflect.DeepEqual(req42[:len(req41)], req41) ||
+		!reflect.DeepEqual(req43[:len(req42)], req42) ||
+		!reflect.DeepEqual(req44[:len(req43)], req43) {
+		t.Fatalf("retention trim shifted prefix on consecutive turns (lens %d %d %d %d)", len(req41), len(req42), len(req43), len(req44))
+	}
+
+	// Restart service and verify Turn 45 keeps the exact same prefix as in-memory Turn 44.
+	restarted := NewService(Options{StateDir: dir, Backend: b, Stream: streamFn})
+	if _, err := restarted.SendMessage("msg-45", ""); err != nil {
+		t.Fatal(err)
+	}
+	_ = waitIdle(t, restarted)
+
+	mu.Lock()
+	req45 := captured[44]
+	mu.Unlock()
+	if !reflect.DeepEqual(req45[:len(req44)], req44) {
+		t.Fatalf("restarted service diverged from in-memory prefix (len44=%d len45=%d)", len(req44), len(req45))
+	}
+}
+
+func TestSingleOverBudgetTurnTruncatesOldestToolOutputs(t *testing.T) {
+	bigOut := func(tag string) string {
+		return fmt.Sprintf(`{"tag":%q,"data":%q}`, tag, strings.Repeat("x", 300))
+	}
+	msgs := []Message{
+		{ID: "u-1", Role: "user", Blocks: []Block{{Kind: BlockText, Text: "inspect everything"}}},
+		{ID: "a-1", Role: "assistant", Blocks: []Block{
+			{Kind: BlockTool, Round: 1, Tool: &ToolBlock{ID: "t1", Name: "get_status", Args: json.RawMessage(`{}`), Output: bigOut("old-1")}},
+			{Kind: BlockTool, Round: 2, Tool: &ToolBlock{ID: "t2", Name: "list_repos", Args: json.RawMessage(`{}`), Output: bigOut("old-2")}},
+			{Kind: BlockTool, Round: 3, Tool: &ToolBlock{ID: "t3", Name: "list_pulls", Args: json.RawMessage(`{}`), Output: bigOut("mid-3")}},
+			{Kind: BlockTool, Round: 4, Tool: &ToolBlock{ID: "t4", Name: "get_usage", Args: json.RawMessage(`{}`), Output: bigOut("new-4")}},
+		}},
+	}
+
+	out, _ := buildLLMMessagesWithAnchor(msgs, "", 800, 550)
+	if len(out) != 9 {
+		t.Fatalf("len = %d, want 9 (user + 4 tool_use/tool_result pairs)", len(out))
+	}
+	if out[0].Role != "user" || out[0].Parts[0].Text != "inspect everything" {
+		t.Fatalf("user message altered: %+v", out[0])
+	}
+	total := 0
+	for _, m := range out {
+		total += llmMessageSize(m)
+	}
+	if total > 800 {
+		t.Fatalf("total = %d, want <= 800", total)
+	}
+	// Oldest tool output was truncated, newest tool output stayed intact, and all tool IDs stay paired.
+	if out[2].Parts[0].ToolResult.Content != truncatedToolOutputStub {
+		t.Fatalf("oldest tool output not truncated: %q", out[2].Parts[0].ToolResult.Content)
+	}
+	if !strings.Contains(out[8].Parts[0].ToolResult.Content, `"new-4"`) {
+		t.Fatalf("newest tool output should stay intact: %q", out[8].Parts[0].ToolResult.Content)
+	}
+	for i := 1; i < len(out); i += 2 {
+		if out[i].Parts[0].ToolUse.ID != out[i+1].Parts[0].ToolResult.ToolUseID {
+			t.Fatalf("mismatched tool pair at %d: %+v / %+v", i, out[i], out[i+1])
+		}
+	}
+}

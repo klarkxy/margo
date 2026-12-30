@@ -12,9 +12,10 @@ import (
 )
 
 const (
-	conversationFileName = "assistant.json"
-	conversationVersion  = 1
-	maxPersistedMessages = 80
+	conversationFileName      = "assistant.json"
+	conversationVersion       = 1
+	maxPersistedMessages      = 80
+	persistTrimTargetMessages = maxPersistedMessages * 65 / 100
 )
 
 func newID(prefix string) string {
@@ -103,6 +104,44 @@ func freshConversation() persistedConversation {
 	}
 }
 
+func trimPersistedMessages(conv *persistedConversation) {
+	if conv == nil || len(conv.Messages) <= maxPersistedMessages {
+		return
+	}
+	target := persistTrimTargetMessages
+	if target <= 0 || target > maxPersistedMessages {
+		target = maxPersistedMessages
+	}
+	start := len(conv.Messages) - target
+	if start < 0 {
+		start = 0
+	}
+	for start < len(conv.Messages) && conv.Messages[start].Role != "user" {
+		start++
+	}
+	if conv.Pending != nil && conv.Pending.MessageID != "" {
+		for i, m := range conv.Messages {
+			if m.ID == conv.Pending.MessageID {
+				// Never trim past the pending confirmation message or its preceding user prompt.
+				limit := i
+				if limit > 0 && conv.Messages[limit-1].Role == "user" {
+					limit--
+				}
+				if start > limit {
+					start = limit
+				}
+				break
+			}
+		}
+	}
+	if start > 0 && start < len(conv.Messages) {
+		conv.Messages = append([]Message(nil), conv.Messages[start:]...)
+		if conv.TrimStartMessageID != "" && !hasUserMessageID(conv.Messages, conv.TrimStartMessageID) {
+			conv.TrimStartMessageID = ""
+		}
+	}
+}
+
 func saveConversation(dir string, conv persistedConversation) error {
 	if dir == "" {
 		return nil
@@ -111,24 +150,15 @@ func saveConversation(dir string, conv persistedConversation) error {
 		return err
 	}
 	conv.Version = conversationVersion
-	if len(conv.Messages) > maxPersistedMessages {
-		start := len(conv.Messages) - maxPersistedMessages
-		for start < len(conv.Messages) && conv.Messages[start].Role != "user" {
-			start++
-		}
-		if start < len(conv.Messages) {
-			conv.Messages = append([]Message(nil), conv.Messages[start:]...)
-			if conv.TrimStartMessageID != "" && !hasUserMessageID(conv.Messages, conv.TrimStartMessageID) {
-				conv.TrimStartMessageID = ""
-			}
-		}
-	}
-	data, err := json.MarshalIndent(conv, "", "  ")
-	if err != nil {
+	trimPersistedMessages(&conv)
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(conv); err != nil {
 		return err
 	}
-	data = append(data, '\n')
-	return writeAtomic(dir, conversationFileName, data)
+	return writeAtomic(dir, conversationFileName, buf.Bytes())
 }
 
 func writeAtomic(dir, name string, data []byte) error {

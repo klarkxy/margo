@@ -24,9 +24,10 @@ var (
 )
 
 const (
-	maxToolRounds   = 12
-	maxHistoryChars = 120_000
-	trimTargetChars = maxHistoryChars * 65 / 100
+	maxToolRounds           = 12
+	maxHistoryChars         = 120_000
+	trimTargetChars         = maxHistoryChars * 65 / 100
+	truncatedToolOutputStub = `{"truncated":true,"reason":"history_budget_exceeded"}`
 )
 
 // Options configures a Service instance.
@@ -88,14 +89,33 @@ func (s *Service) openCandidateStream(ctx context.Context, cfg store.Config, can
 	return defaultCandidateStream(ctx, cfg, candidate, req)
 }
 
-func (s *Service) streamCandidates(ctx context.Context, cfg store.Config, candidates []string, req llm.Request, onCandidate func(idx int, candidate string)) iter.Seq2[llm.Event, error] {
+type streamHooks struct {
+	onFailover func()
+}
+
+func (s *Service) streamCandidates(
+	ctx context.Context,
+	cfg store.Config,
+	candidates []string,
+	req llm.Request,
+	buildMessages func(candidate string) []llm.Message,
+	hooks *streamHooks,
+	onCandidate func(idx int, candidate string),
+) iter.Seq2[llm.Event, error] {
 	return func(yield func(llm.Event, error) bool) {
 		var lastErr error
 		for i, candidate := range candidates {
-			stream, err := s.openCandidateStream(ctx, cfg, candidate, req)
+			reqCopy := req
+			if i > 0 && buildMessages != nil {
+				reqCopy.Messages = buildMessages(candidate)
+			}
+			stream, err := s.openCandidateStream(ctx, cfg, candidate, reqCopy)
 			if err != nil {
 				lastErr = err
 				if i+1 < len(candidates) && llm.IsFailoverEligibleError(err) {
+					if hooks != nil && hooks.onFailover != nil {
+						hooks.onFailover()
+					}
 					continue
 				}
 				yield(llm.Event{}, err)
@@ -108,6 +128,9 @@ func (s *Service) streamCandidates(ctx context.Context, cfg store.Config, candid
 				if streamErr != nil {
 					lastErr = streamErr
 					if !emitted && i+1 < len(candidates) && llm.IsFailoverEligibleError(streamErr) {
+						if hooks != nil && hooks.onFailover != nil {
+							hooks.onFailover()
+						}
 						failedOver = true
 						break
 					}
@@ -142,7 +165,7 @@ func isOutputStreamEvent(ev llm.Event) bool {
 	switch ev.Kind {
 	case llm.EventTextDelta:
 		return ev.Text != ""
-	case llm.EventReasoningDelta, llm.EventToolCallStart, llm.EventToolCallArgsDelta, llm.EventToolCallEnd:
+	case llm.EventToolCallStart, llm.EventToolCallArgsDelta, llm.EventToolCallEnd:
 		return true
 	default:
 		return false
@@ -157,6 +180,38 @@ func rotateCandidates(candidates []string, idx int) []string {
 	out = append(out, candidates[idx:]...)
 	out = append(out, candidates[:idx]...)
 	return out
+}
+
+func candidatesWithPreferred(members []string, preferred string) []string {
+	if preferred == "" {
+		return slices.Clone(members)
+	}
+	out := make([]string, 0, len(members))
+	found := false
+	for _, m := range members {
+		if m == preferred && !found {
+			out = append(out, m)
+			found = true
+		}
+	}
+	for _, m := range members {
+		if m != preferred {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func poolSignature(cfg store.Config, selection string) ([]string, string, error) {
+	members, pool, _, err := store.ExpandModelCandidates(cfg, selection)
+	if err != nil {
+		return nil, "", err
+	}
+	strategy := ""
+	if pool != nil {
+		strategy = pool.EffectiveStrategy()
+	}
+	return members, strategy, nil
 }
 
 // Snapshot returns a deep copy of the public conversation view.
@@ -243,6 +298,7 @@ func (s *Service) broadcastLocked(ev StreamEvent) {
 }
 
 func (s *Service) persistLocked() {
+	trimPersistedMessages(&s.conv)
 	s.conv.UpdatedAt = time.Now().UTC()
 	_ = saveConversation(s.stateDir, s.conv)
 }
@@ -590,8 +646,10 @@ func (s *Service) runLoop(ctx context.Context, seq uint64, msgID string) {
 		pinnedSelection = strings.TrimSpace(cfg.Model)
 	}
 	existingModel := ""
+	existingSelection := ""
 	if idx := s.findMessageIndexLocked(msgID); idx >= 0 {
 		existingModel = strings.TrimSpace(s.conv.Messages[idx].Model)
+		existingSelection = strings.TrimSpace(s.conv.Messages[idx].ModelSelection)
 	}
 	s.mu.Unlock()
 	if pinnedSelection == "" {
@@ -601,14 +659,23 @@ func (s *Service) runLoop(ctx context.Context, seq uint64, msgID string) {
 
 	// Resolve pool candidates once per runLoop so round_robin pools stay pinned
 	// to the same endpoint across all tool rounds of a turn (including resumes
-	// after a confirmation pause on the same assistant message).
-	var pinnedCandidates []string
+	// after a confirmation pause on the same assistant message and selection).
+	var (
+		pinnedCandidates  []string
+		pinnedMembers     []string
+		pinnedStrategy    string
+		lastUsedCandidate string
+	)
 	if s.streamFn == nil {
-		if existingModel != "" {
-			if members, _, _, expandErr := store.ExpandModelCandidates(cfg, pinnedSelection); expandErr == nil {
-				if idx := slices.Index(members, existingModel); idx >= 0 {
-					pinnedCandidates = rotateCandidates(members, idx)
-				}
+		pinnedMembers, pinnedStrategy, err = poolSignature(cfg, pinnedSelection)
+		if err != nil {
+			s.failRun(seq, msgID, err)
+			return
+		}
+		if existingModel != "" && ((existingSelection != "" && existingSelection == pinnedSelection) || (existingSelection == "" && existingModel == pinnedSelection)) {
+			if idx := slices.Index(pinnedMembers, existingModel); idx >= 0 {
+				pinnedCandidates = rotateCandidates(pinnedMembers, idx)
+				lastUsedCandidate = existingModel
 			}
 		}
 		if len(pinnedCandidates) == 0 {
@@ -645,8 +712,6 @@ func (s *Service) runLoop(ctx context.Context, seq uint64, msgID string) {
 			selection = strings.TrimSpace(cfg.Model)
 		}
 		sessionID := s.conv.SessionID
-		llmMsgs, nextAnchor := buildLLMMessagesWithAnchor(s.conv.Messages, s.conv.TrimStartMessageID, maxHistoryChars, trimTargetChars)
-		s.conv.TrimStartMessageID = nextAnchor
 		roundNum := s.nextMessageRoundLocked(msgID)
 		s.statusText = "thinking"
 		s.mu.Unlock()
@@ -656,6 +721,51 @@ func (s *Service) runLoop(ctx context.Context, seq uint64, msgID string) {
 			return
 		}
 
+		if s.streamFn == nil && round > 0 {
+			members, strategy, sigErr := poolSignature(cfg, selection)
+			if sigErr != nil {
+				s.failRun(seq, msgID, sigErr)
+				return
+			}
+			if selection != pinnedSelection || strategy != pinnedStrategy || !slices.Equal(members, pinnedMembers) || len(pinnedCandidates) == 0 {
+				if selection == pinnedSelection && lastUsedCandidate != "" && slices.Contains(members, lastUsedCandidate) {
+					pinnedCandidates = candidatesWithPreferred(members, lastUsedCandidate)
+				} else {
+					pinnedCandidates, _, _, err = llm.NextPoolCandidates(cfg, selection, nil)
+					if err != nil {
+						s.failRun(seq, msgID, err)
+						return
+					}
+					lastUsedCandidate = ""
+				}
+				if len(pinnedCandidates) == 0 {
+					s.failRun(seq, msgID, ErrNoModel)
+					return
+				}
+				pinnedSelection = selection
+				pinnedMembers = members
+				pinnedStrategy = strategy
+			}
+		}
+
+		primaryTarget := selection
+		if s.streamFn == nil && len(pinnedCandidates) > 0 {
+			primaryTarget = pinnedCandidates[0]
+		}
+
+		s.mu.Lock()
+		if s.runSeq != seq {
+			s.mu.Unlock()
+			return
+		}
+		llmMsgs, nextAnchor := buildLLMMessagesForModel(s.conv.Messages, s.conv.TrimStartMessageID, primaryTarget, maxHistoryChars, trimTargetChars)
+		s.conv.TrimStartMessageID = nextAnchor
+		var failoverConvMsgs []Message
+		if s.streamFn == nil && len(pinnedCandidates) > 1 {
+			failoverConvMsgs = cloneConversationMessages(s.conv.Messages)
+		}
+		s.mu.Unlock()
+
 		req := llm.Request{
 			System:    systemPrompt(cfg.Language),
 			Messages:  llmMsgs,
@@ -664,8 +774,10 @@ func (s *Service) runLoop(ctx context.Context, seq uint64, msgID string) {
 		}
 
 		var (
-			stream      iter.Seq2[llm.Event, error]
-			selectedIdx int
+			stream            iter.Seq2[llm.Event, error]
+			selectedIdx       int
+			selectedCandidate = primaryTarget
+			hooks             = &streamHooks{}
 		)
 		if s.streamFn != nil {
 			var resolvedModel string
@@ -677,41 +789,45 @@ func (s *Service) runLoop(ctx context.Context, seq uint64, msgID string) {
 				s.failRun(seq, msgID, err)
 				return
 			}
+			if resolvedModel != "" {
+				selectedCandidate = resolvedModel
+			}
 			s.mu.Lock()
 			if s.runSeq != seq {
 				s.mu.Unlock()
 				return
 			}
-			if idx := s.findMessageIndexLocked(msgID); idx >= 0 && resolvedModel != "" {
-				s.conv.Messages[idx].Model = resolvedModel
+			if idx := s.findMessageIndexLocked(msgID); idx >= 0 {
+				if resolvedModel != "" {
+					s.conv.Messages[idx].Model = resolvedModel
+				}
+				s.conv.Messages[idx].ModelSelection = selection
 			}
 			s.mu.Unlock()
 		} else {
-			if selection != pinnedSelection || len(pinnedCandidates) == 0 {
-				pinnedCandidates, _, _, err = llm.NextPoolCandidates(cfg, selection, nil)
-				if err != nil {
-					s.failRun(seq, msgID, err)
-					return
-				}
-				if len(pinnedCandidates) == 0 {
-					s.failRun(seq, msgID, ErrNoModel)
-					return
-				}
-				pinnedSelection = selection
+			buildForCandidate := func(candidate string) []llm.Message {
+				msgs, _ := buildLLMMessagesForModel(failoverConvMsgs, nextAnchor, candidate, maxHistoryChars, trimTargetChars)
+				return msgs
 			}
-			stream = s.streamCandidates(ctx, cfg, pinnedCandidates, req, func(idx int, candidate string) {
+			stream = s.streamCandidates(ctx, cfg, pinnedCandidates, req, buildForCandidate, hooks, func(idx int, candidate string) {
 				selectedIdx = idx
+				if candidate != "" {
+					selectedCandidate = candidate
+				}
 				s.mu.Lock()
 				if s.runSeq == seq {
-					if msgIdx := s.findMessageIndexLocked(msgID); msgIdx >= 0 && candidate != "" {
-						s.conv.Messages[msgIdx].Model = candidate
+					if msgIdx := s.findMessageIndexLocked(msgID); msgIdx >= 0 {
+						if candidate != "" {
+							s.conv.Messages[msgIdx].Model = candidate
+						}
+						s.conv.Messages[msgIdx].ModelSelection = selection
 					}
 				}
 				s.mu.Unlock()
 			})
 		}
 
-		toolCalls, streamErr := s.consumeStream(ctx, seq, msgID, roundNum, stream)
+		toolCalls, streamErr := s.consumeStream(ctx, seq, msgID, roundNum, func() string { return selectedCandidate }, hooks, stream)
 		if streamErr != nil {
 			if ctx.Err() != nil {
 				return
@@ -719,9 +835,12 @@ func (s *Service) runLoop(ctx context.Context, seq uint64, msgID string) {
 			s.failRun(seq, msgID, streamErr)
 			return
 		}
-		if s.streamFn == nil && selectedIdx > 0 {
-			// Pin whichever failover candidate succeeded for all remaining rounds of this loop.
-			pinnedCandidates = rotateCandidates(pinnedCandidates, selectedIdx)
+		if s.streamFn == nil {
+			lastUsedCandidate = selectedCandidate
+			if selectedIdx > 0 {
+				// Pin whichever failover candidate succeeded for all remaining rounds of this loop.
+				pinnedCandidates = rotateCandidates(pinnedCandidates, selectedIdx)
+			}
 		}
 		if len(toolCalls) == 0 {
 			return
@@ -880,7 +999,41 @@ func hasReasoningPayload(r *llm.ReasoningBlock) bool {
 	return r.Text != "" || r.Signature != "" || r.EncryptedContent != "" || len(r.Raw) > 0
 }
 
-func (s *Service) consumeStream(ctx context.Context, seq uint64, msgID string, roundNum int, stream iter.Seq2[llm.Event, error]) ([]assembledToolCall, error) {
+func cloneConversationMessages(messages []Message) []Message {
+	out := make([]Message, len(messages))
+	for i, m := range messages {
+		cp := m
+		cp.Blocks = make([]Block, len(m.Blocks))
+		for j, b := range m.Blocks {
+			bc := b
+			bc.Reasoning = cloneReasoningBlock(b.Reasoning)
+			if b.Tool != nil {
+				tc := *b.Tool
+				tc.Args = slices.Clone(b.Tool.Args)
+				tc.Changes = slices.Clone(b.Tool.Changes)
+				if b.Tool.Confirm != nil {
+					cc := *b.Tool.Confirm
+					cc.Details = slices.Clone(b.Tool.Confirm.Details)
+					tc.Confirm = &cc
+				}
+				bc.Tool = &tc
+			}
+			cp.Blocks[j] = bc
+		}
+		out[i] = cp
+	}
+	return out
+}
+
+func (s *Service) consumeStream(
+	ctx context.Context,
+	seq uint64,
+	msgID string,
+	roundNum int,
+	currentModel func() string,
+	hooks *streamHooks,
+	stream iter.Seq2[llm.Event, error],
+) ([]assembledToolCall, error) {
 	type partialTool struct {
 		index int
 		id    string
@@ -898,6 +1051,16 @@ func (s *Service) consumeStream(ctx context.Context, seq uint64, msgID string, r
 	reasoningByIdx := map[int]*partialReasoning{}
 	var reasoningOrder []int
 	textBlockIdx := -1
+	textByMsgID := map[string]int{}
+	textByIdx := map[int]int{}
+	namedTextBlocks := map[int]struct{}{}
+
+	if hooks != nil {
+		hooks.onFailover = func() {
+			clear(reasoningByIdx)
+			reasoningOrder = nil
+		}
+	}
 
 	for ev, err := range stream {
 		if ctx.Err() != nil {
@@ -908,7 +1071,7 @@ func (s *Service) consumeStream(ctx context.Context, seq uint64, msgID string, r
 		}
 		switch ev.Kind {
 		case llm.EventTextDelta:
-			applyTextMeta := func(b *Block) {
+			applyTextMeta := func(b *Block, target int) {
 				if ev.Phase != "" && b.Phase == "" {
 					b.Phase = ev.Phase
 				}
@@ -921,9 +1084,11 @@ func (s *Service) consumeStream(ctx context.Context, seq uint64, msgID string, r
 				if ev.HasIndex && !b.HasIndex {
 					b.TextIndex = ev.Index
 					b.HasIndex = true
+					textByIdx[ev.Index] = target
 				} else if ev.Index > 0 && b.TextIndex == 0 {
 					b.TextIndex = ev.Index
 					b.HasIndex = true
+					textByIdx[ev.Index] = target
 				}
 			}
 			if ev.Text == "" {
@@ -933,8 +1098,35 @@ func (s *Service) consumeStream(ctx context.Context, seq uint64, msgID string, r
 						s.mu.Unlock()
 						return nil, context.Canceled
 					}
-					if idx := s.findMessageIndexLocked(msgID); idx >= 0 && textBlockIdx >= 0 && textBlockIdx < len(s.conv.Messages[idx].Blocks) && s.conv.Messages[idx].Blocks[textBlockIdx].Kind == BlockText {
-						applyTextMeta(&s.conv.Messages[idx].Blocks[textBlockIdx])
+					if idx := s.findMessageIndexLocked(msgID); idx >= 0 {
+						blocks := s.conv.Messages[idx].Blocks
+						target := -1
+						if ev.MessageID != "" {
+							if bIdx, ok := textByMsgID[ev.MessageID]; ok && bIdx < len(blocks) && blocks[bIdx].Kind == BlockText {
+								target = bIdx
+							}
+						}
+						if target < 0 && ev.HasIndex {
+							if bIdx, ok := textByIdx[ev.Index]; ok && bIdx < len(blocks) && blocks[bIdx].Kind == BlockText {
+								if _, named := namedTextBlocks[bIdx]; ev.MessageID == "" || !named {
+									target = bIdx
+								}
+							}
+						}
+						if target < 0 && textBlockIdx >= 0 && textBlockIdx < len(blocks) && blocks[textBlockIdx].Kind == BlockText {
+							if _, named := namedTextBlocks[textBlockIdx]; ev.MessageID == "" || !named {
+								target = textBlockIdx
+							}
+						}
+						if target >= 0 {
+							if ev.MessageID != "" {
+								if _, named := namedTextBlocks[target]; !named {
+									textByMsgID[ev.MessageID] = target
+									namedTextBlocks[target] = struct{}{}
+								}
+							}
+							applyTextMeta(&s.conv.Messages[idx].Blocks[target], target)
+						}
 					}
 					s.mu.Unlock()
 				}
@@ -948,14 +1140,30 @@ func (s *Service) consumeStream(ctx context.Context, seq uint64, msgID string, r
 			idx := s.findMessageIndexLocked(msgID)
 			if idx >= 0 {
 				blocks := s.conv.Messages[idx].Blocks
-				reuse := false
-				if textBlockIdx >= 0 && textBlockIdx < len(blocks) && blocks[textBlockIdx].Kind == BlockText {
-					cur := &blocks[textBlockIdx]
-					sameIdx := !ev.HasIndex || !cur.HasIndex || cur.TextIndex == ev.Index
-					samePhase := ev.Phase == "" || cur.Phase == "" || cur.Phase == ev.Phase
-					reuse = sameIdx && samePhase
+				target := -1
+				if ev.MessageID != "" {
+					if bIdx, ok := textByMsgID[ev.MessageID]; ok && bIdx < len(blocks) && blocks[bIdx].Kind == BlockText {
+						target = bIdx
+					} else if ev.HasIndex {
+						if bIdx, ok := textByIdx[ev.Index]; ok && bIdx < len(blocks) && blocks[bIdx].Kind == BlockText {
+							if _, named := namedTextBlocks[bIdx]; !named {
+								target = bIdx
+								textByMsgID[ev.MessageID] = bIdx
+								namedTextBlocks[bIdx] = struct{}{}
+							}
+						}
+					}
+				} else if textBlockIdx >= 0 && textBlockIdx < len(blocks) && blocks[textBlockIdx].Kind == BlockText {
+					if _, named := namedTextBlocks[textBlockIdx]; !named {
+						cur := &blocks[textBlockIdx]
+						sameIdx := !ev.HasIndex || !cur.HasIndex || cur.TextIndex == ev.Index
+						samePhase := ev.Phase == "" || cur.Phase == "" || cur.Phase == ev.Phase
+						if sameIdx && samePhase {
+							target = textBlockIdx
+						}
+					}
 				}
-				if !reuse {
+				if target < 0 {
 					s.conv.Messages[idx].Blocks = append(blocks, Block{
 						Kind:       BlockText,
 						Round:      roundNum,
@@ -966,15 +1174,24 @@ func (s *Service) consumeStream(ctx context.Context, seq uint64, msgID string, r
 						PhaseModel: ev.PhaseModel,
 						PhaseProto: ev.PhaseProto,
 					})
-					textBlockIdx = len(s.conv.Messages[idx].Blocks) - 1
+					target = len(s.conv.Messages[idx].Blocks) - 1
+					if ev.MessageID != "" {
+						textByMsgID[ev.MessageID] = target
+						namedTextBlocks[target] = struct{}{}
+					} else {
+						textBlockIdx = target
+					}
+					if ev.HasIndex || ev.Index > 0 {
+						textByIdx[ev.Index] = target
+					}
 				} else {
-					applyTextMeta(&s.conv.Messages[idx].Blocks[textBlockIdx])
-					s.conv.Messages[idx].Blocks[textBlockIdx].Text += ev.Text
+					applyTextMeta(&s.conv.Messages[idx].Blocks[target], target)
+					s.conv.Messages[idx].Blocks[target].Text += ev.Text
 				}
 				s.broadcastLocked(StreamEvent{
 					Op:         "delta",
 					MessageID:  msgID,
-					BlockIndex: visibleBlockIndex(s.conv.Messages[idx].Blocks, textBlockIdx),
+					BlockIndex: visibleBlockIndex(s.conv.Messages[idx].Blocks, target),
 					Text:       ev.Text,
 				})
 			}
@@ -990,6 +1207,9 @@ func (s *Service) consumeStream(ctx context.Context, seq uint64, msgID string, r
 			}
 			pr, ok := reasoningByIdx[r.Index]
 			if !ok {
+				// Close any active anonymous text block so subsequent unindexed text
+				// starts a new block after this reasoning block rather than merging before it.
+				textBlockIdx = -1
 				insertAt := 0
 				s.mu.Lock()
 				if s.runSeq != seq {
@@ -1036,7 +1256,7 @@ func (s *Service) consumeStream(ctx context.Context, seq uint64, msgID string, r
 				pr.block.EncryptedContent = r.EncryptedContent
 			}
 			if len(r.Raw) > 0 {
-				pr.block.Raw = bytes.Clone(r.Raw)
+				pr.block.Raw = compactRawJSON(bytes.Clone(r.Raw))
 			}
 
 		case llm.EventToolCallStart:
@@ -1101,6 +1321,10 @@ func (s *Service) consumeStream(ctx context.Context, seq uint64, msgID string, r
 	}
 
 	if len(reasoningOrder) > 0 {
+		sourceModel := ""
+		if currentModel != nil {
+			sourceModel = strings.TrimSpace(currentModel())
+		}
 		s.mu.Lock()
 		if s.runSeq != seq {
 			s.mu.Unlock()
@@ -1127,9 +1351,10 @@ func (s *Service) consumeStream(ctx context.Context, seq uint64, msgID string, r
 					pos = len(blocks)
 				}
 				s.conv.Messages[idx].Blocks = slices.Insert(blocks, pos, Block{
-					Kind:      BlockReasoning,
-					Round:     roundNum,
-					Reasoning: cloneReasoningBlock(pr.block),
+					Kind:        BlockReasoning,
+					Round:       roundNum,
+					SourceModel: sourceModel,
+					Reasoning:   cloneReasoningBlock(pr.block),
 				})
 				inserted++
 			}
@@ -1148,17 +1373,14 @@ func (s *Service) consumeStream(ctx context.Context, seq uint64, msgID string, r
 			id = newID("call")
 		}
 		raw := strings.TrimSpace(pt.args.String())
-		if raw == "" {
-			raw = "{}"
-		}
-		if !json.Valid([]byte(raw)) {
+		if raw == "" || !json.Valid([]byte(raw)) {
 			raw = "{}"
 		}
 		out = append(out, assembledToolCall{
 			Index: pt.index,
 			ID:    id,
 			Name:  pt.name,
-			Args:  json.RawMessage(raw),
+			Args:  compactRawJSON(json.RawMessage(raw)),
 		})
 	}
 	return out, nil
@@ -1167,15 +1389,23 @@ func (s *Service) consumeStream(ctx context.Context, seq uint64, msgID string, r
 // buildLLMMessages converts persisted UI turns into valid alternating LLM messages
 // while keeping every tool_use paired with its tool_result.
 func buildLLMMessages(messages []Message) []llm.Message {
-	msgs, _ := buildLLMMessagesWithAnchor(messages, "", maxHistoryChars, trimTargetChars)
+	msgs, _ := buildLLMMessagesForModel(messages, "", "", maxHistoryChars, trimTargetChars)
 	return msgs
 }
 
-// buildLLMMessagesWithAnchor builds alternating LLM messages and maintains a
-// prefix-stable trim anchor across consecutive turns. Once the kept suffix
-// exceeds maxChars, the anchor advances in a single chunk down to targetChars
-// and remains fixed on subsequent turns until the suffix exceeds maxChars again.
+// buildLLMMessagesWithAnchor builds alternating LLM messages with a prefix-stable
+// trim anchor without provider/model reasoning filtering.
 func buildLLMMessagesWithAnchor(messages []Message, anchorMsgID string, maxChars, targetChars int) ([]llm.Message, string) {
+	return buildLLMMessagesForModel(messages, anchorMsgID, "", maxChars, targetChars)
+}
+
+// buildLLMMessagesForModel builds alternating LLM messages, filters hidden reasoning
+// blocks to matching source concrete models when targetModel is set, and maintains a
+// prefix-stable trim anchor across consecutive turns. Once the kept suffix exceeds
+// maxChars, the anchor advances in a single chunk down to targetChars and remains
+// fixed on subsequent turns until the suffix exceeds maxChars again.
+func buildLLMMessagesForModel(messages []Message, anchorMsgID, targetModel string, maxChars, targetChars int) ([]llm.Message, string) {
+	targetModel = strings.TrimSpace(targetModel)
 	var all []llm.Message
 	var sourceMsgID []string
 	appendMsg := func(m llm.Message, msgID string) {
@@ -1223,7 +1453,14 @@ func buildLLMMessagesWithAnchor(messages []Message, anchorMsgID string, maxChars
 				if !hasReasoningPayload(b.Reasoning) {
 					continue
 				}
-				if len(curResults) > 0 || (b.Round > 0 && curRound > 0 && b.Round != curRound) {
+				src := strings.TrimSpace(b.SourceModel)
+				if src == "" {
+					src = strings.TrimSpace(m.Model)
+				}
+				if targetModel != "" && src != "" && !strings.EqualFold(src, targetModel) {
+					continue
+				}
+				if len(curResults) > 0 || (len(curParts) > 0 && b.Round > 0 && b.Round != curRound) {
 					flush()
 				}
 				if b.Round > 0 {
@@ -1237,7 +1474,7 @@ func buildLLMMessagesWithAnchor(messages []Message, anchorMsgID string, maxChars
 				if b.Text == "" {
 					continue
 				}
-				if len(curResults) > 0 || (b.Round > 0 && curRound > 0 && b.Round != curRound) {
+				if len(curResults) > 0 || (len(curParts) > 0 && b.Round > 0 && b.Round != curRound) {
 					flush()
 				}
 				if b.Round > 0 {
@@ -1256,7 +1493,7 @@ func buildLLMMessagesWithAnchor(messages []Message, anchorMsgID string, maxChars
 				if b.Tool == nil {
 					continue
 				}
-				if len(curResults) > 0 && b.Round > 0 && curRound > 0 && b.Round != curRound {
+				if (len(curParts) > 0 || len(curResults) > 0) && b.Round > 0 && b.Round != curRound {
 					flush()
 				}
 				if b.Round > 0 {
@@ -1265,6 +1502,8 @@ func buildLLMMessagesWithAnchor(messages []Message, anchorMsgID string, maxChars
 				args := b.Tool.Args
 				if len(args) == 0 || !json.Valid(args) {
 					args = json.RawMessage("{}")
+				} else {
+					args = compactRawJSON(args)
 				}
 				curParts = append(curParts, llm.Part{
 					Kind: llm.PartToolUse,
@@ -1335,6 +1574,24 @@ func buildLLMMessagesWithAnchor(messages []Message, anchorMsgID string, maxChars
 		if start > 0 && isPlainUserMessage(all[start]) {
 			nextAnchor = sourceMsgID[start]
 		}
+		// Fallback for a single over-budget turn: truncate oldest tool outputs
+		// while preserving the user message and every tool_use/tool_result pair.
+		if total > maxChars {
+			for i := start; i < len(all) && total > targetChars; i++ {
+				for j := range all[i].Parts {
+					if total <= targetChars {
+						break
+					}
+					tr := all[i].Parts[j].ToolResult
+					if tr == nil || len(tr.Content) <= len(truncatedToolOutputStub) {
+						continue
+					}
+					saved := len(tr.Content) - len(truncatedToolOutputStub)
+					tr.Content = truncatedToolOutputStub
+					total -= saved
+				}
+			}
+		}
 	}
 	return all[start:], nextAnchor
 }
@@ -1344,10 +1601,14 @@ func llmMessageSize(m llm.Message) int {
 	for _, p := range m.Parts {
 		sz += len(p.Text)
 		if p.Reasoning != nil {
-			if len(p.Reasoning.Text) > 0 || len(p.Reasoning.EncryptedContent) > 0 {
-				sz += len(p.Reasoning.Text) + len(p.Reasoning.EncryptedContent)
-			} else {
+			sz += len(p.Reasoning.Text) + len(p.Reasoning.Signature)
+			if len(p.Reasoning.Raw) > 0 {
+				if len(p.Reasoning.EncryptedContent) > 0 && !bytes.Contains(p.Reasoning.Raw, []byte(p.Reasoning.EncryptedContent)) {
+					sz += len(p.Reasoning.EncryptedContent)
+				}
 				sz += len(p.Reasoning.Raw)
+			} else {
+				sz += len(p.Reasoning.EncryptedContent)
 			}
 		}
 		if p.ToolUse != nil {
