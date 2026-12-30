@@ -174,6 +174,7 @@ func (b *Breaker) recordAuthSuccess(at time.Time) {
 	b.authHalfOpen = false
 	if !b.halfOpen {
 		b.probeID = ""
+		b.probeGen = 0
 	}
 }
 
@@ -192,5 +193,7 @@ func (b *Breaker) recordAuthFailure(at time.Time) {
 	b.authCooldown = min(16*time.Minute, max(DefaultAuthCooldown, 2*b.authCooldown))
 	b.authUntil = at.Add(b.authCooldown)
 	b.authHalfOpen = true
+	b.generation++
 	b.probeID = ""
+	b.probeGen = 0
 }

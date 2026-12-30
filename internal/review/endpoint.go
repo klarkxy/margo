@@ -322,30 +322,45 @@ func (s agentSlot) report(r *AgentReport) {
 
 func acquireAgentSlot(ctx context.Context, opts Options, cp *checkpointCoordinator, agentName string, priority slotPriority, spill bool) (agentSlot, error) {
 	home := opts.homeEndpoint()
-	req := slotRequest{lane: opts.lane, priority: priority, home: home.Name}
-	if spill && len(opts.Overflow) > 0 {
-		names := []string{home.Name}
-		for _, ep := range opts.Overflow {
-			if opts.passTracker.isTripped(ep.Name) {
+	probeGate := EndpointProbeFromContext(ctx)
+	var denied map[string]bool
+	for {
+		req := slotRequest{lane: opts.lane, priority: priority, home: home.Name}
+		if spill && len(opts.Overflow) > 0 {
+			names := []string{home.Name}
+			for _, ep := range opts.Overflow {
+				if opts.passTracker.isTripped(ep.Name) || denied[ep.Name] {
+					continue
+				}
+				names = append(names, ep.Name)
+			}
+			if pinned := cp.inProgressEndpoint(agentName); pinned != "" && slices.Contains(names, pinned) && !opts.passTracker.isTripped(pinned) && !denied[pinned] {
+				req.home = pinned
+			}
+			for _, name := range names {
+				if name != req.home {
+					req.overflow = append(req.overflow, name)
+				}
+			}
+		}
+		name, release, err := acquireWorkerSlot(ctx, opts.Pool, req)
+		if err != nil {
+			return agentSlot{}, err
+		}
+		ep := opts.endpointNamed(name)
+		spilled := ep.Name != home.Name
+		if spilled && probeGate != nil {
+			if adm := probeGate.Admit(ep.Name); !adm.Allowed {
+				release()
+				if denied == nil {
+					denied = map[string]bool{}
+				}
+				denied[ep.Name] = true
 				continue
 			}
-			names = append(names, ep.Name)
 		}
-		if pinned := cp.inProgressEndpoint(agentName); pinned != "" && slices.Contains(names, pinned) && !opts.passTracker.isTripped(pinned) {
-			req.home = pinned
-		}
-		for _, name := range names {
-			if name != req.home {
-				req.overflow = append(req.overflow, name)
-			}
-		}
+		return agentSlot{Endpoint: ep, spilled: spilled, release: release}, nil
 	}
-	name, release, err := acquireWorkerSlot(ctx, opts.Pool, req)
-	if err != nil {
-		return agentSlot{}, err
-	}
-	ep := opts.endpointNamed(name)
-	return agentSlot{Endpoint: ep, spilled: ep.Name != home.Name, release: release}, nil
 }
 
 func syntheticSurveyHistory(common CommonPrompts, surveyTaskText, text string) []llm.Message {

@@ -940,6 +940,9 @@ func ClassifyError(err error) ErrorClass {
 	if errors.Is(err, runner.ErrTooLarge) {
 		return ErrClassTooLarge
 	}
+	if errors.Is(err, review.ErrEndpointProbeBlocked) {
+		return ErrClassIncompleteRetry
+	}
 	if errors.Is(err, runner.ErrRefused) || errors.Is(err, runner.ErrUsage) {
 		return ErrClassRefused
 	}
@@ -1087,6 +1090,7 @@ type Breaker struct {
 	halfOpen           bool
 	authHalfOpen       bool
 	probeID            string
+	probeGen           uint64
 }
 
 func NewBreaker() *Breaker {
@@ -1110,6 +1114,7 @@ func (b *Breaker) resetFailures(now time.Time) {
 		b.cooldownUntil = b.authoritativeUntil
 		b.halfOpen = true
 		b.probeID = ""
+		b.probeGen = 0
 		return
 	}
 	b.cooldownUntil = time.Time{}
@@ -1117,6 +1122,7 @@ func (b *Breaker) resetFailures(now time.Time) {
 	b.halfOpen = false
 	if !b.authHalfOpen {
 		b.probeID = ""
+		b.probeGen = 0
 	}
 }
 
@@ -1136,6 +1142,7 @@ func (b *Breaker) Record(class ErrorClass, at time.Time) {
 		b.open = true
 		b.halfOpen = true
 		b.probeID = ""
+		b.probeGen = 0
 		if until := at.Add(cd); until.After(b.openUntil) {
 			b.openUntil = until
 		}
@@ -1189,6 +1196,7 @@ func (b *Breaker) recordTransient(at time.Time, allowEscalation bool) {
 		b.open = true
 		b.halfOpen = true
 		b.probeID = ""
+		b.probeGen = 0
 		if until := at.Add(b.tripCooldown); until.After(b.openUntil) {
 			b.openUntil = until
 		}
@@ -1368,6 +1376,7 @@ func (b *Breaker) recordRateLimitUntil(at, until, authUntil time.Time) {
 		b.cooldownUntil = until
 		b.halfOpen = true
 		b.probeID = ""
+		b.probeGen = 0
 	}
 	if authUntil.After(at) && authUntil.After(b.authoritativeUntil) {
 		b.authoritativeUntil = authUntil
@@ -1504,6 +1513,33 @@ func (s *BreakerSet) RecordReviewSuccessForGeneration(endpoint string, admission
 	return !before.Equal(b.OpenUntil(now)) || (wasHalfOpen && !b.halfOpen)
 }
 
+// RecordValidatedTurnSuccess clears transient failure and half-open probe state
+// upon the first live validated model turn, provided no newer failure has
+// advanced the endpoint's generation and no authoritative reset deadline remains
+// unexpired. It never clears authentication cooldowns.
+func (s *BreakerSet) RecordValidatedTurnSuccess(endpoint string, admissionGen uint64, now time.Time) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b := s.breakers[normalizeEndpointKey(endpoint)]
+	if b == nil {
+		return false
+	}
+	if admissionGen != b.generation {
+		return false
+	}
+	if !b.authoritativeUntil.IsZero() && (now.IsZero() || now.Before(b.authoritativeUntil)) {
+		return false
+	}
+	beforeOpen := b.OpenUntil(now)
+	wasHalfOpen := b.halfOpen
+	wasProbing := b.probeID != ""
+	b.resetFailures(now)
+	return !beforeOpen.Equal(b.OpenUntil(now)) || (wasHalfOpen && !b.halfOpen) || (wasProbing && b.probeID == "")
+}
+
 func (s *BreakerSet) Record(endpoint string, class ErrorClass, at time.Time) {
 	if s == nil {
 		return
@@ -1583,6 +1619,7 @@ func (s *BreakerSet) recordError(endpoint string, err error, class ErrorClass, a
 			b.cooldownUntil = limits.quotaUntil
 			b.halfOpen = true
 			b.probeID = ""
+			b.probeGen = 0
 		}
 		if limits.authoritativeUntil.After(b.authoritativeUntil) {
 			b.authoritativeUntil = limits.authoritativeUntil
@@ -1672,29 +1709,127 @@ func (s *BreakerSet) ProbeBlockedForCandidates(endpoints []string, now time.Time
 	return probing
 }
 
-// ClaimProbes reserves half-open probe slots on candidate endpoints whose
-// cooldown has elapsed and that do not already have an active probe.
-func (s *BreakerSet) ClaimProbes(endpoints []string, attemptID string, now time.Time) bool {
-	if s == nil || attemptID == "" {
-		return false
+// ProbeLease identifies an exclusive half-open recovery probe reservation for
+// one endpoint at a specific breaker generation.
+type ProbeLease struct {
+	Endpoint   string
+	AttemptID  string
+	Generation uint64
+}
+
+// Valid reports whether the lease names an endpoint and owning attempt.
+func (l ProbeLease) Valid() bool {
+	return l.Endpoint != "" && l.AttemptID != ""
+}
+
+// EndpointAdmission is the atomic result of checking availability and claiming
+// a half-open probe lease (when needed) for one endpoint.
+type EndpointAdmission struct {
+	Allowed    bool
+	Lease      ProbeLease
+	Generation uint64
+}
+
+// AdmitEndpoint atomically checks whether endpoint is available for attemptID
+// and, if the endpoint is in half-open recovery, claims its exclusive probe
+// lease scoped to endpoint and the current breaker generation.
+func (s *BreakerSet) AdmitEndpoint(endpoint, attemptID string, now time.Time) EndpointAdmission {
+	if s == nil {
+		return EndpointAdmission{Allowed: true}
+	}
+	key := normalizeEndpointKey(endpoint)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.admitLocked(key, attemptID, now)
+}
+
+func (s *BreakerSet) admitLocked(key, attemptID string, now time.Time) EndpointAdmission {
+	b, ok := s.breakers[key]
+	if !ok {
+		return EndpointAdmission{Allowed: true}
+	}
+	if !b.OpenUntil(now).IsZero() {
+		return EndpointAdmission{Allowed: false, Generation: b.generation}
+	}
+	if !b.needsProbe(now) {
+		return EndpointAdmission{Allowed: true, Generation: b.generation}
+	}
+	if attemptID == "" {
+		if b.probeID != "" {
+			return EndpointAdmission{Allowed: false, Generation: b.generation}
+		}
+		return EndpointAdmission{Allowed: true, Generation: b.generation}
+	}
+	if b.probeID == "" {
+		b.probeID = attemptID
+		b.probeGen = b.generation
+		return EndpointAdmission{
+			Allowed: true,
+			Lease: ProbeLease{
+				Endpoint:   key,
+				AttemptID:  attemptID,
+				Generation: b.generation,
+			},
+			Generation: b.generation,
+		}
+	}
+	if b.probeID == attemptID {
+		return EndpointAdmission{
+			Allowed: true,
+			Lease: ProbeLease{
+				Endpoint:   key,
+				AttemptID:  attemptID,
+				Generation: b.probeGen,
+			},
+			Generation: b.generation,
+		}
+	}
+	return EndpointAdmission{Allowed: false, Generation: b.generation}
+}
+
+// AdmitFirstCandidate atomically admits at most one candidate endpoint in
+// preference order. It stops at the first available candidate: if an earlier
+// candidate is healthy it claims no probe lease at all, and if it claims a
+// half-open candidate it leaves every other half-open candidate unclaimed for
+// concurrent attempts.
+func (s *BreakerSet) AdmitFirstCandidate(endpoints []string, attemptID string, now time.Time) EndpointAdmission {
+	if s == nil {
+		return EndpointAdmission{Allowed: true}
 	}
 	if len(endpoints) == 0 {
 		endpoints = []string{""}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	claimed := false
 	for _, ep := range endpoints {
-		b, ok := s.breakers[normalizeEndpointKey(ep)]
-		if !ok {
-			continue
-		}
-		if b.needsProbe(now) && b.probeID == "" {
-			b.probeID = attemptID
-			claimed = true
+		if adm := s.admitLocked(normalizeEndpointKey(ep), attemptID, now); adm.Allowed {
+			return adm
 		}
 	}
-	return claimed
+	return EndpointAdmission{Allowed: false}
+}
+
+// ReleaseProbeLease releases a half-open probe reservation only when the
+// endpoint still holds the exact same attempt and breaker generation. A stale
+// release from an older generation is a safe no-op and never clears a newer
+// probe reservation or an unexpired authoritative deadline.
+func (s *BreakerSet) ReleaseProbeLease(lease ProbeLease) bool {
+	if s == nil || !lease.Valid() {
+		return false
+	}
+	key := normalizeEndpointKey(lease.Endpoint)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b := s.breakers[key]
+	if b == nil {
+		return false
+	}
+	if b.probeID != lease.AttemptID || b.probeGen != lease.Generation || b.generation != lease.Generation {
+		return false
+	}
+	b.probeID = ""
+	b.probeGen = 0
+	return true
 }
 
 // ReleaseProbe releases every half-open probe reservation owned by attemptID.
@@ -1708,6 +1843,7 @@ func (s *BreakerSet) ReleaseProbe(attemptID string) bool {
 	for _, b := range s.breakers {
 		if b.probeID == attemptID {
 			b.probeID = ""
+			b.probeGen = 0
 			released = true
 		}
 	}

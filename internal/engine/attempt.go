@@ -153,10 +153,14 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 	}
 	candidates := e.breakerKeysForSelection(ra.selection)
 	ra.admissionGens = e.breakers.Generations(candidates)
+	var initialLease policy.ProbeLease
+	if adm := e.breakers.AdmitFirstCandidate(candidates, attempt.ID, now); adm.Lease.Valid() {
+		initialLease = adm.Lease
+		ra.initialLease = initialLease
+	}
 	pr.running = ra
 	pr.ready = false
 	pr.dirty = true
-	e.breakers.ClaimProbes(candidates, attempt.ID, now)
 	client, token := e.liveClient()
 	view := &AttemptView{
 		login: ev.Login, client: client, token: token,
@@ -172,6 +176,7 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 	execCtx = review.WithEndpointLimit(execCtx, func(name string, err error) {
 		e.recordEndpointLimit(breakerKeyFor(cfg, name), err)
 	})
+	execCtx = review.WithEndpointProbe(execCtx, e.newEndpointProbeController(cfg, attempt.ID, initialLease))
 	if target != nil {
 		go e.executeTarget(execCtx, cfg, attempt, target)
 		return true
@@ -472,7 +477,13 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	}
 
 	prevBreaker := e.breakers.OpenUntil(endpoint, now)
-	breakerChanged := e.breakers.ReleaseProbe(id)
+	breakerChanged := false
+	if ra.initialLease.Valid() && e.breakers.ReleaseProbeLease(ra.initialLease) {
+		breakerChanged = true
+	}
+	if e.breakers.ReleaseProbe(id) {
+		breakerChanged = true
+	}
 	if len(failures) == 0 && (outcome == state.OutcomeFailed || outcome == state.OutcomeTimedOut) {
 		e.breakers.RecordError(endpoint, result.Err, errClass, now)
 	}

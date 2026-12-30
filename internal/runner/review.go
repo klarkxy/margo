@@ -188,27 +188,128 @@ func executeReviewPasses(ctx context.Context, cfg store.Config, opts ReviewOptio
 	healthy := func(ep string) bool {
 		return !isFailed(ep) && (opts.IsEndpointHealthy == nil || opts.IsEndpointHealthy(ep))
 	}
-	// Re-evaluate the remaining healthy members just before announcing a
-	// home. Only round-robin pools allow capacity to change that order.
-	bindHome := func(i int) {
+	probeGate := review.EndpointProbeFromContext(ctx)
+	if probeGate != nil {
+		defer probeGate.ReleaseAll()
+	}
+	// admitFailover atomically checks and claims a probe lease (when needed) on
+	// an eligible failover candidate in candidates[i:] before OnFailover runs
+	// and before WorkerPool rebinds the lane.
+	admitFailover := func(i int) (string, bool) {
 		tail := candidates[i:]
-		choices := tail[:1]
-		if roundRobin && len(tail) > 1 {
-			available := slices.DeleteFunc(slices.Clone(tail), func(ep string) bool { return !healthy(ep) })
-			if len(available) > 0 {
-				choices = available
-			} else if i == 0 {
-				// Manual attempts may try a degraded pool when all breakers
-				// are open. Admission also considers every member then.
-				choices = tail
+		if len(tail) == 0 {
+			return "", false
+		}
+		if probeGate == nil {
+			return "", true
+		}
+		for _, ep := range tail {
+			if !healthy(ep) {
+				continue
+			}
+			if adm := probeGate.Admit(ep); adm.Allowed {
+				return ep, true
 			}
 		}
-		home := pool.BindLaneEndpoint(ctx, choices)
-		if j := slices.Index(tail, home); j > 0 {
-			// Leave the other members in order for overflow and failover.
-			copy(tail[1:j+1], tail[:j])
-			tail[0] = home
+		return "", false
+	}
+	// Re-evaluate the remaining healthy members just before announcing a
+	// home. Only round-robin pools allow capacity to change that order.
+	// When a probe gate is active, home binding atomically checks and claims
+	// any half-open probe lease scoped strictly to the bound endpoint.
+	bindHome := func(i int, preAdmitted string) bool {
+		tail := candidates[i:]
+		if len(tail) == 0 {
+			return false
 		}
+		if probeGate == nil {
+			choices := tail[:1]
+			if roundRobin && len(tail) > 1 {
+				available := slices.DeleteFunc(slices.Clone(tail), func(ep string) bool { return !healthy(ep) })
+				if len(available) > 0 {
+					choices = available
+				} else if i == 0 {
+					// Manual attempts may try a degraded pool when all breakers
+					// are open. Admission also considers every member then.
+					choices = tail
+				}
+			}
+			home := pool.BindLaneEndpoint(ctx, choices)
+			if j := slices.Index(tail, home); j > 0 {
+				// Leave the other members in order for overflow and failover.
+				copy(tail[1:j+1], tail[:j])
+				tail[0] = home
+			}
+			return true
+		}
+
+		available := slices.DeleteFunc(slices.Clone(tail), func(ep string) bool { return !healthy(ep) })
+		if roundRobin && len(available) > 1 {
+			remaining := slices.Clone(available)
+			for len(remaining) > 0 {
+				home := pool.BindLaneEndpoint(ctx, remaining)
+				if home == preAdmitted {
+					probeGate.ReleaseOthers(home)
+					if j := slices.Index(tail, home); j > 0 {
+						copy(tail[1:j+1], tail[:j])
+						tail[0] = home
+					}
+					return true
+				}
+				if adm := probeGate.Admit(home); adm.Allowed {
+					probeGate.ReleaseOthers(home)
+					if j := slices.Index(tail, home); j > 0 {
+						copy(tail[1:j+1], tail[:j])
+						tail[0] = home
+					}
+					return true
+				}
+				remaining = slices.DeleteFunc(remaining, func(ep string) bool { return ep == home })
+			}
+		} else if preAdmitted != "" {
+			probeGate.ReleaseOthers(preAdmitted)
+			if j := slices.Index(tail, preAdmitted); j > 0 {
+				copy(tail[1:j+1], tail[:j])
+				tail[0] = preAdmitted
+			}
+			pool.BindLaneEndpoint(ctx, tail[:1])
+			return true
+		} else {
+			for _, ep := range available {
+				if adm := probeGate.Admit(ep); adm.Allowed {
+					probeGate.ReleaseOthers(ep)
+					if j := slices.Index(tail, ep); j > 0 {
+						copy(tail[1:j+1], tail[:j])
+						tail[0] = ep
+					}
+					pool.BindLaneEndpoint(ctx, tail[:1])
+					return true
+				}
+			}
+		}
+		if preAdmitted != "" {
+			probeGate.ReleaseOthers(preAdmitted)
+			if j := slices.Index(tail, preAdmitted); j > 0 {
+				copy(tail[1:j+1], tail[:j])
+				tail[0] = preAdmitted
+			}
+			pool.BindLaneEndpoint(ctx, tail[:1])
+			return true
+		}
+		if i == 0 && opts.Priority {
+			choices := tail[:1]
+			if roundRobin && len(tail) > 1 {
+				choices = tail
+			}
+			home := pool.BindLaneEndpoint(ctx, choices)
+			probeGate.ReleaseOthers("")
+			if j := slices.Index(tail, home); j > 0 {
+				copy(tail[1:j+1], tail[:j])
+				tail[0] = home
+			}
+			return true
+		}
+		return false
 	}
 	nextHealthyCandidate := func(after int) int {
 		for j := after + 1; j < len(candidates); j++ {
@@ -232,8 +333,8 @@ func executeReviewPasses(ctx context.Context, cfg store.Config, opts ReviewOptio
 		jobWindow = func() time.Duration { return serviceReviewWindow(deadline) }
 	}
 
-	if len(candidates) > 0 {
-		bindHome(0)
+	if len(candidates) > 0 && !bindHome(0, "") {
+		return review.Result{}, review.ErrEndpointProbeBlocked
 	}
 	for i := 0; i < len(candidates); i++ {
 		candidate := candidates[i]
@@ -244,16 +345,21 @@ func executeReviewPasses(ctx context.Context, cfg store.Config, opts ReviewOptio
 		resolved, err := resolve(candidate)
 		if err != nil {
 			markFailed(candidate)
+			if probeGate != nil {
+				probeGate.Release(candidate)
+			}
 			if nextIdx := nextHealthyCandidate(i); nextIdx >= 0 && ctx.Err() == nil {
-				failoverWait += time.Since(phaseStart)
-				if opts.OnFailover != nil {
-					opts.OnFailover(candidate, err)
+				if admitted, ok := admitFailover(nextIdx); ok {
+					failoverWait += time.Since(phaseStart)
+					if opts.OnFailover != nil {
+						opts.OnFailover(candidate, err)
+					}
+					bindHome(nextIdx, admitted)
+					fmt.Fprintf(stderr, "warning: pool @%s member %s unavailable (%s); failing over to %s\n",
+						poolKey, candidate, llm.SanitizeErrorText(err.Error()), candidates[nextIdx])
+					i = nextIdx - 1
+					continue
 				}
-				bindHome(nextIdx)
-				fmt.Fprintf(stderr, "warning: pool @%s member %s unavailable (%s); failing over to %s\n",
-					poolKey, candidate, llm.SanitizeErrorText(err.Error()), candidates[nextIdx])
-				i = nextIdx - 1
-				continue
 			}
 			res := review.Result{Model: candidate, ModelSource: activeSource, Usage: cumulativeUsage, ActiveTime: activeTime}
 			if opts.shareTimeout {
@@ -391,31 +497,45 @@ func executeReviewPasses(ctx context.Context, cfg store.Config, opts ReviewOptio
 						overflowFailed = append(overflowFailed, endpoint)
 					}
 				}
-				// Only report failures here when continuing to a new pass.
-				// The caller records all endpoints of the terminal pass.
-				nextIdx := nextHealthyCandidate(i)
-				if opts.OnFailover != nil && (!homeFailed || nextIdx >= 0) {
+				if probeGate != nil {
 					for _, endpoint := range overflowFailed {
-						opts.OnFailover(endpoint, failures[endpoint])
+						probeGate.Release(endpoint)
+					}
+					if homeFailed {
+						probeGate.Release(candidate)
 					}
 				}
+				// Only report failures here when continuing to a new pass.
+				// The caller records all endpoints of the terminal pass.
 				if !homeFailed && len(overflowFailed) > 0 {
+					if opts.OnFailover != nil {
+						for _, endpoint := range overflowFailed {
+							opts.OnFailover(endpoint, failures[endpoint])
+						}
+					}
 					failoverWait += time.Since(phaseStart)
 					phaseStart = time.Now()
 					fmt.Fprintf(stderr, "warning: pool @%s overflow member %s failed (%s); continuing on %s\n",
 						poolKey, strings.Join(overflowFailed, ", "), llm.SanitizeErrorText(err.Error()), candidate)
 					continue
 				}
-				if nextIdx >= 0 {
-					failoverWait += time.Since(phaseStart)
-					if homeFailed && opts.OnFailover != nil {
-						opts.OnFailover(candidate, homeCause)
+				if nextIdx := nextHealthyCandidate(i); nextIdx >= 0 {
+					if admitted, ok := admitFailover(nextIdx); ok {
+						failoverWait += time.Since(phaseStart)
+						if opts.OnFailover != nil {
+							for _, endpoint := range overflowFailed {
+								opts.OnFailover(endpoint, failures[endpoint])
+							}
+							if homeFailed {
+								opts.OnFailover(candidate, homeCause)
+							}
+						}
+						bindHome(nextIdx, admitted)
+						fmt.Fprintf(stderr, "warning: pool @%s member %s failed (%s); failing over to %s\n",
+							poolKey, candidate, llm.SanitizeErrorText(err.Error()), candidates[nextIdx])
+						i = nextIdx - 1
+						break
 					}
-					bindHome(nextIdx)
-					fmt.Fprintf(stderr, "warning: pool @%s member %s failed (%s); failing over to %s\n",
-						poolKey, candidate, llm.SanitizeErrorText(err.Error()), candidates[nextIdx])
-					i = nextIdx - 1
-					break
 				}
 			}
 			return res, err

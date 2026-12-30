@@ -147,6 +147,7 @@ type runningAttempt struct {
 	endpointConfig  store.Config // Resolve shorthand against the provider selected at dispatch.
 	selection       string
 	admissionGens   map[string]uint64 // Monotonic breaker generations captured at request admission.
+	initialLease    policy.ProbeLease // Initial single-candidate half-open probe lease claimed at dispatch, if any.
 	obsoleteAt      time.Time         // First observation superseding this worker, never its exit time.
 	stopAfterHold   bool
 	awaitingHandoff bool
@@ -575,6 +576,82 @@ func (e *Engine) recordEndpointAuth(key string, success bool) {
 func (e *Engine) recordEndpointLimit(key string, err error) {
 	if e.breakers.RecordLimit(key, err, e.clock.Now()) {
 		e.send(func() { e.decideAndDispatch(nil) })
+	}
+}
+
+type engineProbeController struct {
+	engine       *Engine
+	cfg          store.Config
+	attemptID    string
+	mu           sync.Mutex
+	initialLease policy.ProbeLease
+}
+
+func (e *Engine) newEndpointProbeController(cfg store.Config, attemptID string, initial policy.ProbeLease) review.EndpointProbeController {
+	return &engineProbeController{
+		engine:       e,
+		cfg:          cfg,
+		attemptID:    attemptID,
+		initialLease: initial,
+	}
+}
+
+func (c *engineProbeController) Admit(endpoint string) review.EndpointAdmission {
+	key := breakerKeyFor(c.cfg, endpoint)
+	adm := c.engine.breakers.AdmitEndpoint(key, c.attemptID, c.engine.clock.Now())
+	if adm.Allowed {
+		c.mu.Lock()
+		if c.initialLease.Endpoint == key {
+			c.initialLease = policy.ProbeLease{}
+		}
+		c.mu.Unlock()
+	}
+	return review.EndpointAdmission{
+		Allowed:    adm.Allowed,
+		Probing:    adm.Lease.Valid(),
+		Generation: adm.Generation,
+	}
+}
+
+func (c *engineProbeController) Release(endpoint string, generation uint64) {
+	key := breakerKeyFor(c.cfg, endpoint)
+	lease := policy.ProbeLease{
+		Endpoint:   key,
+		AttemptID:  c.attemptID,
+		Generation: generation,
+	}
+	c.mu.Lock()
+	if c.initialLease.Endpoint == key && c.initialLease.Generation == generation {
+		c.initialLease = policy.ProbeLease{}
+	}
+	c.mu.Unlock()
+	if c.engine.breakers.ReleaseProbeLease(lease) {
+		c.engine.send(func() { c.engine.decideAndDispatch(nil) })
+	}
+}
+
+func (c *engineProbeController) ReleaseInitial(keepEndpoint string) {
+	keepKey := ""
+	if keepEndpoint != "" {
+		keepKey = breakerKeyFor(c.cfg, keepEndpoint)
+	}
+	c.mu.Lock()
+	initial := c.initialLease
+	if !initial.Valid() || (keepKey != "" && initial.Endpoint == keepKey) {
+		c.mu.Unlock()
+		return
+	}
+	c.initialLease = policy.ProbeLease{}
+	c.mu.Unlock()
+	if c.engine.breakers.ReleaseProbeLease(initial) {
+		c.engine.send(func() { c.engine.decideAndDispatch(nil) })
+	}
+}
+
+func (c *engineProbeController) RecordValidatedTurn(endpoint string, generation uint64) {
+	key := breakerKeyFor(c.cfg, endpoint)
+	if c.engine.breakers.RecordValidatedTurnSuccess(key, generation, c.engine.clock.Now()) {
+		c.engine.send(func() { c.engine.decideAndDispatch(nil) })
 	}
 }
 

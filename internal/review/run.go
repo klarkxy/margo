@@ -242,6 +242,37 @@ func runAgent(ctx context.Context, client agent.Streamer, cfg agent.RunConfig, i
 	}
 	observeAuth, _ := ctx.Value(endpointAuthKey{}).(func(string, bool))
 	observeLimit, _ := ctx.Value(endpointLimitKey{}).(func(string, error))
+	probeGate := EndpointProbeFromContext(ctx)
+	if probeGate != nil {
+		endpoint := strings.TrimSpace(cfg.CheckpointModel)
+		if endpoint == "" {
+			endpoint = strings.TrimSpace(cfg.Model)
+		}
+		prevBeforeTurn := cfg.BeforeTurn
+		cfg.BeforeTurn = func(turnCtx context.Context) (func(bool), error) {
+			var prevRelease func(bool)
+			if prevBeforeTurn != nil {
+				var err error
+				prevRelease, err = prevBeforeTurn(turnCtx)
+				if err != nil {
+					return nil, err
+				}
+			}
+			gateRelease, err := probeGate.AcquireTurn(turnCtx, endpoint)
+			if err != nil {
+				if prevRelease != nil {
+					prevRelease(false)
+				}
+				return nil, err
+			}
+			return func(validated bool) {
+				gateRelease(validated)
+				if prevRelease != nil {
+					prevRelease(validated)
+				}
+			}, nil
+		}
+	}
 	if observeAuth == nil && observeLimit == nil {
 		return agent.Run(ctx, client, cfg, initial)
 	}
@@ -418,6 +449,18 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		opts.Language = "zh"
 	}
 	opts.Plan = normalizePlan(opts.Plan)
+	if probeGate := EndpointProbeFromContext(ctx); probeGate != nil {
+		home := opts.checkpointEndpoint()
+		if home != "" && !probeGate.IsAdmitted(home) {
+			adm := probeGate.Admit(home)
+			if !adm.Allowed && !opts.Priority {
+				return Result{}, ErrEndpointProbeBlocked
+			}
+			if adm.Allowed && adm.Probing {
+				defer probeGate.Release(home)
+			}
+		}
+	}
 	if opts.Artifacts != nil && opts.Artifacts.Dir != "" {
 		// A reused directory may contain approval from a previous run.
 		// An early failure or a run without a planner cannot replace it.
