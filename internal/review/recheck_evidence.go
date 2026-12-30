@@ -514,7 +514,7 @@ func runRecheckWithCheckpoint(
 	defer wrapUp.Close()
 	var retryErr error
 	baseToolset := toolset
-	forceLowEffort := false
+	streamBreakerRetry := false
 
 	for attempt := 0; ; attempt++ {
 		slotPrio := priorityFanout
@@ -552,7 +552,7 @@ func runRecheckWithCheckpoint(
 			report.Model = ""
 			slot.report(&report)
 			effort := opts.stageEffort(slot.Effort, stageRecheck)
-			if forceLowEffort {
+			if streamBreakerRetry && !agent.EffortScopedCache(slot.Client, slot.Model) {
 				effort = capWorkerRetryEffort(effort)
 			}
 			obs.SetModel(slotMetricsModel(slot), effort, slot.spilled)
@@ -723,8 +723,8 @@ func runRecheckWithCheckpoint(
 		if ownsTurn {
 			resetFailedRecheck(cp, attemptErr, report.Stats)
 		}
-		if shouldStepDownWorkerRetryEffort(attemptErr) {
-			forceLowEffort = true
+		if isStreamBreakerRetry(attemptErr) {
+			streamBreakerRetry = true
 		}
 		if logger != nil {
 			logger.Log("worker_retry", map[string]any{
@@ -732,7 +732,7 @@ func runRecheckWithCheckpoint(
 				"max_retries":       opts.WorkerRetries,
 				"delay_ms":          delay.Milliseconds(),
 				"model":             slot.Name,
-				"effort_stepped_dn": forceLowEffort,
+				"effort_stepped_dn": streamBreakerRetry && !agent.EffortScopedCache(slot.Client, slot.Model),
 				"error":             llm.SanitizeErrorText(attemptErr.Error()),
 			})
 		}

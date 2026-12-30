@@ -174,6 +174,7 @@ type HTTPError struct {
 	RetryAfterAt time.Time
 
 	chatCacheKeyRejected        bool
+	chatCacheKeyUnsupported     bool
 	chatReasoningEffortRejected bool
 	responsesReasoningRejected  bool
 	anthropicThinkingRejected   bool

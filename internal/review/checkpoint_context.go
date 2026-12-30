@@ -157,6 +157,12 @@ func (cp *Checkpoint) refreshMessages(common CommonPrompts, opts Options) bool {
 			continue
 		}
 		refresh(turn.Messages)
+		if len(turn.WrapUpCauses) == 0 {
+			if inferred := inferLegacyWrapUpCauses(turn.Messages, turn.BaseHistoryLen); len(inferred) > 0 {
+				turn.WrapUpCauses = inferred
+				cp.InProgressAgents[name] = turn
+			}
+		}
 		// A v7 recheck task can itself contain raw/long thread replies.
 		if name == "recheck" && len(opts.Input.Prior) > 0 && turn.BaseHistoryLen >= 0 && turn.BaseHistoryLen < len(turn.Messages) {
 			task := turn.Messages[turn.BaseHistoryLen]
@@ -211,19 +217,72 @@ func restoredPlannerHistory(opts Options, common CommonPrompts, tools []agent.To
 	return nil, false
 }
 
+func legacyWrapUpCause(text string) string {
+	switch text {
+	case defaultPeerWrapUpMessage:
+		return "peer_sibling"
+	case defaultSoftBudgetWrapUpMessage, directionOutputMessage:
+		return "soft_output"
+	case defaultSoftTimeWrapUpMessage, surveyTimeMessage:
+		return "soft_time"
+	case legacyReviewerTurnMessage, legacySurveyTurnMessage, surveyTurnMessage:
+		return "soft_turn"
+	case surveySecondTurnMessage:
+		return "soft_turn_final"
+	default:
+		return ""
+	}
+}
+
 // Older snapshots predate explicit attempt-only part markers. Only recognize
-// our exact inline soft messages after real tool results, never user input.
+// our exact inline soft messages on an uncommitted trailing user tool turn so
+// already-completed historical turns keep their cached prefix intact.
 func stripLegacyWrapUp(messages []llm.Message) {
-	for i, msg := range messages {
-		n := len(msg.Parts)
-		if msg.Role != "user" || n < 2 || msg.Parts[0].ToolResult == nil || msg.Parts[n-1].Kind != llm.PartText {
+	if len(messages) == 0 {
+		return
+	}
+	i := len(messages) - 1
+	msg := messages[i]
+	if msg.Role != "user" || len(msg.Parts) < 2 || msg.Parts[0].ToolResult == nil {
+		return
+	}
+	n := len(msg.Parts)
+	for n >= 2 && msg.Parts[n-1].Kind == llm.PartText && legacyWrapUpCause(msg.Parts[n-1].Text) != "" {
+		n--
+	}
+	if n < len(msg.Parts) {
+		messages[i].Parts = msg.Parts[:n:n]
+	}
+}
+
+// inferLegacyWrapUpCauses recovers WrapUpCauses from preserved historical
+// tool-result turns on legacy checkpoints that predate explicit WrapUpCauses,
+// preventing duplicate soft reminders on resume. Plain user messages,
+// inherited prefix messages before baseHistoryLen, and the trailing message
+// are excluded.
+func inferLegacyWrapUpCauses(messages []llm.Message, baseHistoryLen int) []string {
+	if len(messages) < 2 {
+		return nil
+	}
+	start := max(0, baseHistoryLen)
+	if start >= len(messages)-1 {
+		return nil
+	}
+	var causes []string
+	for _, msg := range messages[start : len(messages)-1] {
+		if msg.Role != "user" || len(msg.Parts) < 2 || msg.Parts[0].ToolResult == nil {
 			continue
 		}
-		switch msg.Parts[n-1].Text {
-		case defaultPeerWrapUpMessage, defaultSoftBudgetWrapUpMessage, defaultSoftTimeWrapUpMessage, legacyReviewerTurnMessage, surveyTimeMessage, legacySurveyTurnMessage, surveyTurnMessage, surveySecondTurnMessage, directionOutputMessage:
-			messages[i].Parts = msg.Parts[: n-1 : n-1]
+		for _, p := range msg.Parts[1:] {
+			if p.Kind != llm.PartText {
+				continue
+			}
+			if cause := legacyWrapUpCause(p.Text); cause != "" && !slices.Contains(causes, cause) {
+				causes = append(causes, cause)
+			}
 		}
 	}
+	return causes
 }
 
 func (cp *Checkpoint) setOwner(in *source.ReviewInput) {
