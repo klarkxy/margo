@@ -55,8 +55,8 @@ func ClassifyPR(key state.PRKey, pr gh.PR, err error) ProbedPR {
 	case "closed":
 		return ProbedPR{State: ProbeClosed, Reason: "confirmed_closed", Pull: pr.Pull()}
 	case "open":
-		if pr.HeadSHA != "" {
-			return ProbedPR{State: ProbeOpen, Reason: "confirmed_open", Pull: pr.Pull()}
+		if pull := pr.Pull(); pull.ValidOpen() {
+			return ProbedPR{State: ProbeOpen, Reason: "confirmed_open", Pull: pull}
 		}
 	}
 	return ProbedPR{State: ProbeUnknown, Reason: "invalid_state"}
