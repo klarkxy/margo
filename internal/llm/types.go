@@ -281,7 +281,7 @@ func (e *HTTPError) Retryable() bool {
 	if e == nil || e.IsQuotaExhausted() {
 		return false
 	}
-	return e.StatusCode == 429 || e.StatusCode >= 500
+	return e.StatusCode == 408 || e.StatusCode == 429 || e.StatusCode >= 500
 }
 
 // RequestError is a permanent failure to send a model request, such as
@@ -410,7 +410,7 @@ func (e *StreamError) Retryable() bool {
 		case "server_error", "api_error", "overloaded_error", "internal_error",
 			"service_unavailable", "rate_limit_exceeded", "rate_limit_error", "rate_limit",
 			"timeout", "bad_gateway", "gateway_timeout", "stream_error",
-			"500", "502", "503", "504", "429":
+			"500", "502", "503", "504", "429", "408":
 			return true
 		}
 	}
