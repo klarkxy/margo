@@ -267,7 +267,8 @@ func (e *Engine) currentRun(pr *prState, v *PRView) *RunStatus {
 	case v.Reason == policy.ReasonAlreadyReviewed:
 		if v.Last == nil || s.Latest != nil && s.Latest.Outcome == state.OutcomeSucceeded ||
 			e.me != "" && (legacyUntagged(v.Last) && v.Last.Outcome == state.OutcomeSucceeded ||
-				v.Head != "" && !strings.EqualFold(v.Last.Head, v.Head) && (legacyUntagged(v.Last) || e.currentOwner(pr, v.Last))) {
+				v.Head != "" && (legacyUntagged(v.Last) || e.currentOwner(pr, v.Last)) &&
+					(!strings.EqualFold(v.Last.Head, v.Head) || e.book.CoveredHeads(pr.key)[strings.ToLower(v.Head)])) {
 			s.State = "done"
 		}
 	case v.Action == policy.ActionIdle:

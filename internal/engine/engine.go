@@ -164,26 +164,28 @@ type runningAttempt struct {
 }
 
 type prState struct {
-	refreshChecks       bool
-	rechecks            []followup.Recheck
-	recovery            *recoveryPlan
-	observationSeq      uint64
-	explicitProbeSeq    uint64
-	verificationPending bool
-	verificationReason  string
-	lastProbe           time.Time
-	probeRetry          probeRetry
-	preflight           *preparedPull
-	cleanup             *closeCleanup
-	key                 state.PRKey
-	title               string
-	htmlURL             string
-	obs                 *policy.Observation
-	gen                 uint64
-	checks              *policy.Checks
-	checksSha           string
-	checksHeldUntil     time.Time
-	checksCancel        context.CancelFunc
+	refreshChecks           bool
+	rechecks                []followup.Recheck
+	recovery                *recoveryPlan
+	observationSeq          uint64
+	explicitProbeSeq        uint64
+	verificationPending     bool
+	verificationReason      string
+	lastProbe               time.Time
+	probeRetry              probeRetry
+	preflight               *preparedPull
+	fastNoOpCheckedHead     string
+	fastNoOpCheckedBaseline string
+	cleanup                 *closeCleanup
+	key                     state.PRKey
+	title                   string
+	htmlURL                 string
+	obs                     *policy.Observation
+	gen                     uint64
+	checks                  *policy.Checks
+	checksSha               string
+	checksHeldUntil         time.Time
+	checksCancel            context.CancelFunc
 
 	requestOrigin  *pullVersion // in-process identity until a CLI request has a verified login
 	runs           runIndex
