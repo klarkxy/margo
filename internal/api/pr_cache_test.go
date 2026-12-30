@@ -267,3 +267,56 @@ func TestPRCacheRejectsInvalidRequest(t *testing.T) {
 		}
 	}
 }
+
+func TestPRCacheMultiColonModelAndZeroInputTurns(t *testing.T) {
+	cache := filepath.Join(t.TempDir(), "cache")
+	t.Cleanup(store.SetCacheDirForTest(cache))
+	run := filepath.Join(cache, "logs", "multi-colon")
+	if err := os.MkdirAll(run, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	model := "ft:gpt-4o-mini:acme:review:abc123"
+	payload := `{"schema_version":"` + review.MetricsSchemaVersion + `","agents":[` +
+		`{"kind":"reviewer","model":"` + model + `","turns":2,"prompt_reuse":{"first":{"input":100,"cache_read":40}}},` +
+		`{"kind":"reviewer","model":"` + model + `","turns":3,"prompt_reuse":{}},` +
+		`{"kind":"survey","model":"` + model + `","turns":1,"prompt_reuse":{}}` +
+		`]}`
+	if err := os.WriteFile(filepath.Join(run, "metrics.json"), []byte(payload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := prCacheStages(t.Context(), run)
+	if len(got) != 1 || got[0] != (PRCacheStage{Kind: "reviewer", Model: model, Turns: 5, Input: 100, Read: 40, FirstInput: 100, FirstRead: 40}) {
+		t.Fatalf("stages = %+v", got)
+	}
+}
+
+func TestPRCacheMixedCaseJournalPRIncludedInSummary(t *testing.T) {
+	e := enginetest.New(t, enginetest.Options{NoAutoStart: true})
+	key := state.NewPRKey("acme", "app", 7)
+	when := e.Clock.Now().Add(-time.Hour)
+	for _, ev := range []state.AttemptEvent{
+		{Ev: state.EvStarted, At: when, ID: "mixed-case", PR: "Acme/App#7", Head: "abc", Trigger: "manual", Login: "me"},
+		{Ev: state.EvFinished, At: when.Add(time.Second), ID: "mixed-case", PR: "Acme/App#7", Outcome: state.OutcomeSucceeded,
+			Usage: &state.Usage{UncachedInput: 20, CacheRead: 80}},
+	} {
+		if err := e.Store.AppendAttempt(ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.Watcher.Results = append(e.Watcher.Results, enginetest.PullResult(key.FullName(), key.Owner, key.Repo))
+	e.Start()
+	e.ReleasePoll()
+
+	h := NewServer(Backend{Engine: e.Engine, StateDir: e.Dir, Config: func() (store.Config, error) { return e.Cfg, nil }})
+	h.addr, h.token = "localhost:1234", "test"
+	c := NewClient("http://"+h.addr, h.token)
+	c.http = &http.Client{Transport: &prCacheTransport{h: h}}
+
+	sum, err := c.PRCache(t.Context(), key, "")
+	if err != nil {
+		t.Fatalf("summary err=%v", err)
+	}
+	if sum.Attempts != 1 || sum.Reported != 1 || sum.Input != 100 || sum.Read != 80 {
+		t.Fatalf("mixed-case PR missing from summary: %+v", sum)
+	}
+}

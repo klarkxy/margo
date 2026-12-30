@@ -197,7 +197,7 @@ func readPRCacheMetrics(ctx context.Context, dir string) []byte {
 
 // Only export known stage kinds and model IDs, never free-form labels,
 // agent names, direction text or the contents of individual cache drops.
-var prCacheModelID = regexp.MustCompile(`^[[:alnum:]][[:alnum:]._+-]*(/[[:alnum:]][[:alnum:]._+-]*)*(:[[:alnum:]][[:alnum:]._+-]*)?$`)
+var prCacheModelID = regexp.MustCompile(`^[[:alnum:]][[:alnum:]._+-]*(/[[:alnum:]][[:alnum:]._+-]*)*(:[[:alnum:]][[:alnum:]._+-]*)*$`)
 
 func prCacheStages(ctx context.Context, dir string) []PRCacheStage {
 	data := readPRCacheMetrics(ctx, dir)
@@ -237,9 +237,6 @@ func prCacheStages(ctx context.Context, dir string) []PRCacheStage {
 			input += b.Input
 			read += b.Read
 		}
-		if input == 0 {
-			continue
-		}
 		key := group{a.Kind, a.Model}
 		i, ok := index[key]
 		if !ok {
@@ -262,5 +259,11 @@ func prCacheStages(ctx context.Context, dir string) []PRCacheStage {
 		s.GrowthInput += p.Growth.Input
 		s.GrowthRead += p.Growth.Read
 	}
-	return stages
+	filtered := stages[:0]
+	for _, st := range stages {
+		if st.Input > 0 {
+			filtered = append(filtered, st)
+		}
+	}
+	return filtered
 }
