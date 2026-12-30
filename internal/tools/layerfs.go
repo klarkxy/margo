@@ -173,6 +173,10 @@ func isDependencyTimeout(ctx context.Context, err error) bool {
 	if err == nil || layerfs.IsCode(err, "NotFound") || layerfs.IsCode(err, "InvalidInput") || errors.Is(err, errSkippedBinary) {
 		return false
 	}
+	var opErr *layerfs.OpError
+	if errors.As(err, &opErr) {
+		return opErr.Source == layerfs.TimeoutCall && errors.Is(opErr.Err, context.DeadlineExceeded)
+	}
 	return errors.Is(err, context.DeadlineExceeded)
 }
 

@@ -235,8 +235,9 @@ func (c *Client) Probe(ctx context.Context) error {
 	return c.probe(ctx, false)
 }
 
-// ProbeStrict probes LayerFS without reading or writing non-strict timeout
-// negative-cache entries so strict mode always performs a live check.
+// ProbeStrict probes LayerFS under a separate strict cache key that never
+// caches timeout failures, so strict mode never skips probing on a cached
+// non-strict timeout.
 func (c *Client) ProbeStrict(ctx context.Context) error {
 	return c.probe(ctx, true)
 }

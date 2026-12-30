@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -316,5 +317,53 @@ func TestSnapshotSyncTimeoutAttribution(t *testing.T) {
 	}
 	if opErr.Op != "probe" || opErr.Source != layerfs.TimeoutSync || opErr.Limit != 30*time.Millisecond {
 		t.Fatalf("unexpected sync_timeout OpError: %+v", opErr)
+	}
+}
+
+func TestSnapshotNonStrictWriterLockOSErrorNotMisclassifiedAsLockWait(t *testing.T) {
+	fakeSnapshots(t)
+	opts := snapshotRange(t)
+	opts.FSBackend = "layerfs"
+	opts.LayerFS.SyncTimeout = "5s"
+
+	// Prime cache to get the exact index path, then replace the .lock path with
+	// a directory so flock.TryLockContext fails immediately with an OS error.
+	warmInput, warmCleanup, err := Prepare(t.Context(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	warmCleanup()
+
+	cacheDir, err := store.CacheDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	matches, err := filepath.Glob(filepath.Join(cacheDir, "layerfs-index", "repo_*.json"))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("expected 1 snapshot index file, got %v (err=%v)", matches, err)
+	}
+	lockPath := matches[0] + ".lock"
+	_ = os.Remove(lockPath)
+	if err := os.Mkdir(lockPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(lockPath) })
+
+	_, _, err = syncSnapshot(t.Context(), warmInput, PROptions{
+		FSBackend: "layerfs",
+		LayerFS:   layerfs.Config{SyncTimeout: "5s"},
+	})
+	if err == nil {
+		t.Fatal("expected writer_lock OS error when .lock is a directory")
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("non-timeout writer_lock OS error misclassified as context error: %v", err)
+	}
+	var opErr *layerfs.OpError
+	if errors.As(err, &opErr) && opErr.Source == layerfs.TimeoutLockWait {
+		t.Fatalf("non-timeout writer_lock OS error misclassified as lock_wait: %+v", opErr)
+	}
+	if !strings.Contains(err.Error(), "writer_lock") {
+		t.Fatalf("expected writer_lock attribution, got %q", err.Error())
 	}
 }

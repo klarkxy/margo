@@ -173,17 +173,18 @@ func openSnapshotCache(parent, ctx context.Context, input *ReviewInput, cfg laye
 	lockStart := time.Now()
 	ok, err := writer.TryLockContext(lockCtx, 25*time.Millisecond)
 	lockElapsed := time.Since(lockStart)
+	lockCtxErr := lockCtx.Err()
 	if lockCancel != nil {
 		lockCancel()
 	}
 	if err != nil {
-		if !strict && ctx.Err() == nil && lockCtx.Err() != nil {
+		if !strict && ctx.Err() == nil && errors.Is(lockCtxErr, context.DeadlineExceeded) {
 			return snapshotCache{}, nil, &layerfs.OpError{
 				Op:      "writer_lock",
 				Source:  layerfs.TimeoutLockWait,
 				Limit:   lockLimit,
 				Elapsed: lockElapsed,
-				Err:     lockCtx.Err(),
+				Err:     lockCtxErr,
 			}
 		}
 		return snapshotCache{}, nil, wrapSnapshotOpError(parent, ctx, "writer_lock", syncTimeout, lockElapsed, err)

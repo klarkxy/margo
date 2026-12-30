@@ -62,7 +62,7 @@ func doctorFS(ctx context.Context, w io.Writer, cfg store.Config) {
 	defer cancel()
 	client, err := layerfs.New(cfg.FS.LayerFS, "")
 	if err == nil {
-		err = client.Probe(ctx)
+		err = client.ProbeStrict(ctx)
 	}
 	if err != nil {
 		fmt.Fprintf(w, "fs: layerfs unavailable (falling back to local). Check fs.layerfs.command, args/WSL2 and the v2 store. %s\n", strings.Join(strings.Fields(err.Error()), " "))

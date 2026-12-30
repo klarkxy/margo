@@ -158,7 +158,18 @@ func TestLayerFSFallbackLatchThresholdResetAndCoverage(t *testing.T) {
 
 func TestLayerFSFallbackLatchExcludesNonTimeoutErrors(t *testing.T) {
 	dir, base, head := initLatchRepo(t)
-	var nextErr atomic.Value
+	var errMu sync.Mutex
+	var nextErr error
+	setErr := func(err error) {
+		errMu.Lock()
+		nextErr = err
+		errMu.Unlock()
+	}
+	getErr := func() error {
+		errMu.Lock()
+		defer errMu.Unlock()
+		return nextErr
+	}
 	var skippedBinary atomic.Bool
 
 	snap := &layerfs.Snapshot{
@@ -176,10 +187,8 @@ func TestLayerFSFallbackLatchExcludesNonTimeoutErrors(t *testing.T) {
 			if skippedBinary.Load() && a[1] == "grep" {
 				return `{"items":[],"skipped_binary":1}`, nil
 			}
-			if v := nextErr.Load(); v != nil {
-				if err, ok := v.(error); ok && err != nil {
-					return "", err
-				}
+			if err := getErr(); err != nil {
+				return "", err
 			}
 			return "", errors.New("unexpected")
 		}),
@@ -195,7 +204,7 @@ func TestLayerFSFallbackLatchExcludesNonTimeoutErrors(t *testing.T) {
 		&layerfs.Error{Code: "Busy"},
 		&layerfs.Error{Code: "Busy"},
 	} {
-		nextErr.Store(errVal)
+		setErr(errVal)
 		_, _ = b.ReadHead(t.Context(), "a.go")
 		if snap.FallbackLatched() {
 			t.Fatalf("non-timeout error %v tripped fallback latch", errVal)
@@ -212,6 +221,23 @@ func TestLayerFSFallbackLatchExcludesNonTimeoutErrors(t *testing.T) {
 	skippedBinary.Store(false)
 	if snap.FallbackLatched() {
 		t.Fatal("skipped_binary grep fallback tripped latch")
+	}
+
+	// Sub-context caller_deadline (e.g. QuickPeeker 5s budget shorter than 15s
+	// call_timeout) must fall back for that peek without latching the snapshot.
+	setErr(&layerfs.OpError{
+		Op:      "tool_read",
+		Source:  layerfs.TimeoutCaller,
+		Elapsed: 5 * time.Second,
+		Err:     context.DeadlineExceeded,
+	})
+	for range 3 {
+		if line, ok := b.(codefs.QuickPeeker).PeekFirstNonBlankLine(t.Context(), "a.go", false); !ok || line != "package p" {
+			t.Fatalf("peek fallback failed: (%q, %v)", line, ok)
+		}
+	}
+	if snap.FallbackLatched() {
+		t.Fatal("sub-context TimeoutCaller peek timeout tripped fallback latch")
 	}
 
 	// Caller cancellation and caller deadline must never trip latch.

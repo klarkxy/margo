@@ -212,7 +212,7 @@ func TestProbeNegativeTimeoutCacheNoSpinAndStrictIsolation(t *testing.T) {
 		return mode.Load().(string)
 	})
 
-	c, err := OpenExisting(Config{Command: "fake-layerfs", CallTimeout: "250ms"}, t.TempDir())
+	c, err := OpenExisting(Config{Command: "fake-layerfs", CallTimeout: "500ms"}, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -297,7 +297,7 @@ func TestProbeStrictTimeoutNotCachedAndWaiterRecovers(t *testing.T) {
 		return "ok"
 	})
 
-	c, err := OpenExisting(Config{Command: "fake-layerfs", CallTimeout: "250ms"}, t.TempDir())
+	c, err := OpenExisting(Config{Command: "fake-layerfs", CallTimeout: "500ms"}, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -364,12 +364,21 @@ func TestProbeCallerDeadlineAndCancelDoNotPoisonCache(t *testing.T) {
 			waiterErrCh <- c.Probe(t.Context())
 		}()
 
-		leaderErr := <-leaderErrCh
-		if !errors.Is(leaderErr, context.DeadlineExceeded) || IsCallTimeout(leaderErr) {
-			t.Fatalf("expected leader caller_deadline (not call_timeout), got %v", leaderErr)
+		select {
+		case leaderErr := <-leaderErrCh:
+			if !errors.Is(leaderErr, context.DeadlineExceeded) || IsCallTimeout(leaderErr) {
+				t.Fatalf("expected leader caller_deadline (not call_timeout), got %v", leaderErr)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("leader caller_deadline probe hung")
 		}
-		if waiterErr := <-waiterErrCh; waiterErr != nil {
-			t.Fatalf("waiter should recover after leader caller deadline, got %v", waiterErr)
+		select {
+		case waiterErr := <-waiterErrCh:
+			if waiterErr != nil {
+				t.Fatalf("waiter should recover after leader caller deadline, got %v", waiterErr)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("waiter hung or spun after leader caller deadline")
 		}
 	})
 
@@ -398,11 +407,21 @@ func TestProbeCallerDeadlineAndCancelDoNotPoisonCache(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 		cancel()
 
-		if leaderErr := <-leaderErrCh; !errors.Is(leaderErr, context.Canceled) {
-			t.Fatalf("expected leader context.Canceled, got %v", leaderErr)
+		select {
+		case leaderErr := <-leaderErrCh:
+			if !errors.Is(leaderErr, context.Canceled) {
+				t.Fatalf("expected leader context.Canceled, got %v", leaderErr)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("leader canceled probe hung")
 		}
-		if waiterErr := <-waiterErrCh; waiterErr != nil {
-			t.Fatalf("waiter should recover after leader cancellation, got %v", waiterErr)
+		select {
+		case waiterErr := <-waiterErrCh:
+			if waiterErr != nil {
+				t.Fatalf("waiter should recover after leader cancellation, got %v", waiterErr)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("waiter hung or spun after leader cancellation")
 		}
 	})
 }
