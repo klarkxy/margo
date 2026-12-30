@@ -271,6 +271,7 @@ func Command(ctx context.Context, dir string, args ...string) (*exec.Cmd, error)
 	all = append(all, args...)
 	cmd := exec.CommandContext(ctx, "git", all...)
 	proc.HideWindow(cmd)
+	cmd.WaitDelay = proc.DefaultWaitDelay
 	cmd.Env = append(os.Environ(), "GIT_LFS_SKIP_SMUDGE=1")
 	cmd.Env = append(cmd.Env, credentialEnv(ctx, cache, dir, isNetworkGitSubcommand(args))...)
 	return cmd, nil
@@ -423,6 +424,7 @@ var resolveCloneToken = func(ctx context.Context) string {
 		}
 		cmd := exec.CommandContext(ctx, "gh", "auth", "token", "--hostname", "github.com", "--user", user)
 		proc.HideWindow(cmd)
+		cmd.WaitDelay = proc.DefaultWaitDelay
 		if out, err := perf.Output(ctx, cmd); err == nil {
 			return strings.TrimSpace(string(out))
 		}
@@ -436,6 +438,7 @@ var resolveCloneToken = func(ctx context.Context) string {
 	}
 	cmd := exec.CommandContext(ctx, "gh", "auth", "token")
 	proc.HideWindow(cmd)
+	cmd.WaitDelay = proc.DefaultWaitDelay
 	if out, err := perf.Output(ctx, cmd); err == nil {
 		return strings.TrimSpace(string(out))
 	}

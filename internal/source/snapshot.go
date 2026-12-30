@@ -152,6 +152,9 @@ func syncSnapshot(parent context.Context, input *ReviewInput, opts PROptions) (*
 	if err != nil {
 		return nil, nil, err
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	if err := c.save(); err != nil {
 		return nil, nil, err
 	}
@@ -437,8 +440,15 @@ func (c *snapshotCache) publish(ctx context.Context, ancestor, sha, name string)
 	if err := c.Call(ctx, nil, nil, "branch", "fork", c.project, staging, from); err != nil {
 		return err
 	}
-	defer c.Call(ctx, nil, nil, "branch", "remove", c.project, staging)
+	defer func() {
+		rmCtx, rmCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = c.Call(rmCtx, nil, nil, "branch", "remove", c.project, staging)
+		rmCancel()
+	}()
 	if err := c.importTree(ctx, ancestor, sha, staging); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	err := c.Call(ctx, nil, nil, "branch", "fork", c.project, name, staging)
