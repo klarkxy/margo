@@ -31,6 +31,10 @@ type WorkbenchPull struct {
 	Review ReviewState `json:"review"`
 }
 
+func canceledRun(c *engine.RunStatus) bool {
+	return c != nil && c.LastFailure.Canceled() && (c.Latest == nil || c.Latest.ID == c.LastFailure.ID || c.Latest.Canceled())
+}
+
 // DescribePull is also used when a newer draft snapshot arrives independently
 // of the pull list. A publication receipt must be reconciled even after a push.
 func DescribePull(v engine.PRView, d *store.DraftSummary) ReviewState {
@@ -54,6 +58,14 @@ func DescribePull(v engine.PRView, d *store.DraftSummary) ReviewState {
 		r.State = "closed"
 	case st == "publish":
 		r.State, r.Attention = "failed", "publish"
+	case st == "failed" && canceledRun(v.Current):
+		r.Reason = string(policy.ReasonCanceled)
+		switch {
+		case d != nil && d.Status == store.DraftOpen:
+			r.State, r.Attention = "draft", "draft"
+		case d != nil && d.Status == store.DraftPosted:
+			r.State = "done"
+		}
 	case st == "failed":
 		r.State, r.Attention = "failed", "failed"
 	case d != nil && d.Status == store.DraftOpen:
