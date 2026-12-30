@@ -336,12 +336,19 @@ func scrollPage(fn func()) ui.Element {
 
 // Formatting ----------------------------------------------------------------
 
+func (a *App) nowTime() time.Time {
+	if a != nil && a.now != nil {
+		return a.now()
+	}
+	return time.Now()
+}
+
 // relTime renders a time relative to now, in the window's language.
 func (a *App) relTime(t time.Time) string {
 	if t.IsZero() {
 		return ""
 	}
-	now := time.Now()
+	now := a.nowTime()
 	d := now.Sub(t)
 	if d < 0 {
 		return a.Tf("time.in", fmtDuration(-d))

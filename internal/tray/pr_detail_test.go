@@ -350,14 +350,15 @@ func TestPRDetailStateTransitionsUpdateSections(t *testing.T) {
 
 func TestPRDetailKeySensitivity(t *testing.T) {
 	a := newTestApp(sampleClient())
-	now := time.Now()
+	cur := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	a.now = func() time.Time { return cur }
 	d := &prDetails{key: "example/chat#7", opened: map[string]*bool{}}
 	at := &engine.AttemptView{
 		ID:        "att-live",
 		Stage:     "thinking",
 		Model:     "model-a",
-		StartedAt: now,
-		StageAt:   now,
+		StartedAt: cur,
+		StageAt:   cur,
 	}
 	st := prDetailState{
 		ok: true,
@@ -389,7 +390,8 @@ func TestPRDetailKeySensitivity(t *testing.T) {
 		t.Fatal("timelineKey did not change when Online flipped")
 	}
 
-	// Recent worker rows with an expanded row include relative-time text in the digest.
+	// Recent worker rows with a fixed expanded liveRow refresh their digest only
+	// when wall-clock advancement changes the formatted relative timestamp.
 	a.snap.Online = true
 	a.snap.LiveLoaded = true
 	a.snap.LiveErr = nil
@@ -398,7 +400,7 @@ func TestPRDetailKeySensitivity(t *testing.T) {
 		AttemptID: "att-recent",
 		PR:        "example/chat#7",
 		State:     review.WorkerDone,
-		UpdatedAt: now.Add(-30 * time.Second),
+		UpdatedAt: cur.Add(-30 * time.Second),
 	}}
 	recentSt := prDetailState{
 		ok: true,
@@ -408,18 +410,43 @@ func TestPRDetailKeySensitivity(t *testing.T) {
 			View: engine.PRView{
 				Last: &engine.AttemptView{
 					ID:         "att-recent",
-					FinishedAt: now.Add(-10 * time.Second),
+					FinishedAt: cur.Add(-10 * time.Second),
 				},
 			},
 		},
 		detail: d,
 	}
-	kRecentCollapsed := a.liveKey(recentSt)
+	kCollapsed0 := a.liveKey(recentSt)
 	d.liveRow = "worker-att-recent-w-recent"
-	kRecentExpanded := a.liveKey(recentSt)
-	if !kRecentExpanded.recent || kRecentExpanded.digest == kRecentCollapsed.digest {
-		t.Fatalf("expected expanded recent liveKey to include relative timestamp in digest: collapsed=%+v expanded=%+v",
-			kRecentCollapsed, kRecentExpanded)
+	kExpanded0 := a.liveKey(recentSt)
+	if !kExpanded0.recent {
+		t.Fatalf("expected recent liveKey to be active: %+v", kExpanded0)
+	}
+
+	// Advancing within the same relative-time bucket (30s -> 40s, still "justNow")
+	// must keep the digest stable.
+	cur = cur.Add(10 * time.Second)
+	kExpandedSameBucket := a.liveKey(recentSt)
+	if kExpandedSameBucket != kExpanded0 {
+		t.Fatalf("expected expanded recent liveKey to stay stable within same relTime bucket: before=%+v after=%+v",
+			kExpanded0, kExpandedSameBucket)
+	}
+
+	// Advancing across the 1-minute boundary (40s -> 70s, "justNow" -> "1m") with
+	// d.liveRow unchanged must invalidate the digest.
+	cur = cur.Add(30 * time.Second)
+	kExpandedNextBucket := a.liveKey(recentSt)
+	if !kExpandedNextBucket.recent || kExpandedNextBucket.liveRow != kExpanded0.liveRow || kExpandedNextBucket.digest == kExpanded0.digest {
+		t.Fatalf("expected expanded recent liveKey digest to change when relTime advances with fixed liveRow: before=%+v after=%+v",
+			kExpanded0, kExpandedNextBucket)
+	}
+
+	// When collapsed (d.liveRow == ""), the same clock advancement must not churn the digest.
+	d.liveRow = ""
+	kCollapsedAfter := a.liveKey(recentSt)
+	if kCollapsedAfter != kCollapsed0 {
+		t.Fatalf("expected collapsed recent liveKey to stay stable when relTime advances: before=%+v after=%+v",
+			kCollapsed0, kCollapsedAfter)
 	}
 }
 

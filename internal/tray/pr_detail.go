@@ -435,6 +435,7 @@ func (a *App) liveKey(st prDetailState) prLiveKey {
 		workers   []review.LiveWorker
 		at        *engine.AttemptView
 	)
+	now := a.nowTime()
 	if it.Kind == kindRunning {
 		running = true
 		at = it.View.Running
@@ -443,7 +444,7 @@ func (a *App) liveKey(st prDetailState) prLiveKey {
 			workers = a.attemptWorkers(it.Key, at.ID)
 			plan = a.attemptPlan(it.Key, at.ID)
 		}
-	} else if last := it.View.Last; last != nil && last.ID != "" && !last.FinishedAt.IsZero() && time.Since(last.FinishedAt) <= 90*time.Second {
+	} else if last := it.View.Last; last != nil && last.ID != "" && !last.FinishedAt.IsZero() && now.Sub(last.FinishedAt) <= 90*time.Second {
 		workers = a.attemptWorkers(it.Key, last.ID)
 		if len(workers) > 0 {
 			recent = true
@@ -468,7 +469,6 @@ func (a *App) liveKey(st prDetailState) prLiveKey {
 	if at != nil {
 		h.writeString(at.Stage)
 		h.writeString(at.Model)
-		now := time.Now()
 		if !at.StartedAt.IsZero() && !at.StartedAt.After(now) {
 			h.writeUint64(uint64(now.Sub(at.StartedAt) / time.Second))
 			if at.StageAt.After(at.StartedAt) && !at.StageAt.After(now) {
@@ -600,7 +600,7 @@ func (a *App) prDetail(key string) {
 		if it, ok := a.selectedPR(); ok && it.Key == key && !a.snap.isRemoved(it) {
 			if it.Kind == kindRunning && it.View.Running != nil && it.View.Running.ID != "" {
 				needLive = true
-			} else if last := it.View.Last; last != nil && last.ID != "" && !last.FinishedAt.IsZero() && time.Since(last.FinishedAt) <= 90*time.Second {
+			} else if last := it.View.Last; last != nil && last.ID != "" && !last.FinishedAt.IsZero() && a.nowTime().Sub(last.FinishedAt) <= 90*time.Second {
 				needLive = true
 			}
 		}
@@ -688,7 +688,7 @@ func (a *App) prDetail(key string) {
 				it, d := st.it, st.detail
 				if it.Kind == kindRunning {
 					a.liveReview(it, d)
-				} else if last := it.View.Last; last != nil && last.ID != "" && !last.FinishedAt.IsZero() && time.Since(last.FinishedAt) <= 90*time.Second {
+				} else if last := it.View.Last; last != nil && last.ID != "" && !last.FinishedAt.IsZero() && a.nowTime().Sub(last.FinishedAt) <= 90*time.Second {
 					if workers := a.attemptWorkers(it.Key, last.ID); len(workers) > 0 {
 						a.collapsible("recent", a.T("stream.recent"), d.expanded("recent"), func() {
 							a.directionRows(d, last.ID, nil, workers, false)
@@ -750,7 +750,7 @@ func (a *App) liveReview(it PRItem, d *prDetails) {
 	if at.Usage != nil && at.Usage.Total() > 0 {
 		tokens = at.Usage.Total()
 	}
-	now := time.Now()
+	now := a.nowTime()
 	ui.Row().Style(fillW, s.Wrap(true), s.Align(s.Center), s.Gap(sp3), s.Margin(sp3, 0, sp1, 0)).Children(func() {
 		ui.Text(a.T("pr.live")).Style(s.FontSize(fsSection), s.FontWeight(s.Semibold))
 		switch {
