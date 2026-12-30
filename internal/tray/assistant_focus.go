@@ -99,6 +99,12 @@ func (a *App) focusLabel(f assistant.Focus) string {
 		return a.T("nav.usage")
 	case f.Area == "settings":
 		key := "set." + f.Section
+		for _, g := range a.sections() {
+			if g.id == f.Section && g.title != "" {
+				key = g.title
+				break
+			}
+		}
 		if _, ok := catalog[key]; ok {
 			return a.T("nav.settings") + "  ·  " + a.T(key)
 		}

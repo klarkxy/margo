@@ -247,8 +247,7 @@ func TestCancelPostingRevertsDirectScopeEditsAndKeepsMidPreviewInput(t *testing.
 	f.preview = api.WatchPreview{Login: "reviewer", RequiresConfirmation: true, InventoryVersion: "inv-1", UnknownCountsKnown: true}
 	a, tt := newWindow(t, f)
 	// Removing a skip rule widens auto-post scope and must capture rollback.
-	a.navigate(PageRepos)
-	a.repos.tab = 1
+	a.jumpSettings("rules")
 	syncFrame(a, tt)
 	click(t, tt, a.T("common.remove"))
 	// Simulate an unrelated UI edit made while preview is in flight.

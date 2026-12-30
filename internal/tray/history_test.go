@@ -276,12 +276,12 @@ func TestHistoryFooterFollowsQueueScope(t *testing.T) {
 	if a.isBusy("history") || !a.prs.history.checked.IsZero() || tt.HasText(a.T("pr.history")) {
 		t.Fatal("queue shortcut requested or offered historical rows")
 	}
-	click(t, tt, scopeButton(a, queueFailed))
+	pickStatus(t, tt, a, scopeButton(a, queueFailed))
 	framesUntil(t, tt, func() bool { return !a.isBusy("history") })
 	if !a.prs.showHistory() || !tt.HasText(a.Tf("history.failedRead", f.err.Error())) {
 		t.Fatal("returning to All did not load history and show its footer")
 	}
-	click(t, tt, scopeButton(a, queueFailed))
+	pickStatus(t, tt, a, scopeButton(a, queueFailed))
 	if a.prs.scope != queueFailed || tt.HasText(f.err.Error()) {
 		t.Fatal("history footer leaked into the failed queue")
 	}

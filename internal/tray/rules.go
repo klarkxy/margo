@@ -24,6 +24,7 @@ type ruleEditor struct {
 	resultConfig              *store.Config
 	errorText                 string
 	preview                   api.WatchPreview
+	previewSeq                uint64
 }
 type draggedRule int
 
@@ -81,103 +82,6 @@ func (a *App) rulesView() {
 	authorSig := bindSignal(a, &e.author)
 
 	scrollPage(func() {
-		sectionTitle(a.T("rule.ordered"), func() { infoTip(a.T("rule.orderHint")) })
-		ui.Dynamic(func() {
-			a.watch()
-			if len(cfg.Routes) == 0 {
-				muted(a.T("rule.noRules"))
-				return
-			}
-			ui.Column().Style(fillW).Children(func() {
-				for j, rule := range cfg.Routes {
-					idx := j
-					cur := rule
-					dragOver := ui.NewSignal(false)
-					row := ui.Row().Key(idx).Style(
-						fillW, s.Gap(sp2), s.Padding(sp2, 0), s.Align(s.Center),
-						s.BorderWidth(0, 0, 1, 0), s.BorderColor(colDivider),
-						s.When(dragOver, s.Background(colAccentSoft)),
-					)
-					row.OnDragOver(func(_ draggedRule, over bool) {
-						dragOver.Set(over)
-					}).OnDrop(func(source draggedRule, _ ui.Point) {
-						dragOver.Set(false)
-						a.changeSetting(func() {
-							moveItem(cfg.Routes, int(source), idx)
-						})
-					}).Children(func() {
-						ui.Text(fmt.Sprintf("%02d", idx+1)).
-							Style(s.TextColor(s.Palette.TextMuted), s.Padding(sp2), s.Cursor(s.CursorGrab)).
-							Drag(draggedRule(idx)).Tooltip(a.T("rule.move"))
-						ui.Column().Style(grow1, s.Gap(sp1)).Children(func() {
-							ui.Text(fallback(cur.Name, a.T("rule.unnamed"))).Style(s.FontWeight(s.Semibold), s.SingleLine(true))
-							summary := a.ruleSummary(cur)
-							muted(summary).Style(s.MaxLines(2)).Tooltip(summary)
-							if previous := shadowedAction(cfg.Routes, idx); previous >= 0 {
-								ui.Text(a.Tf("insight.masked", previous+1)).Style(fillW, s.TextColor(s.Palette.Warning), s.FontSize(fsSmall))
-							}
-						})
-						if len(cfg.Routes) > 1 {
-							plainIcon(a.T("rule.up"), "chevron-up", func() {
-								a.changeSetting(func() {
-									moveItem(cfg.Routes, idx, idx-1)
-								})
-							}).Disabled(idx == 0)
-							plainIcon(a.T("rule.down"), "chevron-down", func() {
-								a.changeSetting(func() {
-									moveItem(cfg.Routes, idx, idx+1)
-								})
-							}).Disabled(idx == len(cfg.Routes)-1)
-						}
-						actionButton(a.T("common.edit"), func() {
-							a.editRule(idx)
-						})
-						dangerButton(a.T("common.remove"), func() {
-							if idx < len(cfg.Routes) {
-								a.changeSetting(func() {
-									cfg.Routes = slices.Delete(cfg.Routes, idx, idx+1)
-								})
-							}
-						})
-					})
-				}
-			})
-		})
-
-		sectionTitle(a.T("rule.people"), func() {
-			ui.Spacer()
-			actionButton(a.T("rule.addPerson"), func() {
-				a.editPerson(-1)
-			})
-		})
-		ui.Dynamic(func() {
-			a.watch()
-			if len(cfg.People) == 0 {
-				muted(a.T("rule.noPeople"))
-				return
-			}
-			ui.Column().Style(fillW, s.Gap(sp1)).Children(func() {
-				for j, p := range cfg.People {
-					idx := j
-					person := p
-					ui.Row().Key("person"+person.Login).Style(fillW, s.Gap(sp3), s.Align(s.Center)).Children(func() {
-						ui.Text("@" + person.Login).Style(grow1)
-						muted(person.Model + "  " + person.Effort)
-						actionButton(a.T("common.edit"), func() {
-							a.editPerson(idx)
-						})
-						dangerButton(a.T("common.remove"), func() {
-							if idx < len(cfg.People) {
-								a.changeSetting(func() {
-									cfg.People = slices.Delete(cfg.People, idx, idx+1)
-								})
-							}
-						})
-					})
-				}
-			})
-		})
-
 		sectionTitle(a.T("rule.test"), func() { infoTip(a.T("rule.testHint")) })
 		ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Center)).Children(func() {
 			ui.TextInput(refSig).Placeholder(a.T("rule.ref")).Label(a.T("rule.ref")).Style(grow1).OnChange(func() {
@@ -219,7 +123,108 @@ func (a *App) rulesView() {
 		})
 	})
 
-	a.ruleDialogs()
+	a.rulePreviewDialog()
+	ui.OnCleanup(func() {
+		e.previewSeq++
+		e.showPreview = false
+	})
+}
+
+func (a *App) orderedRules() {
+	cfg := &a.cfg.work
+	ui.Dynamic(func() {
+		a.watch()
+		if len(cfg.Routes) == 0 {
+			muted(a.T("rule.noRules"))
+			return
+		}
+		ui.Column().Style(fillW).Children(func() {
+			for j, rule := range cfg.Routes {
+				idx := j
+				cur := rule
+				dragOver := ui.NewSignal(false)
+				row := ui.Row().Key(idx).Style(
+					fillW, s.Gap(sp2), s.Padding(sp2, 0), s.Align(s.Center),
+					s.BorderWidth(0, 0, 1, 0), s.BorderColor(colDivider),
+					s.When(dragOver, s.Background(colAccentSoft)),
+				)
+				row.OnDragOver(func(_ draggedRule, over bool) {
+					dragOver.Set(over)
+				}).OnDrop(func(source draggedRule, _ ui.Point) {
+					dragOver.Set(false)
+					a.changeSetting(func() { moveItem(cfg.Routes, int(source), idx) })
+				}).Children(func() {
+					ui.Text(fmt.Sprintf("%02d", idx+1)).
+						Style(s.TextColor(s.Palette.TextMuted), s.Padding(sp2), s.Cursor(s.CursorGrab)).
+						Drag(draggedRule(idx)).Tooltip(a.T("rule.move"))
+					ui.Column().Style(grow1, s.Gap(sp1)).Children(func() {
+						ui.Text(fallback(cur.Name, a.T("rule.unnamed"))).Style(s.FontWeight(s.Semibold), s.SingleLine(true))
+						summary := a.ruleSummary(cur)
+						muted(summary).Style(s.MaxLines(2)).Tooltip(summary)
+						if previous := shadowedAction(cfg.Routes, idx); previous >= 0 {
+							ui.Text(a.Tf("insight.masked", previous+1)).Style(fillW, s.TextColor(s.Palette.Warning), s.FontSize(fsSmall))
+						}
+					})
+					if len(cfg.Routes) > 1 {
+						plainIcon(a.T("rule.up"), "chevron-up", func() {
+							a.changeSetting(func() { moveItem(cfg.Routes, idx, idx-1) })
+						}).Disabled(idx == 0)
+						plainIcon(a.T("rule.down"), "chevron-down", func() {
+							a.changeSetting(func() { moveItem(cfg.Routes, idx, idx+1) })
+						}).Disabled(idx == len(cfg.Routes)-1)
+					}
+					actionButton(a.T("common.edit"), func() {
+						a.editRule(idx)
+					})
+					dangerButton(a.T("common.remove"), func() {
+						if idx < len(cfg.Routes) {
+							a.changeSetting(func() {
+								cfg.Routes = slices.Delete(cfg.Routes, idx, idx+1)
+							})
+						}
+					})
+				})
+			}
+		})
+	})
+
+}
+func (a *App) peopleEditor() {
+	cfg := &a.cfg.work
+	sectionTitle(a.T("rule.people"), func() {
+		ui.Spacer()
+		actionButton(a.T("rule.addPerson"), func() {
+			a.editPerson(-1)
+		})
+	})
+	ui.Dynamic(func() {
+		a.watch()
+		if len(cfg.People) == 0 {
+			muted(a.T("rule.noPeople"))
+			return
+		}
+		ui.Column().Style(fillW, s.Gap(sp1)).Children(func() {
+			for j, p := range cfg.People {
+				idx := j
+				person := p
+				ui.Row().Key("person"+person.Login).Style(fillW, s.Gap(sp3), s.Align(s.Center)).Children(func() {
+					ui.Text("@" + person.Login).Style(grow1)
+					muted(person.Model + "  " + person.Effort)
+					actionButton(a.T("common.edit"), func() {
+						a.editPerson(idx)
+					})
+					dangerButton(a.T("common.remove"), func() {
+						if idx < len(cfg.People) {
+							a.changeSetting(func() {
+								cfg.People = slices.Delete(cfg.People, idx, idx+1)
+							})
+						}
+					})
+				})
+			}
+		})
+	})
+
 }
 
 func (a *App) ruleDialogs() {
@@ -229,12 +234,11 @@ func (a *App) ruleDialogs() {
 
 	ui.Watch(func() bool {
 		a.watch()
-		return (e.edit || e.person || e.showPreview) && e.rev != a.cfg.revision
+		return (e.edit || e.person) && e.rev != a.cfg.revision
 	}, func(stale, _ bool) {
 		if stale {
 			e.edit = false
 			e.person = false
-			e.showPreview = false
 			a.bump()
 		}
 	})
@@ -250,13 +254,17 @@ func (a *App) ruleDialogs() {
 				{store.RouteActionSkip, a.ruleAction("skip")},
 				{"", a.ruleAction("")},
 			})
+			ui.Show(func() bool {
+				a.watch()
+				return len(r.Repos)+len(r.Authors)+len(r.Who) == 0
+			}, func() { muted(a.T("rule.matchesRest")) })
 		})
+		optBoolLabel(a, a.T("field.auto"), a.T("rule.postHint"), &r.AutoPost, a.T("rule.inherit"))
 		a.modelField("rule.model", a.T("field.model"), &r.Model, cfg.Model)
 		effortField(a, &r.Effort, cfg.Effort)
 		intensityField(a, &r.Intensity, cfg.Intensity)
 		planField(a, &r.Plan, cfg.Plan)
-		optText(a, "rule.timeout", a.T("field.timeout"), a.T("field.duration"), &r.Timeout, cfg.Timeout)
-		optBool(a, a.T("field.auto"), "", &r.AutoPost, cfg.Watch.AutoPost)
+		optText(a, "rule.timeout", a.T("field.timeout"), a.T("field.timeoutHelp"), &r.Timeout, "")
 		ruleErr := ui.NewMemo(func() string {
 			a.watch()
 			if err := store.ValidateRoutes([]store.RouteConfig{*r}, cfg.Pools); err != nil {
@@ -305,6 +313,21 @@ func (a *App) ruleDialogs() {
 		}
 	})
 
+	a.rulePreviewDialog()
+	ui.OnCleanup(func() {
+		e.previewSeq++
+		e.showPreview = false
+	})
+}
+
+func (a *App) rulePreviewDialog() {
+	e := &a.repos.rule
+	ui.Watch(func() bool { a.watch(); return e.showPreview && e.rev != a.cfg.revision }, func(stale, _ bool) {
+		if stale {
+			e.showPreview = false
+			a.bump()
+		}
+	})
 	previewOpen := bindSignal(a, &e.showPreview)
 	ui.Watch(previewOpen.Get, func(v, prev bool) {
 		if !v && prev && e.showPreview {
@@ -349,13 +372,20 @@ func (a *App) ruleDialogs() {
 }
 
 func (a *App) previewRules() {
+	e := &a.repos.rule
 	cfg, rev := cloneConfig(a.cfg.work), a.cfg.revision
+	e.previewSeq++
+	seq := e.previewSeq
+	originPage, originTab := Page(a.page), a.repos.tab
 	var p api.WatchPreview
 	a.query("rule.preview", func(ctx context.Context) error {
 		var err error
 		p, err = a.client.PreviewWatch(ctx, cfg, rev)
 		return err
 	}, func(err error) {
+		if e.previewSeq != seq || Page(a.page) != originPage || (originPage == PageRepos && a.repos.tab != originTab) {
+			return
+		}
 		if err != nil {
 			a.toast(a.configErrorText(err))
 			return
@@ -364,7 +394,6 @@ func (a *App) previewRules() {
 			a.toast(a.T("rule.changed"))
 			return
 		}
-		e := &a.repos.rule
 		e.showPreview, e.preview, e.rev = true, p, rev
 	})
 }
@@ -417,6 +446,11 @@ func init() {
 		"rule.ordered":   {"审查规则", "Review rules", "レビュールール"},
 		"rule.orderHint": {"从上到下匹配。仅覆盖配置的规则继续匹配，首个审查或跳过动作决定结果。", "Rules run in order. Overrides continue matching until the first review or skip decision.", "上から順に適用し、設定の上書き後も最初のレビューまたはスキップまで照合します。"},
 		"rule.any":       {"任意 PR", "Any PR", "すべての PR"},
+
+		"rule.matchesRest": {"未设置匹配条件（匹配任意 PR）", "No match conditions (matches any PR)", "一致条件なし（すべての PR に一致）"},
+		"rule.inherit":     {"继承", "Inherit", "継承"},
+		"rule.postHint":    {"优先使用匹配规则中最先指定的值，再看单仓设置和全局设置。可用 PR 试算查看结果。", "The first matching rule that sets this value takes precedence, followed by the repository and global settings. Check a PR to see the result.", "一致したルールで最初に指定された値、リポジトリ設定、全体設定の順で決まります。PR で結果を確認できます。"},
+
 		"rule.move":      {"拖动调整顺序", "Drag to reorder", "ドラッグして並べ替え"},
 		"rule.up":        {"上移", "Move up", "上へ"},
 		"rule.down":      {"下移", "Move down", "下へ"},
@@ -426,7 +460,7 @@ func init() {
 		"rule.addPerson": {"添加人员", "Add person", "ユーザー追加"},
 		"rule.noPeople":  {"暂无个人覆盖配置", "No individual overrides", "ユーザー設定なし"},
 		"rule.author":    {"作者账号", "Author login", "作成者"},
-		"rule.test":      {"测试规则", "Test rules", "ルールのテスト"},
+		"rule.test":      {"规则试算", "Test rules", "ルールの試算"},
 		"rule.testHint":  {"使用当前草稿试算，不会触发审查。仅能从已发现的 PR 读取作者。", "Tests this draft without starting a review. Only known PRs supply an author.", "下書きのルールを確認します。既知の PR では作成者を自動取得します。"},
 		"rule.ref":       {"PR 链接或 owner/repo", "PR URL or owner/repo", "PR URL または owner/repo"},
 		"rule.run":       {"测试", "Test", "テスト"},
