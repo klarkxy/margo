@@ -159,10 +159,11 @@ type probeKey struct {
 	root    string
 	wsl     bool
 	managed bool
+	strict  bool
 	timeout time.Duration
 }
 
-func (c *Client) probeKey() probeKey {
+func (c *Client) probeKey(strict bool) probeKey {
 	var b strings.Builder
 	for _, a := range c.args {
 		fmt.Fprintf(&b, "%d:%s;", len(a), a)
@@ -174,6 +175,7 @@ func (c *Client) probeKey() probeKey {
 		root:    c.root,
 		wsl:     c.wsl,
 		managed: c.managed,
+		strict:  strict,
 		timeout: c.timeout,
 	}
 }
@@ -182,25 +184,73 @@ type probeResult struct {
 	done    chan struct{}
 	expires time.Time
 	err     error
+	cached  bool
 }
+
+var (
+	probeCacheTTL        = time.Minute
+	probeTimeoutCacheTTL = time.Minute
+	probeNow             = time.Now
+)
 
 var probes = struct {
 	sync.Mutex
 	entries map[probeKey]*probeResult
 }{entries: make(map[probeKey]*probeResult)}
 
-// Probe coalesces concurrent checks across reviews. A canceled leader must
-// not poison a later review's cache.
+func shouldCacheProbeResult(err error, strict bool) (bool, time.Duration) {
+	if err == nil {
+		return true, probeCacheTTL
+	}
+	if errors.Is(err, context.Canceled) {
+		return false, 0
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		if !strict && IsCallTimeout(err) {
+			return true, probeTimeoutCacheTTL
+		}
+		return false, 0
+	}
+	return true, probeCacheTTL
+}
+
+func wrapCallerContextErr(op string, elapsed time.Duration, err error) error {
+	var src TimeoutSource
+	if errors.Is(err, context.DeadlineExceeded) {
+		src = TimeoutCaller
+	}
+	return &OpError{
+		Op:      op,
+		Source:  src,
+		Elapsed: elapsed,
+		Err:     err,
+	}
+}
+
+// Probe coalesces concurrent checks across reviews. A canceled leader or caller
+// deadline must not poison a later review's cache. In non-strict mode, probe
+// call_timeout failures are negatively cached for 60s to avoid repeated startup
+// timeouts while LayerFS is unresponsive.
 func (c *Client) Probe(ctx context.Context) error {
-	key := c.probeKey()
+	return c.probe(ctx, false)
+}
+
+// ProbeStrict probes LayerFS without reading or writing non-strict timeout
+// negative-cache entries so strict mode always performs a live check.
+func (c *Client) ProbeStrict(ctx context.Context) error {
+	return c.probe(ctx, true)
+}
+
+func (c *Client) probe(ctx context.Context, strict bool) error {
+	key := c.probeKey(strict)
 	for {
 		if err := ctx.Err(); err != nil {
-			return err
+			return wrapCallerContextErr("probe", 0, err)
 		}
 		probes.Lock()
-		now := time.Now()
+		now := probeNow()
 		for k, p := range probes.entries {
-			if !p.expires.IsZero() && !now.Before(p.expires) {
+			if p.cached && !p.expires.IsZero() && !now.Before(p.expires) {
 				delete(probes.entries, k)
 			}
 		}
@@ -208,9 +258,9 @@ func (c *Client) Probe(ctx context.Context) error {
 			probes.Unlock()
 			select {
 			case <-ctx.Done():
-				return ctx.Err()
+				return wrapCallerContextErr("probe", 0, ctx.Err())
 			case <-p.done:
-				if errors.Is(p.err, context.Canceled) || errors.Is(p.err, context.DeadlineExceeded) {
+				if !p.cached {
 					continue
 				}
 				return p.err
@@ -219,21 +269,27 @@ func (c *Client) Probe(ctx context.Context) error {
 		p := &probeResult{done: make(chan struct{})}
 		probes.entries[key] = p
 		probes.Unlock()
-		p.err = c.check(ctx)
+
+		err := c.check(ctx)
+		cache, ttl := shouldCacheProbeResult(err, strict)
+
 		probes.Lock()
-		p.expires = time.Now().Add(time.Minute)
-		if errors.Is(p.err, context.Canceled) || errors.Is(p.err, context.DeadlineExceeded) {
+		p.err = err
+		p.cached = cache
+		if cache {
+			p.expires = probeNow().Add(ttl)
+		} else if probes.entries[key] == p {
 			delete(probes.entries, key)
 		}
 		close(p.done)
 		probes.Unlock()
-		return p.err
+		return err
 	}
 }
 
 func (c *Client) check(ctx context.Context) error {
 	var v struct{ Version string }
-	if err := c.Call(ctx, nil, &v, "--version"); err != nil {
+	if err := c.callOp(ctx, "probe", nil, &v, "--version"); err != nil {
 		return err
 	}
 	if !strings.HasPrefix(v.Version, "2.") {
@@ -241,7 +297,7 @@ func (c *Client) check(ctx context.Context) error {
 	}
 	if !c.managed {
 		var home struct{ State, Reason string }
-		if err := c.Call(ctx, nil, &home, "home", "get"); err != nil {
+		if err := c.callOp(ctx, "probe", nil, &home, "home", "get"); err != nil {
 			return err
 		}
 		if !strings.EqualFold(home.State, "ready") {
@@ -249,12 +305,12 @@ func (c *Client) check(ctx context.Context) error {
 		}
 		return nil
 	}
-	if err := c.Call(ctx, nil, nil, "home", "init"); err != nil {
+	if err := c.callOp(ctx, "probe", nil, nil, "home", "init"); err != nil {
 		return err
 	}
-	err := c.Call(ctx, nil, nil, "store", "create", "margo")
+	err := c.callOp(ctx, "probe", nil, nil, "store", "create", "margo")
 	if IsCode(err, "Exists") {
-		return c.Call(ctx, nil, nil, "store", "get", "margo")
+		return c.callOp(ctx, "probe", nil, nil, "store", "get", "margo")
 	}
 	return err
 }
@@ -525,7 +581,7 @@ func buildSSHRemoteTokens(remoteCmd []string, root string, extraArgs ...string) 
 // InitProject never passes the review checkout to LayerFS's recursive importer.
 func (c *Client) InitProject(ctx context.Context, project string) error {
 	if c.wsl {
-		return c.Call(ctx, nil, nil, "project", "init", project)
+		return c.callOp(ctx, "project_init", nil, nil, "project", "init", project)
 	}
 	if isContainerExec(c.command, c.args) {
 		containerIdx, envVars, _, ok := parseContainerExec(c.args)
@@ -539,7 +595,7 @@ func (c *Client) InitProject(ctx context.Context, project string) error {
 		cmdArgs = append(cmdArgs, "/bin/sh", "-c", remoteInitScript, "margo")
 		cmdArgs = append(cmdArgs, innerCmd...)
 		cmdArgs = append(cmdArgs, "project", "init", project)
-		return c.run(ctx, nil, nil, cmdArgs)
+		return c.run(ctx, "project_init", nil, nil, cmdArgs)
 	}
 	if isSSH(c.command, c.args) {
 		destIdx, ok := parseSSHExec(c.args)
@@ -557,7 +613,7 @@ func (c *Client) InitProject(ctx context.Context, project string) error {
 		cmdArgs := make([]string, 0, len(sshPrefix)+1)
 		cmdArgs = append(cmdArgs, sshPrefix...)
 		cmdArgs = append(cmdArgs, strings.Join(parts, " "))
-		return c.run(ctx, nil, nil, cmdArgs)
+		return c.run(ctx, "project_init", nil, nil, cmdArgs)
 	}
 	if c.IsRemote() {
 		return &Error{Code: "Unsupported", Message: "remote LayerFS project init requires WSL2, docker/podman exec, or ssh"}
@@ -567,7 +623,7 @@ func (c *Client) InitProject(ctx context.Context, project string) error {
 		return err
 	}
 	defer os.Remove(empty)
-	return c.Call(ctx, nil, nil, "project", "init", project, empty)
+	return c.callOp(ctx, "project_init", nil, nil, "project", "init", project, empty)
 }
 
 type limitedOutput struct {
@@ -584,7 +640,64 @@ func (b *limitedOutput) Write(p []byte) (int, error) {
 	return b.buf.Write(p)
 }
 
+func callOpFromArgs(args []string) string {
+	if len(args) == 0 {
+		return "call"
+	}
+	switch args[0] {
+	case "--version":
+		return "probe"
+	case "home":
+		return "probe"
+	case "store":
+		if len(args) >= 2 && args[1] == "compact" {
+			return "compact"
+		}
+		return "probe"
+	case "project":
+		if len(args) >= 2 && args[1] == "init" {
+			return "project_init"
+		}
+		return "project"
+	case "branch":
+		if len(args) >= 2 {
+			switch args[1] {
+			case "get", "fork", "remove":
+				return "branch_" + args[1]
+			}
+		}
+		return "branch"
+	case "file":
+		if len(args) >= 2 {
+			switch args[1] {
+			case "read":
+				return "tool_read"
+			case "grep", "glob":
+				return "tool_search"
+			case "history":
+				return "tool_history"
+			case "blame":
+				return "tool_blame"
+			case "apply", "write":
+				return "git_import"
+			}
+		}
+		return "file"
+	case "commit":
+		if len(args) >= 2 && args[1] == "diff" {
+			return "commit_diff"
+		}
+		return "commit"
+	default:
+		return "call"
+	}
+}
+
 func (c *Client) Call(ctx context.Context, stdin []byte, out any, args ...string) error {
+	return c.callOp(ctx, callOpFromArgs(args), stdin, out, args...)
+}
+
+func (c *Client) callOp(ctx context.Context, op string, stdin []byte, out any, args ...string) error {
 	if isSSH(c.command, c.args) {
 		destIdx, ok := parseSSHExec(c.args)
 		if !ok {
@@ -603,7 +716,7 @@ func (c *Client) Call(ctx context.Context, stdin []byte, out any, args ...string
 		cmdArgs := make([]string, 0, len(sshPrefix)+1)
 		cmdArgs = append(cmdArgs, sshPrefix...)
 		cmdArgs = append(cmdArgs, strings.Join(quoted, " "))
-		return c.run(ctx, stdin, out, cmdArgs)
+		return c.run(ctx, op, stdin, out, cmdArgs)
 	}
 	var cmdArgs []string
 	if c.wsl {
@@ -619,13 +732,17 @@ func (c *Client) Call(ctx context.Context, stdin []byte, out any, args ...string
 	}
 	cmdArgs = append(cmdArgs, args...)
 	cmdArgs = append(cmdArgs, "--json")
-	return c.run(ctx, stdin, out, cmdArgs)
+	return c.run(ctx, op, stdin, out, cmdArgs)
 }
 
-func (c *Client) run(ctx context.Context, stdin []byte, out any, cmdArgs []string) error {
-	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+func (c *Client) run(ctx context.Context, op string, stdin []byte, out any, cmdArgs []string) error {
+	if op == "" {
+		op = "call"
+	}
+	start := time.Now()
+	callCtx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
-	cmd := execCommandContext(ctx, c.command, cmdArgs...)
+	cmd := execCommandContext(callCtx, c.command, cmdArgs...)
 	proc.HideWindow(cmd)
 	cmd.WaitDelay = time.Second
 	if !c.wsl {
@@ -638,9 +755,19 @@ func (c *Client) run(ctx context.Context, stdin []byte, out any, cmdArgs []strin
 	stdout, stderr := limitedOutput{limit: 32 << 20}, limitedOutput{limit: 64 << 10}
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	cmd.Stdin = bytes.NewReader(stdin)
-	err := perf.Run(ctx, cmd)
-	if ctx.Err() != nil {
-		return fmt.Errorf("layerfs: %w", ctx.Err())
+	err := perf.Run(callCtx, cmd)
+	if callCtx.Err() != nil {
+		elapsed := time.Since(start)
+		if parentErr := ctx.Err(); parentErr != nil {
+			return wrapCallerContextErr(op, elapsed, parentErr)
+		}
+		return &OpError{
+			Op:      op,
+			Source:  TimeoutCall,
+			Limit:   c.timeout,
+			Elapsed: elapsed,
+			Err:     callCtx.Err(),
+		}
 	}
 	if stdout.overflow || stderr.overflow {
 		return &Error{Code: "Failed", Message: "CLI output exceeds limit"}

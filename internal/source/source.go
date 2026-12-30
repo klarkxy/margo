@@ -734,7 +734,19 @@ func prepareCommittedRange(ctx context.Context, dir string, opts PROptions) (*Re
 		if opts.FSBackend == "layerfs-strict" {
 			return nil, nil, fmt.Errorf("prepare LayerFS snapshot: %w", err)
 		}
-		logf("warning: LayerFS unavailable, using local worktree: %v", err)
+		if input != nil {
+			if gtErr := verifyGitTree(ctx, dir, input.Base, headSHA); gtErr == nil {
+				logf("warning: LayerFS unavailable, using git-tree: %v", err)
+				input.FS = tools.NewGitTreeBackend(dir, input.Base, headSHA, input.SensitivePaths())
+				return input, func() {}, nil
+			} else if ctx.Err() != nil {
+				return nil, nil, ctx.Err()
+			} else {
+				logf("warning: LayerFS unavailable (%v) and git-tree unavailable (%v), using local worktree", err, gtErr)
+			}
+		} else {
+			logf("warning: LayerFS unavailable, using local worktree: %v", err)
+		}
 	}
 	path, cleanup, err := addWorktree(ctx, dir, headSHA)
 	if err != nil {

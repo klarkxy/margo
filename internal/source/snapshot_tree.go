@@ -13,9 +13,11 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/klarkxy/margo/internal/gitx"
+	"github.com/klarkxy/margo/internal/layerfs"
 	"github.com/klarkxy/margo/internal/perf"
 	"github.com/klarkxy/margo/internal/tools"
 )
@@ -119,6 +121,7 @@ func (c *snapshotCache) treeChanges(ctx context.Context, ancestor, sha string) (
 }
 
 func (c *snapshotCache) importTree(ctx context.Context, ancestor, sha, branch string) error {
+	start := time.Now()
 	changes, err := c.treeChanges(ctx, ancestor, sha)
 	if err != nil || len(changes) == 0 {
 		return err
@@ -147,13 +150,25 @@ func (c *snapshotCache) importTree(ctx context.Context, ancestor, sha, branch st
 		_ = stdout.Close()
 		_ = mp.Wait()
 		if ctxErr != nil {
-			return ctxErr
+			var opErr *layerfs.OpError
+			if errors.As(applyErr, &opErr) {
+				return applyErr
+			}
+			var src layerfs.TimeoutSource
+			if errors.Is(ctxErr, context.DeadlineExceeded) {
+				src = layerfs.TimeoutCaller
+			}
+			return &layerfs.OpError{Op: "git_import", Source: src, Elapsed: time.Since(start), Err: ctxErr}
 		}
 		return applyErr
 	}
 	waitErr := mp.Wait()
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		return ctxErr
+		var src layerfs.TimeoutSource
+		if errors.Is(ctxErr, context.DeadlineExceeded) {
+			src = layerfs.TimeoutCaller
+		}
+		return &layerfs.OpError{Op: "git_import", Source: src, Elapsed: time.Since(start), Err: ctxErr}
 	}
 	return waitErr
 }
