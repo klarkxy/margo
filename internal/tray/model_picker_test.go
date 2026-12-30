@@ -1,6 +1,7 @@
 package tray
 
 import (
+	"context"
 	"reflect"
 	"slices"
 	"testing"
@@ -275,6 +276,172 @@ func TestModelPoolRejectsAliasesAndInvalidMembers(t *testing.T) {
 	click(t, tt, a.T("common.done"))
 	if !a.models.individualOpen || !tt.HasText(a.T("model.duplicateSetting")) || a.cfg.dirty() || f.called("save config") {
 		t.Fatal("canonical duplicate overwrote an existing model")
+	}
+}
+
+type unsuccessfulProbe struct{ *fakeClient }
+
+func (f unsuccessfulProbe) ProbeProvider(_ context.Context, name, model string) ([]store.DoctorResult, string, error) {
+	return []store.DoctorResult{
+		{Provider: name, Model: model, Protocol: store.ProtocolOpenAIChat, Error: "unavailable"},
+		{Provider: name, Model: model, Protocol: store.ProtocolAnthropic, SystemOK: true, CacheOK: true},
+	}, store.ProtocolOpenAIChat, nil
+}
+
+func TestModelProbeDoesNotPromoteFallbackProtocol(t *testing.T) {
+	f := modelTestClient()
+	a, tt := modelWindow(t, f)
+	a.client = unsuccessfulProbe{f}
+	click(t, tt, a.T("common.more"))
+	click(t, tt, a.T("model.test"))
+	focusModelInput(t, a, tt)
+	tt.Type("org/offline")
+	tt.Frame()
+	click(t, tt, a.T("model.run"))
+	framesUntil(t, tt, func() bool { return !a.isBusy("provider.probe") })
+	if !tt.HasText(a.T("model.testFailed")) || tt.HasText(a.T("model.testPassed")) || !tt.HasText("unavailable") {
+		t.Fatalf("failed probe displayed as usable: %q", tt.Texts())
+	}
+	if slices.Contains(a.modelOptions(true), "gateway/org/offline") || a.cfg.dirty() || f.called("save config") {
+		t.Fatal("failed probe promoted or selected the model")
+	}
+}
+
+func TestModelProviderSelectionAndProbe(t *testing.T) {
+	f := modelTestClient()
+	a, tt := modelWindow(t, f)
+	click(t, tt, a.T("common.more"))
+	click(t, tt, a.T("model.test"))
+	focusModelInput(t, a, tt)
+	tt.Type("org/untagged")
+	tt.Frame()
+	click(t, tt, a.T("model.run"))
+	framesUntil(t, tt, func() bool { return !a.isBusy("provider.probe") })
+	if !f.called("probe gateway org/untagged") || !tt.HasText(a.T("model.testPassed")) {
+		t.Fatalf("manual probe did not succeed: %q", tt.Texts())
+	}
+	click(t, tt, a.T("common.close"))
+	if !slices.Contains(a.modelOptions(true), "gateway/org/untagged") || a.cfg.dirty() || f.called("save config") {
+		t.Fatal("probe must only add a suggestion")
+	}
+	click(t, tt, a.T("field.model"))
+	click(t, tt, "gateway/org/untagged")
+	waitForApplied(t, a, tt)
+	if a.cfg.base.Model != "gateway/org/untagged" {
+		t.Fatal("probed model could not be selected")
+	}
+}
+
+func TestModelProviderOrder(t *testing.T) {
+	f := modelTestClient()
+	next := store.ProviderConfig{Name: "second", BaseURL: "https://second.example.org"}
+	f.config.Config.Providers = append(f.config.Config.Providers, next)
+	f.config.Config.Model = "alpha"
+	f.config.Config.Repos[0].Model = "//vendor/id"
+	a, tt := modelWindow(t, f)
+	before := cloneConfig(a.cfg.work)
+	for _, confirm := range []bool{false, true} {
+		name, ok := tt.Find(next.Name)
+		if !ok {
+			t.Fatal("second provider not shown")
+		}
+		menu, ok := tt.Find(a.T("common.more"))
+		if !ok {
+			t.Fatal("missing provider actions")
+		}
+		p := menu.Center()
+		p.Y = name.Center().Y
+		tt.ClickAt(p)
+		settleFrames(tt)
+		click(t, tt, a.T("model.prefer"))
+		if !tt.HasText(a.Tf("model.preferImpact", next.Name)) || f.called("save config") {
+			t.Fatal("provider change did not explain the new destination")
+		}
+		if !confirm {
+			click(t, tt, a.T("common.cancel"))
+			if !reflect.DeepEqual(a.cfg.work, before) {
+				t.Fatal("cancel changed routing")
+			}
+			continue
+		}
+		click(t, tt, a.T("common.confirm"))
+		waitForApplied(t, a, tt)
+		moveItem(before.Providers, 1, 0)
+		if !reflect.DeepEqual(a.cfg.base, before) || a.cfg.dirty() {
+			t.Fatal("provider order failed or model references changed")
+		}
+	}
+}
+
+func TestModelProviderOrderGuards(t *testing.T) {
+	f := modelTestClient()
+	a := newTestApp(f)
+	a.drain()
+	first := a.cfg.work.Providers[0]
+	second := store.ProviderConfig{Name: "second", BaseURL: "https://second.example.org"}
+	a.cfg.work.Providers = []store.ProviderConfig{first, second}
+	if a.providerChangeIssue([]store.ProviderConfig{second}) == "" {
+		t.Fatal("removed provider still used in a pool")
+	}
+	a.cfg.work.Pools["daily"] = store.PoolConfig{Models: []string{"alpha", "second/alpha"}}
+	if a.providerChangeIssue([]store.ProviderConfig{second, first}) != "model.providerConflict" {
+		t.Fatal("changing provider would duplicate a pool member")
+	}
+	a.cfg.work.Pools["daily"] = store.PoolConfig{Models: []string{"alpha"}}
+	a.cfg.work.Models = map[string]store.ModelSettings{"alpha": {}, "second/alpha": {}}
+	if a.providerChangeIssue([]store.ProviderConfig{second, first}) != "model.providerConflict" {
+		t.Fatal("changing provider would duplicate per-model settings")
+	}
+	a.cfg.work.Models = nil
+	first.Name = ""
+	a.cfg.work.Providers = []store.ProviderConfig{first}
+	a.cfg.work.Model = "second/upstream"
+	if a.providerChangeIssue([]store.ProviderConfig{first, second}) == "" {
+		t.Fatal("adding a provider captured an existing upstream ID")
+	}
+	a.cfg.work.Model = "//second/upstream"
+	if issue := a.providerChangeIssue([]store.ProviderConfig{first, second}); issue != "" {
+		t.Fatalf("escaped upstream ID prevented provider addition: %s", issue)
+	}
+	if a.providerChangeIssue([]store.ProviderConfig{second, first}) == "" {
+		t.Fatal("unnamed provider could move away from position zero")
+	}
+}
+
+func TestProviderChangeIssueDistinguishesSettingsAliasesAndPoolDuplicates(t *testing.T) {
+	f := modelTestClient()
+	f.config.Config.Providers = []store.ProviderConfig{
+		{Name: "gateway", BaseURL: "https://gw.invalid", Protocol: store.ProtocolOpenAIChat},
+		{Name: "second", BaseURL: "https://second.invalid", Protocol: store.ProtocolOpenAIChat},
+	}
+	f.config.Config.Model = "gateway/alpha"
+	f.config.Config.Pools = nil
+	f.config.Config.Models = map[string]store.ModelSettings{
+		"second/beta": {MaxConcurrency: 2},
+	}
+	a := newTestApp(f)
+	a.drain()
+	if got := a.providerChangeIssue(f.config.Config.Providers[:1]); got != "" {
+		t.Fatalf("unused per-model setting blocked provider removal: %q", got)
+	}
+
+	a.cfg.work.Models = map[string]store.ModelSettings{
+		"alpha":         {MaxOutput: 1000},
+		"//alpha":       {MaxOutput: 2000},
+		"second/alpha":  {MaxOutput: 3000},
+		" second/alpha": {MaxOutput: 4000},
+	}
+	swapped := []store.ProviderConfig{f.config.Config.Providers[1], f.config.Config.Providers[0]}
+	if got := a.providerChangeIssue(swapped); got != "model.providerConflict" {
+		t.Fatalf("collapsing alias groups returned %q, want model.providerConflict", got)
+	}
+
+	a.cfg.work.Models = nil
+	a.cfg.work.Pools = map[string]store.PoolConfig{
+		"legacy": {Models: []string{"missing/id", "alpha", "second/alpha"}},
+	}
+	if got := a.providerChangeIssue(swapped); got != "model.providerConflict" {
+		t.Fatalf("leading invalid pool member masked duplicate: %q", got)
 	}
 }
 

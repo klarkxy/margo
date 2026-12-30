@@ -359,7 +359,7 @@ func (f *fakeClient) ProviderModels(_ context.Context, name string, _ bool) ([]l
 
 func (f *fakeClient) ProbeProvider(_ context.Context, name, model string) ([]store.DoctorResult, string, error) {
 	f.record("probe " + name + " " + model)
-	return nil, model, nil
+	return []store.DoctorResult{{Provider: name, Model: model, Protocol: store.ProtocolOpenAIChat, SystemOK: true, ToolsOK: true}}, store.ProtocolOpenAIChat, nil
 }
 
 func cloneAssistantSnapshot(snap assistant.Snapshot) assistant.Snapshot {
