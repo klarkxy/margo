@@ -413,6 +413,7 @@ func (a *App) publish(s *Snapshot) []Event {
 			a.models.provider.testedModel = ""
 		}
 		a.snap = next
+		hadPendingSave := a.cfg.pendingSave != nil
 		if a.cfg.pendingSave == nil || a.currentAccount(next.accountEpoch) {
 			a.cfg.sync(next)
 		}
@@ -422,8 +423,13 @@ func (a *App) publish(s *Snapshot) []Event {
 				a.rememberBatchIDs()
 			}
 			a.resetAccountUI(next.login())
-		} else if previous.generation == 0 {
-			a.prs.history.account = next.login()
+		} else {
+			if previous.generation == 0 {
+				a.prs.history.account = next.login()
+			}
+			if hadPendingSave && a.cfg.pendingSave == nil && a.cfg.queued != nil && a.cfg.queued.epoch == next.accountEpoch {
+				a.flushConfigEdits()
+			}
 		}
 		a.syncBatch()
 	}

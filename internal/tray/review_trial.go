@@ -372,6 +372,9 @@ func (a *App) acceptTrial(t *reviewTrial) {
 		a.prs.manual.params.FollowAutoPost = false
 	} else {
 		a.cfg.work = cloneConfig(t.candidate)
+		a.cfg.manualDraft = true
+		a.cfg.inlineEdit = nil
+		a.cfg.queued = nil
 		a.cfg.saveErr = ""
 		a.repos.rule.showPreview = false
 		a.toast(a.T("guide.added"))

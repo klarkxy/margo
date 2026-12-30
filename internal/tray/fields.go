@@ -114,8 +114,7 @@ func selectChoice(a *App, label string, value *string, choices []choice) ui.Elem
 	selSig := bindValue(a, func() string { return labelFor(*value) })
 	return cuiChoice.Dropdown(label, labels, selSig).Style(grow1, s.MaxWidth(320)).OnChange(func() {
 		if i := slices.Index(labels, selSig.Peek()); i >= 0 {
-			*value = choices[i].value
-			a.bump()
+			a.changeSetting(func() { *value = choices[i].value })
 		}
 	})
 }
@@ -145,8 +144,7 @@ func (a *App) tokensField(key string, value *[]string, options []string) {
 	sig := bindStrings(a, value)
 	fieldRow(label, a.T("field.enter"), func() {
 		ui.TokenField(sig, options).Label(label).Key(key).Style(grow1).OnChange(func() {
-			*value = slices.Clone(sig.Peek())
-			a.bump()
+			a.changeSetting(func() { *value = slices.Clone(sig.Peek()) })
 		})
 	})
 }
@@ -164,18 +162,20 @@ func (a *App) budgetField(key string, value *int64, inherited int64) {
 	}
 	sig := bindValue(a, format)
 	fieldRow(a.T("field.tokens"), "", func() {
-		ui.TextInput(sig).Placeholder(a.Tf("common.defaultV", placeholder)).
-			Key(key).Label(a.T("field.tokens")).Style(grow1, s.MaxWidth(260)).
-			OnChange(func() {
-				txt := strings.TrimSpace(sig.Peek())
-				if txt == "" {
-					*value = 0
-					a.bump()
-				} else if n, err := strconv.ParseInt(txt, 10, 64); err == nil && n >= 0 {
-					*value = n
-					a.bump()
-				}
-			})
+		input := ui.TextInput(sig).Placeholder(a.Tf("common.defaultV", placeholder))
+		input.Key(key).Label(a.T("field.tokens")).Style(grow1, s.MaxWidth(260))
+		a.settingInput(input, func() {
+			txt := strings.TrimSpace(sig.Peek())
+			if txt == "" {
+				*value = 0
+				a.bump()
+			} else if n, err := strconv.ParseInt(txt, 10, 64); err == nil && n >= 0 {
+				*value = n
+				a.bump()
+			} else {
+				sig.Set(format())
+			}
+		})
 		resetMark(a, func() bool { a.watch(); return *value != 0 }, func() {
 			*value = 0
 			a.bump()
