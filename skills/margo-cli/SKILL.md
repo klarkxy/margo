@@ -193,7 +193,7 @@ margo config limits --per-hour 5 --per-day 30 --tokens-per-day 10M --json
 2. When writing version 1 by hand, set `"config_version": 1` and specify `routes`. Omitted or empty routes do not trigger automatic reviews.
 3. Unversioned files use legacy semantics. Use `margo config migrate --json` to inspect effective rules and exclusions without writing. Check the revision and planned backup before applying a conversion. The first typed save also backs up the original file. Restore the backup before downgrading.
 
-Deep-merge example (merge individual keys inside `watch` without wiping existing `watch.limits`/`watch.job_timeout`, and preserve `providers`/`pools`/`model`; omit `model` on a route to inherit global default or set an already-configured model/`@pool`):
+Deep-merge example (for new files or already-migrated version 1 files; for unversioned legacy files, run `margo config migrate --json`, review the output, and run `margo config migrate --apply --revision <revision>` to convert and back up first before merging — merge individual keys inside `watch` without wiping existing `watch.limits`/`watch.job_timeout`, and preserve `providers`/`pools`/`model`; omit `model` on a route to inherit global default or set an already-configured model/`@pool`):
 
 ```json
 {
