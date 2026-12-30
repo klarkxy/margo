@@ -5,7 +5,6 @@ import (
 	"slices"
 	"strings"
 
-	cuiChoice "github.com/ELY-Open-Source/CrychicUI/choice"
 	"github.com/ELY-Open-Source/CrychicUI/layout"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -172,53 +171,11 @@ func (a *App) repoDetailFor(name string) {
 					return len(store.RepoIndices(*cfg, name)) > 1 || !store.ValidRepoName(name)
 				}
 				ui.Show(dupOrInvalid, func() {
-					ui.Dynamic(func() {
-						a.watch()
-						ids := store.RepoIndices(*cfg, name)
-						ui.Column().Style(fillW, s.Gap(sp2)).Children(func() {
-							ui.Text(a.T("repo.duplicate")).Style(s.TextColor(s.Palette.Warning), fillW)
-							for _, idx := range ids {
-								i := idx
-								if i >= len(cfg.Repos) {
-									continue
-								}
-								r := cfg.Repos[i]
-								ui.Row().Key(i).Style(fillW, s.Gap(sp2), s.Align(s.Center)).Children(func() {
-									ui.Text(fmt.Sprintf("#%d   %s   %s   %s", i+1, r.Name, r.Model, a.overrideLabels(r))).Style(grow1)
-									dangerButton(a.T("common.remove"), func() {
-										if i < len(cfg.Repos) {
-											cfg.Repos = slices.Delete(cfg.Repos, i, i+1)
-											a.applyConfigEdits()
-											a.closeRepo()
-										}
-									})
-								})
-							}
-						})
-					})
+					ui.Text(a.T("repo.duplicate")).Style(s.TextColor(s.Palette.Warning), fillW)
+					actionButton(a.T("repo.scope"), func() { a.jumpWatchSettings(name) })
 				}, func() {
-					modeChoices := []choice{
-						{"", a.T("repo.follow")},
-						{store.RepoWatchInclude, a.T("repo.always")},
-						{store.RepoWatchExclude, a.T("repo.excluded")},
-					}
-					modeLabels := []string{modeChoices[0].label, modeChoices[1].label, modeChoices[2].label}
-					modeSig := bindValue(a, func() string {
-						cur := draft.EffectiveWatchMode()
-						for _, item := range modeChoices {
-							if item.value == cur {
-								return item.label
-							}
-						}
-						return modeLabels[0]
-					})
 					fieldRow(a.T("repo.mode"), "", func() {
-						cuiChoice.Dropdown(a.T("repo.mode"), modeLabels, modeSig).Style(grow1, s.MaxWidth(320)).OnChange(func() {
-							if i := slices.Index(modeLabels, modeSig.Peek()); i >= 0 {
-								draft.SetWatchMode(modeChoices[i].value)
-								a.bump()
-							}
-						})
+						actionButton(func() string { a.watch(); return a.watchModeLabel(draft.EffectiveWatchMode()) }, func() { a.jumpWatchSettings(name) }).Tooltip(a.T("repo.scope"))
 					})
 					optBool(a, a.T("field.auto"), a.T("repo.priority"), &draft.AutoPost, cfg.Watch.AutoPost)
 					overridesMemo := ui.NewMemo(func() string {
@@ -246,7 +203,10 @@ func (a *App) repoDetailFor(name string) {
 
 					limitsOpen := bindSignal(a, &p.limitsOpen)
 					ui.Collapsible(a.T("repo.resources"), limitsOpen, func() {
-						a.budgetField("repo.tokens", &draft.TokensPerDay, cfg.Watch.Limits.TokensPerDay)
+						a.budgetField("repo.tokens", &draft.TokensPerDay, 0)
+						ui.Show(func() bool { a.watch(); return draft.TokensPerDay == 0 }, func() {
+							muted(a.T("repo.noBudget")).Style(fillW)
+						})
 						lines := a.T("service.unlimited")
 						if cfg.MaxLines > 0 {
 							lines = fmt.Sprint(cfg.MaxLines)
@@ -262,15 +222,13 @@ func (a *App) repoDetailFor(name string) {
 
 					ui.Show(func() bool {
 						a.watch()
-						return len(store.RepoIndices(*cfg, name)) == 1
+						return draft.HasReviewOverrides()
 					}, func() {
-						dangerButton(a.T("repo.reset"), func() {
-							ids := store.RepoIndices(*cfg, name)
-							if len(ids) == 1 {
-								cfg.Repos = slices.Delete(cfg.Repos, ids[0], ids[0]+1)
-								a.applyConfigEdits()
-								a.closeRepo()
-							}
+						actionButton(a.T("repo.reset"), func() {
+							// The existing draft watcher commits this change. Preserve both the
+							// legacy watch flag and the explicit mode exactly as loaded.
+							draft = store.RepoConfig{Name: draft.Name, Watch: draft.Watch, WatchMode: draft.WatchMode}
+							a.bump()
 						})
 					})
 				})
@@ -285,7 +243,7 @@ func (a *App) storeRepo(r store.RepoConfig) {
 	if len(ids) > 1 {
 		return
 	}
-	if r.EffectiveWatchMode() == "" && !r.HasReviewOverrides() && store.FindRepo(a.cfg.base, r.Name) == nil {
+	if !r.Watch && r.EffectiveWatchMode() == "" && !r.HasReviewOverrides() {
 		if len(ids) == 1 {
 			cfg.Repos = slices.Delete(cfg.Repos, ids[0], ids[0]+1)
 			if len(cfg.Repos) == 0 && a.cfg.base.Repos == nil {
@@ -341,7 +299,8 @@ func init() {
 		"repo.accessInvite": {"待接受邀请", "Invitation pending", "招待待ち"},
 		"repo.inherit":      {"留空继承全局配置，匹配的规则可能覆盖仓库配置。", "Empty fields inherit global settings. Matching rules may override them.", "空欄は全体設定を継承します。ルールが優先される場合があります。"},
 		"repo.priority":     {"匹配的规则可以覆盖此项", "A matching rule may override this", "一致するルールが優先されます"},
-		"repo.reset":        {"移除单仓配置", "Remove repository settings", "個別設定を削除"},
+		"repo.reset":        {"清除单仓审查覆盖", "Clear review overrides", "レビューの上書きを解除"},
+		"repo.noBudget":     {"无单仓上限，仍受全局预算限制。", "No repository limit. The global budget still applies.", "個別の上限はありません。全体の予算は引き続き適用されます。"},
 		"repo.duplicate":    {"仓库配置重复或名称无效，请移除有误的条目。", "Duplicate or invalid repository. Remove the incorrect entries.", "無効または重複したリポジトリです。不要な項目を削除してください。"},
 	})
 }

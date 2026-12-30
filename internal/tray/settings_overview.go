@@ -51,7 +51,6 @@ func (a *App) settingsOverview(groups []settingsSection, query, target string) {
 					ui.Icon(icon.Must("chevron-right")).Style(s.Width(14), s.Height(14), s.TextColor(colFaint))
 				})
 			}
-			row("overview.watch", a.settingsSummary("watch"), "overview.choose", func() { a.jumpRepos(repoFilterAll) })
 			row("overview.which", a.settingsSummary("rules"), "overview.rules", func() { a.jumpRepos(repoFilterAll); a.repos.tab = 1; a.bump() })
 		})
 	}

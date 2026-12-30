@@ -269,8 +269,8 @@ func TestRepositorySummaryAndAssistantHandoff(t *testing.T) {
 	if !tt.HasText(a.T("repo.mode")) || !tt.HasText(a.T("repo.adjustOne")) {
 		t.Fatalf("missing repo detail: %q", tt.Texts())
 	}
-	if a.cfg.dirty() {
-		t.Fatal("opening a repository changed the draft")
+	if a.cfg.dirty() || tt.HasExactText(a.T("repo.owners")) || tt.HasExactText(a.T("repo.forks")) {
+		t.Fatal("opening a repository changed the draft or mounted the scope editor")
 	}
 	click(t, tt, a.T("repo.adjustOne"))
 	if a.page != string(PageRepos) || !a.assistant.drawer || a.assistant.focus.Repo != "Acme/Web-App" || !strings.Contains(a.assistant.input, "Acme/Web-App") {

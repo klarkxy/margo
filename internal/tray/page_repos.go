@@ -33,7 +33,6 @@ type reposPage struct {
 	split                     float32
 	discovery, adding, invite bool
 	owners                    []string
-	forks                     bool
 	name                      string
 	inviteRepo                string
 	editorRev                 string
@@ -78,12 +77,6 @@ func (a *App) reposLoadedView(p *reposPage) {
 				actionButton(a.T("repo.askAssistant"), func() {
 					a.openAssistant(a.T("asst.prefillRepos"))
 				}).Disabled(func() bool { a.watch(); return !a.snap.Online })
-			})
-			primaryButton(a.T("repo.add"), func() {
-				p.name = ""
-				p.adding = true
-				p.editorRev = a.cfg.revision
-				a.bump()
 			})
 		}, func() {
 			a.askButton(a.T("repo.askAssistant"), func() { a.openAssistant("") })
@@ -159,7 +152,7 @@ func (a *App) reposLoadedView(p *reposPage) {
 						})
 				}
 			})
-			a.repoModals()
+			a.invitationDialog()
 		})
 	})
 }
@@ -193,13 +186,7 @@ func (a *App) repoToolbar() {
 				return ""
 			}).Style(s.SingleLine(true))
 		})
-		actionButton(a.T("repo.scope"), func() {
-			p.owners = slices.Clone(cfg.Watch.Owners)
-			p.forks = cfg.Watch.IncludeForks
-			p.discovery = true
-			p.editorRev = a.cfg.revision
-			a.bump()
-		})
+		actionButton(a.T("repo.scope"), func() { a.jumpWatchSettings(p.selected) })
 		actionButton(a.T("repo.scan"), a.scanRepositories).Disabled(func() bool {
 			a.watch()
 			return !a.snap.Online || a.isBusy("scan")
@@ -528,9 +515,8 @@ func (a *App) canAcceptInvite(name, login, version string) bool {
 	return latest == nil || latest == a.snap || latest.accountEpoch == a.snap.accountEpoch && latest.hasInvitation(name, login, version)
 }
 
-func (a *App) repoModals() {
+func (a *App) invitationDialog() {
 	p := &a.repos
-	cfg := &a.cfg.work
 
 	ui.Watch(func() bool {
 		a.watch()
@@ -540,78 +526,6 @@ func (a *App) repoModals() {
 			p.clearInvite()
 			a.bump()
 		}
-	})
-
-	ui.Watch(func() bool {
-		a.watch()
-		return (p.adding || p.discovery) && p.editorRev != a.cfg.revision
-	}, func(stale, _ bool) {
-		if stale {
-			p.adding = false
-			p.discovery = false
-			a.bump()
-		}
-	})
-
-	a.formDialog(a.T("repo.add"), &p.adding, func() {
-		textField(a, "repo.new", a.T("nav.repos"), &p.name, "owner/repo")
-		ui.Show(func() bool {
-			a.watch()
-			return p.name != "" && !store.ValidRepoName(p.name)
-		}, func() {
-			ui.Text(a.T("repo.invalid")).Style(s.TextColor(colDangerInk))
-		})
-	}, a.T("common.add"), func() bool { return store.ValidRepoName(p.name) }, func() {
-		name := strings.TrimSpace(p.name)
-		if len(store.RepoIndices(*cfg, name)) == 0 {
-			r := store.RepoConfig{Name: name}
-			r.SetWatchMode(store.RepoWatchInclude)
-			cfg.Repos = append(cfg.Repos, r)
-		}
-		p.selected = name
-		p.query = ""
-		p.filter = repoFilterAll
-	})
-
-	forksSig := bindSignal(a, &p.forks)
-	a.formDialog(a.T("repo.auto"), &p.discovery, func() {
-		a.tokensField("repo.owners", &p.owners, nil)
-		cuiChoice.Check(a.T("repo.forks"), forksSig).
-			Disabled(func() bool { a.watch(); return !a.snap.Status.Workbench }).
-			OnChange(func() {
-				p.forks = forksSig.Peek()
-				a.bump()
-			})
-		actionButton(a.T("repo.authorRules"), func() {
-			cfg.Watch.Owners = slices.Clone(p.owners)
-			cfg.Watch.IncludeForks = p.forks
-			p.discovery = false
-			p.tab = 1
-			a.applyConfigEdits()
-		}).Disabled(func() bool {
-			a.watch()
-			return slices.ContainsFunc(p.owners, func(owner string) bool { return !store.ValidOwner(owner) })
-		})
-		badOwners := ui.NewMemoFunc(func() []string {
-			a.watch()
-			var bad []string
-			for _, o := range p.owners {
-				if !store.ValidOwner(o) {
-					bad = append(bad, o)
-				}
-			}
-			return bad
-		}, slices.Equal)
-		ui.Show(func() bool { return len(badOwners.Get()) > 0 }, func() {
-			ui.For(badOwners, func(o string) string { return o }, func(o string) {
-				ui.Text(a.Tf("repo.badOwner", o)).Style(s.TextColor(colDangerInk))
-			})
-		})
-	}, a.T("common.done"), func() bool {
-		return !slices.ContainsFunc(p.owners, func(o string) bool { return !store.ValidOwner(o) })
-	}, func() {
-		cfg.Watch.Owners = slices.Clone(p.owners)
-		cfg.Watch.IncludeForks = p.forks
 	})
 
 	confirmDynamic(
@@ -647,7 +561,7 @@ func (a *App) repoModals() {
 func init() {
 	register(map[string]msg{
 		"repo.discovery":    {"自动发现   %s", "Discovery   %s", "自動検出   %s"},
-		"repo.scope":        {"设置范围", "Edit scope", "監視範囲を設定"},
+		"repo.scope":        {"设置监控范围", "Edit watch scope", "監視範囲を設定"},
 		"repo.ruleCount":    {"%d 条规则", "%d rules", "ルール %d 件"},
 		"repo.last":         {"上次扫描 %s", "Scanned %s", "スキャン %s"},
 		"repo.scan":         {"立即扫描", "Scan now", "今すぐスキャン"},
@@ -673,7 +587,7 @@ func init() {
 		"repo.invalid":      {"请填写 owner/repo 格式的仓库名", "Enter a repository as owner/repo", "owner/repo の形式で入力"},
 		"repo.owners":       {"用户或组织", "Users or organizations", "ユーザーまたは組織"},
 		"repo.forks":        {"自动监控发现的 Fork 仓库", "Include forks in discovery", "フォークを監視対象に含める"},
-		"repo.authorRules":  {"在规则中设置作者筛选", "Set author filters in rules", "ルールで作成者を絞り込む"},
-		"repo.badOwner":     {"无效的账号或组织名 %s", "Invalid account or organization %s", "無効なアカウントまたは組織 %s"},
+
+		"repo.badOwner": {"无效的账号或组织名 %s", "Invalid account or organization %s", "無効なアカウントまたは組織 %s"},
 	})
 }
