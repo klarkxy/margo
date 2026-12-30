@@ -331,6 +331,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 	}
 	var slowest time.Duration
 	completingText := false
+	completingTextMaxTokens := 0
 	lastPromptTokens := 0
 	lastPromptMsgCount := 0
 	for turn := startTurn; ; turn++ {
@@ -376,6 +377,9 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		}
 		if contextFuseActive || completingText {
 			turnMaxTokens = wrapUpMaxTokens(cfg.ContextWindow)
+		}
+		if completingText && completingTextMaxTokens > 0 {
+			turnMaxTokens = min(turnMaxTokens, completingTextMaxTokens)
 		}
 		if effortScoped && (contextFuseActive || (stats.FormatRetries > 0 && !completingText)) {
 			estInput := EstimatePromptTokens(cfg.System, defs, messages)
@@ -573,7 +577,8 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 				if degradedEffortCap != "" && !effortScoped {
 					req.Effort = capEffortToLow(req.Effort)
 				}
-				if reason := prepareTextCompletion(client, &cfg, turn, cumulativeUsage().Total(), lastPromptTokens, req, next); reason != StopReasonNone {
+				capTokens, reason := prepareTextCompletion(client, &cfg, turn, cumulativeUsage().Total(), lastPromptTokens, req, next)
+				if reason != StopReasonNone {
 					if stats.StopReason == StopReasonNone {
 						stats.StopReason = reason
 					}
@@ -582,6 +587,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 				}
 				cfg.MaxTurns = turn + 1
 				completingText = true
+				completingTextMaxTokens = capTokens
 			}
 			flash.used = flash.used || useRecovery
 			// Persist accounting and the one-shot recovery decision together.

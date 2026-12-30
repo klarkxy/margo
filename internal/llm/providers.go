@@ -541,6 +541,10 @@ type ResolvedModel struct {
 	Warnings            []string
 }
 
+// ClientForModel keeps MaxOutput as resolved metadata. A positive
+// models[*].max_output also caps each request for this model, including
+// thinking, subject to tighter model, context and caller limits. A zero or
+// omitted setting leaves the protocol's request defaults unchanged.
 func ClientForModel(ctx context.Context, cfg store.Config, model string) (*ResolvedModel, error) {
 	providers, err := ProvidersForConfig(ctx, cfg)
 	if err != nil {
@@ -588,12 +592,17 @@ func ClientForModel(ctx context.Context, cfg store.Config, model string) (*Resol
 		}
 		meta = mergeModelMetadata(meta, snap)
 	}
+	client := &Client{Provider: provider, UserAgent: "Margo/" + Version, IdleTimeout: 120 * time.Second}
+	// Only configured limits are fixed for the lifetime of the client.
+	if explicitMaxOutput > 0 {
+		client.outputModel = modelID
+		client.maxOutput = lowerOutputLimit(explicitMaxOutput, explicitContextWindow)
+	}
 	var explicitContext bool
 	meta, explicitContext = applyExplicitModelLimits(meta, explicitContextWindow, explicitMaxOutput)
 	if explicitContext {
 		contextWindowSource = MetadataSourceConfig
 	}
-	client := &Client{Provider: provider, UserAgent: "Margo/" + Version, IdleTimeout: 120 * time.Second}
 	return &ResolvedModel{
 		Client:              client,
 		Provider:            provider,
