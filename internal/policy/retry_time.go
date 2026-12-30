@@ -16,7 +16,7 @@ func ProviderRetryTime(class ErrorClass, err error, retry int, at time.Time) tim
 	default:
 		return time.Time{}
 	}
-	limits := endpointLimits(err, at, DefaultRateLimitCooldown)
+	limits := endpointLimits(err, at, DefaultRateLimitCooldown, false)
 	if limits.retryUntil.After(due) && limits.retryUntil.After(at) {
 		due = limits.retryUntil
 	}

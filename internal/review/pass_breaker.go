@@ -194,7 +194,8 @@ func isHardEndpointFailure(err error) bool {
 			case "401", "402", "404",
 				"authentication_error", "invalid_api_key",
 				"not_found_error", "model_not_found",
-				"insufficient_quota", "billing_hard_limit_reached":
+				"insufficient_quota", "billing_hard_limit_reached",
+				"credits_exhausted", "insufficient_balance":
 				return true
 			}
 		}

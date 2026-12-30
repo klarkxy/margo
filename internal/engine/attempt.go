@@ -151,10 +151,12 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 		startedAt:      now,
 		causeCtx:       attemptCtx,
 	}
+	candidates := e.breakerKeysForSelection(ra.selection)
+	ra.admissionGens = e.breakers.Generations(candidates)
 	pr.running = ra
 	pr.ready = false
 	pr.dirty = true
-	e.breakers.ClaimProbes(e.breakerKeysForSelection(ra.selection), attempt.ID, now)
+	e.breakers.ClaimProbes(candidates, attempt.ID, now)
 	client, token := e.liveClient()
 	view := &AttemptView{
 		login: ev.Login, client: client, token: token,
@@ -166,6 +168,9 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 	execCtx := review.WithPoolLane(e.readContext(attemptCtx), lane)
 	execCtx = review.WithEndpointAuth(execCtx, func(name string, success bool) {
 		e.recordEndpointAuth(breakerKeyFor(cfg, name), success)
+	})
+	execCtx = review.WithEndpointLimit(execCtx, func(name string, err error) {
+		e.recordEndpointLimit(breakerKeyFor(cfg, name), err)
 	})
 	if target != nil {
 		go e.executeTarget(execCtx, cfg, attempt, target)
@@ -471,8 +476,10 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	if len(failures) == 0 && (outcome == state.OutcomeFailed || outcome == state.OutcomeTimedOut) {
 		e.breakers.RecordError(endpoint, result.Err, errClass, now)
 	}
-	if outcome == state.OutcomeSucceeded && failures[endpoint] == nil && (result.Draft == nil || !result.Draft.HasReviewFailures()) {
-		e.breakers.RecordReviewSuccess(endpoint)
+	if outcome == state.OutcomeSucceeded && !result.SkippedNoOp && failures[endpoint] == nil && (result.Draft == nil || !result.Draft.HasReviewFailures()) {
+		if e.breakers.RecordReviewSuccessForGeneration(endpoint, ra.admissionGen(endpoint), now) {
+			breakerChanged = true
+		}
 	}
 	for name, cause := range failures {
 		before := e.breakers.OpenUntil(name, now)
@@ -657,6 +664,17 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	} else {
 		e.decideAndDispatch([]state.PRKey{key})
 	}
+}
+
+func (ra *runningAttempt) admissionGen(endpoint string) uint64 {
+	if ra == nil || ra.admissionGens == nil {
+		return 0
+	}
+	key := strings.TrimSpace(endpoint)
+	if key == "" {
+		key = "(default)"
+	}
+	return ra.admissionGens[key]
 }
 
 func (ra *runningAttempt) groupEndpointErrors(errs map[string]error) map[string]error {

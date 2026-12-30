@@ -112,6 +112,90 @@ func TestHTTPErrorQuotaExhaustedClassification(t *testing.T) {
 			wantQuota: false,
 			wantRetry: false,
 		},
+		{
+			name:      "403 explicit insufficient user balance is quota",
+			err:       &HTTPError{StatusCode: 403, Body: `{"error":{"type":"permission_error","code":"billing_error","message":"Insufficient user balance"}}`},
+			wantQuota: true,
+			wantRetry: false,
+		},
+		{
+			name:      "403 explicit credits_exhausted code is quota",
+			err:       &HTTPError{StatusCode: 403, Body: `{"error":{"code":"credits_exhausted","message":"no remaining credits"}}`},
+			wantQuota: true,
+			wantRetry: false,
+		},
+		{
+			name:      "403 explicit credit balance too low is quota",
+			err:       &HTTPError{StatusCode: 403, Body: `{"error":{"type":"permission_error","message":"Your credit balance is too low to access the API"}}`},
+			wantQuota: true,
+			wantRetry: false,
+		},
+		{
+			name:      "403 plain text insufficient user balance is quota",
+			err:       &HTTPError{StatusCode: 403, Body: "Insufficient user balance"},
+			wantQuota: true,
+			wantRetry: false,
+		},
+		{
+			name:      "403 bare forbidden is not quota",
+			err:       &HTTPError{StatusCode: 403, Body: "Forbidden"},
+			wantQuota: false,
+			wantRetry: false,
+		},
+		{
+			name:      "403 empty body is not quota",
+			err:       &HTTPError{StatusCode: 403, Body: ""},
+			wantQuota: false,
+			wantRetry: false,
+		},
+		{
+			name:      "403 generic permission_error is not quota",
+			err:       &HTTPError{StatusCode: 403, Body: `{"error":{"type":"permission_error","message":"Access denied to this model"}}`},
+			wantQuota: false,
+			wantRetry: false,
+		},
+		{
+			name:      "403 bare billing_error without exhaustion evidence is not quota",
+			err:       &HTTPError{StatusCode: 403, Body: `{"error":{"type":"billing_error","code":"billing_error","message":"Please verify your payment method"}}`},
+			wantQuota: false,
+			wantRetry: false,
+		},
+		{
+			name:      "403 content_policy_violation mentioning balance is not quota",
+			err:       &HTTPError{StatusCode: 403, Body: `{"error":{"type":"permission_error","code":"content_policy_violation","message":"Blocked prompt mentioning insufficient user balance"}}`},
+			wantQuota: false,
+			wantRetry: false,
+		},
+		{
+			name:      "403 echoed outer field with balance phrase does not override structured error",
+			err:       &HTTPError{StatusCode: 403, Body: `{"error":{"type":"permission_error","message":"Access denied"},"request":{"prompt":"insufficient user balance"}}`},
+			wantQuota: false,
+			wantRetry: false,
+		},
+		{
+			name:      "403 json without error object ignores echoed request prompt",
+			err:       &HTTPError{StatusCode: 403, Body: `{"request":{"prompt":"insufficient user balance"},"trace":"abc"}`},
+			wantQuota: false,
+			wantRetry: false,
+		},
+		{
+			name:      "403 structured reason field with credit balance too low is quota",
+			err:       &HTTPError{StatusCode: 403, Body: `{"error":{"type":"billing_error","reason":"Your credit balance is too low to access the API"}}`},
+			wantQuota: true,
+			wantRetry: false,
+		},
+		{
+			name:      "403 outer bad_request does not mask nested insufficient_quota code",
+			err:       &HTTPError{StatusCode: 403, Body: `{"type":"bad_request","error":{"code":"insufficient_quota","message":"You exceeded your current quota"}}`},
+			wantQuota: true,
+			wantRetry: false,
+		},
+		{
+			name:      "402 paid feature is not quota",
+			err:       &HTTPError{StatusCode: 402, Body: `{"error":{"type":"billing_error","message":"Requires a premium feature"}}`},
+			wantQuota: false,
+			wantRetry: false,
+		},
 	}
 
 	for _, tc := range cases {
@@ -128,33 +212,51 @@ func TestHTTPErrorQuotaExhaustedClassification(t *testing.T) {
 
 func TestClientPostPreservesQuotaFlagAcrossBodySanitization(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		body      string
-		wantQuota bool
-		wantRetry bool
+		name       string
+		statusCode int
+		body       string
+		wantQuota  bool
+		wantRetry  bool
 	}{
 		{
-			name:      "plain text quota error redacted to empty body still flagged",
-			body:      "You exceeded your current quota for key sk-secret1234567890",
-			wantQuota: true,
-			wantRetry: false,
+			name:       "plain text quota error redacted to empty body still flagged",
+			statusCode: http.StatusTooManyRequests,
+			body:       "You exceeded your current quota for key sk-secret1234567890",
+			wantQuota:  true,
+			wantRetry:  false,
 		},
 		{
-			name:      "json quota error",
-			body:      `{"error":{"code":"insufficient_quota","message":"You exceeded your current quota"}}`,
-			wantQuota: true,
-			wantRetry: false,
+			name:       "403 plain text balance exhaustion with secret stays flagged",
+			statusCode: http.StatusForbidden,
+			body:       "Insufficient user balance for key sk-secret1234567890",
+			wantQuota:  true,
+			wantRetry:  false,
 		},
 		{
-			name:      "plain text rate limit stays retryable",
-			body:      "Too Many Requests: RPM exceeded",
-			wantQuota: false,
-			wantRetry: true,
+			name:       "403 bare permission error stays non-quota",
+			statusCode: http.StatusForbidden,
+			body:       `{"error":{"type":"permission_error","message":"Access denied for sk-secret1234567890"}}`,
+			wantQuota:  false,
+			wantRetry:  false,
+		},
+		{
+			name:       "json quota error",
+			statusCode: http.StatusTooManyRequests,
+			body:       `{"error":{"code":"insufficient_quota","message":"You exceeded your current quota"}}`,
+			wantQuota:  true,
+			wantRetry:  false,
+		},
+		{
+			name:       "plain text rate limit stays retryable",
+			statusCode: http.StatusTooManyRequests,
+			body:       "Too Many Requests: RPM exceeded",
+			wantQuota:  false,
+			wantRetry:  true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.WriteHeader(http.StatusTooManyRequests)
+				w.WriteHeader(tc.statusCode)
 				fmt.Fprint(w, tc.body)
 			}))
 			defer srv.Close()
@@ -180,7 +282,7 @@ func TestClientPostPreservesQuotaFlagAcrossBodySanitization(t *testing.T) {
 				t.Errorf("Retryable() = %v, want %v", httpErr.Retryable(), tc.wantRetry)
 			}
 			if !IsFailoverEligibleError(httpErr) {
-				t.Error("expected 429 HTTPError to remain failover-eligible")
+				t.Error("expected HTTPError to remain failover-eligible")
 			}
 			if strings.Contains(httpErr.Error(), "sk-secret1234567890") {
 				t.Fatalf("API key leaked in error: %s", httpErr.Error())

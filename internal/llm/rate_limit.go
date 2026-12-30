@@ -17,51 +17,76 @@ func newProviderHTTPError(status int, header http.Header, received time.Time, ra
 }
 
 func (e *HTTPError) setLimits(header http.Header, received time.Time, raw string) {
-	if e.StatusCode == http.StatusTooManyRequests || e.StatusCode == http.StatusPaymentRequired {
+	if e.StatusCode == http.StatusTooManyRequests || e.StatusCode == http.StatusPaymentRequired || e.StatusCode == http.StatusForbidden {
 		// Classify the entire envelope before selecting its nested message.
 		// Remember a negative result too: the redacted prefix can omit a
 		// per-minute qualifier and look like a billing error on its own.
 		e.quotaChecked = true
 		e.quotaExhausted = e.quotaExhausted || isQuotaExhaustedBody(raw)
 		if summary, ok := extractJSONErrorSummary(strings.TrimSpace(raw)); ok {
-			// A short-window metric can live outside the selected error.
-			if !shortUsageRate.MatchString(raw) {
-				e.quotaExhausted = e.quotaExhausted || isQuotaExhaustedBody(summary)
-			}
 			raw = summary
 		}
-		e.longUsageWindow = longUsageWindow(raw)
+		if e.StatusCode == http.StatusTooManyRequests {
+			e.longUsageWindow = longUsageWindow(raw)
+		}
 	}
 	if e.StatusCode != http.StatusTooManyRequests && !e.Retryable() {
 		return
 	}
-	delay := parseRetryAfter(header, received)
+	headerDelay := parseRetryAfter(header, received)
+	delay := headerDelay
 	if e.IsQuotaExhausted() {
 		if !isUsageLimitSummary(raw) {
 			return // Preserve the existing cooldown for billing rejections.
 		}
-		e.quotaHeaderOnly = delay > 0
+		e.quotaHeaderOnly = headerDelay > 0
+		if delay == 0 {
+			delay = usageResetDelay(raw, received)
+		}
 	} else if delay == 0 && e.StatusCode == http.StatusTooManyRequests {
 		delay = usageResetDelay(raw, received)
 	}
 	if delay > 0 {
 		e.RetryAfter = delay
 		e.RetryAfterAt = received.Add(delay)
+		e.ExplicitReset = true
 	}
 }
 
 // After sending HTTP 200, gateways can still deliver an error in the stream.
-// Map only structured, endpoint-wide signals. Request validation and policy
-// errors keep their original classification.
+// Map only structured, endpoint-wide signals using strict precedence:
+// request-specific errors > explicit exhaustion > ordinary permission/auth/transient.
 func newStreamError(prefix, typ, code, summary, key, raw string) *StreamError {
 	e := &StreamError{Prefix: prefix, Type: SanitizeErrorTextWithSecrets(typ, key), Code: SanitizeErrorTextWithSecrets(code, key), Summary: summary}
-	status := 0
+	tokens := []string{strings.ToLower(strings.TrimSpace(e.Code)), strings.ToLower(strings.TrimSpace(e.Type))}
+
+	// Precedence 1: definitive request-specific errors keep their non-endpoint classification.
+	for _, tok := range tokens {
+		if isDefinitiveRequestErrorToken(tok) {
+			return e
+		}
+	}
+	invalidReq := isInvalidRequestToken(tokens[0]) || isInvalidRequestToken(tokens[1])
+
+	// Precedence 2: explicit quota/balance exhaustion (structured code or explicit wording).
 	quota := quotaCode(e.Type, e.Code, raw)
+	if !quota && !invalidReq {
+		quota = isQuotaExhaustedBody(raw)
+	}
+	status := 0
 	if quota {
-		status = http.StatusTooManyRequests
+		switch {
+		case tokens[0] == "402" || tokens[1] == "402":
+			status = http.StatusPaymentRequired
+		case tokens[0] == "403" || tokens[1] == "403" || tokens[0] == "permission_error" || tokens[1] == "permission_error":
+			status = http.StatusForbidden
+		default:
+			status = http.StatusTooManyRequests
+		}
 	} else {
-		for _, v := range []string{e.Code, e.Type} {
-			switch strings.ToLower(strings.TrimSpace(v)) {
+		// Precedence 3: ordinary auth, payment, not-found, rate-limit, or non-exhaustion permission/request errors.
+		for _, tok := range tokens {
+			switch tok {
 			case "401", "invalid_api_key", "authentication_error":
 				status = http.StatusUnauthorized
 			case "402":
@@ -70,7 +95,7 @@ func newStreamError(prefix, typ, code, summary, key, raw string) *StreamError {
 				status = http.StatusNotFound
 			case "429", "rate_limit", "rate_limit_error", "rate_limit_exceeded", "usage_limit_reached":
 				status = http.StatusTooManyRequests
-			case "content_policy_violation", "context_length_exceeded", "invalid_request_error", "permission_error":
+			case "invalid_request_error", "permission_error":
 				return e
 			}
 			if status != 0 {
@@ -93,12 +118,17 @@ const DefaultQuotaCooldown = 20 * time.Minute
 // or a per-minute limit must not put the endpoint on a long cooldown.
 const (
 	// A period may end a sentence, but never truncate a decimal offset.
-	resetZone         = ` UTC(?:([+-])(\d{1,2})(?::(\d\d))?)?(?:$|[^a-z0-9_+:.-]|\.(?:$|\D))`
-	maxAllowanceDelay = 7 * 24 * time.Hour
+	resetZone          = ` UTC(?:([+-])(\d{1,2})(?::(\d\d))?)?(?:$|[^a-z0-9_+:.-]|\.(?:$|\D))`
+	maxAllowanceDelay  = 7 * 24 * time.Hour
+	streamRetryMaxWait = time.Minute
 )
 
+// MaxAllowanceDelay bounds authoritative scheduled reset deadlines.
+const MaxAllowanceDelay = maxAllowanceDelay
+
 var (
-	usageReset        = regexp.MustCompile(`(?i)\b(?:usage|quota) will reset at (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)` + resetZone)
+	// Bounded single-sentence non-capturing intermediate words preserve capture group indices for resetLocation().
+	usageReset        = regexp.MustCompile(`(?i)\b(?:usage|quota)(?:\s+[^\n.;]{0,120}?)?\s+(?:will\s+reset|resets?)\s+at\s+(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)` + resetZone)
 	usageLimitSummary = regexp.MustCompile(`(?i)^(?:[\w-]+/)?usage_limit_reached(?:/[\w-]+)?(?::|$)`)
 	shortUsageRate    = regexp.MustCompile(`(?i)\b(?:rpm|tpm|rps|tps)\b|per[ _-]?(?:minute|second)`)
 )
@@ -125,6 +155,9 @@ func resetLocation(m []string) *time.Location {
 }
 
 func usageResetDelay(body string, now time.Time) time.Duration {
+	if shortUsageRate.MatchString(body) {
+		return 0
+	}
 	m := usageReset.FindStringSubmatch(body)
 	loc := resetLocation(m)
 	if loc == nil {
@@ -157,6 +190,42 @@ func (e *HTTPError) QuotaResetAt(now time.Time) time.Time {
 		return until
 	}
 	return time.Time{}
+}
+
+// ScheduledResetAt returns the receipt-anchored authoritative reset deadline
+// when the error carries explicit reset provenance (a valid Retry-After header
+// or a dated reset timestamp in the response body), bounded by MaxAllowanceDelay.
+// Returns zero when no explicit reset provenance is present.
+func (e *HTTPError) ScheduledResetAt(now time.Time) time.Time {
+	if e == nil || !e.ExplicitReset {
+		return time.Time{}
+	}
+	if e.RetryAfter > 0 {
+		origin := now
+		if !e.RetryAfterAt.IsZero() {
+			if received := e.RetryAfterAt.Add(-e.RetryAfter); received.Before(now) {
+				origin = received
+			}
+		}
+		return origin.Add(min(e.RetryAfter, maxAllowanceDelay))
+	}
+	if !e.RetryAfterAt.IsZero() {
+		if maxAt := now.Add(maxAllowanceDelay); e.RetryAfterAt.After(maxAt) {
+			return maxAt
+		}
+		return e.RetryAfterAt
+	}
+	return time.Time{}
+}
+
+func (e *HTTPError) hasLongReset(now time.Time) bool {
+	if e == nil {
+		return false
+	}
+	if !e.RetryAfterAt.IsZero() {
+		return e.RetryAfterAt.Sub(now) > streamRetryMaxWait
+	}
+	return e.RetryAfter > streamRetryMaxWait
 }
 
 // UsageWindowLimited identifies an hours-long limit without a concrete retry

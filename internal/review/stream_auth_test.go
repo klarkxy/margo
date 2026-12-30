@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/klarkxy/margo/internal/agent"
 	"github.com/klarkxy/margo/internal/llm"
@@ -93,4 +94,108 @@ func TestStreamAuthObservedBeforeCanceledFailureUsage(t *testing.T) {
 			}
 		}
 	}
+}
+
+type streamLimitRoundTrip func(*http.Request) (*http.Response, error)
+
+func (f streamLimitRoundTrip) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestStreamLimitReportedOncePerPhysicalErrorAcrossHTTPAndSSE(t *testing.T) {
+	t.Run("http 403 exhaustion reported live once and wrapped", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `{"error":{"type":"permission_error","code":"billing_error","message":"Insufficient user balance"}}`)
+		}))
+		defer srv.Close()
+
+		var observations []error
+		ctx := WithEndpointLimit(t.Context(), func(endpoint string, err error) {
+			if endpoint != "p/model" {
+				t.Errorf("unexpected endpoint %q", endpoint)
+			}
+			observations = append(observations, err)
+		})
+		client := &llm.Client{
+			Provider:   llm.Provider{Protocol: llm.ProtocolOpenAIChat, BaseURL: srv.URL},
+			HTTPClient: srv.Client(),
+		}
+		_, err := runAgent(ctx, client, agent.RunConfig{Model: "model", CheckpointModel: "p/model", MaxTurns: 2}, []llm.Part{{Kind: llm.PartText, Text: "test"}})
+		var reported *ReportedLimitError
+		var httpErr *llm.HTTPError
+		if !errors.As(err, &reported) || !errors.As(err, &httpErr) || !httpErr.IsQuotaExhausted() {
+			t.Fatalf("expected wrapped ReportedLimitError quota error, got %v", err)
+		}
+		if len(observations) != 1 {
+			t.Fatalf("live limit observations = %d, want 1 (must deduplicate doModelRequest + ObserveStreamResult + runAgent)", len(observations))
+		}
+	})
+
+	t.Run("sse permission_error exhaustion reported live once and wrapped", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, `data: {"type":"response.failed","response":{"error":{"type":"permission_error","code":"billing_error","message":"Insufficient user balance"}}}`+"\n\n")
+		}))
+		defer srv.Close()
+
+		var observations []error
+		ctx := WithEndpointLimit(t.Context(), func(endpoint string, err error) {
+			if endpoint != "p/model" {
+				t.Errorf("unexpected endpoint %q", endpoint)
+			}
+			observations = append(observations, err)
+		})
+		client := &llm.Client{
+			Provider:   llm.Provider{Protocol: llm.ProtocolOpenAIResponses, BaseURL: srv.URL},
+			HTTPClient: srv.Client(),
+		}
+		_, err := runAgent(ctx, client, agent.RunConfig{Model: "model", CheckpointModel: "p/model", MaxTurns: 2}, []llm.Part{{Kind: llm.PartText, Text: "test"}})
+		var reported *ReportedLimitError
+		var httpErr *llm.HTTPError
+		if !errors.As(err, &reported) || !errors.As(err, &httpErr) || !httpErr.IsQuotaExhausted() {
+			t.Fatalf("expected wrapped ReportedLimitError SSE quota error, got %v", err)
+		}
+		if len(observations) != 1 {
+			t.Fatalf("SSE live limit observations = %d, want 1", len(observations))
+		}
+	})
+
+	t.Run("http 429 limit still reported when parent ctx cancels during body read", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		r, w := io.Pipe()
+		go func() {
+			_, _ = io.WriteString(w, `{"error":{"type":"rate_limit_error","message":"slow down"}}`)
+			cancel()
+			_ = w.Close()
+		}()
+		var observations []error
+		ctx = WithEndpointLimit(ctx, func(endpoint string, err error) {
+			if endpoint != "p/model" {
+				t.Errorf("unexpected endpoint %q", endpoint)
+			}
+			observations = append(observations, err)
+		})
+		client := &llm.Client{
+			Provider: llm.Provider{Protocol: llm.ProtocolOpenAIChat, BaseURL: "https://provider.invalid"},
+			HTTPClient: &http.Client{Transport: streamLimitRoundTrip(func(*http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusTooManyRequests,
+					Header:     http.Header{"Retry-After": {"21600"}},
+					Body:       r,
+				}, nil
+			})},
+		}
+		_, err := runAgent(ctx, client, agent.RunConfig{Model: "model", CheckpointModel: "p/model", MaxTurns: 2}, []llm.Part{{Kind: llm.PartText, Text: "test"}})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if len(observations) != 1 {
+			t.Fatalf("canceled 429 live limit observations = %d, want 1", len(observations))
+		}
+		var httpErr *llm.HTTPError
+		if !errors.As(observations[0], &httpErr) || !httpErr.ExplicitReset || httpErr.RetryAfter != 6*time.Hour {
+			t.Fatalf("observed limit lost 6h Retry-After: %+v", observations[0])
+		}
+	})
 }
