@@ -94,7 +94,7 @@ func setAnthropicPartCache(prompt fantasy.Prompt, ref anthropicPartRef) {
 	}
 }
 
-func toAnthropicFantasyPrompt(req Request, includeThinking bool) fantasy.Prompt {
+func toAnthropicFantasyPrompt(req Request, includeThinking bool, thinkingFromMsgIdx int) fantasy.Prompt {
 	prompt := make(fantasy.Prompt, 0, len(req.Messages)+1)
 	maxMsgBreakpoints := maxAnthropicMessageBreakpoints + 1
 	if req.System != "" {
@@ -163,7 +163,8 @@ func toAnthropicFantasyPrompt(req Request, includeThinking bool) fantasy.Prompt 
 					})
 					cacheFlags = append(cacheFlags, p.Cache)
 				case PartReasoning:
-					if !includeThinking || p.Reasoning == nil || (p.Reasoning.Protocol != "" && p.Reasoning.Protocol != ProtocolAnthropic) {
+					allowThinking := includeThinking || (thinkingFromMsgIdx >= 0 && reqMsgIdx >= thinkingFromMsgIdx)
+					if !allowThinking || p.Reasoning == nil || (p.Reasoning.Protocol != "" && p.Reasoning.Protocol != ProtocolAnthropic) {
 						continue
 					}
 					rp, ok := anthropicReasoningPart(p.Reasoning)
@@ -939,6 +940,45 @@ func (d anthropicStripThinkingDoer) Do(req *http.Request) (*http.Response, error
 	return d.next.Do(req)
 }
 
+// activeAnthropicToolExchangeStart returns the first message index belonging to
+// a trailing unfinished tool_use -> tool_result exchange, or -1 if the
+// conversation does not end in a pending tool exchange. Scoping empty-effort
+// thinking preservation to this suffix keeps earlier completed turns (such as
+// inherited Survey history) byte-identical across turns while preserving signed
+// thinking blocks required by Anthropic during active tool loops.
+func activeAnthropicToolExchangeStart(messages []Message) int {
+	hasToolResult := func(m Message) bool {
+		if m.Role == "assistant" {
+			return false
+		}
+		for _, p := range m.Parts {
+			if p.Kind == PartToolResult && p.ToolResult != nil {
+				return true
+			}
+		}
+		return false
+	}
+	hasToolUse := func(m Message) bool {
+		if m.Role != "assistant" {
+			return false
+		}
+		for _, p := range m.Parts {
+			if p.Kind == PartToolUse && p.ToolUse != nil {
+				return true
+			}
+		}
+		return false
+	}
+	start := -1
+	for i := len(messages) - 1; i >= 1; i -= 2 {
+		if !hasToolResult(messages[i]) || !hasToolUse(messages[i-1]) {
+			break
+		}
+		start = i - 1
+	}
+	return start
+}
+
 func (c *Client) streamAnthropic(ctx context.Context, req Request) iter.Seq2[Event, error] {
 	tools, toolErr := toFantasyTools(req.Tools)
 	if toolErr != nil {
@@ -951,6 +991,10 @@ func (c *Client) streamAnthropic(ctx context.Context, req Request) iter.Seq2[Eve
 	}
 	withThinking := budget > 0
 	includeThinking := withThinking
+	thinkingFromMsgIdx := -1
+	if !withThinking && !thinkingRejected {
+		thinkingFromMsgIdx = activeAnthropicToolExchangeStart(req.Messages)
+	}
 
 	session := effectiveSessionID(req)
 	idle := c.idleTimeout(req.IdleTimeout)
@@ -974,7 +1018,7 @@ func (c *Client) streamAnthropic(ctx context.Context, req Request) iter.Seq2[Eve
 		}
 
 		maxTokens := int64(anthropicMaxTokens(req.MaxTokens, budget))
-		sendReasoning := includeThinking
+		sendReasoning := includeThinking || thinkingFromMsgIdx >= 0
 		anthOpts := &anthropic.ProviderOptions{
 			SendReasoning: &sendReasoning,
 		}
@@ -990,7 +1034,7 @@ func (c *Client) streamAnthropic(ctx context.Context, req Request) iter.Seq2[Eve
 			}
 		}
 		call := fantasy.Call{
-			Prompt:          toAnthropicFantasyPrompt(req, includeThinking),
+			Prompt:          toAnthropicFantasyPrompt(req, includeThinking, thinkingFromMsgIdx),
 			MaxOutputTokens: &maxTokens,
 			Tools:           tools,
 			ToolChoice:      toFantasyToolChoice(req.Tools, req.ToolChoice),
@@ -1034,6 +1078,7 @@ func (c *Client) streamAnthropic(ctx context.Context, req Request) iter.Seq2[Eve
 		if withThinking && errors.As(err, &httpErr) && httpErr.anthropicThinkingRejected {
 			withThinking = false
 			includeThinking = false
+			thinkingFromMsgIdx = -1
 			budget = 0
 			droppedThink = true
 			continue

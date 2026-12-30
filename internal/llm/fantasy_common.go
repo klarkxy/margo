@@ -99,15 +99,16 @@ func (s *fantasyHTTPState) abort() {
 // per-client header and credential isolation, redirect policy, pre-header idle
 // timeout, bounded error-body reads, 401 auth callbacks, and error typing.
 type fantasyHTTPClient struct {
-	client    *Client
-	protocol  string
-	apiKey    string
-	userAgent string
-	sessionID string
-	idle      time.Duration
-	state     *fantasyHTTPState
-	wrapBody  fantasyBodyWrapFunc
-	lastErr   error
+	client         *Client
+	protocol       string
+	apiKey         string
+	userAgent      string
+	sessionID      string
+	anthropicBetas []string
+	idle           time.Duration
+	state          *fantasyHTTPState
+	wrapBody       fantasyBodyWrapFunc
+	lastErr        error
 }
 
 func (d *fantasyHTTPClient) Do(req *http.Request) (*http.Response, error) {
@@ -136,7 +137,7 @@ func (d *fantasyHTTPClient) Do(req *http.Request) (*http.Response, error) {
 	}
 	if d.protocol == ProtocolAnthropic {
 		headers.Set("anthropic-version", "2023-06-01")
-		for _, beta := range req.Header.Values("anthropic-beta") {
+		for _, beta := range d.anthropicBetas {
 			if trimmed := strings.TrimSpace(beta); trimmed != "" {
 				headers.Add("anthropic-beta", trimmed)
 			}

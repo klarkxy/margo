@@ -396,14 +396,15 @@ func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Ev
 	}
 
 	var (
-		stream        fantasy.StreamResponse
-		state         *fantasyHTTPState
-		boundary      *chatSSEBoundary
-		streamState   *chatStreamState
-		apiSecret     string
-		err           error
-		droppedKey    bool
-		droppedEffort bool
+		stream            fantasy.StreamResponse
+		state             *fantasyHTTPState
+		boundary          *chatSSEBoundary
+		streamState       *chatStreamState
+		apiSecret         string
+		err               error
+		droppedKey        bool
+		persistDroppedKey bool
+		droppedEffort     bool
 	)
 
 	for attempt := 0; attempt < 3; attempt++ {
@@ -540,7 +541,7 @@ func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Ev
 			err = doer.lastErr
 		}
 		if err == nil {
-			if droppedKey {
+			if droppedKey && persistDroppedKey {
 				c.markFieldRejected(ProtocolOpenAIChat, "prompt_cache_key", req.Model)
 			}
 			if droppedEffort {
@@ -557,6 +558,7 @@ func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Ev
 		if withKey && httpErr.chatCacheKeyRejected {
 			withKey = false
 			droppedKey = true
+			persistDroppedKey = httpErr.chatCacheKeyUnsupported
 			retried = true
 		}
 		if effort != "" && httpErr.chatReasoningEffortRejected {
@@ -615,6 +617,9 @@ func (c *openAIChatConsumer) HandlePart(part fantasy.StreamPart, emit func(Event
 		if part.Delta != "" {
 			return emit(Event{Kind: EventTextDelta, Text: part.Delta}, nil)
 		}
+	case fantasy.StreamPartTypeReasoningStart:
+		r := &ReasoningBlock{Protocol: ProtocolOpenAIChat}
+		return emit(Event{Kind: EventReasoningDelta, Reasoning: r}, nil)
 	case fantasy.StreamPartTypeReasoningDelta:
 		if part.Delta != "" {
 			r := &ReasoningBlock{Protocol: ProtocolOpenAIChat, TextDelta: part.Delta}
@@ -833,10 +838,13 @@ func (u chatUsage) normalized() Usage {
 	// Gateways can expose OpenAI, DeepSeek, or Anthropic-compat counters. They
 	// describe the same input and must never be added together.
 	var hit, miss, write int
+	hasHit := false
 	if u.PromptCacheHitTokens != nil {
 		hit = max(0, *u.PromptCacheHitTokens)
+		hasHit = true
 	} else if u.CacheReadInputTokens != nil {
 		hit = max(0, *u.CacheReadInputTokens)
+		hasHit = true
 	}
 	if u.PromptCacheMissTokens != nil {
 		miss = max(0, *u.PromptCacheMissTokens)
@@ -847,18 +855,24 @@ func (u chatUsage) normalized() Usage {
 		write = max(0, *u.CacheCreationInputTokens)
 	}
 	total := u.PromptTokens
-	if total == 0 && u.PromptCacheHitTokens != nil && u.PromptCacheMissTokens != nil {
+	if total == 0 && hasHit && u.PromptCacheMissTokens != nil {
 		total = hit + miss
 	}
 	if cached := u.PromptTokensDetails.CachedTokens; cached != nil {
 		hit = max(0, *cached)
-	} else if u.PromptCacheHitTokens == nil && u.CacheReadInputTokens == nil && u.PromptCacheMissTokens != nil && *u.PromptCacheMissTokens >= 0 && total > 0 {
+	} else if !hasHit && u.PromptCacheMissTokens != nil && *u.PromptCacheMissTokens >= 0 && total > 0 {
 		hit = max(0, total-miss)
 	}
 	if total > 0 {
 		hit = min(hit, total)
 		write = min(write, total-hit)
 		miss = total - hit - write
+	} else if u.PromptCacheMissTokens != nil && write > 0 {
+		// Without an explicit prompt_tokens total, prompt_cache_miss_tokens
+		// includes non-cached cache writes; carve write out of miss so they
+		// are never double-counted.
+		write = min(write, miss)
+		miss -= write
 	}
 	return Usage{
 		UncachedInput: miss,

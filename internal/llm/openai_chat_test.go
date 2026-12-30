@@ -380,6 +380,41 @@ func TestOpenAIChatGenericPromptCacheKeyAndStickyHeaders(t *testing.T) {
 	if calls.Load() != 3 {
 		t.Fatalf("calls = %d, want 3 (400 + fallback + cached follow-up)", calls.Load())
 	}
+
+	// Value/length error on prompt_cache_key retries once without poisoning rejectedFieldsCache.
+	var valueCalls atomic.Int32
+	valueErrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := valueCalls.Add(1)
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		if n == 1 {
+			if body["prompt_cache_key"] != "sticky-group-1" {
+				t.Errorf("request 1 missing prompt_cache_key: %#v", body)
+			}
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprint(w, `{"error":{"code":"invalid_value","param":"prompt_cache_key","message":"Invalid value for prompt_cache_key: maximum length is 64"}}`)
+			return
+		}
+		if n == 2 {
+			if _, has := body["prompt_cache_key"]; has {
+				t.Errorf("request 2 retry unexpectedly sent prompt_cache_key")
+			}
+		} else if body["prompt_cache_key"] != "sticky-group-1" {
+			t.Errorf("request %d lost prompt_cache_key after non-unsupported value error: %#v", n, body)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer valueErrSrv.Close()
+
+	vc := &Client{Provider: Provider{Name: "valerr", Protocol: ProtocolOpenAIChat, BaseURL: valueErrSrv.URL}, HTTPClient: valueErrSrv.Client()}
+	collectEvents(t, vc, req)
+	collectEvents(t, vc, req)
+	if valueCalls.Load() != 3 {
+		t.Fatalf("value error calls = %d, want 3 (400 + single retry + next request still sends key)", valueCalls.Load())
+	}
 }
 
 func TestGrokChatCacheRouting(t *testing.T) {
@@ -1385,6 +1420,78 @@ func TestOpenAIChatPreservesEmptyReasoningContentAndSkipsNonReasoning(t *testing
 	if _, has := plainAsst["reasoning_content"]; has {
 		t.Fatalf("non-chat reasoning leaked reasoning_content: %#v", plainAsst)
 	}
+
+	t.Run("streaming round-trip preserves empty reasoning_content and ignores null or absent", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			firstFrame  string
+			wantPresent bool
+		}{
+			{"explicit empty string", `{"choices":[{"delta":{"reasoning_content":""}}]}`, true},
+			{"null field", `{"choices":[{"delta":{"reasoning_content":null}}]}`, false},
+			{"absent field", `{"choices":[{"delta":{}}]}`, false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var turn atomic.Int32
+				var turn2Body map[string]any
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					n := turn.Add(1)
+					var reqBody map[string]any
+					_ = json.NewDecoder(r.Body).Decode(&reqBody)
+					w.Header().Set("Content-Type", "text/event-stream")
+					if n == 1 {
+						writeSSE(w, tc.firstFrame)
+						writeSSE(w, `{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.go\"}"}}]}}]}`)
+						writeSSE(w, `{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`)
+						writeSSE(w, `[DONE]`)
+						return
+					}
+					turn2Body = reqBody
+					writeSSE(w, `{"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}`)
+					writeSSE(w, `[DONE]`)
+				}))
+				defer srv.Close()
+
+				c := &Client{Provider: Provider{Protocol: ProtocolOpenAIChat, BaseURL: srv.URL, APIKey: "k"}, HTTPClient: srv.Client()}
+				events := collectEvents(t, c, Request{
+					Model:    "gateway/reasoning-model",
+					System:   "sys",
+					Messages: []Message{TextMessage("user", "go")},
+				})
+				asst := Message{Role: "assistant"}
+				var hasReasEvent bool
+				for _, ev := range events {
+					switch ev.Kind {
+					case EventReasoningDelta:
+						if ev.Reasoning != nil {
+							hasReasEvent = true
+							asst.Parts = append(asst.Parts, Part{Kind: PartReasoning, Reasoning: ev.Reasoning})
+						}
+					case EventToolCallStart:
+						asst.Parts = append(asst.Parts, Part{Kind: PartToolUse, ToolUse: &ToolUse{ID: ev.ToolCall.ID, Name: ev.ToolCall.Name, Args: json.RawMessage(`{"path":"a.go"}`)}})
+					}
+				}
+				if hasReasEvent != tc.wantPresent {
+					t.Fatalf("hasReasEvent = %v, want %v", hasReasEvent, tc.wantPresent)
+				}
+				collectEvents(t, c, Request{
+					Model:  "gateway/reasoning-model",
+					System: "sys",
+					Messages: []Message{
+						TextMessage("user", "go"),
+						asst,
+						{Role: "user", Parts: []Part{{Kind: PartToolResult, ToolResult: &ToolResult{ToolUseID: "c1", Content: "ok"}}}},
+					},
+				})
+				msgs := turn2Body["messages"].([]any)
+				replayed := msgs[2].(map[string]any)
+				val, has := replayed["reasoning_content"]
+				if has != tc.wantPresent || (tc.wantPresent && val != "") {
+					t.Fatalf("replayed reasoning_content = (%#v, %v), want present=%v", val, has, tc.wantPresent)
+				}
+			})
+		}
+	})
 }
 
 func TestChatUsageCompatCacheCounters(t *testing.T) {
@@ -1401,6 +1508,29 @@ func TestChatUsageCompatCacheCounters(t *testing.T) {
 				CacheRead:     600,
 				CacheWrite:    150,
 				Output:        25,
+			},
+		},
+		{
+			name:   "compat hit and miss without prompt_tokens avoids double-counting write",
+			frames: []string{`{"usage":{"cache_read_input_tokens":600,"prompt_cache_miss_tokens":400,"cache_creation_input_tokens":150,"completion_tokens":10}}`},
+			wantUsage: Usage{
+				UncachedInput: 250,
+				CacheRead:     600,
+				CacheWrite:    150,
+				Output:        10,
+			},
+		},
+		{
+			name: "miss and write only then later explicit prompt_tokens reconciles cleanly",
+			frames: []string{
+				`{"usage":{"prompt_cache_miss_tokens":400,"cache_creation_input_tokens":150,"completion_tokens":5}}`,
+				`{"usage":{"prompt_tokens":1000,"cache_read_input_tokens":600,"cache_creation_input_tokens":150,"completion_tokens":10}}`,
+			},
+			wantUsage: Usage{
+				UncachedInput: 250,
+				CacheRead:     600,
+				CacheWrite:    150,
+				Output:        10,
 			},
 		},
 		{

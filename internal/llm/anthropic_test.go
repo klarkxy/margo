@@ -155,6 +155,67 @@ func TestAnthropicEmptyEffortOmitsHistoricalThinkingBlocks(t *testing.T) {
 	}
 }
 
+func TestAnthropicEmptyEffortPreservesThinkingDuringPendingToolExchange(t *testing.T) {
+	req := Request{
+		Model:  "claude-sonnet-4",
+		System: "sys",
+		Effort: "",
+		Tools:  []ToolDef{{Name: "read_file", Description: "read", Schema: json.RawMessage(`{"type":"object"}`)}},
+		Messages: []Message{
+			TextMessage("user", "survey"),
+			{Role: "assistant", Parts: []Part{
+				{Kind: PartReasoning, Reasoning: &ReasoningBlock{Protocol: ProtocolAnthropic, Text: "prior completed thought", Signature: "sig-survey"}},
+				{Kind: PartText, Text: "survey summary"},
+			}},
+			TextMessage("user", "inspect file"),
+			{Role: "assistant", Parts: []Part{
+				{Kind: PartReasoning, Reasoning: &ReasoningBlock{Protocol: ProtocolAnthropic, Text: "tool plan", Signature: "sig-tool"}},
+				{Kind: PartReasoning, Reasoning: &ReasoningBlock{Protocol: ProtocolAnthropic, Raw: json.RawMessage(`{"type":"redacted_thinking","data":"opaque-tool"}`)}},
+				{Kind: PartToolUse, ToolUse: &ToolUse{ID: "toolu_1", Name: "read_file", Args: json.RawMessage(`{"path":"a.go"}`)}},
+			}},
+			{Role: "user", Parts: []Part{
+				{Kind: PartToolResult, ToolResult: &ToolResult{ToolUseID: "toolu_1", Content: "file body"}},
+			}},
+		},
+	}
+
+	body := captureWireRequest(t, ProtocolAnthropic, req)
+	if _, hasThinking := body["thinking"]; hasThinking {
+		t.Fatalf("empty effort must still omit top-level thinking: %#v", body["thinking"])
+	}
+	msgs := body["messages"].([]any)
+	// Earlier completed assistant turn stays free of thinking blocks (preserving frozen prefix bytes).
+	completedBlocks := msgs[1].(map[string]any)["content"].([]any)
+	if len(completedBlocks) != 1 || completedBlocks[0].(map[string]any)["type"] != "text" {
+		t.Fatalf("earlier completed turn should omit thinking under empty effort, got %#v", completedBlocks)
+	}
+	// Active pending tool exchange preserves signed thinking and redacted_thinking blocks.
+	asstBlocks := msgs[3].(map[string]any)["content"].([]any)
+	if len(asstBlocks) != 3 || asstBlocks[0].(map[string]any)["type"] != "thinking" || asstBlocks[1].(map[string]any)["type"] != "redacted_thinking" || asstBlocks[2].(map[string]any)["type"] != "tool_use" {
+		t.Fatalf("pending tool exchange must preserve signed thinking blocks, got %#v", asstBlocks)
+	}
+
+	// If the model rejected thinking, omit thinking blocks even during a tool exchange.
+	ResetRejectedFieldsForTest()
+	t.Cleanup(ResetRejectedFieldsForTest)
+	var rejectedBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&rejectedBody)
+		w.Header().Set("Content-Type", "text/event-stream")
+		writeSSE(w, `{"type":"message_delta","delta":{"stop_reason":"end_turn"}}`)
+		writeSSE(w, `{"type":"message_stop"}`)
+	}))
+	defer srv.Close()
+	c := &Client{Provider: Provider{Name: "nothink", Protocol: ProtocolAnthropic, BaseURL: srv.URL, APIKey: "k"}, HTTPClient: srv.Client()}
+	c.markFieldRejected(ProtocolAnthropic, "thinking", req.Model)
+	collectEvents(t, c, req)
+	rejMsgs := rejectedBody["messages"].([]any)
+	rejBlocks := rejMsgs[3].(map[string]any)["content"].([]any)
+	if len(rejBlocks) != 1 || rejBlocks[0].(map[string]any)["type"] != "tool_use" {
+		t.Fatalf("thinking-rejected model must omit thinking blocks even in tool exchange, got %#v", rejBlocks)
+	}
+}
+
 func TestAnthropicRedactedThinkingAndEmptyMessages(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
