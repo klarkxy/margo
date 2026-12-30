@@ -47,6 +47,11 @@ type cachedGitHubIdentity struct {
 	ready  bool
 }
 
+func (c cachedGitHubIdentity) matches(client *gh.Client) bool {
+	return client != nil && c.ready && c.client == client && c.token == client.CurrentToken() &&
+		strings.EqualFold(c.user, strings.TrimSpace(client.User))
+}
+
 func (h *Handler) currentGitHub() *gh.Client {
 	h.githubMu.RLock()
 	defer h.githubMu.RUnlock()
@@ -195,8 +200,7 @@ func (h *Handler) verifiedIdentity(ctx context.Context, force bool) (string, str
 	h.githubMu.RLock()
 	cached := h.identityCache
 	h.githubMu.RUnlock()
-	curToken := cur.CurrentToken()
-	if !force && cached.ready && cached.client == cur && cached.token == curToken && strings.EqualFold(cached.user, strings.TrimSpace(cur.User)) {
+	if !force && cached.matches(cur) {
 		return cached.login, cached.err
 	}
 
