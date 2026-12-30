@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -151,21 +152,31 @@ func (s *ReadScheduler) group(key readKey) *readGroup {
 	return g
 }
 
-// Writes bypass admission. Their quota headers can extend a read cooldown,
-// but an older successful write must never reset read backoff.
-func (s *ReadScheduler) observeWrite(host, identity, resource string, status int, h http.Header, data []byte) {
-	if status != 403 && status != 429 && h.Get("X-RateLimit-Remaining") == "" {
+// Writes bypass read admission. Only primary quota exhaustion from write
+// headers propagates to the read reserve; write/content-creation secondary
+// rate limits must not freeze unrelated GET reads across all repositories.
+func (s *ReadScheduler) observeWrite(host, identity, resource string, status int, h http.Header, _ []byte) {
+	if status == 0 || h.Get("X-RateLimit-Remaining") == "" {
 		return
 	}
-	limited := (status == 403 || status == 429) && parseAPIErrorAt("", "", status, h, data, "", s.now()).RateLimited
+	remaining, err := strconv.ParseUint(strings.TrimSpace(h.Get("X-RateLimit-Remaining")), 10, 64)
+	if err != nil || remaining > 10 {
+		return
+	}
+	reset := quotaReset(h.Get("X-RateLimit-Reset"))
+	if reset.IsZero() {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.groups == nil {
 		return
 	}
 	g := s.group(readKey{strings.ToLower(host), identity})
-	g.observe(resource, status, h, limited, s.now())
-	g.notify()
+	if reset.After(g.reserve[resource]) {
+		g.reserve[resource] = reset
+		g.notify()
+	}
 }
 
 func (s *ReadScheduler) acquire(ctx, life context.Context, host, identity, resource string) (func(status int, header http.Header, data []byte) *APIError, error) {
@@ -258,9 +269,18 @@ func (g *readGroup) blockedUntil(resource string) time.Time {
 }
 
 func readLimitError(status int, now, until time.Time) *APIError {
+	msg := "GitHub read rate limit reached"
+	wait := until.Sub(now)
+	if !until.IsZero() {
+		if wait >= time.Second {
+			msg = fmt.Sprintf("GitHub read rate limit reached (retry_at %s, in %s)", until.UTC().Format(time.RFC3339), wait.Round(time.Second))
+		} else {
+			msg = fmt.Sprintf("GitHub read rate limit reached (retry_at %s)", until.UTC().Format(time.RFC3339))
+		}
+	}
 	return &APIError{
-		Status: status, Message: "GitHub read rate limit reached", RateLimited: true,
-		retryAt: until, RetryAfter: until.Sub(now),
+		Status: status, Message: msg, RateLimited: true,
+		retryAt: until, RetryAfter: wait,
 	}
 }
 
@@ -295,12 +315,15 @@ func (g *readGroup) observe(resource string, status int, header http.Header, lim
 	// across resources even when plenty of primary quota remains.
 	delay := retryDelay(header.Get("Retry-After"), now)
 	if delay > 0 || err != nil || remaining != 0 || !reset.After(now) {
-		if delay == 0 {
+		if delay > 0 {
+			if until := now.Add(delay); until.After(g.secondary) {
+				g.secondary = until
+			}
+		} else if !now.Before(g.secondary) {
+			// Escalate backoff at most once per cooldown window so concurrent
+			// or burst failures inside one active window do not compound to 15m.
 			g.backoff = min(15*time.Minute, max(time.Minute, 2*g.backoff))
-			delay = g.backoff
-		}
-		if until := now.Add(delay); until.After(g.secondary) {
-			g.secondary = until
+			g.secondary = now.Add(g.backoff)
 		}
 	}
 	return readLimitError(status, now, g.blockedUntil(resource))

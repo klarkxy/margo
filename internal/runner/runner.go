@@ -843,7 +843,10 @@ var markPublishRateLimited = func(l Ledger, id, token, publishID string) error {
 }
 
 var claimRenewInterval = time.Minute
-var markPostedRetryDelay = 200 * time.Millisecond
+var (
+	markPostedRetryDelay = 200 * time.Millisecond
+	resolutionReplyDelay = time.Second
+)
 
 func startClaimRenewal(ledger Ledger, id, token string) func() {
 	done := make(chan struct{})
@@ -962,6 +965,7 @@ func syncReviewLabels(ctx context.Context, client *gh.Client, labels store.Label
 	managed := []string{labels.Approved, labels.ChangesRequested, labels.NeedsDecision, labels.ReReview}
 	removed := map[string]bool{}
 	ok := true
+	rateLimited := false
 	for _, name := range managed {
 		if name == "" || name == target || removed[name] || !currentSet[name] {
 			continue
@@ -970,9 +974,17 @@ func syncReviewLabels(ctx context.Context, client *gh.Client, labels store.Label
 		if err := client.RemoveIssueLabel(ctx, draft.Owner, draft.Repo, draft.Number, name); err != nil {
 			warn("could not remove label %q: %v", name, err)
 			ok = ok && permanentWriteError(err)
+			var apiErr *gh.APIError
+			if errors.As(err, &apiErr) && apiErr.RateLimited {
+				rateLimited = true
+				break
+			}
 			continue
 		}
 		delete(currentSet, name)
+	}
+	if rateLimited {
+		return false
 	}
 	var add []string
 	queued := map[string]bool{}
@@ -2007,6 +2019,7 @@ func finishResolutionReplies(ctx context.Context, client *gh.Client, draft store
 			return nil
 		}
 	}
+	postedAny := false
 	for _, recheck := range draft.Rechecks {
 		commentID := pending[recheck.ID]
 		if recheck.ExecutionFailed || recheck.Status != finding.RecheckResolved || commentID == 0 {
@@ -2023,6 +2036,17 @@ func finishResolutionReplies(ctx context.Context, client *gh.Client, draft store
 			replies[matched] = commentID
 		}
 		if !found && !resolvedThreads[commentID] {
+			if postedAny && resolutionReplyDelay > 0 {
+				timer := time.NewTimer(resolutionReplyDelay)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					warn("stopped remaining resolution replies: %v", ctx.Err())
+					return nil
+				case <-timer.C:
+				}
+			}
+			postedAny = true
 			id, err := client.ReplyToComment(ctx, draft.Owner, draft.Repo, draft.Number, commentID, marked)
 			if err == nil && id > 0 {
 				replies[id] = commentID
@@ -2032,6 +2056,13 @@ func finishResolutionReplies(ctx context.Context, client *gh.Client, draft store
 			}
 			if err != nil {
 				warn("could not reply to finding %s: %v", recheck.ID, err)
+				var apiErr *gh.APIError
+				if errors.As(err, &apiErr) && apiErr.RateLimited {
+					break
+				}
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					break
+				}
 				if !permanentWriteError(err) {
 					continue
 				}
