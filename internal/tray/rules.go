@@ -254,13 +254,17 @@ func (a *App) ruleDialogs() {
 				{store.RouteActionSkip, a.ruleAction("skip")},
 				{"", a.ruleAction("")},
 			})
+			ui.Show(func() bool {
+				a.watch()
+				return len(r.Repos)+len(r.Authors)+len(r.Who) == 0
+			}, func() { muted(a.T("rule.matchesRest")) })
 		})
+		optBoolLabel(a, a.T("field.auto"), a.T("rule.postHint"), &r.AutoPost, a.T("rule.inherit"))
 		a.modelField("rule.model", a.T("field.model"), &r.Model, cfg.Model)
 		effortField(a, &r.Effort, cfg.Effort)
 		intensityField(a, &r.Intensity, cfg.Intensity)
 		planField(a, &r.Plan, cfg.Plan)
-		optText(a, "rule.timeout", a.T("field.timeout"), a.T("field.duration"), &r.Timeout, cfg.Timeout)
-		optBool(a, a.T("field.auto"), "", &r.AutoPost, cfg.Watch.AutoPost)
+		optText(a, "rule.timeout", a.T("field.timeout"), a.T("field.timeoutHelp"), &r.Timeout, "")
 		ruleErr := ui.NewMemo(func() string {
 			a.watch()
 			if err := store.ValidateRoutes([]store.RouteConfig{*r}, cfg.Pools); err != nil {
@@ -442,6 +446,11 @@ func init() {
 		"rule.ordered":   {"审查规则", "Review rules", "レビュールール"},
 		"rule.orderHint": {"从上到下匹配。仅覆盖配置的规则继续匹配，首个审查或跳过动作决定结果。", "Rules run in order. Overrides continue matching until the first review or skip decision.", "上から順に適用し、設定の上書き後も最初のレビューまたはスキップまで照合します。"},
 		"rule.any":       {"任意 PR", "Any PR", "すべての PR"},
+
+		"rule.matchesRest": {"未设置匹配条件（匹配任意 PR）", "No match conditions (matches any PR)", "一致条件なし（すべての PR に一致）"},
+		"rule.inherit":     {"继承", "Inherit", "継承"},
+		"rule.postHint":    {"优先使用匹配规则中最先指定的值，再看单仓设置和全局设置。可用 PR 试算查看结果。", "The first matching rule that sets this value takes precedence, followed by the repository and global settings. Check a PR to see the result.", "一致したルールで最初に指定された値、リポジトリ設定、全体設定の順で決まります。PR で結果を確認できます。"},
+
 		"rule.move":      {"拖动调整顺序", "Drag to reorder", "ドラッグして並べ替え"},
 		"rule.up":        {"上移", "Move up", "上へ"},
 		"rule.down":      {"下移", "Move down", "下へ"},
