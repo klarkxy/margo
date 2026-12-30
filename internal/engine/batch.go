@@ -40,14 +40,17 @@ type BatchPreview struct {
 }
 
 type BatchItem struct {
-	Key       state.PRKey        `json:"key"`
-	Head      string             `json:"head"`
-	AttemptID string             `json:"attempt_id"`
-	Status    string             `json:"status"`
-	Reason    string             `json:"reason"`
-	RequestID string             `json:"request_id"`
-	Hits      int                `json:"hits"`
-	Params    state.ReviewParams `json:"params"`
+	Retry      int                `json:"retry,omitempty"`
+	RetryLimit int                `json:"retry_limit,omitempty"`
+	NextAt     time.Time          `json:"next_at,omitzero"`
+	Key        state.PRKey        `json:"key"`
+	Head       string             `json:"head"`
+	AttemptID  string             `json:"attempt_id"`
+	Status     string             `json:"status"`
+	Reason     string             `json:"reason"`
+	RequestID  string             `json:"request_id"`
+	Hits       int                `json:"hits"`
+	Params     state.ReviewParams `json:"params"`
 }
 
 type BatchCommit struct {
@@ -283,6 +286,30 @@ func (e *Engine) inspectBatch(b *retryBatch, recordMissing bool) BatchProgress {
 			pr := e.prs[i.Key]
 			if pr != nil && pr.running != nil && pr.running.attempt.RequestID == i.RequestID {
 				i.Status = "running"
+				if retry := pr.running.attempt.Retry; retry > 0 {
+					i.Retry, i.RetryLimit = retry, policy.EffectiveMaxRetries(e.settings)
+				}
+				p.Done = false
+				continue
+			}
+			request := e.book.Request(i.Key)
+			claimed := request != nil && request.ID == i.RequestID && request.Via == string(policy.TriggerBatchRetry)
+			if b.Stopped && e.batchCleanup[i.Key] == i.RequestID && claimed {
+				i.Status, i.Reason = "deferred", "storage"
+				p.Done = false
+				continue
+			}
+			if !b.Stopped && claimed && pr != nil && !pr.decision.ClearRequest &&
+				(pr.decision.Action != policy.ActionRun || pr.decision.RequestID == i.RequestID) {
+				if pr.decision.RequestID == i.RequestID && pr.decision.Retry > 0 {
+					i.Retry, i.RetryLimit = pr.decision.Retry, policy.EffectiveMaxRetries(e.settings)
+				}
+				if pr.decision.Action == policy.ActionWait {
+					i.Status, i.Reason = "deferred", string(pr.decision.Reason)
+					if pr.decision.At.After(e.clock.Now()) {
+						i.NextAt = pr.decision.At
+					}
+				}
 				p.Done = false
 				continue
 			}
@@ -296,15 +323,8 @@ func (e *Engine) inspectBatch(b *retryBatch, recordMissing bool) BatchProgress {
 			if i.Status == "finished" {
 				continue
 			}
-			if b.Stopped && e.batchCleanup[i.Key] == i.RequestID {
-				if r := e.book.Request(i.Key); r != nil && r.ID == i.RequestID {
-					i.Status, i.Reason = "deferred", "storage"
-					p.Done = false
-					continue
-				}
-			}
 			if !b.Stopped {
-				if r := e.book.Request(i.Key); r == nil || r.ID != i.RequestID {
+				if !claimed {
 					// The claim survived, but neither the request nor a matching
 					// outcome did. Later PR activity cannot explain that gap.
 					if !recordMissing {

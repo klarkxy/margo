@@ -95,11 +95,6 @@ func (x RunnerExecutor) prepare(ctx context.Context, cfg store.Config, a Attempt
 		maxRetries = policy.EffectiveMaxRetries(watchSettings)
 	}
 	retriesRemaining := max(0, maxRetries-a.Retry)
-	if a.Trigger == policy.TriggerBatchRetry {
-		// Batch retries are one-shot attempts; drop truncated directions rather than
-		// failing with IncompleteRetryableError when no follow-up batch retry exists.
-		retriesRemaining = 0
-	}
 	client := x.githubClient()
 	if a.retryBinding != nil {
 		var err error

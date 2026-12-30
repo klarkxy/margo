@@ -61,10 +61,11 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 	if req := e.book.Request(pr.key); req != nil && req.ID == d.RequestID {
 		attempt.ExpectedHead = req.Head
 		attempt.cliRetry = req.Via == ViaCLIRetry
-		if owner := req.ReviewAccount(); owner != "" || req.AwaitingAccount {
-			// CLI receipts and tray retries use different persisted fields.
-			// Pin the client before rechecking the owner, including the
-			// in-process identity for requests admitted before discovery.
+		if owner := confirmedReviewAccount(req); owner != "" || req.AwaitingAccount {
+			// CLI receipts, tray retries and batch retries use different
+			// persisted fields. Pin the client before rechecking the owner,
+			// including the in-process identity for requests admitted before
+			// discovery.
 			attempt.retryBinding = e.readClient().PinReads(owner)
 			if owner != "" && !strings.EqualFold(owner, e.requestLogin(req)) ||
 				req.AwaitingAccount && !e.matchesRequestOwner(pr, req) {
@@ -421,8 +422,14 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 			}
 		}
 	}
+	endpoint, failures := ra.endpointFailures(result, outcome)
+	if outcome == state.OutcomeFailed && ra.target == nil && !ra.stopAfterHold && ra.attempt.Retry < policy.EffectiveMaxRetries(e.settings) &&
+		!errors.Is(result.Err, context.Canceled) && !errors.Is(result.Err, runner.ErrRefused) && !errors.Is(result.Err, runner.ErrUsage) {
+		ev.RetryNotBefore = ra.providerRetryTime(errClass, endpoint, failures, now)
+	}
 	if err := e.store.AppendAttempt(ev); err != nil {
 		e.logf("finish attempt %s: %v", id, err)
+		failures = nil
 		outcome = state.OutcomeInterrupted
 		errClass = policy.ErrClassInternal
 		errText = "could not save attempt completion; restart the service to recover"
@@ -448,32 +455,10 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		leaveRepo()
 	}
 
-	selection := strings.TrimSpace(result.Model)
-	if selection == "" {
-		selection = ra.selection
-	}
-	endpoint := breakerKeyFor(ra.endpointConfig, selection)
 	prevBreaker := e.breakers.OpenUntil(endpoint, now)
 	breakerChanged := false
-	var failures map[string]error
-	switch outcome {
-	case state.OutcomeSucceeded:
-		failures = result.endpointLimits
-	case state.OutcomeFailed, state.OutcomeTimedOut:
-		failures = review.EndpointFailuresWithLimits(result.Err, selection, result.endpointLimits)
-		if len(failures) == 0 {
-			e.breakers.RecordError(endpoint, result.Err, errClass, now)
-		}
-	}
-	// Aggregate aliases before either resetting or tripping a breaker. The
-	// journal, draft and checkpoint retain the original selection.
-	if len(failures) > 0 {
-		grouped := make(map[string]error, len(failures))
-		for name, cause := range failures {
-			key := breakerKeyFor(ra.endpointConfig, name)
-			grouped[key] = errors.Join(grouped[key], cause)
-		}
-		failures = grouped
+	if len(failures) == 0 && (outcome == state.OutcomeFailed || outcome == state.OutcomeTimedOut) {
+		e.breakers.RecordError(endpoint, result.Err, errClass, now)
 	}
 	if outcome == state.OutcomeSucceeded && failures[endpoint] == nil && (result.Draft == nil || !result.Draft.HasReviewFailures()) {
 		e.breakers.RecordReviewSuccess(endpoint)
@@ -548,14 +533,13 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	e.indexFinishedAttempt(pr, view)
 	pr.summaries = append(pr.summaries, policy.AttemptSummary{
 		ID: id, Head: head, Trigger: ra.attempt.Trigger, Retry: ra.attempt.Retry,
-		RequestID: ra.attempt.RequestID, FreshPending: ev.FreshPending,
+		RequestID: ra.attempt.RequestID, FreshPending: ev.FreshPending, RetryNotBefore: ev.RetryNotBefore,
 		Outcome: outcome, UserCanceled: userCanceled, ErrorClass: errClass,
 		StartedAt: ra.startedAt, FinishedAt: now, JobTimeout: ra.attempt.JobTimeout,
 	})
-	if errClass == stoppedHeldClass {
-		// Retain the interrupted batch in policy history so it cannot seed a watch.
+	if errClass == stoppedHeldClass || !e.recoveryFailed && ra.stopAfterHold && ra.attempt.Trigger == policy.TriggerBatchRetry && outcome != state.OutcomeSucceeded {
 		if err := e.clearBatchRequest(key, ra.attempt.RequestID); err != nil {
-			e.logf("clear stopped held batch request %s: %v", key, err)
+			e.logf("clear stopped batch request %s: %v", key, err)
 			e.armBatchTimer()
 		}
 		e.decideAndDispatch(nil)
@@ -651,6 +635,54 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	} else {
 		e.decideAndDispatch([]state.PRKey{key})
 	}
+}
+
+func (ra *runningAttempt) endpointFailures(result ExecResult, outcome string) (string, map[string]error) {
+	selection := strings.TrimSpace(result.Model)
+	if selection == "" {
+		selection = ra.selection
+	}
+	endpoint := breakerKeyFor(ra.endpointConfig, selection)
+	var failures map[string]error
+	switch outcome {
+	case state.OutcomeSucceeded:
+		failures = result.endpointLimits
+	case state.OutcomeFailed, state.OutcomeTimedOut:
+		failures = review.EndpointFailuresWithLimits(result.Err, selection, result.endpointLimits)
+	}
+	if len(failures) == 0 {
+		return endpoint, nil
+	}
+	// Aggregate aliases before either resetting or tripping a breaker. The
+	// journal, draft and checkpoint retain the original selection.
+	grouped := make(map[string]error, len(failures))
+	for name, cause := range failures {
+		key := breakerKeyFor(ra.endpointConfig, name)
+		grouped[key] = errors.Join(grouped[key], cause)
+	}
+	return endpoint, grouped
+}
+
+func (ra *runningAttempt) providerRetryTime(class policy.ErrorClass, endpoint string, failures map[string]error, now time.Time) time.Time {
+	if class != policy.ErrClassProviderTransient || !store.IsPoolSyntax(ra.selection) {
+		return policy.ProviderRetryTime(class, failures[endpoint], ra.attempt.Retry, now)
+	}
+	candidates, _, _, err := store.ExpandModelCandidates(ra.endpointConfig, ra.selection)
+	if err != nil {
+		return time.Time{}
+	}
+	var first time.Time
+	for _, name := range candidates {
+		key := breakerKeyFor(ra.endpointConfig, name)
+		due := policy.ProviderRetryTime(class, failures[key], ra.attempt.Retry, now)
+		if due.IsZero() {
+			return time.Time{}
+		}
+		if first.IsZero() || due.Before(first) {
+			first = due
+		}
+	}
+	return first
 }
 
 func (result *ExecResult) completedReview() bool {
