@@ -1143,3 +1143,30 @@ func TestPastedPRURLMatchesScopeAndWaitCounts(t *testing.T) {
 		})
 	}
 }
+
+func TestStatusMenuHidesStaleCountAndClosesOnUpdate(t *testing.T) {
+	f := sampleClient()
+	a := newTestApp(f)
+	a.prs.scope = queueWaiting
+	a.prs.filterChosen = true
+	tt := openTester(t, a.View, 1168, 720, ui.TesterOptions{})
+	// When snapshot is current, trigger includes count.
+	wantWithCount := a.scopeLabel(scopeCount{queueWaiting, len(a.visiblePRs())})
+	if !tt.HasText(wantWithCount) {
+		t.Fatalf("expected trigger with count %q, got %v", wantWithCount, tt.Texts())
+	}
+	// Open status menu and simulate a poll that invalidates snapshot freshness.
+	click(t, tt, a.T("queue.filter"))
+	if !tt.HasText(a.T("queue.wait.heading")) {
+		t.Fatalf("expected status menu popup to open: %v", tt.Texts())
+	}
+	a.snap.Online = false
+	syncFrame(a, tt)
+	if tt.HasText(a.T("queue.wait.heading")) {
+		t.Fatalf("status menu stayed open after snapshot changed: %v", tt.Texts())
+	}
+	// Trigger must omit count when workbench snapshot is not current.
+	if tt.HasText(wantWithCount) || !tt.HasText(a.T(string(queueWaiting))) {
+		t.Fatalf("stale trigger still showed count %q: %v", wantWithCount, tt.Texts())
+	}
+}
