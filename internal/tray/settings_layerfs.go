@@ -13,7 +13,46 @@ import (
 )
 
 // Search captions only. Never add the configured executable or its arguments.
-const layerFSFieldKeys = "set.layerfs.root set.layerfs.wsl_distro set.layerfs.sync_timeout set.layerfs.call_timeout set.layerfs.command set.layerfs.args"
+const (
+	fsBackendSearchKeys = "set.backend fs.backend set.fs.intro set.fs.localTitle set.fs.localDesc set.fs.gitTreeTitle set.fs.gitTreeDesc set.fs.layerfsTitle set.fs.layerfsDesc opt.local opt.git-tree opt.layerfs"
+	layerFSFieldKeys    = "set.layerfs.root set.layerfs.wsl_distro set.layerfs.sync_timeout set.layerfs.call_timeout set.layerfs.command set.layerfs.args"
+)
+
+type fsBackendOption struct {
+	value, title, desc string
+}
+
+var fsBackendOptions = []fsBackendOption{
+	{"local", "set.fs.localTitle", "set.fs.localDesc"},
+	{"git-tree", "set.fs.gitTreeTitle", "set.fs.gitTreeDesc"},
+	{"layerfs", "set.fs.layerfsTitle", "set.fs.layerfsDesc"},
+}
+
+func (a *App) fsBackendSummary(backend string) string {
+	effective := fallback(backend, "local")
+	if _, ok := catalog["opt."+effective]; ok {
+		return a.T("opt." + effective)
+	}
+	return effective
+}
+
+func (a *App) fsBackendField() {
+	fs := &a.cfg.work.FS
+	selected := bindValue(a, func() string { return fallback(fs.Backend, "local") })
+	pick := func() {
+		if next := selected.Peek(); next != fallback(fs.Backend, "local") {
+			a.changeSetting(func() { fs.Backend = next })
+		}
+	}
+	ui.Column().Style(fillW, s.Gap(sp2), s.Padding(sp1, 0, sp2, 0)).Children(func() {
+		muted(a.T("set.fs.intro")).Style(fillW)
+		ui.RadioGroup(func() {
+			for _, opt := range fsBackendOptions {
+				cuiChoice.OptionCard(a.T(opt.title), a.T(opt.desc), opt.value, selected).OnChange(pick)
+			}
+		}).Label(a.T("set.backend")).Style(fillW, s.Gap(sp2))
+	})
+}
 
 func hasLayerFSOptions(c layerfs.Config) bool {
 	return c.Root != "" || c.WSLDistro != "" || c.SyncTimeout != "" || c.CallTimeout != "" ||
@@ -195,6 +234,14 @@ func (e *layerFSProgramEdit) fields(a *App) {
 
 func init() {
 	register(map[string]msg{
+		"set.fs.intro":             {"选择审查时读取仓库文件的方式。除 local 外，后端探测或运行时异常时会自动回退。", "Choose how Margo reads repository files during reviews. Non-local backends automatically fall back if probing or reading fails.", "レビュー時にリポジトリのファイルを読み取る方法を選びます。local 以外は検出や読み取りに失敗すると自動でフォールバックします。"},
+		"set.fs.localTitle":        {"本地（默认）", "Local (default)", "ローカル（既定）"},
+		"set.fs.localDesc":         {"本地工作区直接读取磁盘；提交区间、PR 与后台服务创建分离式 Git Worktree。无额外依赖，也是其他后端异常时的最终兜底。", "Reads the working tree directly for local reviews and creates detached Git worktrees for commit ranges, PRs, and service reviews. No extra dependencies; final fallback for other backends.", "ローカル作業ツリーはディスクを直接読み、コミット範囲・PR・サービスレビューでは分離 Git Worktree を作成します。追加依存なしで最終フォールバックとして機能します。"},
+		"set.fs.gitTreeTitle":      {"git-tree（零落盘 Git 对象）", "git-tree (zero-disk Git objects)", "git-tree（ディスク不要の Git オブジェクト）"},
+		"set.fs.gitTreeDesc":       {"直接从 Git 对象库读取已提交文件树，不在磁盘创建分离式 Worktree，减少磁盘占用与 I/O；适用于提交区间、PR 与后台服务，异常时自动回退到本地。", "Reads committed file trees directly from the Git object database without creating detached worktrees on disk, reducing disk usage and I/O for commit ranges, PRs, and service reviews. Falls back to local on error.", "Git オブジェクト DB からコミット済みツリーを直接読み取り、ディスクに分離 Worktree を作らず I/O を抑えます。コミット範囲・PR・サービスレビュー向けで、障害時はローカルにフォールバックします。"},
+		"set.fs.layerfsTitle":      {"LayerFS（冻结快照）", "LayerFS (frozen snapshots)", "LayerFS（凍結スナップショット）"},
+		"set.fs.layerfsDesc":       {"使用 LayerFS v2 冻结快照进行审查，并支持将本地工作区改动投影到快照中防止审查中途漂移；Windows 默认通过 WSL2 调用，不可用时自动回退到 git-tree 或本地。", "Reviews against frozen LayerFS v2 snapshots and projects local working-tree edits into snapshots to avoid mid-review drift. Uses WSL2 by default on Windows and falls back to git-tree or local when unavailable.", "LayerFS v2 の凍結スナップショットでレビューし、ローカル作業ツリーの編集もスナップショットへ投影してレビュー中の変更ズレを防ぎます。Windows では既定で WSL2 経由で実行し、利用不可時は git-tree またはローカルにフォールバックします。"},
+		"set.backendHelp":          {"local：磁盘与分离式 Git Worktree（默认）；git-tree：直接读取 Git 对象库，不创建 Worktree；layerfs：使用 LayerFS v2 冻结快照（Windows 默认经 WSL2）。", "local: disk and detached Git worktrees (default); git-tree: read Git objects directly without worktrees; layerfs: frozen LayerFS v2 snapshots (WSL2 by default on Windows).", "local：ディスクと分離 Git Worktree（既定）、git-tree：Worktree を作らず Git オブジェクトを直接参照、layerfs：LayerFS v2 の凍結スナップショット（Windows は既定で WSL2）。"},
 		"set.layerfs.title":        {"LayerFS", "LayerFS", "LayerFS"},
 		"set.layerfs.root":         {"根目录", "Root directory", "ルートディレクトリ"},
 		"set.layerfs.rootHint":     {"使用 Windows 默认命令时，请填写 WSL 2 中 /mnt 之外的 Linux 绝对路径。", "With the default Windows command, use an absolute Linux path outside /mnt in WSL 2.", "Windows の既定コマンドでは、WSL 2 内の /mnt 配下を除く Linux の絶対パスを指定します。"},

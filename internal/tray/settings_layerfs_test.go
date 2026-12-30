@@ -50,11 +50,11 @@ func TestLayerFSSettingsVisibilityAndSearch(t *testing.T) {
 			a.settings.search = query
 			syncFrame(a, tt)
 			settleFrames(tt)
-			if !tt.HasText(a.T("set.layerfs.edit")) || !tt.HasText(a.T("set.advanced")) {
+			if !tt.HasText(a.T("set.layerfs.edit")) || !tt.HasText(a.T("set.backend")) {
 				t.Fatalf("missing LayerFS editor for %s", key)
 			}
 			for _, secret := range []string{"hidden-program", "hidden-argument"} {
-				if tt.HasText(secret) || strings.Contains(a.settingsSummary("advanced"), secret) {
+				if tt.HasText(secret) || strings.Contains(a.settingsSummary("fs"), secret) || strings.Contains(a.settingsSummary("advanced"), secret) {
 					t.Fatal("a program value appeared outside the isolated editor")
 				}
 			}
@@ -70,6 +70,84 @@ func TestLayerFSSettingsVisibilityAndSearch(t *testing.T) {
 	if f.called("save config") {
 		t.Fatal("presentation changed configuration")
 	}
+}
+
+func TestFSBackendCardsSelectAndDescribeAllBackends(t *testing.T) {
+	for _, lang := range []string{"zh", "en", "ja"} {
+		t.Run(lang, func(t *testing.T) {
+			f := sampleClient()
+			f.config.Config.FS = store.FSConfig{}
+			a := newTestApp(f)
+			a.drain()
+			a.mu.Lock()
+			a.lang = lang
+			a.mu.Unlock()
+			a.jumpSettings("fs")
+			tt := openTester(t, a.View, 1180, 900, ui.TesterOptions{})
+			defer a.stopAssistantStream()
+			settleFrames(tt)
+
+			if a.settingsSummary("fs") != a.T("opt.local") {
+				t.Fatalf("default fs summary = %q, want %q", a.settingsSummary("fs"), a.T("opt.local"))
+			}
+			for _, opt := range fsBackendOptions {
+				if !tt.HasText(a.T(opt.title)) || !tt.HasText(a.T(opt.desc)) {
+					t.Fatalf("missing backend title or description for %s", opt.value)
+				}
+			}
+			if tt.HasText(a.T("set.layerfs.edit")) {
+				t.Fatal("LayerFS options should stay hidden on default local backend")
+			}
+
+			// Clicking the already-selected default local option must not dirty or save config.
+			click(t, tt, a.T("set.fs.localTitle"))
+			if a.cfg.dirty() || f.called("save config") {
+				t.Fatal("clicking already-selected local backend triggered a write")
+			}
+
+			// Selecting git-tree saves immediately and keeps LayerFS fields hidden.
+			click(t, tt, a.T("set.fs.gitTreeTitle"))
+			waitForApplied(t, a, tt)
+			if a.cfg.base.FS.Backend != "git-tree" || a.settingsSummary("fs") != a.T("opt.git-tree") || tt.HasText(a.T("set.layerfs.edit")) {
+				t.Fatalf("git-tree selection failed: backend=%q summary=%q", a.cfg.base.FS.Backend, a.settingsSummary("fs"))
+			}
+
+			// Selecting LayerFS saves immediately and reveals LayerFS fields.
+			click(t, tt, a.T("set.fs.layerfsTitle"))
+			waitForApplied(t, a, tt)
+			if a.cfg.base.FS.Backend != "layerfs" || a.settingsSummary("fs") != a.T("opt.layerfs") || !tt.HasText(a.T("set.layerfs.edit")) {
+				t.Fatalf("layerfs selection failed: backend=%q summary=%q", a.cfg.base.FS.Backend, a.settingsSummary("fs"))
+			}
+
+			// Switching back to local commits and collapses unused LayerFS fields.
+			click(t, tt, a.T("set.fs.localTitle"))
+			waitForApplied(t, a, tt)
+			if a.cfg.base.FS.Backend != "local" || a.settingsSummary("fs") != a.T("opt.local") || tt.HasText(a.T("set.layerfs.edit")) {
+				t.Fatalf("local selection failed: backend=%q summary=%q", a.cfg.base.FS.Backend, a.settingsSummary("fs"))
+			}
+		})
+	}
+
+	// Verify keyboard arrow navigation inside the RadioGroup commits the new backend.
+	t.Run("keyboard", func(t *testing.T) {
+		f := sampleClient()
+		f.config.Config.FS = store.FSConfig{}
+		a := newTestApp(f)
+		a.drain()
+		a.jumpSettings("fs")
+		tt := openTester(t, a.View, 1180, 900, ui.TesterOptions{})
+		defer a.stopAssistantStream()
+		settleFrames(tt)
+		if err := tt.Focus(a.T("set.fs.localTitle")); err != nil {
+			t.Fatal(err)
+		}
+		tt.Key(0, ui.KeyDown)
+		tt.Frame()
+		waitForApplied(t, a, tt)
+		if a.cfg.base.FS.Backend != "git-tree" {
+			t.Fatalf("Down arrow inside backend RadioGroup = %q, want git-tree", a.cfg.base.FS.Backend)
+		}
+	})
 }
 
 func TestLayerFSOrdinaryFieldsCommitOnBlur(t *testing.T) {
@@ -400,7 +478,17 @@ func TestWorkbenchShotsLayerFS(t *testing.T) {
 					w, h = 1164, 721
 				}
 				c := layerfs.Config{Command: "sample-program", Args: []string{"--option", ""}}
-				f, a, tt := layerFSWindow(t, store.FSConfig{Backend: "layerfs", LayerFS: c}, lang, w, h, dark)
+				f := sampleClient()
+				f.config.Config.FS = store.FSConfig{Backend: "layerfs", LayerFS: c}
+				a := newTestApp(f)
+				a.drain()
+				a.mu.Lock()
+				a.lang = lang
+				a.mu.Unlock()
+				a.jumpSettings("fs")
+				tt := openTester(t, a.View, w, h, ui.TesterOptions{Dark: dark})
+				defer a.stopAssistantStream()
+				settleFrames(tt)
 				shot := func(name string) {
 					settleFrames(tt)
 					if tt.HasText(c.Command) || tt.HasText(c.Args[0]) {
@@ -409,7 +497,11 @@ func TestWorkbenchShotsLayerFS(t *testing.T) {
 					writePNG(t, filepath.Join(dir, "layerfs-"+lang+"-"+name+"-"+theme+".png"), tt)
 				}
 				shot("settings")
-				click(t, tt, a.T("set.layerfs.edit"))
+				if err := tt.Focus(a.T("set.layerfs.edit")); err != nil {
+					t.Fatal(err)
+				}
+				tt.Key(0, ui.KeyEnter)
+				settleFrames(tt)
 				if !tt.HasText(a.T("set.layerfs.risk")) {
 					t.Fatal("missing risk warning")
 				}

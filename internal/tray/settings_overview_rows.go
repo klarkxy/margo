@@ -122,8 +122,10 @@ func (a *App) settingsSummary(id string) string {
 			notify = "common.on"
 		}
 		return a.T("opt."+a.Language()) + sep + a.T("set."+themeName(a.theme)) + sep + a.T("set.notify") + " " + a.T(notify)
+	case "fs":
+		return a.fsBackendSummary(cfg.FS.Backend)
 	case "advanced":
-		return a.Tf("overview.advanced", cfg.SurveyTurns.Resolved().Max, store.EffectiveWorkerConcurrency(*cfg), fallback(cfg.FS.Backend, "local"))
+		return a.Tf("overview.advanced", cfg.SurveyTurns.Resolved().Max, store.EffectiveWorkerConcurrency(*cfg))
 	case "about":
 		return fallback(a.snap.Status.Version, a.T("common.unknown")) + sep + "API " + strconv.Itoa(a.snap.Status.APIVersion)
 	}

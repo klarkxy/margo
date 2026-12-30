@@ -384,8 +384,13 @@ func TestQuickPeekerAndStrictCloneIsolation(t *testing.T) {
 		HeadSHA: head,
 		BaseSHA: base,
 		Client: layerStub(func(a []string) (string, error) {
-			if slices.Contains(a, "--max-lines") {
-				return `{"text":"\n@interface Foo\n"}`, nil
+			if slices.Contains(a, "--start-line") || slices.Contains(a, "--max-lines") {
+				return "", fmt.Errorf("legacy file.read flags %q", a)
+			}
+			if i := slices.Index(a, "--line"); i >= 0 && i+1 < len(a) && a[i+1] == "1" {
+				if j := slices.Index(a, "--limit"); j >= 0 && j+1 < len(a) && a[j+1] == "32" {
+					return `{"text":"\n@interface Foo\n"}`, nil
+				}
 			}
 			return "", busy
 		}),

@@ -41,10 +41,10 @@ func prepareExternal(ctx context.Context, o Options) (*ReviewInput, func(), erro
 }
 
 type layerChange struct {
-	Path, Change string
-	NoText       string `json:"no_text"`
-	Omitted      bool   `json:"hunks_omitted"`
-	Hunks        []struct{ Op, Text string }
+	Path, Change, Type string
+	NoText             string `json:"no_text"`
+	Omitted            bool   `json:"hunks_omitted"`
+	Hunks              []struct{ Op, Text string }
 }
 
 // The v2 cursor pins both commits. Use those IDs for all subsequent tool reads.
@@ -79,7 +79,7 @@ func externalDiff(ctx context.Context, c layerfs.Caller, root string, o Options)
 		}
 		in.Base, in.MergeBase, in.Head = page.From, page.From, page.To
 		for _, row := range page.Items {
-			if row.Change == "mtime" {
+			if row.Change == "mtime" || row.Change == "identity" || row.Type == "dir" {
 				continue
 			}
 			f, err := row.file()

@@ -180,6 +180,17 @@ var settingsEditorSpecs = []settingsEditorSpec{
 		{"github.user", "gh.switch"},
 		{"github.accounts", "gh.import"},
 	}},
+	{"fs", "", []settingsControlSpec{
+		{"fs.backend", "set.backend"},
+		{"fs.layerfs.root", "set.layerfs.root"},
+		{"fs.layerfs.wsl_distro", "set.layerfs.wsl_distro"},
+		{"fs.layerfs.sync_timeout", "set.layerfs.sync_timeout"},
+		{"fs.layerfs.call_timeout", "set.layerfs.call_timeout"},
+	}},
+	{"fs", "set.layerfs.edit", []settingsControlSpec{
+		{"fs.layerfs.command", "set.layerfs.command"},
+		{"fs.layerfs.args", "set.layerfs.arg"},
+	}},
 	{"advanced", "", []settingsControlSpec{
 		{"survey_turns.first_reminder", "set.surveyFirst"},
 		{"survey_turns.second_reminder", "set.surveySecond"},
@@ -196,15 +207,6 @@ var settingsEditorSpecs = []settingsEditorSpec{
 		{"logs.keep_days", "set.keep"},
 		{"logs.debug", "set.debug"},
 		{"logs.max_debug_runs", "set.debugRuns"},
-		{"fs.backend", "set.backend"},
-		{"fs.layerfs.root", "set.layerfs.root"},
-		{"fs.layerfs.wsl_distro", "set.layerfs.wsl_distro"},
-		{"fs.layerfs.sync_timeout", "set.layerfs.sync_timeout"},
-		{"fs.layerfs.call_timeout", "set.layerfs.call_timeout"},
-	}},
-	{"advanced", "set.layerfs.edit", []settingsControlSpec{
-		{"fs.layerfs.command", "set.layerfs.command"},
-		{"fs.layerfs.args", "set.layerfs.arg"},
 	}},
 	{"repository", "", []settingsControlSpec{
 		{"repos[].model", "field.model"},

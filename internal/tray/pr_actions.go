@@ -244,7 +244,7 @@ func (a *App) manualDialog() {
 					a.collapsible("manual-options", a.T("set.advanced"), &m.advanced, func() {
 						intensityField(a, &m.params.Intensity, "")
 						planField(a, &m.params.Plan, "")
-						optChoice(a, a.T("set.backend"), "", &m.params.FSBackend, a.choices("local", "git-tree", "layerfs"), fallback(a.cfg.base.FS.Backend, "local"))
+						optChoice(a, a.T("set.backend"), a.T("set.backendHelp"), &m.params.FSBackend, a.choices("local", "git-tree", "layerfs"), fallback(a.cfg.base.FS.Backend, "local"))
 					})
 				})
 			}).Style(fillW, s.MaxHeight(func() s.Length { return s.Px(max(154, size.Get().Height-300)) }))

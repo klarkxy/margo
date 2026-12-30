@@ -281,6 +281,10 @@ func (a *App) sections() []settingsSection {
 				})
 			}},
 		}},
+		{id: "fs", title: "set.backend", fields: []settingsField{
+			{fsBackendSearchKeys + " " + layerSearch, a.fsBackendField},
+			{layerSearch, a.layerFSFields},
+		}},
 		{id: "advanced", fields: []settingsField{
 			{keys: "set.review"},
 			{"set.surveyMax set.surveyFirst set.surveySecond set.reviewerFirst set.reviewerInterval", func() { muted(a.T("set.turnsHint")).Style(fillW, s.Padding(0, 0, sp1, 0)) }},
@@ -308,10 +312,6 @@ func (a *App) sections() []settingsSection {
 				})
 			}},
 			number("set.debugRuns logs.max_debug_runs", &cfg.Logs.MaxDebugRuns, strconv.Itoa(store.DefaultMaxDebugLogRuns)),
-			{"set.backend fs.backend " + layerSearch, func() {
-				optChoice(a, a.T("set.backend"), "", &cfg.FS.Backend, a.choices("local", "git-tree", "layerfs"), "local")
-			}},
-			{layerSearch, a.layerFSFields},
 		}},
 		{id: "about", fields: []settingsField{
 			{"service.version set.configPath set.logs set.copy set.setup", func() { a.about() }},
