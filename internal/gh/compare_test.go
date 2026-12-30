@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 )
 
@@ -87,6 +88,32 @@ func TestCompareCommitsRejectsIncompleteOrInvalidInput(t *testing.T) {
 		}
 	})
 
+	t.Run("file entry missing filename", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{"status":"ahead","merge_base_commit":{"sha":"` + base + `"},"files":[{"status":"modified"}]}`))
+		}))
+		defer server.Close()
+		client := &Client{BaseURL: server.URL, HTTP: server.Client()}
+		_, err := client.CompareCommits(t.Context(), "acme", "app", base, head)
+		if !errors.Is(err, ErrResponseDecode) {
+			t.Fatalf("err = %v, want ErrResponseDecode", err)
+		}
+	})
+
+	t.Run("renamed or copied file missing previous_filename", func(t *testing.T) {
+		for _, status := range []string{"renamed", "copied"} {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(`{"status":"ahead","merge_base_commit":{"sha":"` + base + `"},"files":[{"filename":"new.go","status":"` + status + `"}]}`))
+			}))
+			client := &Client{BaseURL: server.URL, HTTP: server.Client()}
+			_, err := client.CompareCommits(t.Context(), "acme", "app", base, head)
+			server.Close()
+			if !errors.Is(err, ErrResponseDecode) {
+				t.Fatalf("status=%s err = %v, want ErrResponseDecode", status, err)
+			}
+		}
+	})
+
 	t.Run("empty files array is valid", func(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write([]byte(`{"status":"identical","merge_base_commit":{"sha":"` + base + `"},"files":[]}`))
@@ -103,7 +130,13 @@ func TestCompareCommitsRejectsIncompleteOrInvalidInput(t *testing.T) {
 	})
 
 	t.Run("invalid refs rejected before network", func(t *testing.T) {
-		client := &Client{BaseURL: "http://127.0.0.1:1"}
+		var calls atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			http.Error(w, "must not be called", http.StatusInternalServerError)
+		}))
+		defer server.Close()
+		client := &Client{BaseURL: server.URL, HTTP: server.Client()}
 		for _, tc := range [][4]string{
 			{"", "app", base, head},
 			{"acme", "", base, head},
@@ -116,6 +149,9 @@ func TestCompareCommitsRejectsIncompleteOrInvalidInput(t *testing.T) {
 			if _, err := client.CompareCommits(t.Context(), tc[0], tc[1], tc[2], tc[3]); err == nil {
 				t.Fatalf("expected error for %v", tc)
 			}
+		}
+		if got := calls.Load(); got != 0 {
+			t.Fatalf("HTTP calls = %d, want 0 for invalid refs", got)
 		}
 	})
 }

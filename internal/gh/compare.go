@@ -70,6 +70,14 @@ func (c *Client) CompareCommits(ctx context.Context, owner, repo, base, head str
 	if payload.Status == "" || payload.MergeBaseCommit.SHA == "" || payload.Files == nil {
 		return CompareResult{}, fmt.Errorf("%w: incomplete compare response", ErrResponseDecode)
 	}
+	for _, f := range payload.Files {
+		if f.Filename == "" {
+			return CompareResult{}, fmt.Errorf("%w: compare file missing filename", ErrResponseDecode)
+		}
+		if (f.Status == "renamed" || f.Status == "copied") && f.PreviousFilename == "" {
+			return CompareResult{}, fmt.Errorf("%w: compare %s file missing previous_filename", ErrResponseDecode, f.Status)
+		}
+	}
 	return CompareResult{
 		Status:       payload.Status,
 		AheadBy:      payload.AheadBy,

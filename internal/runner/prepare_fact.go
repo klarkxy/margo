@@ -15,6 +15,8 @@ type prepareFact struct {
 	started        time.Time
 }
 
+const preparePRFreshWindow = 5 * time.Second
+
 // WithPreparePR carries a single dispatch's observation. Publication always reads live.
 func WithPreparePR(ctx context.Context, host, identity string, pr gh.PR, started time.Time) context.Context {
 	return context.WithValue(ctx, prepareFactKey{}, prepareFact{host, identity, pr, started})
@@ -24,7 +26,55 @@ func WithPreparePR(ctx context.Context, host, identity string, pr gh.PR, started
 // admission. Both the engine and the runner must reject an expired detail.
 func PreparePRFresh(received, now time.Time) bool {
 	age := now.Sub(received)
-	return age >= 0 && age < 5*time.Second
+	return age >= 0 && age < preparePRFreshWindow
+}
+
+// PreparePRRemaining returns how much of the preflight freshness window remains.
+func PreparePRRemaining(received, now time.Time) time.Duration {
+	age := now.Sub(received)
+	if age < 0 || age >= preparePRFreshWindow {
+		return 0
+	}
+	return preparePRFreshWindow - age
+}
+
+type fastNoOpCheckedKey struct{}
+type fastNoOpCheckedFact struct {
+	host, identity string
+	owner, repo    string
+	number         int
+	headSHA        string
+	baselineID     string
+}
+
+// WithFastNoOpChecked records that engine preflight already evaluated the
+// zero-fetch no-op check for this exact pull revision and baseline so the
+// runner can fall straight through to Git without duplicating compare reads.
+func WithFastNoOpChecked(ctx context.Context, host, identity, owner, repo string, number int, headSHA, baselineID string) context.Context {
+	return context.WithValue(ctx, fastNoOpCheckedKey{}, fastNoOpCheckedFact{
+		host:       host,
+		identity:   identity,
+		owner:      owner,
+		repo:       repo,
+		number:     number,
+		headSHA:    headSHA,
+		baselineID: baselineID,
+	})
+}
+
+func fastNoOpAlreadyChecked(ctx context.Context, client *gh.Client, req PRRequest, headSHA, baselineID string) bool {
+	if client == nil || headSHA == "" || baselineID == "" {
+		return false
+	}
+	fact, ok := ctx.Value(fastNoOpCheckedKey{}).(fastNoOpCheckedFact)
+	if !ok {
+		return false
+	}
+	host, id := client.ReadIdentity()
+	return host != "" && host == fact.host && id == fact.identity &&
+		strings.EqualFold(req.Owner, fact.owner) && strings.EqualFold(req.Repo, fact.repo) &&
+		req.Number == fact.number && strings.EqualFold(headSHA, fact.headSHA) &&
+		baselineID == fact.baselineID
 }
 
 func preparePR(ctx context.Context, client *gh.Client, req PRRequest, now time.Time) (gh.PR, error) {

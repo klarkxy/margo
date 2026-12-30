@@ -183,6 +183,9 @@ func TestEnginePreflightSkipsNoOpSyncWithoutCreatingAttempt(t *testing.T) {
 		case "/repos/acme/app/compare/" + h1 + "..." + h2:
 			compareCalls.Add(1)
 			_ = json.NewEncoder(w).Encode(makeCmp("ahead", h1, h1, 1, 0, []gh.CompareFile{unrelatedFile}))
+		case "/repos/acme/app/compare/" + b0 + "..." + b1:
+			compareCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(makeCmp("ahead", b0, b0, 1, 0, []gh.CompareFile{unrelatedFile}))
 		case "/repos/acme/app/compare/" + b1 + "..." + h3:
 			compareCalls.Add(1)
 			_ = json.NewEncoder(w).Encode(makeCmp("ahead", b1, b1, 3, 0, []gh.CompareFile{changedPRFile}))
@@ -334,4 +337,270 @@ func TestEnginePreflightSkipsNoOpSyncWithoutCreatingAttempt(t *testing.T) {
 		t.Fatalf("watch attempt on real change = %+v, want watch on %s", watchAtt, h3)
 	}
 	h.finishAndWait(watchAtt.ID, ExecResult{Draft: draftFor("acme", "app", 1, h3)})
+}
+
+func TestEnginePreflightNoOpGuards(t *testing.T) {
+	b0 := strings.Repeat("1", 40)
+	b1 := strings.Repeat("2", 40)
+	h1 := strings.Repeat("a", 40)
+	h2 := strings.Repeat("b", 40)
+	prFile := gh.CompareFile{
+		SHA:       strings.Repeat("d", 40),
+		Filename:  "app.go",
+		Status:    "modified",
+		Additions: 1,
+		Changes:   1,
+		Patch:     "@@ -1,2 +1,3 @@\n package app\n+// feature\n func Run() {}",
+	}
+	unrelated := gh.CompareFile{
+		SHA:       strings.Repeat("f", 40),
+		Filename:  "docs/dev.md",
+		Status:    "modified",
+		Additions: 1,
+		Changes:   1,
+		Patch:     "@@ -1 +1,2 @@\n # dev\n+update",
+	}
+	type compareResp struct {
+		Status       string `json:"status"`
+		AheadBy      int    `json:"ahead_by"`
+		BehindBy     int    `json:"behind_by"`
+		TotalCommits int    `json:"total_commits"`
+		BaseCommit   struct {
+			SHA string `json:"sha"`
+		} `json:"base_commit"`
+		MergeBaseCommit struct {
+			SHA string `json:"sha"`
+		} `json:"merge_base_commit"`
+		Files []gh.CompareFile `json:"files"`
+	}
+	makeCmp := func(status, base, mergeBase string, ahead, behind int, files []gh.CompareFile) compareResp {
+		r := compareResp{Status: status, AheadBy: ahead, BehindBy: behind, TotalCommits: ahead, Files: files}
+		r.BaseCommit.SHA = base
+		r.MergeBaseCommit.SHA = mergeBase
+		return r
+	}
+
+	t.Run("ineligible live PR during preflight does not record covered head", func(t *testing.T) {
+		var detailCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/repos/acme/app/pulls/1":
+				detailCalls.Add(1)
+				// Detail response shows the conversation was locked (without write access).
+				fmt.Fprintf(w, `{"number":1,"state":"open","locked":true,"title":"Feature","html_url":"https://github.com/acme/app/pull/1","user":{"login":"alice"},"author_association":"MEMBER","mergeable":true,"mergeable_state":"clean","head":{"sha":%q},"base":{"repo":{"full_name":"acme/app"},"sha":%q,"ref":"dev"}}`, h2, b1)
+			case "/repos/acme/app/compare/" + b1 + "..." + h2:
+				_ = json.NewEncoder(w).Encode(makeCmp("ahead", b1, b1, 2, 0, []gh.CompareFile{prFile}))
+			case "/repos/acme/app/compare/" + b0 + "..." + h1:
+				_ = json.NewEncoder(w).Encode(makeCmp("ahead", b0, b0, 1, 0, []gh.CompareFile{prFile}))
+			case "/repos/acme/app/compare/" + h1 + "..." + h2:
+				_ = json.NewEncoder(w).Encode(makeCmp("ahead", h1, h1, 1, 0, []gh.CompareFile{unrelated}))
+			case "/repos/acme/app/compare/" + b0 + "..." + b1:
+				_ = json.NewEncoder(w).Encode(makeCmp("ahead", b0, b0, 1, 0, []gh.CompareFile{unrelated}))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		h := newHarness(t)
+		client := &gh.Client{BaseURL: srv.URL, HTTP: srv.Client()}
+		h.engine.executor = queueExecutor{h.exec, client}
+		h.engine.watcher = localReads{h.watcher, client}
+		h.watcher.scopes["acme/app"] = policy.RepoScope{Watched: true, WriteReview: false}
+		h.cfg.Watch.Debounce = "1ms"
+		h.cfg.Repos = []store.RepoConfig{{Name: "acme/app"}}
+		noChecks := false
+		h.cfg.Watch.WaitForChecks = &noChecks
+
+		k := state.NewPRKey("acme", "app", 1)
+		baseline := store.Draft{Owner: "acme", Repo: "app", Number: 1, BaseSHA: b0, HeadSHA: h1, Model: "fake"}
+		if err := h.book.SaveDraft(&baseline); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.book.MarkDraftPosted(baseline.ID, store.PostRecord{ReviewID: 1, PostedAt: h.clock.Now()}); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.book.SetTracked(k); err != nil {
+			t.Fatal(err)
+		}
+
+		h.watcher.results = []watch.Result{{
+			Me:      "me",
+			Outcome: &watch.PollOutcome{},
+			Repos:   []watch.RepoPulls{{Repo: "acme/app", Owner: "acme", RepoName: "app", Pulls: []gh.Pull{openPull(1, "alice", h2)}}},
+		}}
+
+		h.start()
+		defer h.stop()
+		h.releasePoll()
+		h.advance(2 * time.Millisecond)
+
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if detailCalls.Load() > 0 {
+				var idle bool
+				for _, pv := range h.engine.Snapshot().PRs {
+					if pv.Key == k && pv.Action == policy.ActionIdle && pv.Reason == policy.ReasonLockedNoAccess {
+						idle = true
+					}
+				}
+				if idle {
+					break
+				}
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		h.expectNoStart()
+		if h.book.CoveredHeads(k)[h2] {
+			t.Fatalf("ineligible locked PR must not record covered head %s", h2)
+		}
+	})
+
+	t.Run("retry after preflight failure transitions current state to done on fast skip", func(t *testing.T) {
+		var failFirst atomic.Bool
+		failFirst.Store(true)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/repos/acme/app/pulls/1":
+				if failFirst.Swap(false) {
+					// Abrupt EOF triggers a retryable transport preflight failure
+					// without entering the read gate's probe-only recovery mode.
+					if hj, ok := w.(http.Hijacker); ok {
+						if conn, _, err := hj.Hijack(); err == nil {
+							_ = conn.Close()
+							return
+						}
+					}
+					http.Error(w, "temporary error", http.StatusServiceUnavailable)
+					return
+				}
+				fmt.Fprintf(w, `{"number":1,"state":"open","title":"Feature","html_url":"https://github.com/acme/app/pull/1","user":{"login":"me"},"author_association":"OWNER","mergeable":true,"mergeable_state":"clean","head":{"sha":%q},"base":{"repo":{"full_name":"acme/app"},"sha":%q,"ref":"dev"}}`, h2, b1)
+			case "/repos/acme/app/compare/" + b1 + "..." + h2:
+				_ = json.NewEncoder(w).Encode(makeCmp("ahead", b1, b1, 2, 0, []gh.CompareFile{prFile}))
+			case "/repos/acme/app/compare/" + b0 + "..." + h1:
+				_ = json.NewEncoder(w).Encode(makeCmp("ahead", b0, b0, 1, 0, []gh.CompareFile{prFile}))
+			case "/repos/acme/app/compare/" + h1 + "..." + h2:
+				_ = json.NewEncoder(w).Encode(makeCmp("ahead", h1, h1, 1, 0, []gh.CompareFile{unrelated}))
+			case "/repos/acme/app/compare/" + b0 + "..." + b1:
+				_ = json.NewEncoder(w).Encode(makeCmp("ahead", b0, b0, 1, 0, []gh.CompareFile{unrelated}))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		h := newHarness(t)
+		client := &gh.Client{BaseURL: srv.URL, HTTP: srv.Client()}
+		h.engine.executor = queueExecutor{h.exec, client}
+		h.engine.watcher = localReads{h.watcher, client}
+		h.engine.reads = policy.NewGitHubReadGate(h.clock.Now, func(time.Duration) time.Duration { return 0 })
+		h.cfg.Watch.Debounce = "1ms"
+		h.cfg.Repos = []store.RepoConfig{{Name: "acme/app"}}
+		noChecks := false
+		h.cfg.Watch.WaitForChecks = &noChecks
+
+		k := state.NewPRKey("acme", "app", 1)
+		baseline := store.Draft{Owner: "acme", Repo: "app", Number: 1, BaseSHA: b0, HeadSHA: h1, Model: "fake"}
+		if err := h.book.SaveDraft(&baseline); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.book.MarkDraftPosted(baseline.ID, store.PostRecord{ReviewID: 1, PostedAt: h.clock.Now()}); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.book.SetTracked(k); err != nil {
+			t.Fatal(err)
+		}
+		h.watcher.results = []watch.Result{{
+			Me:      "me",
+			Outcome: &watch.PollOutcome{},
+			Repos:   []watch.RepoPulls{{Repo: "acme/app", Owner: "acme", RepoName: "app", Pulls: []gh.Pull{openPull(1, "me", h2)}}},
+		}}
+
+		h.start()
+		defer h.stop()
+		h.releasePoll()
+		h.advance(2 * time.Millisecond)
+
+		// Wait for the initial preflight failure to be recorded.
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if len(h.engine.PRAttempts(k, "", 10)) > 0 {
+				break
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		// Advance past read cooldown and retry backoff so retry preflight runs.
+		h.advance(10 * time.Minute)
+
+		deadline = time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if h.book.CoveredHeads(k)[h2] {
+				for _, pv := range h.engine.Snapshot().PRs {
+					if pv.Key == k && pv.Action == policy.ActionIdle && pv.Reason == policy.ReasonAlreadyReviewed &&
+						pv.Current != nil && pv.Current.State == "done" {
+						return
+					}
+				}
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		t.Fatalf("retry fast-skip did not settle to done; snapshot=%+v", h.engine.Snapshot().PRs)
+	})
+
+	t.Run("fallback compare marks head checked and does not loop or stall dispatch", func(t *testing.T) {
+		var compareCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/repos/acme/app/pulls/1":
+				fmt.Fprintf(w, `{"number":1,"state":"open","title":"Feature","html_url":"https://github.com/acme/app/pull/1","user":{"login":"me"},"author_association":"OWNER","mergeable":true,"mergeable_state":"clean","head":{"sha":%q},"base":{"repo":{"full_name":"acme/app"},"sha":%q,"ref":"dev"}}`, h2, b1)
+			case "/repos/acme/app/compare/" + b1 + "..." + h2:
+				compareCalls.Add(1)
+				// Return a compare error/mismatch after a short delay to trigger fallback.
+				http.Error(w, "slow/error", http.StatusInternalServerError)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		h := newHarness(t)
+		client := &gh.Client{BaseURL: srv.URL, HTTP: srv.Client()}
+		h.engine.executor = queueExecutor{h.exec, client}
+		h.engine.watcher = localReads{h.watcher, client}
+		h.cfg.Watch.Debounce = "1ms"
+		h.cfg.Repos = []store.RepoConfig{{Name: "acme/app"}}
+		noChecks := false
+		h.cfg.Watch.WaitForChecks = &noChecks
+
+		k := state.NewPRKey("acme", "app", 1)
+		baseline := store.Draft{Owner: "acme", Repo: "app", Number: 1, BaseSHA: b0, HeadSHA: h1, Model: "fake"}
+		if err := h.book.SaveDraft(&baseline); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.book.MarkDraftPosted(baseline.ID, store.PostRecord{ReviewID: 1, PostedAt: h.clock.Now()}); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.book.SetTracked(k); err != nil {
+			t.Fatal(err)
+		}
+		h.watcher.results = []watch.Result{{
+			Me:      "me",
+			Outcome: &watch.PollOutcome{},
+			Repos:   []watch.RepoPulls{{Repo: "acme/app", Owner: "acme", RepoName: "app", Pulls: []gh.Pull{openPull(1, "me", h2)}}},
+		}}
+
+		h.start()
+		defer h.stop()
+		h.releasePoll()
+		h.advance(2 * time.Millisecond)
+
+		att := h.awaitStarted()
+		if att.Trigger != policy.TriggerWatch || att.Head != h2 {
+			t.Fatalf("attempt = %+v, want watch on %s", att, h2)
+		}
+		if got := compareCalls.Load(); got != 1 {
+			t.Fatalf("compareCalls = %d, want 1", got)
+		}
+		h.finishAndWait(att.ID, ExecResult{Draft: draftFor("acme", "app", 1, h2)})
+	})
 }

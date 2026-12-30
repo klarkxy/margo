@@ -174,6 +174,9 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 	if live := attempt.Preflight; live != nil && strings.EqualFold(head, live.HeadSHA) {
 		execCtx = runner.WithPreparePR(execCtx, ra.version.host, ra.version.identity, *live, pr.preflight.receivedAt)
 	}
+	if pr.fastNoOpCheckedBaseline != "" && strings.EqualFold(pr.fastNoOpCheckedHead, head) {
+		execCtx = runner.WithFastNoOpChecked(execCtx, ra.version.host, ra.version.identity, pr.key.Owner, pr.key.Repo, pr.key.Number, head, pr.fastNoOpCheckedBaseline)
+	}
 	pr.preflight = nil
 	go func() {
 		result := e.executor.Run(execCtx, cfg, attempt, func(p Progress) {

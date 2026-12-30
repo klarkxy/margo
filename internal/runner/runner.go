@@ -278,6 +278,21 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 		d.Tracker.Stage("prepare")
 	}
 	stderr := writerOrDiscard(d.Stderr)
+	deferRepo := req.Target == nil && req.SkipNoOp && !req.Full && len(req.Pending) == 0
+	var repoDir, remote string
+	if !deferRepo {
+		var err error
+		repoDir, remote, err = resolveRepoAndRemote(ctx, d.Config, req.Owner, req.Repo)
+		if err != nil {
+			return out, err
+		}
+		if remote == "" {
+			remote, err = MatchingRemote(ctx, repoDir, req.Owner, req.Repo)
+			if err != nil {
+				return out, err
+			}
+		}
+	}
 	client := d.GitHub
 	if client == nil {
 		var err error
@@ -299,7 +314,8 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 		}
 		req.ExpectedHead = head
 	}
-	pr, err := preparePR(ctx, client, req, time.Now())
+	prFetchedAt := time.Now()
+	pr, err := preparePR(ctx, client, req, prFetchedAt)
 	if err != nil {
 		// Access failures can conceal a PR. Transport errors and throttling
 		// (including secondary limits reported as 403) use normal retry policy.
@@ -449,20 +465,64 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 		}
 		if req.SkipNoOp && !req.Full && len(req.Pending) == 0 && len(priorRows) == 0 &&
 			CanTryFastNoOpSync(baseline, baselineOK, rows) &&
+			!fastNoOpAlreadyChecked(ctx, client, req, pr.HeadSHA, baseline.ID) &&
 			IsFastNoOpSync(ctx, client, req.Owner, req.Repo, pr, baseline) {
 			fmt.Fprintf(stderr, "incremental review: 0 changed PR files and no recheck work (verified without git fetch); skipping no-op review\n")
 			out.SkippedNoOp = true
 			return out, nil
 		}
 	}
-	repoDir, remote, err := resolveRepoAndRemote(ctx, d.Config, req.Owner, req.Repo)
-	if err != nil {
-		return out, err
-	}
-	if remote == "" {
-		remote, err = MatchingRemote(ctx, repoDir, req.Owner, req.Repo)
+	if deferRepo {
+		repoDir, remote, err = resolveRepoAndRemote(ctx, d.Config, req.Owner, req.Repo)
 		if err != nil {
 			return out, err
+		}
+		if remote == "" {
+			remote, err = MatchingRemote(ctx, repoDir, req.Owner, req.Repo)
+			if err != nil {
+				return out, err
+			}
+		}
+		// If repository setup took long enough to expire the preflight detail
+		// (for example, a first-time clone), re-verify the live PR before git fetch.
+		if !PreparePRFresh(prFetchedAt, time.Now()) {
+			refreshed, refreshErr := client.GetPR(ctx, req.Owner, req.Repo, req.Number)
+			if refreshErr != nil {
+				var apiErr *gh.APIError
+				if errors.As(refreshErr, &apiErr) && !apiErr.RateLimited {
+					switch apiErr.Status {
+					case 401, 403:
+						out.PRUnverified = true
+					case 404, 410:
+						out.PRUnverified = true
+						return out, refusedErrorf("PR %s/%s#%d not found on GitHub (HTTP %d)", req.Owner, req.Repo, req.Number, apiErr.Status)
+					}
+				}
+				return out, refreshErr
+			}
+			if !refreshed.Matches(req.Owner, req.Repo, req.Number) || (refreshed.State == "open" && refreshed.HeadSHA == "") {
+				out.PRUnverified = true
+				return out, refusedErrorf("cannot verify PR %s/%s#%d", req.Owner, req.Repo, req.Number)
+			}
+			if d.Tracker != nil && refreshed.HeadSHA != "" {
+				d.Tracker.Head(refreshed.HeadSHA)
+			}
+			if refreshed.State != "open" {
+				if refreshed.State == "closed" {
+					out.ClosedPR = &refreshed
+				} else {
+					out.PRUnverified = true
+				}
+				return out, refusedErrorf("PR %s/%s#%d is %s; only open PRs can be reviewed", req.Owner, req.Repo, req.Number, refreshed.State)
+			}
+			refreshedPull := refreshed.Pull()
+			out.Pull = &refreshedPull
+			if req.ExpectedHead != "" && !strings.EqualFold(req.ExpectedHead, refreshed.HeadSHA) {
+				return out, refusedErrorf("PR %s/%s#%d head changed from %s to %s", req.Owner, req.Repo, req.Number, req.ExpectedHead, refreshed.HeadSHA)
+			}
+			pr = refreshed
+			prRef.Title, prRef.Body, prRef.Author = pr.Title, pr.Body, pr.Author
+			newHead = baselineOK && !strings.EqualFold(pr.HeadSHA, baseline.HeadSHA)
 		}
 	}
 	var discussionOnce sync.Once
