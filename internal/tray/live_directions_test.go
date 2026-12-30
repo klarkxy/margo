@@ -240,7 +240,7 @@ func TestLiveReviewScopeRestoresVisibleSelection(t *testing.T) {
 	items[24] = target
 	a.snap.Items = items
 	syncFrame(a, tt)
-	click(t, tt, scopeButton(a, queueRunning))
+	pickStatus(t, tt, a, scopeButton(a, queueRunning))
 	settleFrames(tt)
 	label := target.Key + " " + target.Title + " " + a.T(kindKey(target.Kind))
 	row, found := tt.AccessByRole(ui.RoleListItem, label)

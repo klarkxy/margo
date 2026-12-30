@@ -2,16 +2,17 @@ package tray
 
 import (
 	"fmt"
-	"slices"
 	"strings"
 
+	"github.com/ELY-Open-Source/CrychicUI/icon"
+	"github.com/ELY-Open-Source/CrychicUI/kit"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/store"
 )
 
-// A queue scope narrows the list to one current state. Past attempts are only
+// A queue scope selects one current state. Past attempts are only
 // loaded for an unscoped All, so a failed old revision cannot enter a retry
 // selection.
 type queueScope string
@@ -192,8 +193,7 @@ func (p *prsPage) showHistory() bool {
 	return p.filter == prFilterAll && p.scope == "" && p.wait == ""
 }
 
-// inFilter reports whether a pull request belongs to one of the list's three
-// views. Queue scopes only ever narrow the chosen view.
+// A shortcut is used only while there is no explicit status selection.
 func inFilter(it PRItem, filter int) bool {
 	switch filter {
 	case prFilterAttention:
@@ -204,31 +204,24 @@ func inFilter(it PRItem, filter int) bool {
 	return true
 }
 
-// scopeCount is one state present in the chosen view.
+// scopeCount is a single current state in the search results.
 type scopeCount struct {
 	scope queueScope
 	count int
 }
 
-// scopeCounts lists the states matching the chosen view and search query. The
-// chosen scope stays in the list when its last pull request leaves, so it can
-// always be cleared.
+// Counts span all current PRs so the same menu works from every shortcut.
 func (a *App) scopeCounts() []scopeCount {
 	q := normalizePRQuery(a.prs.query)
 	counts := map[queueScope]int{}
 	for _, it := range a.snap.Items {
-		if inFilter(it, a.prs.filter) && matchesPRQuery(it, q) {
+		if matchesPRQuery(it, q) {
 			counts[queueFor(it)]++
 		}
 	}
 	var out []scopeCount
 	for _, scope := range queueScopes {
-		if counts[scope] > 0 || a.prs.scope == scope {
-			out = append(out, scopeCount{scope, counts[scope]})
-		}
-	}
-	if len(out) < 2 && a.prs.scope == "" {
-		return nil
+		out = append(out, scopeCount{scope, counts[scope]})
 	}
 	return out
 }
@@ -241,7 +234,7 @@ func (a *App) scopeLabel(c scopeCount) string {
 	return fmt.Sprintf("%s %d", a.T(string(c.scope)), c.count)
 }
 
-// waitBucketCount is one waiting sub-state present in the chosen view.
+// waitBucketCount is one reason for waiting.
 type waitBucketCount struct {
 	bucket waitBucket
 	count  int
@@ -251,22 +244,15 @@ func (a *App) filteredWaitCounts() map[waitBucket]int {
 	q := normalizePRQuery(a.prs.query)
 	counts := make(map[waitBucket]int, len(waitBuckets))
 	for _, it := range a.snap.Items {
-		if inFilter(it, a.prs.filter) && matchesPRQuery(it, q) && queueFor(it) == queueWaiting {
+		if matchesPRQuery(it, q) && queueFor(it) == queueWaiting {
 			counts[waitBucketFor(it)]++
 		}
 	}
 	return counts
 }
 
-// waitBucketCounts returns the waiting sub-states to display in the breakdown
-// bar. It appears whenever the user scopes to Waiting, activates a waiting
-// sub-filter, or views the Active tab with at least one waiting PR.
 func (a *App) waitBucketCounts() []waitBucketCount {
 	p := &a.prs
-	show := p.wait != "" || p.scope == queueWaiting || (p.filter == prFilterActive && p.scope == "")
-	if !show {
-		return nil
-	}
 	counts := a.filteredWaitCounts()
 	var out []waitBucketCount
 	for _, b := range waitBuckets {
@@ -284,112 +270,133 @@ func (a *App) waitBucketLabel(c waitBucketCount) string {
 	return fmt.Sprintf("%s %d", a.T(string(c.bucket)), c.count)
 }
 
-func (a *App) waitBarHeading(buckets []waitBucketCount) string {
-	if !a.snap.workbenchCurrent() {
-		return a.T("queue.wait.heading")
-	}
-	total := 0
-	for _, c := range buckets {
-		total += c.count
-	}
-	return a.Tf("queue.wait.headingCount", total)
-}
-
-func filterStyle(on bool) s.Attr {
-	base := s.Of(s.Padding(sp1, sp1+2), s.NoShrink(true), s.Hover(s.Background(s.Palette.SurfaceHover)))
-	if on {
-		return s.Of(base, s.BorderWidth(0, 0, 2, 0), s.BorderColor(colAccentInk), s.Padding(sp1, sp1+2, sp1-2, sp1+2))
-	}
-	return base
-}
-
-// scopeBar narrows the chosen view to one state. Choosing the active state
-// again clears it.
-func (a *App) scopeBar() {
-	scopes := ui.NewMemoFunc(func() []scopeCount {
-		a.watch()
-		return a.scopeCounts()
-	}, slices.Equal)
-	ui.Show(func() bool { return len(scopes.Get()) > 0 }, func() {
-		ui.Row().Style(fillW, s.Wrap(true), s.Gap(sp1)).Children(func() {
-			ui.Dynamic(func() {
-				a.watch()
-				var waitTip string
-				if a.snap.workbenchCurrent() {
-					waitTip = a.waitingBreakdownText(a.filteredWaitCounts())
+// Status choices and the three shortcuts are mutually exclusive. Remember
+// the shortcut so choosing a status a second time can return to it.
+func (a *App) prFilters(rows *ui.Memo[[]PRItem]) {
+	p := &a.prs
+	labels := []string{a.T("pr.attention"), a.T("pr.active"), a.T("pr.all")}
+	selected := bindValue(a, func() int {
+		if p.scope != "" {
+			return -1
+		}
+		return clampFilter(p.filter, len(labels))
+	})
+	compact := func() bool { a.watch(); return p.split < 300 }
+	ui.Row().Style(fillW, s.Align(s.Center), s.Gap(sp1)).Children(func() {
+		tabs := ui.TabsBase(selected)
+		tabs.List.Label(a.T("nav.prs")).Style(s.Direction(s.Horizontal), s.NoShrink(true), s.Gap(sp1), s.When(compact, s.Gap(1))).
+			OnChange(func() {
+				p.filter, p.scope, p.wait = selected.Peek(), "", ""
+				p.filterChosen, p.scrollToSelected = true, true
+				p.target = ""
+				if p.showHistory() {
+					a.ensureHistory()
 				}
-				for _, c := range scopes.Get() {
-					scope := c.scope
-					label, on := a.scopeLabel(c), a.prs.scope == scope
-					fg := s.Palette.TextMuted
-					if on {
-						fg = colAccentInk
-					}
-					btn := ui.ButtonBase().Key(string(scope)).Label(label).Role(ui.RoleToggleButton).Checked(on).
-						Style(filterStyle(on)).
-						OnClick(func() { a.toggleScope(scope) }).
-						Children(func() {
-							ui.Text(label).Style(s.FontSize(fsSmall), s.SingleLine(true), s.TextColor(fg))
-						})
-					if scope == queueWaiting && waitTip != "" {
-						btn.Tooltip(waitTip)
-					}
-				}
-			})
+				a.bump()
+			}).Children(func() {
+			for _, label := range labels {
+				tabs.Tab().Label(label).Style(s.Padding(sp2, sp1+2), s.TextColor(s.Palette.TextMuted),
+					s.Hover(s.TextColor(s.Palette.Text)),
+					s.Checked(s.TextColor(colAccentInk), s.BorderWidth(0, 0, 2, 0), s.BorderColor(colAccentInk), s.Padding(sp2, sp1+2, sp2-2, sp1+2)),
+					s.When(compact, s.Padding(sp2, 2), s.Checked(s.Padding(sp2, 2, sp2-2, 2)))).
+					Children(func() { ui.Text(label).Style(s.SingleLine(true), s.When(compact, s.FontSize(fsSmall))) })
+			}
 		})
+		ui.Spacer()
+		a.statusMenu(rows, compact)
 	})
 }
 
-// waitBar surfaces the waiting queue breakdown and allows sub-filtering by
-// waiting sub-state without crowding the top-level scope bar.
-func (a *App) waitBar() {
-	buckets := ui.NewMemoFunc(func() []waitBucketCount {
+func (a *App) statusMenu(rows *ui.Memo[[]PRItem], compact func() bool) {
+	p := &a.prs
+	title := func() string {
 		a.watch()
-		return a.waitBucketCounts()
-	}, slices.Equal)
-	ui.Show(func() bool { return len(buckets.Get()) > 0 }, func() {
-		ui.Column().Style(
-			fillW, s.Padding(sp1, 0), s.Gap(sp1),
-		).Children(func() {
-			ui.Row().Style(fillW, s.Align(s.Center), s.Gap(sp2)).Children(func() {
-				ui.Text(func() string {
-					a.watch()
-					return a.waitBarHeading(buckets.Get())
-				}).Style(s.FontSize(fsSmall-1), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted), grow1)
-			})
-			ui.Row().Style(fillW, s.Wrap(true), s.Gap(sp1)).Children(func() {
-				ui.Dynamic(func() {
-					a.watch()
-					for _, c := range buckets.Get() {
-						bucket := c.bucket
-						label, on := a.waitBucketLabel(c), a.prs.wait == bucket
-						fg := s.Palette.TextMuted
-						if on {
-							fg = colAccentInk
-						}
-						dotColor, _ := toneColors(waitBucketTone(bucket))
-						ui.ButtonBase().Key(string(bucket)).Label(label).Role(ui.RoleToggleButton).Checked(on).
-							Style(filterStyle(on)).
-							OnClick(func() { a.toggleWaitBucket(bucket) }).
-							Children(func() {
-								ui.Row().Style(s.Gap(5), s.Align(s.Center), s.NoShrink(true)).Children(func() {
-									ui.Box().Style(s.Width(6), s.Height(6), s.Radius(3), s.Background(dotColor), s.NoShrink(true))
-									txt := ui.Text(label).Style(s.FontSize(fsSmall), s.SingleLine(true), s.TextColor(fg))
-									if on {
-										txt.Style(s.FontWeight(s.Semibold))
-									}
-								})
-							})
+		current := a.snap.workbenchCurrent()
+		if p.wait != "" {
+			if !current {
+				return a.T(string(p.wait))
+			}
+			return a.waitBucketLabel(waitBucketCount{p.wait, len(rows.Get())})
+		}
+		if p.scope != "" {
+			if !current {
+				return a.T(string(p.scope))
+			}
+			return a.scopeLabel(scopeCount{p.scope, len(rows.Get())})
+		}
+		return a.T("queue.filter")
+	}
+	active := func() bool { a.watch(); return p.scope != "" }
+	menuOpen := ui.NewSignal(false)
+	menu := ui.MenuBase(menuOpen)
+	// Close an open menu if a poll or search changes its items, counts or state
+	// so stale status/wait choices are never left clickable.
+	ui.Watch(func() string {
+		a.watch()
+		var b strings.Builder
+		fmt.Fprintf(&b, "%t|%s|%s", a.snap.workbenchCurrent(), p.scope, p.wait)
+		for _, c := range a.scopeCounts() {
+			fmt.Fprintf(&b, "|s:%s=%d", c.scope, c.count)
+		}
+		for _, c := range a.waitBucketCounts() {
+			fmt.Fprintf(&b, "|w:%s=%d", c.bucket, c.count)
+		}
+		return b.String()
+	}, func(cur, prev string) {
+		if cur != prev && menuOpen.Peek() {
+			menuOpen.Set(false)
+		}
+	})
+	kit.Press(menu.Trigger.Label(a.T("queue.filter")).Description(title).Tooltip(title)).Style(
+		s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(sp1), s.Padding(sp2, sp1), s.MinWidth(0),
+		s.TextColor(s.Palette.TextMuted), s.Hover(s.TextColor(s.Palette.Text)),
+		s.When(active, s.TextColor(colAccentInk), s.BorderWidth(0, 0, 2, 0), s.BorderColor(colAccentInk), s.Padding(sp2, sp1, sp2-2, sp1)),
+	).Children(func() {
+		ui.Text(func() string {
+			if compact() && p.scope != "" {
+				if p.wait != "" {
+					return a.T(string(p.wait))
+				}
+				return a.T(string(p.scope))
+			}
+			return title()
+		}).Style(s.SingleLine(true), s.MinWidth(0), s.When(compact, s.FontSize(fsSmall)))
+		ui.Icon(icon.Must("chevron-down")).Style(s.Width(13), s.Height(13), s.NoShrink(true))
+	})
+	menu.Popup(func(panel ui.Element) {
+		panel.Style(s.Width(198), s.Padding(sp1), s.Background(s.Palette.Background), s.Radius(radius), s.BorderWidth(1), s.BorderColor(s.Palette.Border))
+		item := func(label, caption string, count int, on bool, choose func()) {
+			menu.CheckItem(ui.NewSignal(on)).Label(label).Style(fillW, s.Padding(sp1+2, sp2), s.Radius(radius),
+				s.Hover(s.Background(s.Palette.SurfaceHover)), s.Focused(s.Background(s.Palette.SurfaceHover)),
+				s.Checked(s.TextColor(colAccentInk))).OnClick(choose).Children(func() {
+				ui.Row().Style(fillW, s.Align(s.Center)).Children(func() {
+					ui.Text(caption).Style(s.SingleLine(true))
+					if on {
+						ui.Icon(icon.Must("check")).Style(s.Width(14), s.Height(14), s.Margin(0, 0, 0, sp1))
+					}
+					ui.Spacer()
+					if a.snap.workbenchCurrent() {
+						muted(fmt.Sprint(count))
 					}
 				})
 			})
-		})
-	})
+		}
+		for _, c := range a.scopeCounts() {
+			item(a.scopeLabel(c), a.T(string(c.scope)), c.count, p.scope == c.scope && p.wait == "", func() { a.toggleScope(c.scope) })
+		}
+		if buckets := a.waitBucketCounts(); len(buckets) > 0 {
+			menu.Separator().Style(fillW, s.Height(1), s.Background(colDivider), s.Margin(sp1, 0))
+			muted(a.T("queue.wait.heading")).Style(s.FontSize(fsSmall), s.Padding(sp1, sp2))
+			for _, c := range buckets {
+				item(a.waitBucketLabel(c), a.T(string(c.bucket)), c.count, p.wait == c.bucket, func() { a.toggleWaitBucket(c.bucket) })
+			}
+		}
+	}, ui.Placement{Align: s.End})
 }
 
 func (a *App) toggleScope(scope queueScope) {
 	p := &a.prs
-	if p.scope == scope {
+	if p.scope == scope && p.wait == "" {
 		scope = ""
 	}
 	// A later poll must not switch the view under an explicit choice.
@@ -502,25 +509,25 @@ func (a *App) queueLine(it PRItem) {
 
 func init() {
 	register(map[string]msg{
-		"tray.unknownCounts":      {"审查中 %d · 等待和需处理数量未知", "Reviewing %d · Waiting and attention counts unknown", "レビュー中 %d · 待機中・要対応の件数は不明"},
-		"queue.running":           {"审查中", "Reviewing", "レビュー中"},
-		"queue.waiting":           {"等待中", "Waiting", "待機中"},
-		"queue.failed":            {"失败", "Failed", "失敗"},
-		"queue.drafts":            {"草稿", "Drafts", "下書き"},
-		"queue.done":              {"已完成", "Done", "完了"},
-		"queue.skipped":           {"已跳过", "Skipped", "スキップ"},
-		"queue.back":              {"返回列表", "Back to list", "一覧に戻る"},
-		"queue.retry":             {"等待重试", "Retry pending", "再試行待ち"},
-		"queue.unconfirmed":       {"发布待核对", "Check publication", "公開の確認待ち"},
-		"queue.findings":          {"%d 条意见", "%d findings", "指摘 %d 件"},
-		"queue.wait.heading":      {"等待构成", "Waiting breakdown", "待機の内訳"},
-		"queue.wait.headingCount": {"等待构成 · %d", "Waiting breakdown · %d", "待機の内訳 · %d"},
-		"queue.wait.ready":        {"就绪", "Ready", "準備完了"},
-		"queue.wait.ci":           {"等待 CI", "Waiting for CI", "CI 待ち"},
-		"queue.wait.ciFailed":     {"CI 失败", "CI failed", "CI 失敗"},
-		"queue.wait.verify":       {"等待验证", "Verifying", "検証待ち"},
-		"queue.wait.other":        {"其他等待", "Other waiting", "その他待機"},
-		"queue.wait.sidebar":      {"等待 %d · 就绪 %d", "Wait %d · Ready %d", "待機 %d · 準備 %d"},
-		"queue.wait.detail":       {"%d（%s）", "%d (%s)", "%d（%s）"},
+		"tray.unknownCounts":  {"审查中 %d · 等待和需处理数量未知", "Reviewing %d · Waiting and attention counts unknown", "レビュー中 %d · 待機中・要対応の件数は不明"},
+		"queue.running":       {"审查中", "Reviewing", "レビュー中"},
+		"queue.waiting":       {"等待中", "Waiting", "待機中"},
+		"queue.failed":        {"失败", "Failed", "失敗"},
+		"queue.drafts":        {"草稿", "Drafts", "下書き"},
+		"queue.done":          {"已完成", "Done", "完了"},
+		"queue.skipped":       {"已跳过", "Skipped", "スキップ"},
+		"queue.back":          {"返回列表", "Back to list", "一覧に戻る"},
+		"queue.retry":         {"等待重试", "Retry pending", "再試行待ち"},
+		"queue.unconfirmed":   {"发布待核对", "Check publication", "公開の確認待ち"},
+		"queue.findings":      {"%d 条意见", "%d findings", "指摘 %d 件"},
+		"queue.wait.heading":  {"等待构成", "Waiting breakdown", "待機の内訳"},
+		"queue.filter":        {"状态", "Status", "状態"},
+		"queue.wait.ready":    {"就绪", "Ready", "準備完了"},
+		"queue.wait.ci":       {"等待 CI", "Waiting for CI", "CI 待ち"},
+		"queue.wait.ciFailed": {"CI 失败", "CI failed", "CI 失敗"},
+		"queue.wait.verify":   {"等待验证", "Verifying", "検証待ち"},
+		"queue.wait.other":    {"其他等待", "Other waiting", "その他待機"},
+		"queue.wait.sidebar":  {"等待 %d · 就绪 %d", "Wait %d · Ready %d", "待機 %d · 準備 %d"},
+		"queue.wait.detail":   {"%d（%s）", "%d (%s)", "%d（%s）"},
 	})
 }
