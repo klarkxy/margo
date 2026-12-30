@@ -1771,6 +1771,7 @@ func runDirectionReviewersWithCheckpoint(
 					wrapUp.MarkFinished(liveIdx)
 				}
 			}()
+			var retryErr error
 			streamBreakerRetry := false
 
 			for attempt := 0; ; attempt++ {
@@ -1785,7 +1786,13 @@ func runDirectionReviewersWithCheckpoint(
 					fail(fmt.Errorf("direction %d: %w", k, err))
 					return
 				}
+				if retryErr != nil && !workerRetryFits(ctx, 0) {
+					slot.release()
+					fail(fmt.Errorf("direction %d: %w", k, retryErr))
+					return
+				}
 				wrapUpEntered = true
+				var timing workerTurnTiming
 
 				found, res, attemptErr := func() ([]finding.Candidate, agent.Result, error) {
 					defer slot.release()
@@ -1833,9 +1840,12 @@ func runDirectionReviewersWithCheckpoint(
 						CanFailover:           opts.canFailover,
 						Logger:                logger,
 						Observer:              agentObserverInterface(obs),
-						OnLiveEvent:           onDirLiveEvent,
-						History:               history,
-						OnFirstResponse:       onFirstResponse,
+						OnLiveEvent:           timing.observe(onDirLiveEvent),
+						OnToolResults: func([]llm.Message, []*llm.ToolUse, []llm.Part) {
+							wrapUp.afterTools(liveIdx, timing.slowest)
+						},
+						History:         history,
+						OnFirstResponse: onFirstResponse,
 					}
 					checklistsSection := snap.directionChecklistForHistory(directions[k-1], reviewed, history)
 					initial := []llm.Part{{Kind: llm.PartText, Text: directionTaskWithBudget(directions, k, opts.Language, checklistsSection, opts.Experiments.ReasoningFirst, turns)}}
@@ -1873,8 +1883,9 @@ func runDirectionReviewersWithCheckpoint(
 				}
 
 				delay, retry := shouldRetryWorkerInPass(ctx, opts, slot, attemptErr, res.Stats, attempt+1)
-				if !retry {
-					fail(fmt.Errorf("direction %d: %w", k, slot.wrap(attemptErr)))
+				retryErr = slot.wrap(attemptErr)
+				if !retry || timing.stalled(attemptErr, slot.IdleTimeout) {
+					fail(fmt.Errorf("direction %d: %w", k, retryErr))
 					return
 				}
 				gateLease.release()

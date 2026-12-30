@@ -33,26 +33,28 @@ func effortBudget(effort string) int {
 	}
 }
 
-func anthropicMaxTokens(limit, budget int) int {
-	if limit == 0 {
-		limit = 16384
+func anthropicOutputTokens(limit, budget, ceiling int) (int, int) {
+	tokens := limit
+	if tokens == 0 {
+		tokens = 16384
 	}
-	if budget > 0 && limit <= budget {
-		return budget + 1024
+	if budget > 0 && tokens <= budget {
+		tokens = budget + 1024
 	}
-	return limit
-}
-
-// EffectiveMaxTokens reports the output reservation the protocol will send
-// for a bounded request, including any minimum imposed by thinking.
-func (c *Client) EffectiveMaxTokens(model, effort string, limit int) int {
-	if c.Provider.Protocol != ProtocolAnthropic {
-		return limit
+	if ceiling <= 0 {
+		return tokens, budget
 	}
-	if c.isFieldRejected(ProtocolAnthropic, "thinking", model) {
-		effort = ""
+	// Thinking shares max_tokens with visible output. Keep the original
+	// turn bound even if the usual thinking allowance would raise it.
+	tokens = lowerOutputLimit(ceiling, limit, tokens)
+	if budget >= tokens {
+		// A thinking budget must be at least 1024 and below max_tokens.
+		budget = max(1024, tokens-1024)
+		if budget >= tokens {
+			budget = 0
+		}
 	}
-	return anthropicMaxTokens(limit, effortBudget(effort))
+	return tokens, budget
 }
 
 // Anthropic allows at most 4 cache_control breakpoints per request; the system
@@ -985,16 +987,11 @@ func (c *Client) streamAnthropic(ctx context.Context, req Request) iter.Seq2[Eve
 		return errorStreamSeq(&RequestError{Err: toolErr})
 	}
 	thinkingRejected := c.isFieldRejected(ProtocolAnthropic, "thinking", req.Model)
-	budget := 0
+	requestedBudget := 0
 	if !thinkingRejected {
-		budget = effortBudget(req.Effort)
+		requestedBudget = effortBudget(req.Effort)
 	}
-	withThinking := budget > 0
-	includeThinking := withThinking
-	thinkingFromMsgIdx := -1
-	if !withThinking && !thinkingRejected {
-		thinkingFromMsgIdx = activeAnthropicToolExchangeStart(req.Messages)
-	}
+	ceiling := c.outputLimit(req.Model)
 
 	session := effectiveSessionID(req)
 	idle := c.idleTimeout(req.IdleTimeout)
@@ -1017,7 +1014,13 @@ func (c *Client) streamAnthropic(ctx context.Context, req Request) iter.Seq2[Eve
 			return errorStreamSeq(err)
 		}
 
-		maxTokens := int64(anthropicMaxTokens(req.MaxTokens, budget))
+		tokens, budget := anthropicOutputTokens(req.MaxTokens, requestedBudget, ceiling)
+		maxTokens := int64(tokens)
+		includeThinking := budget > 0
+		thinkingFromMsgIdx := -1
+		if !includeThinking && !thinkingRejected && !droppedThink {
+			thinkingFromMsgIdx = activeAnthropicToolExchangeStart(req.Messages)
+		}
 		sendReasoning := includeThinking || thinkingFromMsgIdx >= 0
 		anthOpts := &anthropic.ProviderOptions{
 			SendReasoning: &sendReasoning,
@@ -1075,11 +1078,8 @@ func (c *Client) streamAnthropic(ctx context.Context, req Request) iter.Seq2[Eve
 		}
 		state.abort()
 		var httpErr *HTTPError
-		if withThinking && errors.As(err, &httpErr) && httpErr.anthropicThinkingRejected {
-			withThinking = false
-			includeThinking = false
-			thinkingFromMsgIdx = -1
-			budget = 0
+		if budget > 0 && errors.As(err, &httpErr) && httpErr.anthropicThinkingRejected {
+			requestedBudget = 0
 			droppedThink = true
 			continue
 		}

@@ -335,8 +335,9 @@ func (e *StreamClosedError) Unwrap() error { return e.Err }
 // endpoint. It is non-transient for same-endpoint retries, but remains
 // failover-eligible so a pool with healthy backup endpoints can switch over.
 type StreamBreakerError struct {
-	Drops int
-	Cause error
+	Drops      int
+	FailedTime time.Duration // Time spent in failed requests this turn, excluding backoff.
+	Cause      error
 }
 
 func (e *StreamBreakerError) Error() string {

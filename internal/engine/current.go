@@ -27,6 +27,10 @@ type runKey struct {
 	trigger       policy.Trigger
 }
 
+func (attempt *AttemptView) Canceled() bool {
+	return attempt != nil && (attempt.Outcome == state.OutcomeStopped || attempt.Outcome == state.OutcomeFailed && attempt.ErrorClass == policy.ErrClassCanceled)
+}
+
 type runHistory struct {
 	count           int
 	latest, failure string

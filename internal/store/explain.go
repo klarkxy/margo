@@ -494,9 +494,22 @@ const (
 )
 
 func LegacyConfigNotices(data []byte) ([]ConfigNotice, error) {
+	if err := validateConfigKeys(data); err != nil {
+		return nil, err
+	}
 	var raw map[string]any
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return nil, err
+	}
+	// Show the same exclusions before the first save as after a legacy
+	// migration, without relying on a preceding write from LoadConfig.
+	if raw["rules_migrated"] != true && raw["repos"] != nil {
+		if converted, _, err := migrateLegacyRules(data); err == nil && converted != nil {
+			var preview map[string]any
+			if err := json.Unmarshal(converted, &preview); err == nil {
+				raw = preview
+			}
+		}
 	}
 	out := []ConfigNotice{}
 	for i, item := range configRawArray(raw["repos"]) {
@@ -559,7 +572,7 @@ var configType = reflect.TypeOf(configOnDisk{})
 
 func UnknownConfigKeys(data []byte) ([]UnknownKey, error) {
 	var raw any
-	if err := json.Unmarshal(data, &raw); err != nil {
+	if err := unmarshalConfigJSON(data, &raw); err != nil {
 		return nil, err
 	}
 	var out []UnknownKey
