@@ -135,7 +135,7 @@ func (a *App) trialScope(t *reviewTrial) {
 				t.errorText = ""
 				t.loading = false
 				t.effects = nil
-				if !validManualTimeout(t.duration) {
+				if !validPositiveTimeout(t.duration) {
 					t.errorText = a.T("trial.invalid")
 				}
 				a.bump()

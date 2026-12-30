@@ -56,9 +56,13 @@ func (d *prDetails) disclosure(key string, open bool) *bool {
 
 type manualForm struct {
 	retryID, lastAttemptID, head, account string
-	open                                  bool
+	open, advanced                        bool
 	repo, number                          string
 	params                                state.ReviewParams
+}
+
+func (m manualForm) hasAdvancedParams() bool {
+	return m.params.Plan != "" || m.params.Intensity != "" || m.params.FSBackend != ""
 }
 
 type reviewDialog struct {
