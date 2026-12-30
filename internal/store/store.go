@@ -766,7 +766,7 @@ func readConfigRevision(lastGood *Config) (Config, string, error) {
 	// Disk config is authoritative for routes (even when empty after migration).
 	cfg.Routes = nil
 	parsed := &configOnDisk{Config: &cfg}
-	if err := json.Unmarshal(data, &parsed); err != nil {
+	if err := unmarshalConfigJSON(data, &parsed); err != nil {
 		return invalid(fmt.Errorf("%w: parse %s: %w", ErrInvalidConfig, path, err))
 	}
 	if parsed == nil {
@@ -781,7 +781,7 @@ func readConfigRevision(lastGood *Config) (Config, string, error) {
 			cfg = DefaultConfig()
 			cfg.Routes = nil
 			parsed = &configOnDisk{Config: &cfg}
-			err = json.Unmarshal(currentData, parsed)
+			err = unmarshalConfigJSON(currentData, parsed)
 		}
 		if err != nil {
 			return invalid(fmt.Errorf("%w: migrate %s: %w", ErrInvalidConfig, path, err))
@@ -795,7 +795,7 @@ func readConfigRevision(lastGood *Config) (Config, string, error) {
 			cfg = DefaultConfig()
 			cfg.Routes = nil
 			parsed = &configOnDisk{Config: &cfg}
-			err = json.Unmarshal(currentData, parsed)
+			err = unmarshalConfigJSON(currentData, parsed)
 		}
 		if err != nil {
 			return invalid(fmt.Errorf("%w: migrate rules %s: %w", ErrInvalidConfig, path, err))
@@ -1034,7 +1034,11 @@ func migrateLegacyModelSelectionsWithPrevious(data []byte, providers []ProviderC
 				} else {
 					legacy, _ := previousVal.(map[string]any)
 					for key, value := range legacy {
-						if current[key] == nil || current[key] == "" {
+						if ck, cval, ok := foldedMapKey(current, key); ok {
+							if cval == nil || cval == "" {
+								current[ck] = value
+							}
+						} else {
 							current[key] = value
 						}
 					}
@@ -1064,7 +1068,7 @@ func migrateLegacyModelSelectionsWithPrevious(data []byte, providers []ProviderC
 			}
 		}
 	}
-	file["model_selections_migrated"] = true
+	setFoldedMapKey(file, "model_selections_migrated", true)
 	return encodeConfigData(file)
 }
 
@@ -1206,7 +1210,11 @@ func writeConfigData(path string, data []byte, revision string, typedOverwrite b
 		if current != MissingConfigRevision {
 			// Typed writes cannot round-trip fields from a newer or custom config.
 			// Leave those bytes untouched instead of silently dropping them.
-			if unknown, err := UnknownConfigKeys(raw); err == nil && len(unknown) != 0 {
+			unknown, err := UnknownConfigKeys(raw)
+			if errors.Is(err, errDuplicateConfigKey) {
+				return "", fmt.Errorf("%w: %w; correct config.json before saving", ErrInvalidConfig, err)
+			}
+			if err == nil && len(unknown) != 0 {
 				const maxPaths = 5
 				paths := make([]string, 0, min(len(unknown), maxPaths))
 				for _, key := range unknown[:min(len(unknown), maxPaths)] {
