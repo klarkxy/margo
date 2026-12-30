@@ -145,12 +145,12 @@ func toolDefs() []llm.ToolDef {
 			`{"type":"object","properties":{
 				"upsert_pool":{"type":"object","properties":{
 					"name":{"type":"string","description":"Pool name without @ prefix."},
-					"models":{"type":"array","items":{"type":"string"},"description":"Ordered provider/model entries."},
-					"strategy":{"type":"string","enum":["failover","round_robin"]},
+					"models":{"type":"array","items":{"type":"string"},"description":"Ordered provider/model entries. Required for new pools. Omit to keep existing members."},
+					"strategy":{"type":"string","enum":["","failover","round_robin"]},
 					"overflow":{"type":"boolean"},
 					"effort":{"type":"string","enum":["","low","medium","high"]},
 					"idle_timeout":{"type":"string"}
-				},"required":["name","models"]},
+				},"required":["name"]},
 				"delete_pool":{"type":"string","description":"Pool name to remove (without @). Requires confirmation."},
 				"upsert_model_settings":{"type":"object","properties":{
 					"model":{"type":"string","description":"Model reference (provider/model or model ID)."},

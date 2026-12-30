@@ -96,6 +96,37 @@ func ModelConcurrency(cfg Config, selection string) int {
 	return ResolveModelSettings(cfg, selection).MaxConcurrency
 }
 
+// ModelConcurrencyFallback reports whether clearing selection's own
+// max_concurrency still leaves a positive runtime limit from another key.
+// Clearing a bare key itself is always allowed so callers can remove a shared
+// cap independently of provider-specific overrides.
+func ModelConcurrencyFallback(cfg Config, selection string) (int, string) {
+	if isBareModelSelection(cfg, selection) {
+		return 0, ""
+	}
+	res := ResolveModelSettings(cfg, selection)
+	if res.MaxConcurrency > 0 && res.ConcurrencyKey != "" && res.ConcurrencyKey != selection {
+		return res.MaxConcurrency, res.ConcurrencyKey
+	}
+	return 0, ""
+}
+
+func isBareModelSelection(cfg Config, selection string) bool {
+	if strings.HasPrefix(selection, "//") {
+		return false
+	}
+	provider, _, err := ParseModelSelection(selection)
+	if err != nil || provider == "" {
+		return true
+	}
+	for _, p := range cfg.Providers {
+		if p.Name == provider {
+			return false
+		}
+	}
+	return true
+}
+
 // LookupModelLimits keeps the earlier signature. Derive aliases from the selection
 // so a caller-supplied upstream ID cannot redirect lookups to another provider.
 func LookupModelLimits(cfg Config, selection, _ string) (contextWindow, maxOutput int) {

@@ -176,3 +176,215 @@ func TestDesktopAllSettingsStayProvisional(t *testing.T) {
 		})
 	}
 }
+
+func TestDesktopPartialModelEdits(t *testing.T) {
+	b := newFakeBackend()
+	draft := cloneConfig(b.cfg)
+	draft.Providers[0].Name = "gateway"
+	draft.Model = "gateway/model"
+	model := store.ModelSettings{Effort: "low", IdleTimeout: "5m", Protocol: "openai-chat", MaxConcurrency: 2, ContextWindow: 64000, MaxOutput: 4096}
+	pool := store.PoolConfig{Models: []string{draft.Model}, Strategy: "round_robin", Overflow: true, Effort: "low", IdleTimeout: "2m"}
+	draft.Models = map[string]store.ModelSettings{"gateway/model": model}
+	draft.Pools["fast"] = pool
+	s := toolSession{backend: b, plan: &draftPlan{input: draft, work: cloneConfig(draft)}}
+	edit := func(args string) toolOutcome {
+		t.Helper()
+		out := s.toolManageModels(t.Context(), "m", "t", json.RawMessage(args))
+		if out.IsError || b.savedCount != 0 {
+			t.Fatalf("unexpected edit result: %s, saves %d", out.Output, b.savedCount)
+		}
+		return out
+	}
+	check := func() {
+		t.Helper()
+		if got := s.plan.work.Models["gateway/model"]; got != model {
+			t.Fatalf("model = %+v, want %+v", got, model)
+		}
+		if got := s.plan.work.Pools; len(got) != 1 || !reflect.DeepEqual(got["fast"], pool) {
+			t.Fatalf("pools = %+v, want fast = %+v", got, pool)
+		}
+	}
+	edit(`{"upsert_model_settings":{"model":"gateway/model","effort":" high "},"upsert_pool":{"name":"@FAST","models":["gateway/model"],"effort":"high"}}`)
+	model.Effort, pool.Effort = "high", "high"
+	check()
+	edit(`{"upsert_model_settings":{"model":"gateway/model","max_concurrency":0,"protocol":""},"upsert_pool":{"name":"fast","overflow":false,"idle_timeout":""}}`)
+	model.MaxConcurrency, model.Protocol = 0, ""
+	pool.Overflow, pool.IdleTimeout = false, ""
+	check()
+	out := edit(`{"upsert_model_settings":{"model":"gateway/model","context_window":1,"max_output":1},"upsert_pool":{"name":"fast","unknown":true}}`)
+	if len(out.Changes) != 0 || !s.plan.changed() || len(s.plan.changes) != 6 {
+		t.Fatalf("unexpected changes: %+v, proposal %+v", out.Changes, s.plan.changes)
+	}
+	for _, args := range []string{`{"upsert_pool":{"name":"new"}}`, `{"upsert_pool":{"name":"fast","models":[]}}`} {
+		if out := s.toolManageModels(t.Context(), "m", "t", json.RawMessage(args)); !out.IsError {
+			t.Fatalf("accepted %s", args)
+		}
+	}
+	check()
+}
+
+func TestDesktopEmptyModelOverride(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Providers = []store.ProviderConfig{{Name: "gateway", BaseURL: "https://gateway.example.com"}}
+	cfg.Models = map[string]store.ModelSettings{"model": {Effort: "high"}, "gateway/model": {}}
+	s := toolSession{plan: &draftPlan{input: cfg, work: cloneConfig(cfg)}}
+	out := s.toolManageModels(t.Context(), "m", "t", json.RawMessage(`{"remove_model_settings":"gateway/model"}`))
+	want := FieldChange{Field: "models.gateway/model", Before: "{}", After: "—"}
+	if !s.plan.changed() || !slices.Equal(s.plan.changes, []FieldChange{want}) {
+		t.Fatalf("missing removal: %s", out.Output)
+	}
+	out = s.toolManageModels(t.Context(), "m", "t", json.RawMessage(`{"upsert_model_settings":{"model":"gateway/model","max_concurrency":0}}`))
+	if out.IsError || len(out.Changes) != 0 || !s.plan.changed() {
+		t.Fatalf("redundant clear created an override: %s", out.Output)
+	}
+	out = s.toolManageModels(t.Context(), "m", "t", json.RawMessage(`{"upsert_model_settings":{"model":"gateway/model"}}`))
+	want.Before, want.After = want.After, want.Before
+	if !slices.Equal(out.Changes, []FieldChange{want}) || s.plan.changed() {
+		t.Fatalf("missing restoration: %s", out.Output)
+	}
+}
+
+func TestManageModelsInheritedSettings(t *testing.T) {
+	b := newFakeBackend()
+	b.cfg.Providers[0].Name = "gateway"
+	b.cfg.Model, b.cfg.Pools = "gateway/model", nil
+	bare := store.ModelSettings{Protocol: "anthropic", Effort: "high", IdleTimeout: "5m", MaxConcurrency: 2, ContextWindow: 64000, MaxOutput: 4096}
+	b.cfg.Models = map[string]store.ModelSettings{"model": bare}
+	s := toolSession{backend: b}
+	edit := func(args string) toolOutcome {
+		return s.toolManageModels(t.Context(), "m", "t", json.RawMessage(args))
+	}
+
+	// A qualified key cannot cancel a shared cap by setting it to zero.
+	clear := `{"upsert_model_settings":{"model":"gateway/model","max_concurrency":0}}`
+	out := edit(clear)
+	if !out.IsError || !strings.Contains(out.Summary, "max_concurrency") || b.savedCount != 0 || len(b.cfg.Models) != 1 || b.cfg.Models["model"] != bare {
+		t.Fatalf("ineffective clear: %s, models %+v", out.Output, b.cfg.Models)
+	}
+
+	out = edit(`{"upsert_model_settings":{"model":"gateway/model","max_concurrency":4}}`)
+	want := store.ModelSettings{MaxConcurrency: 4}
+	resolved := store.ResolveModelSettings(b.cfg, b.cfg.Model)
+	if out.IsError || b.cfg.Models["model"] != bare || b.cfg.Models["gateway/model"] != want ||
+		resolved.Protocol != bare.Protocol || resolved.Effort != bare.Effort || resolved.IdleTimeout != bare.IdleTimeout ||
+		resolved.MaxConcurrency != 4 || resolved.ContextWindow != bare.ContextWindow || resolved.MaxOutput != bare.MaxOutput {
+		t.Fatalf("qualified edit: %s, models %+v, resolved %+v", out.Output, b.cfg.Models, resolved)
+	}
+	if out := edit(clear); !out.IsError || b.savedCount != 1 || b.cfg.Models["gateway/model"] != want || b.cfg.Models["model"] != bare {
+		t.Fatalf("cleared while fallback still active: %s, models %+v", out.Output, b.cfg.Models)
+	}
+	out = edit(`{"upsert_model_settings":{"model":"model","max_concurrency":0}}`)
+	bare.MaxConcurrency = 0
+	if out.IsError || b.cfg.Models["model"] != bare || b.cfg.Models["gateway/model"] != want {
+		t.Fatalf("explicit bare edit: %s, models %+v", out.Output, b.cfg.Models)
+	}
+	want.MaxConcurrency = 0
+	if out := edit(clear); out.IsError || b.cfg.Models["gateway/model"] != want || store.ModelConcurrency(b.cfg, b.cfg.Model) != 0 {
+		t.Fatalf("qualified clear: %s, models %+v", out.Output, b.cfg.Models)
+	}
+}
+
+func TestDesktopModelOverrideScope(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Providers = []store.ProviderConfig{
+		{Name: "gateway", BaseURL: "https://gateway.example.com"},
+		{Name: "vendor", BaseURL: "https://vendor.example.com"},
+	}
+	bare := store.ModelSettings{Protocol: "anthropic", Effort: "high", IdleTimeout: "5m", MaxConcurrency: 2}
+	cfg.Models = map[string]store.ModelSettings{"model": bare, "vendor/x": bare}
+	s := toolSession{plan: &draftPlan{input: cfg, work: cloneConfig(cfg)}}
+	edit := func(args string) toolOutcome {
+		return s.toolManageModels(t.Context(), "m", "t", json.RawMessage(args))
+	}
+	out := edit(`{"upsert_model_settings":{"model":"gateway/model","effort":"low","max_concurrency":0}}`)
+	if !out.IsError || s.plan.changed() {
+		t.Fatalf("partial edit escaped rejected clear: %s", out.Output)
+	}
+	out = edit(`{"upsert_model_settings":{"model":"gateway/model","effort":"low"}}`)
+	want := store.ModelSettings{Effort: "low"}
+	resolvedGW := store.ResolveModelSettings(s.plan.work, "gateway/model")
+	if out.IsError || s.plan.work.Models["gateway/model"] != want || s.plan.work.Models["model"] != bare ||
+		resolvedGW.Protocol != bare.Protocol || resolvedGW.Effort != "low" || resolvedGW.IdleTimeout != bare.IdleTimeout || resolvedGW.MaxConcurrency != 2 {
+		t.Fatalf("explicit effort override: %s, models %+v, resolved %+v", out.Output, s.plan.work.Models, resolvedGW)
+	}
+	// A plain model ID belongs to the first provider; ResolveModelSettings keeps
+	// vendor/model isolated from models["model"] both on edit and on clear.
+	out = edit(`{"upsert_model_settings":{"model":"vendor/model","max_concurrency":4}}`)
+	wantVendor := store.ModelSettings{MaxConcurrency: 4}
+	afterVendor := store.ResolveModelSettings(s.plan.work, "vendor/model")
+	if out.IsError || s.plan.work.Models["vendor/model"] != wantVendor || s.plan.work.Models["model"] != bare ||
+		afterVendor.ModelSettings != wantVendor {
+		t.Fatalf("second provider concurrency edit: %s, models %+v, resolved %+v", out.Output, s.plan.work.Models, afterVendor)
+	}
+	out = edit(`{"upsert_model_settings":{"model":"vendor/model","max_concurrency":0}}`)
+	if out.IsError || store.ModelConcurrency(s.plan.work, "vendor/model") != 0 {
+		t.Fatalf("second provider clear failed: %s, models %+v", out.Output, s.plan.work.Models)
+	}
+	out = edit(`{"upsert_model_settings":{"model":"gateway/vendor/x","max_concurrency":3}}`)
+	wantGatewayVendor := store.ModelSettings{MaxConcurrency: 3}
+	if out.IsError || s.plan.work.Models["vendor/x"] != bare || s.plan.work.Models["gateway/vendor/x"] != wantGatewayVendor ||
+		store.ResolveModelSettings(s.plan.work, "gateway/vendor/x").ModelSettings != wantGatewayVendor {
+		t.Fatalf("cross-provider edit: %s, models %+v", out.Output, s.plan.work.Models)
+	}
+	out = edit(`{"upsert_model_settings":{"model":"//vendor/x","max_concurrency":0}}`)
+	if !out.IsError || !strings.Contains(out.Summary, "gateway/vendor/x") || s.plan.work.Models["vendor/x"] != bare {
+		t.Errorf("wrong fallback for escaped model: %s", out.Output)
+	}
+	out = edit(`{"upsert_model_settings":{"model":"gateway/model","max_concurrency":0},"remove_model_settings":"model"}`)
+	if out.IsError || s.plan.work.Models["gateway/model"] != want || store.ModelConcurrency(s.plan.work, "gateway/model") != 0 {
+		t.Fatalf("explicit removal of fallback: %s, models %+v", out.Output, s.plan.work.Models)
+	}
+}
+
+func TestDesktopUpsertPreservesExplicitFieldWhenRemovingSharedKey(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Providers = []store.ProviderConfig{{Name: "gateway", BaseURL: "https://gateway.example.com"}}
+	cfg.Models = map[string]store.ModelSettings{"model": {Protocol: "anthropic", Effort: "high", MaxConcurrency: 2}}
+	s := toolSession{plan: &draftPlan{input: cfg, work: cloneConfig(cfg)}}
+	out := s.toolManageModels(t.Context(), "m", "t", json.RawMessage(`{"upsert_model_settings":{"model":"gateway/model","effort":"high"},"remove_model_settings":"model"}`))
+	if out.IsError {
+		t.Fatalf("unexpected error: %s", out.Output)
+	}
+	if _, exists := s.plan.work.Models["model"]; exists {
+		t.Fatalf("shared key was not removed: %+v", s.plan.work.Models)
+	}
+	got := store.ResolveModelSettings(s.plan.work, "gateway/model")
+	if got.ModelSettings != (store.ModelSettings{Effort: "high"}) {
+		t.Fatalf("effective settings after move = %+v, want effort=high", got)
+	}
+}
+
+func TestDesktopDuplicateRepoChanges(t *testing.T) {
+	a := store.RepoConfig{Name: "acme/app", Timeout: "10m"}
+	b := store.RepoConfig{Name: a.Name, Timeout: "30m"}
+	c := store.RepoConfig{Name: a.Name, Timeout: "40m"}
+	other := store.RepoConfig{Name: "acme/other"}
+	for _, tc := range []struct {
+		name          string
+		before, after []store.RepoConfig
+		field         string
+		from, to      store.RepoConfig
+	}{
+		{"remove first", []store.RepoConfig{a, b}, []store.RepoConfig{b}, "repo:acme/app #1", a, store.RepoConfig{}},
+		{"remove last", []store.RepoConfig{a, b}, []store.RepoConfig{a}, "repo:acme/app #2", b, store.RepoConfig{}},
+		{"remove unrelated", []store.RepoConfig{other, a, b}, []store.RepoConfig{a, b}, "repo:acme/other", other, store.RepoConfig{}},
+		{"add last", []store.RepoConfig{a}, []store.RepoConfig{a, b}, "repo:acme/app #2", store.RepoConfig{}, b},
+		{"edit and move", []store.RepoConfig{a, b}, []store.RepoConfig{c, a}, "repo:acme/app #2", b, c},
+		{"identical copies", []store.RepoConfig{a, a, b}, []store.RepoConfig{a, b}, "repo:acme/app #2", a, store.RepoConfig{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			value := func(r store.RepoConfig) string {
+				if r.Name == "" {
+					return "—"
+				}
+				raw, _ := json.Marshal(r)
+				return string(raw)
+			}
+			got := ConfigChanges(store.Config{Repos: tc.before}, store.Config{Repos: tc.after})
+			want := FieldChange{Field: tc.field, Before: value(tc.from), After: value(tc.to)}
+			if !slices.Equal(got, []FieldChange{want}) {
+				t.Fatalf("changes = %+v, want %+v", got, want)
+			}
+		})
+	}
+}
