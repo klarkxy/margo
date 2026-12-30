@@ -65,6 +65,12 @@ func TestPoolValidateAndCandidateOrdering(t *testing.T) {
 	}
 
 	// Error classification
+	if !IsFailoverEligibleError(&HTTPError{StatusCode: 408, Body: "request timeout"}) {
+		t.Fatal("408 should be failover-eligible")
+	}
+	if !IsFailoverEligibleError(&StreamError{Code: "408", Summary: "request timeout"}) {
+		t.Fatal("stream 408 error should be failover-eligible")
+	}
 	if !IsFailoverEligibleError(&HTTPError{StatusCode: 503, Body: "unavailable"}) {
 		t.Fatal("503 should be failover-eligible")
 	}
@@ -90,12 +96,15 @@ func TestPoolValidateAndCandidateOrdering(t *testing.T) {
 
 func TestIsTransientError(t *testing.T) {
 	for _, err := range []error{
+		&HTTPError{StatusCode: 408, Body: "request timeout"},
 		&HTTPError{StatusCode: 429, Body: "rate limit"},
 		&HTTPError{StatusCode: 500, Body: "internal"},
 		&HTTPError{StatusCode: 503, Body: "overloaded"},
 		&TransportError{Err: errors.New("reset")},
 		&StreamClosedError{},
 		&StreamIdleError{Idle: time.Second},
+		&StreamError{Code: "408", Summary: "request timeout"},
+		&StreamError{Type: "408", Summary: "request timeout"},
 		&StreamError{Code: "rate_limit_exceeded", Summary: "rate limit"},
 	} {
 		if !IsTransientError(err) {
@@ -112,6 +121,8 @@ func TestIsTransientError(t *testing.T) {
 		&HTTPError{StatusCode: 403, Body: "forbidden"},
 		&HTTPError{StatusCode: 404, Body: "not found"},
 		&HTTPError{StatusCode: 422, Body: "unprocessable"},
+		&StreamError{Code: "404", Summary: "not found"},
+		&StreamError{Type: "not_found_error", Summary: "not found"},
 		&StreamError{Code: "invalid_request_error", Summary: "bad request"},
 		&StreamBreakerError{Drops: 3, Cause: &StreamClosedError{Truncated: true}},
 		&StreamBreakerError{Drops: 3, Cause: &StreamIdleError{Idle: time.Second}},

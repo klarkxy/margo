@@ -21,6 +21,7 @@ const (
 	defaultSoftBudgetWrapUpMessage = "The review is approaching its output-token budget. Finish your current verification and return your final JSON findings now. Avoid starting broad new searches."
 	directionOutputMessage         = "This direction is approaching its output-token budget, including reasoning. Finish your current check and return the verified findings as JSON now."
 	defaultSoftTimeWrapUpMessage   = "The review is approaching its time budget. Finish your current verification and return your final JSON findings now; avoid starting broad new searches."
+	recheckTimeMessage             = "The review is approaching its time budget. Finish verifying every prior finding and return the required JSON for all IDs with the required evidence. Avoid unrelated searches."
 	legacyReviewerTurnMessage      = "You have used most of your turn budget for this direction. Finish your current verification and return your final JSON findings soon; avoid starting broad new searches."
 
 	// Leave room for the survey answer, planner, reviewers and final checks.
@@ -293,6 +294,24 @@ func (c *peerWrapUpCoordinator) recordProgress(idx, turn, output int) {
 		c.evaluateLocked(now)
 	}
 	c.mu.Unlock()
+}
+
+// The agent checks its hard deadline after tools, before reading hints.
+// Allow one more verification round and a final answer at this worker's
+// observed pace. A soft hint never disables tools or changes the deadline.
+func (c *peerWrapUpCoordinator) afterTools(idx int, slowest time.Duration) {
+	if c == nil || c.remainingTime == nil || idx < 0 || idx >= len(c.workers) {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if rem, total, ok := c.remainingTime(); ok && total > 0 {
+		hard := max(total/5, 2*slowest)
+		soft := time.Duration(float64(total) * (1 - c.softTimeFraction))
+		if rem <= max(soft, hard+2*slowest) {
+			c.workers[idx].nudge("soft_time", c.timeMessage)
+		}
+	}
 }
 
 // NotifyBudget re-evaluates review-wide soft output-token and time thresholds

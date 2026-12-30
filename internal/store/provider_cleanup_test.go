@@ -32,7 +32,7 @@ func TestProviderCleanupUnderWriterLockAndAfterSave(t *testing.T) {
 	var calls []string
 	remove := func(name string) error {
 		calls = append(calls, name)
-		now, after, err := readConfigRevision(nil, false)
+		now, after, err := LoadConfigRevision()
 		if err != nil || rev == after || !slices.Equal(now.Providers, next.Providers) {
 			t.Fatalf("cleanup before commit: %s, %v", after, err)
 		}

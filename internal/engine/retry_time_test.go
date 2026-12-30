@@ -229,7 +229,7 @@ func TestWatchRetryShortensActualJobDeadline(t *testing.T) {
 	h.start()
 	defer h.stop()
 	h.releasePoll()
-	h.advance(2 * time.Millisecond)
+	h.advance(time.Millisecond)
 	first := h.awaitStarted()
 	if first.JobTimeout != 8*time.Minute {
 		t.Fatal(first.JobTimeout)

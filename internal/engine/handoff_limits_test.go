@@ -28,7 +28,8 @@ func TestHandoffDuringShortenedWatchRetry(t *testing.T) {
 			h.start()
 			defer h.stop()
 			h.releasePoll()
-			h.advance(2 * time.Millisecond)
+			// Advancing past debounce can charge the extra time to the first attempt.
+			h.advance(time.Millisecond)
 			first := h.awaitStarted()
 			h.advance(6 * time.Minute)
 			h.finishAndWait(first.ID, ExecResult{Err: &llm.HTTPError{StatusCode: 503}, Usage: &state.Usage{Output: 11}})

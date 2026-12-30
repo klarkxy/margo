@@ -19,12 +19,12 @@ var ErrIncompleteText = errors.New("could not complete the final text within the
 
 // Keep the original limit reason if the agent was already wrapping up. The
 // context fuse is independent of that reason (a deadline can take precedence).
-func prepareTextCompletion(client Streamer, cfg *RunConfig, turn, tokens, reportedInput int, req llm.Request, messages []llm.Message) StopReason {
+func prepareTextCompletion(client Streamer, cfg *RunConfig, turn, tokens, reportedInput int, req llm.Request, messages []llm.Message) (int, StopReason) {
 	if cfg.MaxTurns != UnlimitedTurns && turn >= cfg.MaxTurns {
-		return StopReasonTurns
+		return 0, StopReasonTurns
 	}
 	if cfg.MaxTokens > 0 && tokens >= cfg.MaxTokens {
-		return StopReasonTokens
+		return 0, StopReasonTokens
 	}
 	// Providers can omit usage or report a larger prompt than our estimate.
 	// Reserve room for both the assistant reply and the correction instruction.
@@ -42,30 +42,35 @@ func prepareTextCompletion(client Streamer, cfg *RunConfig, turn, tokens, report
 		}
 	}
 	if limit <= 0 || room <= 0 {
-		return StopReasonContextWindow
+		return 0, StopReasonContextWindow
 	}
+	capTokens := min(limit, room)
 	// The model cap can lower the reservation, and thinking can raise it.
 	// Use the effective effort, including any earlier stream downgrade.
+	// On effort-scoped routes, stream retries keep req.Effort stable, so only
+	// check the active effort and only clear it if keeping it would overflow
+	// the context window.
 	if wire, ok := client.(interface {
 		EffectiveMaxTokens(model, effort string, limit int) int
 	}); ok {
-		required := max(
-			wire.EffectiveMaxTokens(req.Model, req.Effort, limit),
+		scoped := EffortScopedCache(client, req.Model)
+		required := wire.EffectiveMaxTokens(req.Model, req.Effort, limit)
+		if !scoped {
 			// An ordinary stream retry can enable thinking by switching
 			// an unrecognized effort to low.
-			wire.EffectiveMaxTokens(req.Model, stepDownEffort(req.Effort), limit),
-		)
+			required = max(required, wire.EffectiveMaxTokens(req.Model, stepDownEffort(req.Effort), limit))
+		}
 		if required <= room {
-			return StopReasonNone
+			return capTokens, StopReasonNone
 		}
 		if wire.EffectiveMaxTokens(req.Model, "", limit) > room {
-			return StopReasonContextWindow
+			return 0, StopReasonContextWindow
 		}
 		cfg.Effort = ""
 	} else if limit > room {
-		return StopReasonContextWindow
+		return 0, StopReasonContextWindow
 	}
-	return StopReasonNone
+	return capTokens, StopReasonNone
 }
 
 // finishReply selects the validation and retry instruction for the configured

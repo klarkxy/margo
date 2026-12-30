@@ -369,10 +369,25 @@ func appendAttemptReminder(messages *[]llm.Message, frozenEnd int, text string) 
 
 // CheckpointMessages also handles a survey prefix inherited by another
 // worker. The live request and its provider cache marks are never mutated.
+// Already-completed historical turns retain any AttemptOnly reminders they
+// carried when sent to the model so resuming from a checkpoint does not
+// mutate the cached prefix; only an uncommitted trailing user reminder is
+// stripped.
 func CheckpointMessages(messages []llm.Message) ([]llm.Message, [][2]int) {
 	out := CloneMessagesWithCacheMarks(messages, nil)
+	if n := len(out); n > 0 && out[n-1].Role == "user" {
+		out[n-1].Parts = slices.DeleteFunc(out[n-1].Parts, func(p llm.Part) bool { return p.AttemptOnly })
+		if len(out[n-1].Parts) == 0 {
+			out = out[:n-1]
+			if len(out) > 0 && out[len(out)-1].Role == "assistant" && assistantText(out[len(out)-1]) == inlineBridgeAckText {
+				out = out[:len(out)-1]
+			}
+		}
+	}
 	for i := range out {
-		out[i].Parts = slices.DeleteFunc(out[i].Parts, func(p llm.Part) bool { return p.AttemptOnly })
+		for j := range out[i].Parts {
+			out[i].Parts[j].AttemptOnly = false
+		}
 	}
 	return out, ExtractCacheMarks(out)
 }

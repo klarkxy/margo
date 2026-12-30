@@ -524,3 +524,95 @@ func TestRunFantasyStreamNeverEmitsDoneAfterContextCancel(t *testing.T) {
 		t.Fatalf("usage = %+v, want billed usage preserved before cancel", usage)
 	}
 }
+
+func TestFantasyHTTPClientAnthropicBetaHeaderPassthrough(t *testing.T) {
+	t.Run("blocks ambient ANTHROPIC_CUSTOM_HEADERS anthropic-beta when env credentials are unset", func(t *testing.T) {
+		t.Setenv("ANTHROPIC_API_KEY", "")
+		t.Setenv("ANTHROPIC_AUTH_TOKEN", "")
+		t.Setenv("ANTHROPIC_CUSTOM_HEADERS", "anthropic-beta: leaked-beta\nX-Leaked-Custom: secret")
+
+		var gotBeta []string
+		var gotCustom string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotBeta = r.Header.Values("anthropic-beta")
+			gotCustom = r.Header.Get("X-Leaked-Custom")
+			w.Header().Set("Content-Type", "text/event-stream")
+			writeSSE(w, `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`)
+			writeSSE(w, `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}`)
+			writeSSE(w, `{"type":"content_block_stop","index":0}`)
+			writeSSE(w, `{"type":"message_delta","delta":{"stop_reason":"end_turn"}}`)
+			writeSSE(w, `{"type":"message_stop"}`)
+		}))
+		defer srv.Close()
+
+		c := &Client{Provider: Provider{Name: "anth", Protocol: ProtocolAnthropic, BaseURL: srv.URL, APIKey: "k"}, HTTPClient: srv.Client()}
+		collectEvents(t, c, Request{Model: "claude-sonnet-4", Messages: []Message{TextMessage("user", "hi")}})
+		if len(gotBeta) != 0 {
+			t.Fatalf("ambient anthropic-beta leaked: %#v", gotBeta)
+		}
+		if gotCustom != "" {
+			t.Fatalf("ambient custom header leaked: %q", gotCustom)
+		}
+	})
+
+	t.Run("forwards only explicit per-call anthropicBetas on Anthropic protocol", func(t *testing.T) {
+		var anthBeta []string
+		var anthLeaked string
+		srvAnth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			anthBeta = r.Header.Values("anthropic-beta")
+			anthLeaked = r.Header.Get("X-Unrelated")
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srvAnth.Close()
+
+		var chatBeta []string
+		srvChat := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			chatBeta = r.Header.Values("anthropic-beta")
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srvChat.Close()
+
+		cAnth := &Client{Provider: Provider{Name: "anth", Protocol: ProtocolAnthropic, BaseURL: srvAnth.URL, APIKey: "k"}, HTTPClient: srvAnth.Client()}
+		_, _, doerAnth, stateAnth, err := cAnth.prepareFantasyCall(t.Context(), ProtocolAnthropic, "sess", time.Second, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stateAnth.abort()
+		doerAnth.anthropicBetas = []string{"interleaved-thinking-2025-05-14", "extended-cache-ttl-2025-04-11"}
+		reqAnth, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, srvAnth.URL+"/v1/messages", nil)
+		reqAnth.Header.Add("anthropic-beta", "ambient-should-not-forward")
+		reqAnth.Header.Set("X-Unrelated", "blocked")
+		respAnth, err := doerAnth.Do(reqAnth)
+		if err != nil {
+			t.Fatal(err)
+		}
+		respAnth.Body.Close()
+
+		wantBeta := []string{"interleaved-thinking-2025-05-14", "extended-cache-ttl-2025-04-11"}
+		if !reflect.DeepEqual(anthBeta, wantBeta) {
+			t.Fatalf("anthropic-beta = %#v, want %#v", anthBeta, wantBeta)
+		}
+		if anthLeaked != "" {
+			t.Fatalf("unrelated header leaked: %q", anthLeaked)
+		}
+
+		cChat := &Client{Provider: Provider{Name: "chat", Protocol: ProtocolOpenAIChat, BaseURL: srvChat.URL, APIKey: "k"}, HTTPClient: srvChat.Client()}
+		_, _, doerChat, stateChat, err := cChat.prepareFantasyCall(t.Context(), ProtocolOpenAIChat, "sess", time.Second, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stateChat.abort()
+		doerChat.anthropicBetas = []string{"should-not-forward"}
+		reqChat, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, srvChat.URL+"/v1/chat/completions", nil)
+		reqChat.Header.Add("anthropic-beta", "should-not-forward")
+		respChat, err := doerChat.Do(reqChat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		respChat.Body.Close()
+
+		if len(chatBeta) != 0 {
+			t.Fatalf("non-Anthropic protocol forwarded anthropic-beta: %#v", chatBeta)
+		}
+	})
+}
