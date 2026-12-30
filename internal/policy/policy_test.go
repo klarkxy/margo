@@ -1445,7 +1445,7 @@ func TestBreakerSetHalfOpenProbeGate(t *testing.T) {
 	if set.ProbeBlockedForCandidates([]string{ep}, openAt) {
 		t.Fatal("open endpoint is in cooldown, not probe-blocked")
 	}
-	if set.ClaimProbes([]string{ep}, "att-1", openAt) {
+	if adm := set.AdmitEndpoint(ep, "att-1", openAt); adm.Allowed || adm.Lease.Valid() {
 		t.Fatal("cannot claim probe while cooldown is still active")
 	}
 
@@ -1454,8 +1454,9 @@ func TestBreakerSetHalfOpenProbeGate(t *testing.T) {
 	if !set.IsAvailableFor(ep, "", readyAt) || set.ProbeBlockedForCandidates([]string{ep}, readyAt) {
 		t.Fatal("expired breaker should allow initial probe")
 	}
-	if !set.ClaimProbes([]string{ep, backup}, "att-1", readyAt) {
-		t.Fatal("expected ClaimProbes to reserve half-open endpoint")
+	adm1 := set.AdmitFirstCandidate([]string{ep, backup}, "att-1", readyAt)
+	if !adm1.Allowed || !adm1.Lease.Valid() || adm1.Lease.Endpoint != ep {
+		t.Fatalf("expected AdmitFirstCandidate to reserve half-open endpoint, got %+v", adm1)
 	}
 	if !set.IsAvailableFor(ep, "att-1", readyAt) {
 		t.Fatal("probe owner must still see endpoint as available")
@@ -1469,36 +1470,39 @@ func TestBreakerSetHalfOpenProbeGate(t *testing.T) {
 	if set.ProbeBlockedForCandidates([]string{ep, backup}, readyAt) {
 		t.Fatal("pool with healthy backup must not be probe-blocked")
 	}
-	if set.ClaimProbes([]string{ep}, "att-2", readyAt) {
-		t.Fatal("second attempt must not steal active probe slot")
+	if adm2 := set.AdmitEndpoint(ep, "att-2", readyAt); adm2.Allowed || adm2.Lease.Valid() {
+		t.Fatalf("second attempt must not steal active probe slot: %+v", adm2)
 	}
 
 	// Releasing without success keeps half-open active so the next attempt can probe.
-	if !set.ReleaseProbe("att-1") {
-		t.Fatal("expected ReleaseProbe to report released reservation")
+	if !set.ReleaseProbeLease(adm1.Lease) {
+		t.Fatal("expected ReleaseProbeLease to report released reservation")
 	}
-	if set.ReleaseProbe("att-1") {
-		t.Fatal("second ReleaseProbe must be a no-op")
+	if set.ReleaseProbeLease(adm1.Lease) {
+		t.Fatal("second ReleaseProbeLease must be a no-op")
 	}
 	if set.ProbeBlockedForCandidates([]string{ep}, readyAt) || !set.IsAvailableFor(ep, "att-2", readyAt) {
 		t.Fatal("endpoint should accept next probe after release")
 	}
-	if !set.ClaimProbes([]string{ep}, "att-2", readyAt) {
-		t.Fatal("expected second attempt to claim probe after release")
+	if adm2 := set.AdmitEndpoint(ep, "att-2", readyAt); !adm2.Allowed || !adm2.Lease.Valid() {
+		t.Fatalf("expected second attempt to claim probe after release, got %+v", adm2)
 	}
 
 	// Recovery clears half-open so concurrent work is no longer gated.
 	set.RecordReviewSuccess(ep)
-	if set.ProbeBlockedForCandidates([]string{ep}, readyAt) || set.ClaimProbes([]string{ep}, "att-3", readyAt) {
+	if set.ProbeBlockedForCandidates([]string{ep}, readyAt) {
 		t.Fatal("recovered endpoint must not stay half-open")
+	}
+	if adm3 := set.AdmitEndpoint(ep, "att-3", readyAt); !adm3.Allowed || adm3.Lease.Valid() {
+		t.Fatalf("recovered endpoint should admit without probe lease, got %+v", adm3)
 	}
 
 	// Auth cooldown also uses half-open probing and clears on auth success.
 	authAt := readyAt.Add(time.Minute)
 	set.RecordAuth(ep, false, authAt)
 	afterAuth := authAt.Add(DefaultAuthCooldown)
-	if !set.ClaimProbes([]string{ep}, "att-auth", afterAuth) {
-		t.Fatal("expected auth cooldown expiry to require half-open probe")
+	if admAuth := set.AdmitEndpoint(ep, "att-auth", afterAuth); !admAuth.Allowed || !admAuth.Lease.Valid() {
+		t.Fatalf("expected auth cooldown expiry to require half-open probe, got %+v", admAuth)
 	}
 	if !set.ProbeBlockedForCandidates([]string{ep}, afterAuth) {
 		t.Fatal("expected auth probe to block concurrent waiters")

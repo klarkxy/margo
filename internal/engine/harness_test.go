@@ -217,6 +217,7 @@ func (w *fakeWatcher) BlockedInterval() time.Duration { return time.Minute }
 type fakeExecutor struct {
 	mu       sync.Mutex
 	started  chan Attempt
+	ctxs     map[string]context.Context
 	release  map[string]chan ExecResult
 	canceled map[string]chan struct{}
 	progress map[string]func(Progress)
@@ -227,6 +228,7 @@ type fakeExecutor struct {
 func newFakeExecutor() *fakeExecutor {
 	return &fakeExecutor{
 		started:  make(chan Attempt, 64),
+		ctxs:     map[string]context.Context{},
 		release:  map[string]chan ExecResult{},
 		canceled: map[string]chan struct{}{},
 		progress: map[string]func(Progress){},
@@ -234,8 +236,15 @@ func newFakeExecutor() *fakeExecutor {
 	}
 }
 
+func (x *fakeExecutor) attemptCtx(id string) context.Context {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return x.ctxs[id]
+}
+
 func (x *fakeExecutor) Run(ctx context.Context, cfg store.Config, a Attempt, progress func(Progress)) ExecResult {
 	x.mu.Lock()
+	x.ctxs[a.ID] = ctx
 	ch := x.release[a.ID]
 	if ch == nil {
 		ch = make(chan ExecResult, 1)

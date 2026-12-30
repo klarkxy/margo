@@ -192,6 +192,12 @@ func shouldRetryWorkerInPass(ctx context.Context, opts Options, slot agentSlot, 
 	if errors.As(err, new(*llm.TurnTimeoutError)) {
 		return 0, false
 	}
+	if errors.Is(err, ErrEndpointProbeBlocked) {
+		if slot.spilled {
+			return 0, workerRetryFits(ctx, 0)
+		}
+		return 0, false
+	}
 	if errors.Is(err, llm.ErrMissingAPIKey) ||
 		errors.Is(err, errWorkerWindow) ||
 		errors.As(err, new(*llm.RequestError)) ||

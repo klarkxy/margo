@@ -88,6 +88,7 @@ type RunConfig struct {
 	Resume                    *TurnCheckpoint
 	OnStart                   func(*TurnCheckpoint) // Validated, read-only checkpoint or nil for a fresh start.
 	OnCheckpoint              func(TurnCheckpoint)
+	BeforeTurn                func(ctx context.Context) (release func(validated bool), err error) // Optional per-turn admission gate (e.g. half-open probe serialization); runs outside TurnTimeout.
 	Logger                    Logger
 	Observer                  Observer
 	OnFirstResponse           func()
@@ -197,6 +198,18 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 	}
 	baseHistoryLen := len(cfg.History)
 	cpModel := cfg.checkpointIdentity()
+
+	var activeTurnRelease func(bool)
+	finishTurn := func(validated bool) {
+		if activeTurnRelease != nil {
+			fn := activeTurnRelease
+			activeTurnRelease = nil
+			fn(validated)
+		}
+	}
+	defer func() {
+		finishTurn(false)
+	}()
 
 	var messages []llm.Message
 	var reads contextReads
@@ -429,6 +442,13 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 				return Result{Messages: messages, Stats: resultStats()}, err
 			}
 		}
+		if cfg.BeforeTurn != nil {
+			rel, err := cfg.BeforeTurn(ctx)
+			if err != nil {
+				return Result{Usage: deltaUsage, Messages: messages, Stats: resultStats()}, err
+			}
+			activeTurnRelease = rel
+		}
 		if logged > len(messages) {
 			logged = len(messages)
 		}
@@ -525,6 +545,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			slowest = elapsed
 		}
 		if err != nil {
+			finishTurn(false)
 			// A provider rejection overrides any earlier attempt-local reminder.
 			if errors.Is(err, errTokenLimit) {
 				stats.StopReason = StopReasonTokens
@@ -557,6 +578,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			text := strings.TrimSpace(assistantText(assistant))
 			log(cfg.Logger, "final", map[string]any{"turn": turn, "text": text})
 			raw, feedback, finishErr := cfg.finishReply(text, reply, stats.FormatRetries)
+			finishTurn(finishErr == nil)
 			useRecovery := false
 			if outputLimit > 0 && truncatedStop(stopReason) {
 				// Keep the role pair and evidence, but never replay the
@@ -642,6 +664,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			observeFinal("format_retry")
 			continue
 		}
+		finishTurn(isValidatedToolTurn(cfg, calls, stopReason, toolsDisabled))
 		for _, call := range calls {
 			stats.ToolCalls[call.Name]++
 		}
@@ -807,6 +830,24 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			}
 		}
 	}
+}
+
+func isValidatedToolTurn(cfg RunConfig, calls []*llm.ToolUse, stopReason string, toolsDisabled bool) bool {
+	if len(calls) == 0 || toolsDisabled || truncatedStop(stopReason) {
+		return false
+	}
+	for _, call := range calls {
+		if call == nil || strings.TrimSpace(call.Name) == "" {
+			return false
+		}
+		if findTool(cfg.Tools, call.Name) == nil {
+			return false
+		}
+		if len(call.Args) > 0 && !json.Valid(call.Args) {
+			return false
+		}
+	}
+	return true
 }
 
 func findTool(tools []Tool, name string) Tool {
