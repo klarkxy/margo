@@ -43,8 +43,6 @@ func (a *App) settingsOverview() {
 	})
 	ui.Dynamic(func() {
 		a.watch()
-		cfg := a.cfg.work
-		w, err := store.ResolveWatch(cfg)
 		ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Center), s.Padding(sp3, 0, sp1, 0)).Children(func() {
 			ui.Text(a.T("overview.behavior")).Style(s.FontSize(fsSection), s.FontWeight(s.Semibold))
 			if a.cfg.dirty() {
@@ -61,63 +59,14 @@ func (a *App) settingsOverview() {
 				ui.Icon(icon.Must("chevron-right")).Style(s.Width(14), s.Height(14), s.TextColor(colFaint))
 			})
 		}
-		owners := strings.Join(cfg.Watch.Owners, ", ")
-		included := 0
-		for _, r := range cfg.Repos {
-			if r.EffectiveWatchMode() == store.RepoWatchInclude {
-				included++
-			}
-		}
-		if included > 0 {
-			if owners != "" {
-				owners += "  ·  "
-			}
-			owners += a.Tf("overview.included", included)
-		}
-		row("overview.watch", fallback(owners, a.T("overview.noWatch")), "overview.choose", func() { a.jumpRepos(repoFilterAll) })
-		rules := store.EffectiveRoutes(cfg)
-		policy := a.Tf("overview.ruleCount", len(rules), len(cfg.People))
-		if len(rules) == 1 {
-			r := rules[0]
-			switch {
-			case len(r.Who) == 1 && len(r.Authors) == 0 && len(r.Repos) == 0 && r.Who[0] == store.RouteWhoMe && r.Action == store.RouteActionReview:
-				policy = a.T("overview.mine")
-			case len(r.Who) == 0 && len(r.Authors) == 0 && len(r.Repos) == 0 && r.Action == store.RouteActionReview:
-				policy = a.T("overview.all")
-			default:
-				policy = a.ruleSummary(r)
-			}
-		}
-		if !slices.ContainsFunc(rules, func(r store.RouteConfig) bool { return r.Action == store.RouteActionReview }) {
-			policy = a.T("overview.noReview")
-		}
-		row("overview.which", policy, "overview.rules", func() { a.jumpRepos(repoFilterAll); a.repos.tab = 1; a.bump() })
-		model := fallback(cfg.Model, a.T("overview.noModel"))
-		row("overview.model", model, "overview.models", func() { a.jumpSettings("models") })
-		mode := a.choices(fallback(cfg.Intensity, "light"), fallback(cfg.Language, "zh"))
-		row("overview.review", mode[0].label+"  ·  "+mode[1].label, "overview.reviewEdit", func() { a.jumpSettings("review") })
-		when, limits := a.T("common.unknown"), a.T("common.unknown")
-		if err == nil {
-			when = a.Tf("overview.delay", compactDuration(w.Debounce), w.MaxJobs)
-			if w.WaitForChecks {
-				when += "  ·  " + a.T("overview.ci")
-			}
-			limits = a.Tf("overview.quota", w.PerHour, w.PerDay)
-			if w.TokensPerDay > 0 {
-				limits += "  ·  " + a.Tf("overview.budget", fmtTokens(w.TokensPerDay))
-			}
-		}
-		row("overview.when", when, "overview.schedule", func() { a.jumpSettings("schedule") })
-		post := a.T("trial.local")
-		switch {
-		case cfg.Watch.AutoPost:
-			post = a.T("overview.auto")
-		case cfg.AnyAutoPostEnabled():
-			post = a.T("overview.some")
-		}
-		row("overview.post", post, "overview.postEdit", func() { a.jumpSettings("github") })
-		row("overview.limits", limits, "overview.limitEdit", func() { a.jumpLimits() })
-		if err != nil {
+		row("overview.watch", a.settingsSummary("watch"), "overview.choose", func() { a.jumpRepos(repoFilterAll) })
+		row("overview.which", a.settingsSummary("rules"), "overview.rules", func() { a.jumpRepos(repoFilterAll); a.repos.tab = 1; a.bump() })
+		row("overview.model", a.settingsSummary("models"), "overview.models", func() { a.jumpSettings("models") })
+		row("overview.review", a.settingsSummary("review"), "overview.reviewEdit", func() { a.jumpSettings("review") })
+		row("overview.when", a.settingsSummary("schedule"), "overview.schedule", func() { a.jumpSettings("schedule") })
+		row("overview.post", a.settingsSummary("post"), "overview.postEdit", func() { a.jumpSettings("github") })
+		row("overview.limits", a.settingsSummary("limits"), "overview.limitEdit", func() { a.jumpLimits() })
+		if _, err := store.ResolveWatch(a.cfg.work); err != nil {
 			ui.Text(firstLine(errText(err))).Style(fillW, s.TextColor(colDangerInk))
 		}
 	})
