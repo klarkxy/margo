@@ -666,3 +666,105 @@ func TestBatchReadPartialFailureExcludesFailedItemAndCountsSurveyWaste(t *testin
 		t.Fatalf("SurveyWasteEstTokens = %d, want %d (only failed batch section, not valid follow-up read)", m.SurveyWasteEstTokens, wantWaste)
 	}
 }
+
+func TestCacheDropWireFingerprintTelemetryDistinguishesUpstreamFromLocalDrift(t *testing.T) {
+	c := NewMetricsCollector(RunMetricsInit{Mode: "survey"})
+	obs := c.AgentObserver(AgentMeta{Name: "reviewer-d1", Kind: "reviewer", Model: "acme/model"})
+	base := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+
+	fp1, ok := llm.ComputeWireFingerprint(llm.ProtocolOpenAIChat, []byte(
+		`{"model":"acme/model","reasoning_effort":"high","prompt_cache_key":"k1","messages":[{"role":"system","content":"sys"},{"role":"user","content":"u1"}]}`,
+	))
+	if !ok {
+		t.Fatal("fp1")
+	}
+	// Turn 2: byte-identical prefix & controls -> pure upstream miss!
+	fp2, ok := llm.ComputeWireFingerprint(llm.ProtocolOpenAIChat, []byte(
+		`{"model":"acme/model","reasoning_effort":"high","prompt_cache_key":"k1","messages":[{"role":"system","content":"sys"},{"role":"user","content":"u1"},{"role":"assistant","content":"a1"},{"role":"user","content":"u2"}]}`,
+	))
+	if !ok {
+		t.Fatal("fp2")
+	}
+	// Turn 3: identical prefix, but control changed (tool_choice="none", reasoning_effort="low").
+	fp3, ok := llm.ComputeWireFingerprint(llm.ProtocolOpenAIChat, []byte(
+		`{"model":"acme/model","reasoning_effort":"low","tool_choice":"none","prompt_cache_key":"k1","messages":[{"role":"system","content":"sys"},{"role":"user","content":"u1"},{"role":"assistant","content":"a1"},{"role":"user","content":"u2"},{"role":"assistant","content":"a2"},{"role":"user","content":"u3"}]}`,
+	))
+	if !ok {
+		t.Fatal("fp3")
+	}
+	// Turn 4: earlier message mutated (wire prefix drift).
+	fp4, ok := llm.ComputeWireFingerprint(llm.ProtocolOpenAIChat, []byte(
+		`{"model":"acme/model","reasoning_effort":"low","tool_choice":"none","prompt_cache_key":"k1","messages":[{"role":"system","content":"sys"},{"role":"user","content":"u1-mutated"},{"role":"assistant","content":"a1"},{"role":"user","content":"u2"},{"role":"assistant","content":"a2"},{"role":"user","content":"u3"},{"role":"assistant","content":"a3"},{"role":"user","content":"u4"}]}`,
+	))
+	if !ok {
+		t.Fatal("fp4")
+	}
+
+	obs.OnTurn(agent.TurnEvent{
+		Turn:            1,
+		Usage:           llm.Usage{UncachedInput: 20000},
+		WireFingerprint: &fp1,
+		Timestamp:       base,
+	})
+	obs.OnTurn(agent.TurnEvent{
+		Turn:            2,
+		Usage:           llm.Usage{UncachedInput: 21000, CacheRead: 1000},
+		WireFingerprint: &fp2,
+		Timestamp:       base.Add(5 * time.Second),
+	})
+	obs.OnTurn(agent.TurnEvent{
+		Turn:            3,
+		Usage:           llm.Usage{UncachedInput: 23000, CacheRead: 500},
+		WireFingerprint: &fp3,
+		Timestamp:       base.Add(10 * time.Second),
+	})
+	obs.OnTurn(agent.TurnEvent{
+		Turn:            4,
+		Usage:           llm.Usage{UncachedInput: 25000, CacheRead: 0},
+		WireFingerprint: &fp4,
+		Timestamp:       base.Add(15 * time.Second),
+	})
+
+	m := c.Finalize(20 * time.Second)
+	if m.SchemaVersion != MetricsSchemaVersion {
+		t.Fatalf("SchemaVersion = %q, want %q", m.SchemaVersion, MetricsSchemaVersion)
+	}
+	ag := m.Agents[0]
+	if ag.WireSystemToolsHash != fp1.SystemToolsHash || ag.WireSharedPrefixHash != fp1.SharedPrefixHash() || ag.WireControlHash != fp1.ControlHash {
+		t.Fatalf("unexpected agent wire hashes: %+v", ag)
+	}
+	if ag.WirePrefixDrifts != 1 || ag.WireControlDrifts != 1 {
+		t.Fatalf("WirePrefixDrifts=%d WireControlDrifts=%d, want 1 and 1", ag.WirePrefixDrifts, ag.WireControlDrifts)
+	}
+	if len(ag.CacheDrops) != 3 {
+		t.Fatalf("len(CacheDrops) = %d, want 3: %+v", len(ag.CacheDrops), ag.CacheDrops)
+	}
+
+	// Drop 0 (Turn 2): pure upstream miss (both false, non-nil).
+	d0 := ag.CacheDrops[0]
+	if d0.WirePrefixChanged == nil || *d0.WirePrefixChanged || d0.WireControlChanged == nil || *d0.WireControlChanged {
+		t.Fatalf("drop[0] want wire_prefix_changed=false & wire_control_changed=false, got %+v", d0)
+	}
+	// Drop 1 (Turn 3): control shift only.
+	d1 := ag.CacheDrops[1]
+	if d1.WirePrefixChanged == nil || *d1.WirePrefixChanged || d1.WireControlChanged == nil || !*d1.WireControlChanged {
+		t.Fatalf("drop[1] want control-only change, got %+v", d1)
+	}
+	if len(d1.WireControlDiff) != 2 {
+		t.Fatalf("drop[1] WireControlDiff = %v, want [effort tool_choice]", d1.WireControlDiff)
+	}
+	// Drop 2 (Turn 4): prefix drift ("messages") only.
+	d2 := ag.CacheDrops[2]
+	if d2.WirePrefixChanged == nil || !*d2.WirePrefixChanged || d2.WirePrefixDrift != "messages" || d2.WireControlChanged == nil || *d2.WireControlChanged {
+		t.Fatalf("drop[2] want messages prefix drift only, got %+v", d2)
+	}
+
+	// Verify serialized metrics.json remains compact and leaks no raw text/keys.
+	raw, err := json.Marshal(m)
+	if err != nil {
+		t.Fatalf("marshal metrics: %v", err)
+	}
+	if strings.Contains(string(raw), "u1-mutated") || strings.Contains(string(raw), `"k1"`) {
+		t.Fatalf("metrics.json leaked raw prompt or cache key: %s", string(raw))
+	}
+}

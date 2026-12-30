@@ -332,7 +332,7 @@ type responsesHTTPClient struct {
 }
 
 func (c *responsesHTTPClient) Do(req *http.Request) (*http.Response, error) {
-	if req.Body == nil || (len(c.plan.inserts) == 0 && len(c.plan.patches) == 0 && c.plan.ensureReasoning == "") {
+	if req.Body == nil {
 		return c.base.Do(req)
 	}
 	rawBody, err := io.ReadAll(req.Body)
@@ -362,11 +362,9 @@ func patchResponsesRequestBody(rawBody []byte, plan responsesRequestPlan) ([]byt
 	if err := json.Unmarshal(rawBody, &top); err != nil {
 		return nil, fmt.Errorf("decode responses request body: %w", err)
 	}
-	changed := false
 	// Guarantee stateless mode at the wire boundary.
 	if rawStore, ok := top["store"]; !ok || !bytes.Equal(bytes.TrimSpace(rawStore), []byte("false")) {
 		top["store"] = json.RawMessage("false")
-		changed = true
 	}
 
 	if plan.ensureReasoning != "" {
@@ -377,7 +375,6 @@ func patchResponsesRequestBody(rawBody []byte, plan responsesRequestPlan) ([]byt
 				return nil, err
 			}
 			top["reasoning"] = encoded
-			changed = true
 		}
 	}
 
@@ -435,12 +432,10 @@ func patchResponsesRequestBody(rawBody []byte, plan responsesRequestPlan) ([]byt
 			return nil, err
 		}
 		top["input"] = encodedInput
-		changed = true
 	}
 
-	if !changed {
-		return rawBody, nil
-	}
+	// Always re-encode top-level keys deterministically (alphabetical order,
+	// untouched RawMessage values) so Turn 1 with Effort=="" matches Turn 2+.
 	return marshalJSONNoEscapeHTML(top)
 }
 

@@ -66,6 +66,7 @@ type TurnEvent struct {
 	ToolCalls             []ToolCallRecord
 	StopReason            StopReason
 	InjectedCause         string // e.g. limit_reminder, format_retry, search_checkpoint, peer_sibling, soft_turn, safety_fuse
+	WireFingerprint       *llm.WireFingerprint
 	Timestamp             time.Time
 }
 
