@@ -24,25 +24,30 @@ func TestFlashChatOutputFields(t *testing.T) {
 	}
 }
 
-func TestFlashToolChoiceNoneBreaksCache(t *testing.T) {
+func TestProtocolToolChoiceCachePolicy(t *testing.T) {
+	var nilClient *Client
+	if nilClient.ToolChoiceNoneBreaksCache("model") || nilClient.AdaptiveToolChoiceCache("model") {
+		t.Fatal("nil client should return false for tool_choice cache policies")
+	}
 	for _, tc := range []struct {
-		name, protocol, model string
-		want                  bool
+		name, protocol, model    string
+		wantStrict, wantAdaptive bool
 	}{
-		{"chat nested model", ProtocolOpenAIChat, "gateway/vendor/deepseek-v4.1-flash", true},
-		{"empty protocol direct", "", "deepseek-v4.1-flash", true},
-		{"case insensitive", ProtocolOpenAIChat, "vendor/DeepSeek-V4.1-Flash", true},
-		{"responses protocol", ProtocolOpenAIResponses, "gateway/vendor/deepseek-v4.1-flash", false},
-		{"anthropic protocol", ProtocolAnthropic, "claude-sonnet-4", true},
-		{"anthropic any model", ProtocolAnthropic, "gateway/vendor/model", true},
-		{"different suffix", ProtocolOpenAIChat, "vendor/deepseek-v4.1-flash-preview", false},
-		{"trailing segment", ProtocolOpenAIChat, "deepseek-v4.1-flash/other", false},
-		{"other model", ProtocolOpenAIChat, "vendor/gpt-6.3-astra", false},
+		{"chat flash uses generic adaptive policy", ProtocolOpenAIChat, "gateway/vendor/deepseek-v4.1-flash", false, true},
+		{"empty protocol direct", "", "deepseek-v4.1-flash", false, true},
+		{"chat generic model", ProtocolOpenAIChat, "vendor/model-a", false, true},
+		{"responses protocol", ProtocolOpenAIResponses, "vendor/model-b", false, true},
+		{"anthropic protocol", ProtocolAnthropic, "claude-sonnet-4", true, false},
+		{"anthropic any model", ProtocolAnthropic, "gateway/vendor/model", true, false},
+		{"unknown protocol", "custom", "vendor/model", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := &Client{Provider: Provider{Protocol: tc.protocol}}
-			if got := c.ToolChoiceNoneBreaksCache(tc.model); got != tc.want {
-				t.Errorf("ToolChoiceNoneBreaksCache(%q) on protocol %q = %v, want %v", tc.model, tc.protocol, got, tc.want)
+			if got := c.ToolChoiceNoneBreaksCache(tc.model); got != tc.wantStrict {
+				t.Errorf("ToolChoiceNoneBreaksCache(%q) on protocol %q = %v, want %v", tc.model, tc.protocol, got, tc.wantStrict)
+			}
+			if got := c.AdaptiveToolChoiceCache(tc.model); got != tc.wantAdaptive {
+				t.Errorf("AdaptiveToolChoiceCache(%q) on protocol %q = %v, want %v", tc.model, tc.protocol, got, tc.wantAdaptive)
 			}
 		})
 	}

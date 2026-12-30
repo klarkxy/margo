@@ -49,6 +49,7 @@ type CacheDrop struct {
 	CacheRead        int    `json:"cache_read"`
 	UncachedInput    int    `json:"uncached_input"`
 	GapMs            int64  `json:"gap_ms"`
+	IdleGapMs        int64  `json:"idle_gap_ms"`
 	Cause            string `json:"cause"`
 }
 
@@ -63,12 +64,14 @@ type AgentMetrics struct {
 	ZeroUsageTurns       int         `json:"zero_usage_turns"`
 	MaxPromptTokens      int         `json:"max_prompt_tokens"`
 	Turn1CacheHitRate    float64     `json:"turn1_cache_hit_rate"`
+	Turn1UsageMissing    bool        `json:"turn1_usage_missing,omitempty"`
 	PromptReuse          PromptReuse `json:"prompt_reuse,omitzero"`
 	CacheDrops           []CacheDrop `json:"cache_drops,omitempty"`
 	QueuedMs             int64       `json:"queued_ms"`
 	TTFTMs               int64       `json:"ttft_ms"`
 	ActiveMs             int64       `json:"active_ms"`
 	ToolMs               int64       `json:"tool_ms"`
+	MaxIdleGapMs         int64       `json:"max_idle_gap_ms,omitempty"`
 	ToolCallsPerTurnAvg  float64     `json:"tool_calls_per_turn_avg"`
 	ReadSpanLE40         int         `json:"read_span_le_40"`
 	ReadTotal            int         `json:"read_total"`
@@ -404,12 +407,15 @@ type AgentMetricsCollector struct {
 	maxPromptTokens   int
 	turn1Recorded     bool
 	turn1CacheHitRate float64
+	turn1UsageMissing bool
 	promptReuse       promptReuseTracker
 	cacheDrops        []CacheDrop
 	stream            agent.StreamMetrics
 
 	prevReportedPrompt int
 	prevTimestamp      time.Time
+	prevDoneTimestamp  time.Time
+	maxIdleGap         time.Duration
 	pendingCause       string
 
 	queuedWait     time.Duration
@@ -558,23 +564,37 @@ func (a *AgentMetricsCollector) OnTurn(ev agent.TurnEvent) {
 		a.turn1Recorded = true
 		if reportedPrompt > 0 {
 			a.turn1CacheHitRate = float64(ev.Usage.CacheRead) / float64(reportedPrompt)
+		} else {
+			a.turn1UsageMissing = true
 		}
 	}
 
-	causeConsumed := false
+	var idleGap time.Duration
+	hasIdleGap := false
+	if !a.prevDoneTimestamp.IsZero() && !ev.RequestStart.IsZero() {
+		hasIdleGap = true
+		if ev.RequestStart.After(a.prevDoneTimestamp) {
+			idleGap = ev.RequestStart.Sub(a.prevDoneTimestamp)
+		}
+		if idleGap > a.maxIdleGap {
+			a.maxIdleGap = idleGap
+		}
+	}
+
 	if a.prevReportedPrompt >= cacheDropMinPrevTokens && reportedPrompt > 0 {
 		lost := a.prevReportedPrompt - ev.Usage.CacheRead
 		if lost >= cacheDropMinLostTokens && float64(ev.Usage.CacheRead) < cacheDropRetainRatio*float64(a.prevReportedPrompt) {
 			cause := "upstream_miss"
 			if a.pendingCause != "" {
 				cause = normalizeCacheDropCause(a.pendingCause)
-			} else if ev.InjectedCause != "" {
-				cause = normalizeCacheDropCause(ev.InjectedCause)
-				causeConsumed = true
 			}
 			var gapMs int64
 			if !a.prevTimestamp.IsZero() && !ev.Timestamp.IsZero() && ev.Timestamp.After(a.prevTimestamp) {
 				gapMs = ev.Timestamp.Sub(a.prevTimestamp).Milliseconds()
+			}
+			var idleGapMs int64
+			if hasIdleGap {
+				idleGapMs = durationToMs(idleGap)
 			}
 			a.cacheDrops = append(a.cacheDrops, CacheDrop{
 				Turn:             turnNum,
@@ -582,13 +602,14 @@ func (a *AgentMetricsCollector) OnTurn(ev agent.TurnEvent) {
 				CacheRead:        ev.Usage.CacheRead,
 				UncachedInput:    ev.Usage.UncachedInput,
 				GapMs:            gapMs,
+				IdleGapMs:        idleGapMs,
 				Cause:            cause,
 			})
 		}
 	}
-	if ev.InjectedCause != "" && !causeConsumed {
+	if ev.InjectedCause != "" {
 		a.pendingCause = ev.InjectedCause
-	} else if reportedPrompt > 0 || causeConsumed {
+	} else if reportedPrompt > 0 {
 		a.pendingCause = ""
 	}
 	if reportedPrompt > 0 {
@@ -596,6 +617,13 @@ func (a *AgentMetricsCollector) OnTurn(ev agent.TurnEvent) {
 	}
 	if !ev.Timestamp.IsZero() {
 		a.prevTimestamp = ev.Timestamp
+	}
+	doneAt := ev.ResponseEnd
+	if doneAt.IsZero() {
+		doneAt = ev.Timestamp
+	}
+	if !doneAt.IsZero() {
+		a.prevDoneTimestamp = doneAt
 	}
 
 	a.totalToolCalls += len(ev.ToolCalls)
@@ -698,6 +726,7 @@ func (a *AgentMetricsCollector) snapshot() agentSnapshot {
 			ZeroUsageTurns:       a.zeroUsageTurns,
 			MaxPromptTokens:      a.maxPromptTokens,
 			Turn1CacheHitRate:    a.turn1CacheHitRate,
+			Turn1UsageMissing:    a.turn1UsageMissing,
 			PromptReuse:          a.promptReuse.metrics,
 			CacheDrops:           drops,
 			Stream:               a.stream,
@@ -705,6 +734,7 @@ func (a *AgentMetricsCollector) snapshot() agentSnapshot {
 			TTFTMs:               durationToMs(a.ttft),
 			ActiveMs:             durationToMs(activeDur),
 			ToolMs:               durationToMs(a.toolSum),
+			MaxIdleGapMs:         durationToMs(a.maxIdleGap),
 			ToolCallsPerTurnAvg:  callsPerTurn,
 			ReadSpanLE40:         a.readSpanLE40,
 			ReadTotal:            a.readTotal,

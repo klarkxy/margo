@@ -58,6 +58,8 @@ type TurnEvent struct {
 	TTFT                  time.Duration
 	ActiveDuration        time.Duration
 	ToolDuration          time.Duration
+	RequestStart          time.Time // when this turn's LLM request began
+	ResponseEnd           time.Time // when this turn's LLM stream completed (before tool execution)
 	Usage                 llm.Usage
 	PromptTokens          int // usage.UncachedInput + usage.CacheRead + usage.CacheWrite
 	EstimatedPromptTokens int // fallback when PromptTokens == 0

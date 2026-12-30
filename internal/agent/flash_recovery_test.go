@@ -184,9 +184,38 @@ func (stableFlashStreamer) ToolChoiceNoneBreaksCache(model string) bool {
 	return (&llm.Client{}).ToolChoiceNoneBreaksCache(model)
 }
 
-func TestFlashWrapUpAndFormatRetryKeepWireToolChoiceAndRefuseTools(t *testing.T) {
-	// 1. Turn-1 cfg.ToolChoice=none (e.g. conservative-filter): wire stays empty, tool calls still refused client-side.
-	t.Run("turn1 disabled keeps wire tool_choice empty", func(t *testing.T) {
+func (stableFlashStreamer) AdaptiveToolChoiceCache(model string) bool {
+	return (&llm.Client{}).AdaptiveToolChoiceCache(model)
+}
+
+type anthropicStableChoiceStreamer struct{ *fakeStreamer }
+
+func (anthropicStableChoiceStreamer) ToolChoiceNoneBreaksCache(model string) bool {
+	return (&llm.Client{Provider: llm.Provider{Protocol: llm.ProtocolAnthropic}}).ToolChoiceNoneBreaksCache(model)
+}
+
+func TestAdaptiveAndStrictStableToolChoicePolicy(t *testing.T) {
+	// 1. Public caller contract: explicit ToolChoice=none without PreferStableToolChoice preserves wire ToolChoice=none.
+	t.Run("public explicit ToolChoiceNone contract preserved", func(t *testing.T) {
+		tool := dummyTool{}
+		s := stableFlashStreamer{&fakeStreamer{responses: [][]llm.Event{
+			textEvents(`{"ok":true}`, "stop"),
+		}}}
+		res, err := Run(t.Context(), s, RunConfig{
+			Model: "vendor/model-a", Tools: []Tool{tool}, ToolChoice: llm.ToolChoiceNone, MaxTurns: 4,
+		}, []llm.Part{{Text: "task"}})
+		if err != nil || res.Text != `{"ok":true}` || len(s.requests) != 1 {
+			t.Fatalf("reqs=%d text=%q err=%v", len(s.requests), res.Text, err)
+		}
+		if s.requests[0].ToolChoice != llm.ToolChoiceNone {
+			t.Fatalf("explicit caller ToolChoiceNone mutated to %q", s.requests[0].ToolChoice)
+		}
+	})
+
+	// 2. Internal opt-in (PreferStableToolChoice, e.g. conservative-filter):
+	// Turn 1 keeps wire tool_choice empty and refuses prohibited tool call client-side;
+	// Turn 2 escalates wire tool_choice to "none" because disabledToolTurns > 0.
+	t.Run("opt-in PreferStableToolChoice keeps turn 1 stable then escalates after prohibited tool call", func(t *testing.T) {
 		invoked := false
 		tool := callbackTool{name: "noop", schema: `{"type":"object"}`, fn: func(context.Context, json.RawMessage) (string, error) {
 			invoked = true
@@ -197,15 +226,17 @@ func TestFlashWrapUpAndFormatRetryKeepWireToolChoiceAndRefuseTools(t *testing.T)
 			textEvents(`{"ok":true}`, "stop"),
 		}}}
 		res, err := Run(t.Context(), s, RunConfig{
-			Model: flashModel, Effort: "low", Tools: []Tool{tool}, ToolChoice: llm.ToolChoiceNone, MaxTurns: 4,
+			Model: flashModel, Effort: "low", Tools: []Tool{tool},
+			ToolChoice: llm.ToolChoiceNone, PreferStableToolChoice: true, MaxTurns: 3,
 		}, []llm.Part{{Text: "filter"}})
 		if err != nil || invoked || res.Text != `{"ok":true}` || len(s.requests) != 2 {
 			t.Fatalf("invoked=%v reqs=%d text=%q err=%v", invoked, len(s.requests), res.Text, err)
 		}
-		for i, req := range s.requests {
-			if req.ToolChoice != "" || len(req.Tools) != 1 {
-				t.Fatalf("turn %d mutated wire ToolChoice=%q tools=%d", i+1, req.ToolChoice, len(req.Tools))
-			}
+		if s.requests[0].ToolChoice != "" || len(s.requests[0].Tools) != 1 {
+			t.Fatalf("turn 1 should keep wire ToolChoice empty, got %q tools=%d", s.requests[0].ToolChoice, len(s.requests[0].Tools))
+		}
+		if s.requests[1].ToolChoice != llm.ToolChoiceNone || len(s.requests[1].Tools) != 1 {
+			t.Fatalf("turn 2 should escalate wire ToolChoice to none after prohibited tool call, got %q tools=%d", s.requests[1].ToolChoice, len(s.requests[1].Tools))
 		}
 		results := toolResultsFromReq(s.requests[1])
 		if len(results) != 1 || !results[0].IsError || !strings.Contains(results[0].Content, "disabled") {
@@ -213,42 +244,75 @@ func TestFlashWrapUpAndFormatRetryKeepWireToolChoiceAndRefuseTools(t *testing.T)
 		}
 	})
 
-	// 2. Limit reminder + format retry keep wire ToolChoice empty while enforcing client-side refusal.
-	t.Run("wrapup and format retry preserve wire tool_choice", func(t *testing.T) {
+	// 3. Internally disabled turns (wrap-up + format retry):
+	// 1st disabled turn keeps wire ToolChoice empty when recovery turn remains,
+	// then escalates to "none" on prohibited tool call or on the absolute final turn.
+	t.Run("internally disabled turns keep first turn stable and escalate on refusal or final turn", func(t *testing.T) {
 		invoked := 0
 		tool := callbackTool{name: "noop", schema: `{"type":"object"}`, fn: func(context.Context, json.RawMessage) (string, error) {
 			invoked++
 			return "ok", nil
 		}}
 		s := stableFlashStreamer{&fakeStreamer{responses: [][]llm.Event{
-			toolEvents("noop", `{}`), // turn 1: turnsLeft=2 -> limit_reminder
-			toolEvents("noop", `{}`), // turn 2: toolsDisabled -> refused client-side
-			textEvents("bad-json", "stop"),
+			toolEvents("noop", `{}`),          // turn 1 (of 3): turnsNear -> injects limit_reminder
+			textEvents("bad-json", "stop"),    // turn 2 (of 3): 1st disabled turn, recovery turn 3 remains -> wire ToolChoice=""
+			textEvents(`{"ok":true}`, "stop"), // turn 3 (of 3): absolute final turn -> escalates wire ToolChoice="none"
+		}}}
+		res, err := Run(t.Context(), s, RunConfig{
+			Model: "vendor/model-a", Effort: "low", Tools: []Tool{tool}, MaxTurns: 3,
+			Finish: acceptFlashJSON,
+		}, []llm.Part{{Text: "review"}})
+		if err != nil || invoked != 1 || len(s.requests) != 3 || res.Text != `{"ok":true}` {
+			t.Fatalf("invoked=%d reqs=%d res=%+v err=%v", invoked, len(s.requests), res, err)
+		}
+		if s.requests[0].ToolChoice != "" {
+			t.Fatalf("turn 1 ToolChoice = %q, want empty", s.requests[0].ToolChoice)
+		}
+		if s.requests[1].ToolChoice != "" {
+			t.Fatalf("turn 2 (1st disabled turn with recovery turn remaining) ToolChoice = %q, want empty", s.requests[1].ToolChoice)
+		}
+		if s.requests[2].ToolChoice != llm.ToolChoiceNone {
+			t.Fatalf("turn 3 (absolute final turn) ToolChoice = %q, want %q", s.requests[2].ToolChoice, llm.ToolChoiceNone)
+		}
+	})
+
+	// 4. Proven stable-choice protocol (Anthropic) never escalates to wire ToolChoice="none".
+	t.Run("anthropic preserves strict stable wire tool_choice across refusals and final turn", func(t *testing.T) {
+		invoked := false
+		tool := callbackTool{name: "noop", schema: `{"type":"object"}`, fn: func(context.Context, json.RawMessage) (string, error) {
+			invoked = true
+			return "bad", nil
+		}}
+		s := anthropicStableChoiceStreamer{&fakeStreamer{responses: [][]llm.Event{
+			toolEvents("noop", `{}`),
+			toolEvents("noop", `{}`),
 			textEvents(`{"ok":true}`, "stop"),
 		}}}
 		res, err := Run(t.Context(), s, RunConfig{
-			Model: flashModel, Effort: "low", Tools: []Tool{tool}, MaxTurns: 3,
-			Finish: acceptFlashJSON,
-		}, []llm.Part{{Text: "review"}})
-		if err == nil {
-			t.Fatalf("expected ErrTurnLimit after 3 turns, got res=%+v", res)
-		}
-		if invoked != 1 || len(s.requests) != 3 {
-			t.Fatalf("invoked=%d reqs=%d", invoked, len(s.requests))
+			Model: "claude-sonnet-4-5", Effort: "high", Tools: []Tool{tool}, ToolChoice: llm.ToolChoiceNone, MaxTurns: 3,
+		}, []llm.Part{{Text: "filter"}})
+		if err != nil || invoked || len(s.requests) != 3 || res.Text != `{"ok":true}` {
+			t.Fatalf("invoked=%v reqs=%d err=%v", invoked, len(s.requests), err)
 		}
 		for i, req := range s.requests {
 			if req.ToolChoice != "" {
-				t.Fatalf("turn %d sent ToolChoice=%q, want empty", i+1, req.ToolChoice)
+				t.Fatalf("anthropic turn %d sent ToolChoice=%q, want empty", i+1, req.ToolChoice)
 			}
 		}
 	})
 
-	// 3. Real *llm.Client implements ToolChoiceNoneBreaksCache for Flash.
-	if !StableToolChoiceCache(&llm.Client{Provider: llm.Provider{Protocol: llm.ProtocolOpenAIChat}}, flashModel) {
-		t.Fatal("expected StableToolChoiceCache=true for OpenAIChat Flash")
+	// 5. Real *llm.Client capabilities across protocols.
+	if !StableToolChoiceCache(&llm.Client{Provider: llm.Provider{Protocol: llm.ProtocolAnthropic}}, "claude-sonnet-4-5") {
+		t.Fatal("expected StableToolChoiceCache=true for Anthropic")
 	}
-	if StableToolChoiceCache(&llm.Client{Provider: llm.Provider{Protocol: llm.ProtocolOpenAIChat}}, "gpt-4o") {
-		t.Fatal("expected StableToolChoiceCache=false for non-Flash")
+	for _, proto := range []string{llm.ProtocolOpenAIChat, llm.ProtocolOpenAIResponses} {
+		c := &llm.Client{Provider: llm.Provider{Protocol: proto}}
+		if StableToolChoiceCache(c, flashModel) {
+			t.Fatalf("expected StableToolChoiceCache=false for %s", proto)
+		}
+		if !AdaptiveToolChoiceCache(c, "vendor/model-a") || !AdaptiveToolChoiceCache(c, flashModel) {
+			t.Fatalf("expected AdaptiveToolChoiceCache=true across models for %s", proto)
+		}
 	}
 }
 

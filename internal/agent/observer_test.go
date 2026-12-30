@@ -121,6 +121,15 @@ func TestAgentObserverCapturesCausesTimingsAndToolRecords(t *testing.T) {
 		if observed[0].ToolDuration <= 0 || observed[0].ToolCalls[0].Duration <= 0 {
 			t.Fatalf("expected positive tool duration, got wall=%v call0=%v", observed[0].ToolDuration, observed[0].ToolCalls[0].Duration)
 		}
+		for i, ev := range observed {
+			if ev.RequestStart.IsZero() || ev.ResponseEnd.IsZero() || ev.ResponseEnd.Before(ev.RequestStart) || ev.Timestamp.Before(ev.ResponseEnd) {
+				t.Fatalf("turn %d invalid timestamps: reqStart=%v respEnd=%v ts=%v", i+1, ev.RequestStart, ev.ResponseEnd, ev.Timestamp)
+			}
+		}
+		if observed[1].RequestStart.Sub(observed[0].ResponseEnd) < observed[0].ToolDuration {
+			t.Fatalf("expected turn 2 RequestStart - turn 1 ResponseEnd (%v) >= turn 1 ToolDuration (%v)",
+				observed[1].RequestStart.Sub(observed[0].ResponseEnd), observed[0].ToolDuration)
+		}
 		if observed[1].InjectedCause != "format_retry" {
 			t.Fatalf("turn 2 InjectedCause = %q, want format_retry", observed[1].InjectedCause)
 		}

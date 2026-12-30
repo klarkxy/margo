@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/klarkxy/margo/internal/agent"
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/llm"
@@ -707,7 +708,7 @@ func TestConservativeFilterZeroLLMNoopWhenEligibleCountZeroAndLowEffortWhenActiv
 		}
 	})
 
-	t.Run("runs at low effort when review runs at high effort and downgrades", func(t *testing.T) {
+	t.Run("aligns effort with inherited review history and downgrades", func(t *testing.T) {
 		reviewerJSON := `{"findings":[{"kind":"bug","severity":"error","path":"x.go","start_line":1,"end_line":1,"title":"Unverified dependency claim","scenario":"speculates about third-party library","evidence":[{"path":"x.go","start_line":1,"end_line":1,"note":"line 1"}]}]}`
 		bugID := finding.Fingerprint(finding.KindBug, "x.go", "Unverified dependency claim")
 		var filterEffort string
@@ -737,8 +738,8 @@ func TestConservativeFilterZeroLLMNoopWhenEligibleCountZeroAndLowEffortWhenActiv
 		if err != nil {
 			t.Fatalf("Run failed: %v", err)
 		}
-		if filterEffort != "low" {
-			t.Fatalf("expected filter effort capped to low, got %q", filterEffort)
+		if filterEffort != "high" {
+			t.Fatalf("expected filter effort aligned with inherited history (high), got %q", filterEffort)
 		}
 		if len(res.Findings) != 1 || res.Findings[0].Kind != finding.KindInvestigate {
 			t.Fatalf("expected finding downgraded to investigate, got %+v", res.Findings)
@@ -1422,6 +1423,163 @@ func TestConservativeFilterStepsDownAnthropicHighEffortOnTightWindow(t *testing.
 	}
 }
 
+type chatAdaptiveFilterStreamer struct {
+	*routeStreamer
+}
+
+func (chatAdaptiveFilterStreamer) AdaptiveToolChoiceCache(string) bool { return true }
+
+func TestConservativeFilterChatAdaptiveToolChoiceAndHistoryEffortFallback(t *testing.T) {
+	input := testInput()
+	input.RepoDir = t.TempDir()
+	input.MainDir = input.RepoDir
+	if err := os.WriteFile(filepath.Join(input.RepoDir, "x.go"), []byte("fmt.Println(1)\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	plannerJSON := `{"assessment":{"verdict":"changes-requested","summary":"issues","direction":""},"directions":[{"name":"check","focus":"x.go","questions":["ok?"]}]}`
+	reviewerJSON := `{"findings":[{"kind":"bug","severity":"warning","path":"x.go","start_line":1,"end_line":1,"title":"Real defect","scenario":"check x.go","evidence":[{"path":"x.go","start_line":1,"end_line":1,"note":"line 1"}]}]}`
+	bugID := finding.Fingerprint(finding.KindBug, "x.go", "Real defect")
+	filterJSON := `{"analysis":[{"id":"` + bugID + `","protected_category":"none","repo_grounded_contradiction":true,"ground":"keep","reasoning":"valid"}],"comment_ids":[]}`
+
+	// 1. Warm inherited history on OpenAI Chat with Heavy intensity (unset explicit effort):
+	// Reviewer runs at "high", conservative-filter aligns to "high" and keeps Turn 1 wire ToolChoice="",
+	// then escalates Turn 2 to ToolChoice="none" after refusing a prohibited tool call.
+	var filterReqs []llm.Request
+	stream := chatAdaptiveFilterStreamer{&routeStreamer{handler: func(req llm.Request) []llm.Event {
+		last := req.Messages[len(req.Messages)-1]
+		task := last.Parts[len(last.Parts)-1].Text
+		if strings.Contains(task, "conservative secondary verification filter") || len(filterReqs) > 0 {
+			filterReqs = append(filterReqs, req)
+			if len(filterReqs) == 1 {
+				return toolCallEvents("bad-call", "read_file", `{"path":"x.go"}`)
+			}
+			return terminalEvents("", filterJSON)
+		}
+		switch {
+		case strings.Contains(task, "plan the review"):
+			return terminalEvents("", plannerJSON)
+		case strings.Contains(task, "review direction"):
+			return terminalEvents("", reviewerJSON)
+		default:
+			return terminalEvents("", "1. Purpose\nCheck x.go.\n2. Facts\nx.go:1.\n3. Open questions\nNone.")
+		}
+	}}}
+
+	res, err := Run(t.Context(), Options{
+		Input:         input,
+		Plan:          "survey",
+		Client:        stream,
+		Model:         "gateway/model",
+		Intensity:     "heavy",
+		ContextWindow: 128_000,
+		Experiments:   Experiments{ConservativeFilter: true},
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if len(filterReqs) != 2 || len(res.Findings) != 1 {
+		t.Fatalf("filterReqs=%d findings=%d", len(filterReqs), len(res.Findings))
+	}
+	if filterReqs[0].Effort != "high" || filterReqs[0].ToolChoice != "" {
+		t.Fatalf("turn 1 filter Effort=%q ToolChoice=%q, want high and empty", filterReqs[0].Effort, filterReqs[0].ToolChoice)
+	}
+	if filterReqs[1].Effort != "high" || filterReqs[1].ToolChoice != llm.ToolChoiceNone {
+		t.Fatalf("turn 2 filter Effort=%q ToolChoice=%q, want high and none", filterReqs[1].Effort, filterReqs[1].ToolChoice)
+	}
+
+	// 2. When inherited history is too large for ContextWindow, conservative-filter
+	// drops history, steps back to base filter effort ("low" on non-effort-scoped Chat),
+	// and preserves ToolChoice="none" since no warm history was inherited.
+	var fallbackReq llm.Request
+	hugeSurvey := "1. Purpose\nCheck.\n2. Facts\n" + strings.Repeat("fact line about x.go\n", 2000) + "3. Open questions\nNone."
+	tightStream := chatAdaptiveFilterStreamer{&routeStreamer{handler: func(req llm.Request) []llm.Event {
+		last := req.Messages[len(req.Messages)-1]
+		task := last.Parts[len(last.Parts)-1].Text
+		switch {
+		case strings.Contains(task, "conservative secondary verification filter"):
+			fallbackReq = req
+			return terminalEvents("", filterJSON)
+		case strings.Contains(task, "plan the review"):
+			return terminalEvents("", plannerJSON)
+		case strings.Contains(task, "review direction"):
+			return terminalEvents("", reviewerJSON)
+		default:
+			return terminalEvents("", hugeSurvey)
+		}
+	}}}
+	res, err = Run(t.Context(), Options{
+		Input:         input,
+		Plan:          "survey",
+		Client:        tightStream,
+		Model:         "gateway/model",
+		Effort:        "high",
+		ContextWindow: 16_000,
+		Experiments:   Experiments{ConservativeFilter: true},
+	})
+	if err != nil || len(res.Findings) != 1 {
+		t.Fatalf("tight-window Run failed: err=%v findings=%d", err, len(res.Findings))
+	}
+	if len(fallbackReq.Messages) != 1 {
+		t.Fatalf("expected no-history fresh fallback (1 message), got %d messages", len(fallbackReq.Messages))
+	}
+	if fallbackReq.Effort != "low" || fallbackReq.ToolChoice != llm.ToolChoiceNone {
+		t.Fatalf("no-history fallback Effort=%q ToolChoice=%q, want low and none", fallbackReq.Effort, fallbackReq.ToolChoice)
+	}
+
+	// 3. Verify history-originating stage effort alignment across Survey ("low"),
+	// Planner ("medium"), Reviewer ("high"), and no-history ("low" + ToolChoice="none")
+	// under Heavy intensity when no explicit effort override is set.
+	common := BuildCommon(input, "en")
+	warmHistory := syntheticSurveyHistory(common, "survey task", "1. Purpose\nCheck x.go.\n2. Facts\nx.go:1.\n3. Open questions\nNone.")
+	candidates := []finding.Finding{{
+		ID: bugID, Kind: finding.KindBug, Severity: finding.SeverityWarning,
+		Path: "x.go", StartLine: 1, EndLine: 1, Title: "Real defect", Scenario: "check x.go",
+		Evidence: []finding.Ref{{Path: "x.go", StartLine: 1, EndLine: 1, Note: "line 1"}},
+	}}
+	for _, tc := range []struct {
+		name       string
+		hasHistory bool
+		stage      reviewStage
+		wantEffort string
+		wantChoice string
+	}{
+		{"survey-originated history", true, stageSurvey, "low", ""},
+		{"planner-originated history", true, stagePlanner, "medium", ""},
+		{"reviewer-originated history", true, stageReviewer, "high", ""},
+		{"no inherited history", false, stageReviewer, "low", llm.ToolChoiceNone},
+	} {
+		var gotReq llm.Request
+		st := chatAdaptiveFilterStreamer{&routeStreamer{handler: func(req llm.Request) []llm.Event {
+			gotReq = req
+			return terminalEvents("", filterJSON)
+		}}}
+		var histFn func(Endpoint) []llm.Message
+		if tc.hasHistory {
+			histFn = func(Endpoint) []llm.Message { return warmHistory }
+		}
+		opts := Options{
+			Input:         input,
+			Client:        st,
+			Model:         "gateway/model",
+			Intensity:     "heavy",
+			ContextWindow: 128_000,
+			Pool:          NewWorkerPool(1),
+			Experiments:   Experiments{ConservativeFilter: true},
+		}
+		kept, rep, _, fErr := runConservativeFilter(
+			t.Context(), opts, common, []agent.Tool{staticReadTool{out: "ok"}},
+			candidates, nil, histFn, tc.stage, nil, func(string, llm.Usage) {},
+		)
+		if fErr != nil || len(kept) != 1 || !rep.Enabled {
+			t.Fatalf("%s: err=%v kept=%d rep=%+v", tc.name, fErr, len(kept), rep)
+		}
+		if gotReq.Effort != tc.wantEffort || gotReq.ToolChoice != tc.wantChoice {
+			t.Fatalf("%s: Effort=%q ToolChoice=%q, want Effort=%q ToolChoice=%q",
+				tc.name, gotReq.Effort, gotReq.ToolChoice, tc.wantEffort, tc.wantChoice)
+		}
+	}
+}
+
 func TestConservativeFilterPassTrackerFailOpen(t *testing.T) {
 	t.Run("skips LLM call and fails open when passTracker is already tripped", func(t *testing.T) {
 		input := testInput()
@@ -1454,7 +1612,7 @@ func TestConservativeFilterPassTrackerFailOpen(t *testing.T) {
 			passTracker:   tracker,
 		}
 		common := BuildCommonWithBudget(input, "en", 128_000)
-		kept, rep, agentRep, runErr := runConservativeFilter(t.Context(), opts, common, nil, inFindings, nil, nil, artifacts, func(string, llm.Usage) {})
+		kept, rep, agentRep, runErr := runConservativeFilter(t.Context(), opts, common, nil, inFindings, nil, nil, stageReviewer, artifacts, func(string, llm.Usage) {})
 		if runErr != nil {
 			t.Fatalf("expected fail-open nil error, got %v", runErr)
 		}
@@ -1491,7 +1649,7 @@ func TestConservativeFilterPassTrackerFailOpen(t *testing.T) {
 			passTracker:   tracker,
 		}
 		common := BuildCommonWithBudget(input, "en", 128_000)
-		kept, rep, agentRep, runErr := runConservativeFilter(t.Context(), opts, common, nil, inFindings, nil, nil, artifacts, func(string, llm.Usage) {})
+		kept, rep, agentRep, runErr := runConservativeFilter(t.Context(), opts, common, nil, inFindings, nil, nil, stageReviewer, artifacts, func(string, llm.Usage) {})
 		if runErr != nil {
 			t.Fatalf("expected fail-open nil error on 401, got %v", runErr)
 		}
@@ -1582,7 +1740,7 @@ func TestConservativeFilterPassTrackerFailOpen(t *testing.T) {
 			passTracker:        newPassEndpointTracker("gateway/model", func() bool { return true }),
 		}
 		common := BuildCommonWithBudget(input, "en", 128_000)
-		kept, rep, agentRep, runErr := runConservativeFilter(t.Context(), opts, common, nil, inFindings, nil, nil, artifacts, func(string, llm.Usage) {})
+		kept, rep, agentRep, runErr := runConservativeFilter(t.Context(), opts, common, nil, inFindings, nil, nil, stageReviewer, artifacts, func(string, llm.Usage) {})
 		if runErr != nil {
 			t.Fatalf("unexpected error: %v", runErr)
 		}
