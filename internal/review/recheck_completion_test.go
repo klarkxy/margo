@@ -64,6 +64,49 @@ func TestRecheckLimitRejectsResolvedAndRetriesCleanly(t *testing.T) {
 	}
 }
 
+func TestRecheckRepairsCoverageInPlace(t *testing.T) {
+	const repaired = `{"rechecks":[{"id":"f1","status":"open"},{"id":"f2","status":"resolved","note":"fixed"}]}`
+	for _, tc := range []struct {
+		name, first string
+		exhaust     bool
+	}{
+		{"omitted", `{"rechecks":[{"id":"f1","status":"open"}]}`, false},
+		{"conflict", `{"rechecks":[{"id":"f1","status":"open"},{"id":"f2","status":"resolved"},{"id":"f2","status":"open"}]}`, false},
+		{"case-variant invalid status", `{"rechecks":[{"id":"f1","status":"open"},{"id":"f2","status":"open","Status":"pending"}]}`, false},
+		{"still missing", `{"rechecks":[{"id":"f1","status":"open"}]}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := recheckOnlyInput(t)
+			in.Prior = append(in.Prior, source.PriorFinding{Finding: findingForTest("f2")})
+			client := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("", tc.first)}}
+			if !tc.exhaust {
+				client.responses = append(client.responses, terminalEvents("", repaired))
+			}
+			res, err := Run(t.Context(), Options{Input: in, Client: client, Model: "fake", Language: "en", RetryIncomplete: true})
+			if len(client.requests) < 2 {
+				t.Fatalf("no in-place correction: %v", err)
+			}
+			first, next := client.requests[0], client.requests[1]
+			prefix := len(first.Messages)
+			if len(next.Messages) != prefix+2 || !reflect.DeepEqual(next.Messages[:prefix], first.Messages) ||
+				!strings.Contains(lastText(next), "f2") || !strings.Contains(lastText(next), "complete") {
+				t.Fatal("correction did not retain the conversation or identify the missing decision")
+			}
+			if tc.exhaust {
+				if !errors.Is(err, errIncompleteRecheck) || len(client.requests) != 3 || len(res.Rechecks) != 2 ||
+					res.Rechecks[0].ExecutionFailed || !res.Rechecks[1].ExecutionFailed || !(store.Draft{Rechecks: res.Rechecks}).BlocksAutoPost() {
+					t.Fatalf("unsafe fallback: err=%v calls=%d items=%+v", err, len(client.requests), res.Rechecks)
+				}
+				return
+			}
+			if err != nil || len(client.requests) != 2 || len(res.Rechecks) != 2 || res.Rechecks[0].Status != finding.RecheckOpen ||
+				res.Rechecks[1].Status != finding.RecheckResolved || res.Coverage.IsIncomplete() {
+				t.Fatalf("repaired batch: err=%v calls=%d items=%+v", err, len(client.requests), res.Rechecks)
+			}
+		})
+	}
+}
+
 func TestRecheckPartialBatchKeepsCompletedWorkAndRetriesOnlyRecheck(t *testing.T) {
 	input := truncationTestInput(t)
 	input.Prior = []source.PriorFinding{{Finding: findingForTest("good")}, {Finding: findingForTest("missing")}, {Finding: findingForTest("duplicate")}}
@@ -159,8 +202,8 @@ func TestIdenticalRecheckResponsesCollapse(t *testing.T) {
 	for _, target := range []bool{false, true} {
 		const answer = `{"id":"f1","status":"open","note":"still open","evidence":{"path":"a.go","line":1}}`
 		client := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("", `{"rechecks":[`+answer+","+answer+`]}`)}}
-		res, err := Run(t.Context(), Options{TargetOnly: target, Input: recheckOnlyInput(t), Client: client, Model: "fake"})
-		if err != nil || len(res.Failures) != 0 || len(res.Rechecks) != 1 || res.Rechecks[0].ExecutionFailed || res.Rechecks[0].Note != "still open" {
+		res, err := Run(t.Context(), Options{TargetOnly: target, Input: recheckOnlyInput(t), Client: client, Model: "fake", RetryIncomplete: true})
+		if err != nil || len(client.requests) != 1 || len(res.Failures) != 0 || len(res.Rechecks) != 1 || res.Rechecks[0].ExecutionFailed || res.Rechecks[0].Note != "still open" {
 			t.Fatalf("target=%v got %+v, %v", target, res.Rechecks, err)
 		}
 	}
@@ -452,5 +495,35 @@ func TestRecheckCheckpointOwnership(t *testing.T) {
 				t.Fatalf("lost prior evidence: %+v", got)
 			}
 		})
+	}
+}
+
+func TestRecheckTurnLimitDuringCoverageRepairRetries(t *testing.T) {
+	in := recheckOnlyInput(t)
+	in.Prior = append(in.Prior, source.PriorFinding{Finding: findingForTest("f2")})
+	// Exhaust 58 tool turns, then return incomplete rechecks on turns 59 and 60
+	// so turn 61 fails with agent.ErrTurnLimit during coverage repair.
+	responses := make([][]llm.Event, 0, 60)
+	for i := 0; i < 58; i++ {
+		responses = append(responses, wrapUpRead("r", llm.Usage{}))
+	}
+	responses = append(responses,
+		terminalEvents("", `{"rechecks":[{"id":"f1","status":"open"}]}`),
+		terminalEvents("", `{"rechecks":[{"id":"f1","status":"open"}]}`),
+	)
+	client := &sequenceStreamer{responses: responses}
+	res, err := Run(t.Context(), Options{
+		Input:           in,
+		Client:          client,
+		Model:           "fake",
+		Language:        "en",
+		RetryIncomplete: true,
+	})
+	var inc *IncompleteRetryableError
+	if !errors.As(err, &inc) || !slices.Equal(inc.FailedAgents, []string{"recheck"}) || !errors.Is(err, agent.ErrTurnLimit) {
+		t.Fatalf("turn-limit coverage repair not retryable: err=%v rechecks=%+v coverage=%+v", err, res.Rechecks, res.Coverage)
+	}
+	if len(res.Failures) != 1 || res.Coverage == nil || res.Coverage.RunFailure == nil || res.Coverage.RunFailure.Classification != store.FailureTurnLimit {
+		t.Fatalf("unexpected coverage failure: failures=%+v coverage=%+v", res.Failures, res.Coverage)
 	}
 }

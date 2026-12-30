@@ -22,6 +22,8 @@ type configDraft struct {
 	rollback       *configEdit
 	reconfirm      bool
 	retainUndo     bool
+	manualDraft    bool // work contains edits that require explicit apply (prior-account/manual)
+	pendingRevert  bool // work reverted an in-flight write before an external revision arrived
 	writing        bool
 	loaded         bool
 	base           store.Config // as last read or saved
@@ -64,6 +66,9 @@ func (d *configDraft) sync(s *Snapshot) {
 		if !s.FetchedAt.After(receipt.completed) {
 			return
 		}
+		if !receipt.stop && !reflect.DeepEqual(cloneConfig(d.work), receipt.proposed) && !reflect.DeepEqual(cloneConfig(d.work), cloneConfig(s.Config.Config)) {
+			d.pendingRevert = true
+		}
 		d.pendingSave = nil
 	}
 	if !d.loaded || (!d.writing && d.queued == nil && !d.dirty() && rev != d.revision) {
@@ -74,6 +79,8 @@ func (d *configDraft) sync(s *Snapshot) {
 		d.saveErr = ""
 		d.reconfirm = false
 		d.rollback = nil
+		d.manualDraft = false
+		d.pendingRevert = false
 		d.loaded = true
 		return
 	}
@@ -81,19 +88,21 @@ func (d *configDraft) sync(s *Snapshot) {
 		d.remoteRev = rev
 	} else {
 		d.remoteRev = ""
-		if d.retainUndo && d.pendingSave == nil && reflect.DeepEqual(d.base, d.work) {
+		if (d.retainUndo || d.pendingRevert) && d.pendingSave == nil && reflect.DeepEqual(d.base, d.work) {
 			d.retainUndo = false
+			d.pendingRevert = false
 		}
 	}
 }
 
 func (d *configDraft) dirty() bool {
-	return d.loaded && (d.retainUndo || !reflect.DeepEqual(d.base, d.work))
+	return d.loaded && (d.retainUndo || d.pendingRevert || !reflect.DeepEqual(d.base, d.work))
 }
 
 func (d *configDraft) discard() {
 	d.typing, d.queued = nil, nil
 	d.rollback, d.reconfirm, d.retainUndo = nil, false, false
+	d.manualDraft, d.pendingRevert = false, false
 	d.pendingSave = nil
 	d.work = cloneConfig(d.base)
 	d.confirm = nil
@@ -163,6 +172,7 @@ func (a *App) saveBar() {
 							d.rollback = &configEdit{work: cloneConfig(d.base), epoch: a.snap.accountEpoch}
 						}
 						d.reconfirm = false
+						d.manualDraft = false
 						a.applyConfigEdits()
 					}
 				}).Disabled(func() bool {

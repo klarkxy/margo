@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -65,6 +66,86 @@ func stalledRemote(t *testing.T) (*httptest.Server, *atomic.Int32) {
 		srv.Close()
 	})
 	return srv, &hits
+}
+
+func TestPreparePRInterruptedFetch(t *testing.T) {
+	store.IsolateUserDirsForTest(t)
+	clone, base, head := prFixture(t)
+	for _, scenario := range []string{"recovered", "head changed", "interrupted twice", "canceled"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			opts := PROptions{RepoDir: clone, PR: &PRRef{Number: 1}, HeadSHA: head, BaseSHA: base}
+			if scenario == "head changed" {
+				// The stale local ref agrees with the request, but the remote does not.
+				runGit(t, clone, "update-ref", "refs/margo/pull/1/head", base)
+				opts.HeadSHA = base
+			}
+			if scenario == "interrupted twice" {
+				opts.BaseSHA = strings.Repeat("a", 40) // Exercise the combined refspec.
+			}
+			orig := gitRun
+			t.Cleanup(func() { gitRun = orig })
+			var firstArgs []string
+			var firstDeadline time.Time
+			calls := 0
+			gitRun = func(c context.Context, dir string, args ...string) (string, error) {
+				if !gitx.IsNetworkSubcommand(args) {
+					return orig(c, dir, args...)
+				}
+				calls++
+				deadline, ok := c.Deadline()
+				if calls == 1 {
+					firstArgs, firstDeadline = slices.Clone(args), deadline
+					if scenario == "canceled" {
+						cancel()
+					}
+				} else if !ok || !deadline.Equal(firstDeadline) || !slices.Equal(args, firstArgs) {
+					t.Fatalf("retry changed deadline or arguments: %v %v", deadline, args)
+				} else if scenario != "interrupted twice" {
+					return orig(c, dir, args...)
+				}
+				return "", gitx.WrapNetworkError(errors.New("dropped"), "error: RPC failed; curl 56")
+			}
+
+			input, cleanup, err := PreparePR(ctx, opts)
+			if cleanup != nil {
+				cleanup()
+			}
+			switch scenario {
+			case "recovered":
+				if err != nil || input == nil || input.Head != head {
+					t.Fatalf("expected recovered remote head, got %v", err)
+				}
+			case "head changed":
+				if err == nil || !strings.Contains(err.Error(), "PR head changed") {
+					t.Fatalf("expected remote head mismatch, got %v", err)
+				}
+			case "interrupted twice":
+				if !gitx.IsTransient(err) {
+					t.Fatalf("expected transient failure for policy, got %v", err)
+				}
+			case "canceled":
+				if !errors.Is(err, context.Canceled) || gitx.IsTransient(err) {
+					t.Fatalf("expected parent cancellation, got %v", err)
+				}
+			}
+			want := 2
+			if scenario == "canceled" {
+				want = 1
+			}
+			if calls != want {
+				t.Fatalf("got %d fetches, want %d", calls, want)
+			}
+			lockCtx, stop := context.WithTimeout(t.Context(), time.Second)
+			defer stop()
+			unlock, err := lockRepo(lockCtx, clone)
+			if err != nil {
+				t.Fatalf("repository lock not released: %v", err)
+			}
+			unlock()
+		})
+	}
 }
 
 func TestPreparePRFetchTimeoutIsTransientAndNotRetried(t *testing.T) {
@@ -133,9 +214,11 @@ func TestPreparePRPermanentFetchFailureStillFallsBack(t *testing.T) {
 }
 
 func TestGitFetchAbortsAStalledTransfer(t *testing.T) {
+	var hits atomic.Int32
 	release := make(chan struct{})
 	t.Cleanup(func() { close(release) })
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
 		w.Header().Set("Content-Type", "application/x-git-upload-pack-advertisement")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("001e# service=git-upload-pack\n"))
@@ -155,6 +238,9 @@ func TestGitFetchAbortsAStalledTransfer(t *testing.T) {
 
 	started := time.Now()
 	_, err := gitFetch(context.Background(), dir, "fetch", "--no-tags", "origin")
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("low-speed abort made %d requests, want 1", got)
+	}
 	if err == nil {
 		t.Fatal("a transfer that stalls below the low-speed limit must be aborted")
 	}

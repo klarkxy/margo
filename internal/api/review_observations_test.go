@@ -25,7 +25,7 @@ func TestReviewObservationsByRevisionAndWindow(t *testing.T) {
 		t.Fatalf("observations %+v", got)
 	}
 	r := got.Repeated[0]
-	if r.PR != "o/r#1" || r.Tokens != 28 || r.Reviews != 3 || r.Failed != 2 || r.Reported != 2 {
+	if r.PR != "acme/app#1" || r.Tokens != 28 || r.Reviews != 3 || r.Failed != 2 || r.Reported != 2 {
 		t.Fatalf("repeats %+v", r)
 	}
 	later := row("g", state.OutcomeSucceeded, 6, u)

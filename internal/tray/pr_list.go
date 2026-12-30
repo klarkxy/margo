@@ -247,55 +247,77 @@ func (a *App) prList() {
 			})
 		}, func() {
 			selectionPanel().Children(func() {
-				listEl = ui.List(listMemo, func(it PRItem) string { return it.Key }, func(initial PRItem, r ui.ListRow) {
-					key := initial.Key
-					current := func() PRItem {
-						for _, item := range listMemo.Get() {
-							if item.Key == key {
-								return item
-							}
-						}
-						return initial
+				// In a running-only queue, every row already has the same
+				// status. Show the useful stage beside the repository instead.
+				ui.DynamicOn(func() bool { a.watch(); return p.scope == queueRunning }, func(runningOnly bool) {
+					height := float32(76)
+					if runningOnly {
+						height = 60
 					}
-					currentPeek := func() PRItem {
-						for _, item := range listMemo.Peek() {
-							if item.Key == key {
-								return item
+					listEl = ui.List(listMemo, func(it PRItem) string { return it.Key }, func(initial PRItem, r ui.ListRow) {
+						key := initial.Key
+						current := func() PRItem {
+							for _, item := range listMemo.Get() {
+								if item.Key == key {
+									return item
+								}
 							}
+							return initial
 						}
-						return initial
-					}
-					listRow(r.Selected, 82).Children(func() {
-						title := func() string {
-							a.watch()
-							it := current()
-							if it.Title != "" {
-								return it.Title
+						currentPeek := func() PRItem {
+							for _, item := range listMemo.Peek() {
+								if item.Key == key {
+									return item
+								}
 							}
-							return a.reason(it)
+							return initial
 						}
-						ui.Text(title).Tooltip(title).Style(s.FontSize(fsBody), s.FontWeight(s.Semibold),
-							s.SingleLine(true), fillW, s.TextColor(s.Palette.Text))
-						ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Center)).Children(func() {
-							reference := prRef(initial.Repo, initial.Number)
-							muted(reference).TruncateMiddle().Tooltip(reference).Style(grow1, s.SingleLine(true))
-							muted(func() string {
+						listRow(r.Selected, height).Children(func() {
+							title := func() string {
 								a.watch()
-								return a.rowTime(current())
-							}).Style(s.SingleLine(true), s.NoShrink(true))
+								it := current()
+								if it.Title != "" {
+									return it.Title
+								}
+								return a.reason(it)
+							}
+							ui.Text(title).TooltipTruncated().Style(s.FontSize(fsBody), s.FontWeight(s.Semibold),
+								s.SingleLine(true), fillW, s.TextColor(s.Palette.Text))
+							ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Center)).Children(func() {
+								reference := prRef(initial.Repo, initial.Number)
+								muted(reference).TruncateMiddle().TooltipTruncated().Style(grow1, s.SingleLine(true))
+								if runningOnly {
+									stage := func() string {
+										a.watch()
+										label, more := a.rowStatus(current())
+										return fallback(more, label)
+									}
+									muted(stage).Tooltip(func() string {
+										return stage() + "   " + a.rowTime(current())
+									}).Style(s.SingleLine(true), s.MaxWidth(144), s.TextColor(colInfo))
+									return
+								}
+								muted(func() string {
+									a.watch()
+									return a.rowTime(current())
+								}).Style(s.SingleLine(true), s.NoShrink(true))
+							})
+							if runningOnly {
+								return
+							}
+							ui.DynamicOn(func() string {
+								a.watch()
+								it := current()
+								st, more := a.rowStatus(it)
+								return string(it.Kind) + "|" + string(waitBucketFor(it)) + "|" + st + "|" + more
+							}, func(_ string) {
+								a.queueLine(currentPeek())
+							})
 						})
-						ui.DynamicOn(func() string {
-							a.watch()
-							it := current()
-							st, more := a.rowStatus(it)
-							return string(it.Kind) + "|" + string(waitBucketFor(it)) + "|" + st + "|" + more
-						}, func(_ string) {
-							a.queueLine(currentPeek())
-						})
-					})
-				}).RowHeight(82).Select(selSig).RowLabel(func(it PRItem) string {
-					return it.Key + " " + it.Title + " " + a.T(kindKey(it.Kind))
-				}).Style(fillW, growV)
+					}).RowHeight(height).Select(selSig).RowLabel(func(it PRItem) string {
+						return it.Key + " " + it.Title + " " + a.T(kindKey(it.Kind))
+					}).Style(fillW, growV)
+				})
 			})
 		})
 

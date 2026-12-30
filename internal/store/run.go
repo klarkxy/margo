@@ -174,7 +174,7 @@ func ResolveRunFor(cfg Config, scope RunScope) (ResolvedRun, error) {
 			poolSource = fmt.Sprintf("pools[%q]", key)
 		}
 	}
-	modelSettings, modelKey := LookupModelSettings(cfg.Models, settings.Model, bareModelIDForSettings(settings.Model, cfg.Providers))
+	modelSettings := ResolveModelSettings(cfg, settings.Model)
 
 	switch {
 	case flags.Effort != "":
@@ -188,7 +188,7 @@ func ResolveRunFor(cfg Config, scope RunScope) (ResolvedRun, error) {
 	case poolEffort != "":
 		settings.Effort, settings.EffortSource, settings.EffortExplicit = poolEffort, poolSource, poolEffort
 	case modelSettings.Effort != "":
-		src := fmt.Sprintf("models[%q]", modelKey)
+		src := fmt.Sprintf("models[%q]", modelSettings.effortKey)
 		settings.Effort, settings.EffortSource, settings.EffortExplicit = modelSettings.Effort, src, modelSettings.Effort
 	case cfg.Effort != "":
 		settings.Effort, settings.EffortSource, settings.EffortExplicit = cfg.Effort, "config", cfg.Effort
@@ -231,8 +231,8 @@ func ResolveRunFor(cfg Config, scope RunScope) (ResolvedRun, error) {
 	}
 	if modelSettings.IdleTimeout != "" {
 		idleValue = modelSettings.IdleTimeout
-		idleField = fmt.Sprintf("models[%q].idle_timeout", modelKey)
-		settings.IdleSource = fmt.Sprintf("models[%q]", modelKey)
+		settings.IdleSource = fmt.Sprintf("models[%q]", modelSettings.idleKey)
+		idleField = settings.IdleSource + ".idle_timeout"
 		settings.IdleExplicit = modelSettings.IdleTimeout
 	}
 	if poolIdle != "" {
@@ -247,12 +247,9 @@ func ResolveRunFor(cfg Config, scope RunScope) (ResolvedRun, error) {
 		settings.IdleSource = repoExplainLabel
 		settings.IdleExplicit = repo.IdleTimeout
 	}
-	idle, err := parseRunDuration(idleValue, idleField)
+	idle, err := ResolveIdleTimeout(idleValue, idleField)
 	if err != nil {
 		return ResolvedRun{}, err
-	}
-	if idle == 0 {
-		idle = 2 * time.Minute
 	}
 	settings.IdleTimeout = idle
 
@@ -480,23 +477,4 @@ func ResolveWatch(cfg Config) (WatchSettings, error) {
 	settings.KeepDays = logs.KeepDays
 	settings.Logs = logs
 	return settings, nil
-}
-
-func bareModelIDForSettings(selection string, providers []ProviderConfig) string {
-	if IsPoolSyntax(selection) {
-		return selection
-	}
-	if trimmed, ok := strings.CutPrefix(selection, "//"); ok {
-		return trimmed
-	}
-	prefix, rest, ok := strings.Cut(selection, "/")
-	if !ok || prefix == "" || rest == "" {
-		return selection
-	}
-	for _, p := range providers {
-		if p.Name == prefix {
-			return rest
-		}
-	}
-	return selection
 }

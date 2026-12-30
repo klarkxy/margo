@@ -589,7 +589,7 @@ func TestConfigLoadersDuringAtomicReplacement(t *testing.T) {
 		}
 		contents[string(data)] = true
 	}
-	_, file, strict := configLoadersWithGitHub(configs[1], revision, io.Discard, func() store.GitHubConfig {
+	_, file, strict, autoPost := configLoadersWithGitHub(configs[1], revision, io.Discard, func() store.GitHubConfig {
 		return store.GitHubConfig{User: "verified"}
 	})
 
@@ -638,6 +638,10 @@ func TestConfigLoadersDuringAtomicReplacement(t *testing.T) {
 		live, err := strict()
 		if err != nil || live.GitHub.User != "verified" {
 			t.Fatalf("strict load: user=%q err=%v", live.GitHub.User, err)
+		}
+		autoCfg, diskUser, err := autoPost()
+		if err != nil || autoCfg.GitHub.User != "verified" || diskUser != "disk-"+autoCfg.Model {
+			t.Fatalf("auto-post load: active=%q disk=%q model=%q err=%v", autoCfg.GitHub.User, diskUser, autoCfg.Model, err)
 		}
 		if i < 2 {
 			if cfg.Model != configs[i].Model {

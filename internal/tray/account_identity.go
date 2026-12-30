@@ -215,6 +215,9 @@ func (a *App) resetAccountUI(login string) {
 	a.cfg.typing, a.cfg.queued = nil, nil
 	a.cfg.rollback = nil
 	a.cfg.reconfirm = a.cfg.dirty()
+	if a.cfg.dirty() {
+		a.cfg.manualDraft = true
+	}
 	a.settings.github = accountForm{}
 }
 

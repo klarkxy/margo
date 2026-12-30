@@ -47,6 +47,11 @@ type cachedGitHubIdentity struct {
 	ready  bool
 }
 
+func (c cachedGitHubIdentity) matches(client *gh.Client) bool {
+	return client != nil && c.ready && c.client == client && c.token == client.CurrentToken() &&
+		strings.EqualFold(c.user, strings.TrimSpace(client.User))
+}
+
 func (h *Handler) currentGitHub() *gh.Client {
 	h.githubMu.RLock()
 	defer h.githubMu.RUnlock()
@@ -59,6 +64,33 @@ func (h *Handler) activeGitHubUser() string {
 		return ""
 	}
 	return strings.TrimSpace(c.User)
+}
+
+// The file may already name the target while the live client still uses
+// another account. Without a client, activating a dedicated login always
+// requires fresh consent, even when the configured name matches.
+func (h *Handler) githubAccountChanges(configured, target string) bool {
+	target = strings.TrimSpace(target)
+	if cur := h.currentGitHub(); cur != nil {
+		return !strings.EqualFold(strings.TrimSpace(cur.User), target)
+	}
+	return target != "" || strings.TrimSpace(configured) != ""
+}
+
+// Selecting default credentials builds a new client whose underlying token may
+// belong to another GitHub user. Keep auto-post only when both the file and
+// live client already used default credentials and both clients verify as the
+// same login.
+func (h *Handler) defaultGitHubAccountChanges(configured, prevLogin, nextLogin string, nextClient *gh.Client) bool {
+	if h.githubAccountChanges(configured, "") || strings.TrimSpace(configured) != "" {
+		return true
+	}
+	if nextClient == nil {
+		return true
+	}
+	prevLogin = strings.TrimSpace(prevLogin)
+	nextLogin = strings.TrimSpace(nextLogin)
+	return prevLogin == "" || nextLogin == "" || !strings.EqualFold(prevLogin, nextLogin)
 }
 
 func (h *Handler) restartRequiredFor(cfg store.Config) bool {
@@ -168,8 +200,7 @@ func (h *Handler) verifiedIdentity(ctx context.Context, force bool) (string, str
 	h.githubMu.RLock()
 	cached := h.identityCache
 	h.githubMu.RUnlock()
-	curToken := cur.CurrentToken()
-	if !force && cached.ready && cached.client == cur && cached.token == curToken && strings.EqualFold(cached.user, strings.TrimSpace(cur.User)) {
+	if !force && cached.matches(cur) {
 		return cached.login, cached.err
 	}
 
@@ -306,12 +337,11 @@ func (h *Handler) activateDedicatedAccountLocked(ctx context.Context, configFile
 		return err
 	}
 	saved, err := h.saveGitHubConfigLocked(configFile, func(cfg *store.Config) {
-		switching := !strings.EqualFold(strings.TrimSpace(cfg.GitHub.User), verifiedLogin)
-		cfg.GitHub.User = verifiedLogin
-		cfg.GitHub.Accounts = store.AddGitHubAccount(cfg.GitHub.Accounts, verifiedLogin)
-		if switching && cfg.AnyAutoPostEnabled() {
+		if h.githubAccountChanges(cfg.GitHub.User, verifiedLogin) {
 			cfg.DisableAllAutoPost()
 		}
+		cfg.GitHub.User = verifiedLogin
+		cfg.GitHub.Accounts = store.AddGitHubAccount(cfg.GitHub.Accounts, verifiedLogin)
 	})
 	if err != nil {
 		rollbackSecret()
@@ -584,6 +614,14 @@ func (h *Handler) registerGitHubAuth(configFile *ConfigFile) {
 			err = h.activateDedicatedAccountLocked(r.Context(), configFile, targetLogin, "", false)
 		} else {
 			verifyCtx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+			prevLogin := ""
+			if cur := h.currentGitHub(); cur != nil && strings.TrimSpace(cur.User) == "" {
+				prevToken := cur.CurrentToken()
+				login, _ := h.verifiedIdentity(verifyCtx, false)
+				if prevToken != "" && cur.CurrentToken() == prevToken {
+					prevLogin = login
+				}
+			}
 			client, cerr := h.buildClientForUser(verifyCtx, "")
 			verified := ""
 			if cerr == nil && client != nil {
@@ -597,7 +635,7 @@ func (h *Handler) registerGitHubAuth(configFile *ConfigFile) {
 			}
 			var saved store.Config
 			saved, err = h.saveGitHubConfigLocked(configFile, func(cfg *store.Config) {
-				if strings.TrimSpace(cfg.GitHub.User) != "" && cfg.AnyAutoPostEnabled() {
+				if h.defaultGitHubAccountChanges(cfg.GitHub.User, prevLogin, verified, client) {
 					cfg.DisableAllAutoPost()
 				}
 				cfg.GitHub.User = ""

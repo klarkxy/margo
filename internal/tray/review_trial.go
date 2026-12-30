@@ -9,9 +9,37 @@ import (
 
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/engine"
+	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
+
+type trialFacts struct {
+	attemptsRev    uint64
+	hasPostedKnown bool
+	hasPosted      bool
+	ruleMatched    bool
+	ruleIdx        int
+	action         policy.Action
+	ruleReason     policy.Reason
+}
+
+func prTrialFacts(it PRItem) trialFacts {
+	f := trialFacts{
+		attemptsRev: it.View.AttemptsRevision,
+		action:      it.View.Action,
+		ruleReason:  it.View.RuleReason,
+	}
+	if it.View.HasPostedDraft != nil {
+		f.hasPostedKnown = true
+		f.hasPosted = *it.View.HasPostedDraft
+	}
+	if it.View.MatchedRuleIndex != nil {
+		f.ruleMatched = true
+		f.ruleIdx = *it.View.MatchedRuleIndex
+	}
+	return f
+}
 
 const (
 	trialInspect = "inspect"
@@ -23,9 +51,10 @@ const (
 // A trial never mutates the settings editor. Scope changes always start
 // from the original draft and late answers cannot replace a newer result.
 type reviewTrial struct {
-	open, loading, tune                    bool
+	open, loading, tune, baseReady         bool
 	key, head, author, account, revision   string
 	inventory                              string
+	facts                                  trialFacts
 	mode, duration, errorText              string
 	target                                 engine.ReviewTarget
 	saved, original, candidate             store.Config
@@ -104,7 +133,7 @@ func (a *App) openTrial(it PRItem, tune bool) {
 		repo = a.assistant.focus.Repo
 	}
 	t := &reviewTrial{open: true, mode: trialInspect, tune: tune, key: it.Key, head: it.View.Head, author: it.Author, account: a.identity(), revision: a.cfg.revision,
-		saved: cloneConfig(a.cfg.base), original: cloneConfig(a.cfg.work), examples: a.trialExamples(it, repo), rule: -1, durations: map[string]string{}}
+		facts: prTrialFacts(it), saved: cloneConfig(a.cfg.base), original: cloneConfig(a.cfg.work), examples: a.trialExamples(it, repo), rule: -1, durations: map[string]string{}}
 	if target, ok := a.retryTarget(it); ok && Page(a.page) == PagePRs {
 		t.target = target
 	}
@@ -138,7 +167,7 @@ func (a *App) currentTrial(t *reviewTrial) bool {
 	}
 	if t.key != "" && Page(a.page) == PagePRs {
 		it, ok := a.selectedPR()
-		if !a.snap.workbenchCurrent() || !ok || it.Key != t.key || it.View.Head != t.head || it.Author != t.author {
+		if !a.snap.workbenchCurrent() || !ok || it.Key != t.key || it.View.Head != t.head || it.Author != t.author || prTrialFacts(it) != t.facts {
 			return false
 		}
 	}
@@ -245,6 +274,7 @@ func (a *App) runTrial(t *reviewTrial) {
 		}
 		t.effects, t.candidate = rows, in.After
 		if t.mode == trialInspect && !rows[0].Unavailable {
+			t.baseReady = true
 			t.rule = timeoutRule(t.original, rows[0].After)
 			t.onceBase = settingOf(rows[0].Before, "timeout").Value
 			if it, ok := a.trialRetry(t); ok {
@@ -280,7 +310,7 @@ func (a *App) runTrial(t *reviewTrial) {
 }
 
 func (a *App) chooseTrial(t *reviewTrial, mode string) {
-	if !a.currentTrial(t) {
+	if !a.currentTrial(t) || mode != trialInspect && !t.baseReady {
 		return
 	}
 	t.durations[t.mode] = t.duration

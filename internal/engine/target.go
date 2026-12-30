@@ -290,7 +290,7 @@ func (e *Engine) refreshPending(ctx context.Context, pr *prState, ra *runningAtt
 		var pending []followup.Recheck
 		var wait chan struct{}
 		err := e.call(ctx, func() error {
-			if pr.running != ra || ra.cause != "" || ra.version.scope != e.scopeRevision {
+			if !e.pendingRefreshCurrent(pr, ra) {
 				return context.Canceled
 			}
 			repo := pr.key.FullName()

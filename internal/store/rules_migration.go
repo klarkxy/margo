@@ -24,24 +24,28 @@ func migrateLegacyRules(data []byte) ([]byte, bool, error) {
 	if file == nil {
 		return nil, false, nil
 	}
-	if migrated, ok := file["rules_migrated"].(bool); ok && migrated {
-		return nil, false, nil
+	if _, rawMigrated, ok := foldedMapKey(file, "rules_migrated"); ok {
+		if migrated, ok := rawMigrated.(bool); ok && migrated {
+			return nil, false, nil
+		}
 	}
 
-	_, hasWatch := file["watch"]
-	_, hasRepos := file["repos"]
-	_, hasRoutes := file["routes"]
+	_, rawWatch, hasWatch := foldedMapKey(file, "watch")
+	_, rawReposVal, hasRepos := foldedMapKey(file, "repos")
+	_, rawRoutesVal, hasRoutes := foldedMapKey(file, "routes")
 	hasLegacyScope := hasWatch || hasRepos || hasRoutes
 
-	watchObj, _ := file["watch"].(map[string]any)
+	watchObj, _ := rawWatch.(map[string]any)
 	owners := map[string]bool{}
 	if watchObj != nil {
-		if rawOwners, ok := watchObj["owners"].([]any); ok {
-			for _, item := range rawOwners {
-				if s, ok := item.(string); ok {
-					trimmed := strings.TrimSpace(s)
-					if trimmed != "" {
-						owners[strings.ToLower(trimmed)] = true
+		if _, rawOwnersVal, ok := foldedMapKey(watchObj, "owners"); ok {
+			if rawOwners, ok := rawOwnersVal.([]any); ok {
+				for _, item := range rawOwners {
+					if s, ok := item.(string); ok {
+						trimmed := strings.TrimSpace(s)
+						if trimmed != "" {
+							owners[strings.ToLower(trimmed)] = true
+						}
 					}
 				}
 			}
@@ -53,7 +57,7 @@ func migrateLegacyRules(data []byte) ([]byte, bool, error) {
 	authorsPresent := false
 	authorsInvalid := false
 	if watchObj != nil {
-		if rawAuthors, exists := watchObj["authors"]; exists && rawAuthors != nil {
+		if _, rawAuthors, exists := foldedMapKey(watchObj, "authors"); exists && rawAuthors != nil {
 			authorsPresent = true
 			arr, ok := rawAuthors.([]any)
 			if !ok {
@@ -75,7 +79,7 @@ func migrateLegacyRules(data []byte) ([]byte, bool, error) {
 	legacyWho := ""
 	whoInvalid := false
 	if watchObj != nil {
-		if rawWho, exists := watchObj["who"]; exists && rawWho != nil {
+		if _, rawWho, exists := foldedMapKey(watchObj, "who"); exists && rawWho != nil {
 			if s, ok := rawWho.(string); ok {
 				legacyWho = s
 				if legacyWho != "" && legacyWho != "mine" && legacyWho != "requested" && legacyWho != "all" {
@@ -95,17 +99,20 @@ func migrateLegacyRules(data []byte) ([]byte, bool, error) {
 	// - inherit + owner NOT in watch.owners -> exclude + one-time notice.
 	// - inherit + owner IN watch.owners -> include.
 	var excludedRepos []string
-	if rawRepos, ok := file["repos"].([]any); ok {
+	if rawRepos, ok := rawReposVal.([]any); ok {
 		for _, item := range rawRepos {
 			entry, ok := item.(map[string]any)
 			if !ok {
 				continue
 			}
-			name, _ := entry["name"].(string)
+			_, nameVal, _ := foldedMapKey(entry, "name")
+			name, _ := nameVal.(string)
 			trimmedName := strings.TrimSpace(name)
-			rawMode, _ := entry["watch_mode"].(string)
+			_, modeVal, _ := foldedMapKey(entry, "watch_mode")
+			rawMode, _ := modeVal.(string)
 			mode := strings.ToLower(strings.TrimSpace(rawMode))
-			watchBool, _ := entry["watch"].(bool)
+			_, watchVal, _ := foldedMapKey(entry, "watch")
+			watchBool, _ := watchVal.(bool)
 
 			if mode != "" && mode != legacyRepoWatchInherit && mode != RepoWatchInclude && mode != RepoWatchExclude {
 				// Preserve invalid watch_mode so validateConfig rejects it.
@@ -121,24 +128,24 @@ func migrateLegacyRules(data []byte) ([]byte, bool, error) {
 				owner, _, hasSlash := strings.Cut(trimmedName, "/")
 				if hasSlash && ValidRepoName(trimmedName) {
 					if owners[strings.ToLower(owner)] {
-						delete(entry, "watch_mode")
-						entry["watch"] = false
+						deleteFoldedMapKey(entry, "watch_mode")
+						setFoldedMapKey(entry, "watch", false)
 					} else {
-						entry["watch_mode"] = RepoWatchExclude
-						entry["watch"] = false
+						setFoldedMapKey(entry, "watch_mode", RepoWatchExclude)
+						setFoldedMapKey(entry, "watch", false)
 						excludedRepos = append(excludedRepos, trimmedName)
 					}
 				} else {
 					// Preserve invalid repo names as loadable repairable issues instead of failing validateConfig.
-					delete(entry, "watch_mode")
-					entry["watch"] = false
+					deleteFoldedMapKey(entry, "watch_mode")
+					setFoldedMapKey(entry, "watch", false)
 				}
 			} else if mode == RepoWatchInclude || watchBool {
-				entry["watch_mode"] = RepoWatchInclude
-				entry["watch"] = true
+				setFoldedMapKey(entry, "watch_mode", RepoWatchInclude)
+				setFoldedMapKey(entry, "watch", true)
 			} else if mode == RepoWatchExclude {
-				entry["watch_mode"] = RepoWatchExclude
-				entry["watch"] = false
+				setFoldedMapKey(entry, "watch_mode", RepoWatchExclude)
+				setFoldedMapKey(entry, "watch", false)
 			}
 		}
 	}
@@ -158,19 +165,19 @@ func migrateLegacyRules(data []byte) ([]byte, bool, error) {
 				ruleObj["who"] = rule.Who
 			}
 			var routes []any
-			if existing, ok := file["routes"].([]any); ok {
+			if existing, ok := rawRoutesVal.([]any); ok {
 				routes = existing
 			}
 			routes = append(routes, ruleObj)
-			file["routes"] = routes
+			setFoldedMapKey(file, "routes", routes)
 		}
 		if watchObj != nil {
-			delete(watchObj, "who")
-			delete(watchObj, "authors")
+			deleteFoldedMapKey(watchObj, "who")
+			deleteFoldedMapKey(watchObj, "authors")
 		}
-		file["rules_migrated"] = true
+		setFoldedMapKey(file, "rules_migrated", true)
 		if len(excludedRepos) > 0 {
-			file["rules_migration_excluded_repos"] = excludedRepos
+			setFoldedMapKey(file, "rules_migration_excluded_repos", excludedRepos)
 		}
 	}
 

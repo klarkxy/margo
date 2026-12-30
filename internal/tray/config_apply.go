@@ -4,7 +4,6 @@ import (
 	"reflect"
 
 	"github.com/egoist/mygo/ui"
-	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -20,7 +19,13 @@ func (a *App) currentEdit() *configEdit {
 }
 
 func (a *App) matchesEdit(edit *configEdit) bool {
-	return edit != nil && edit.epoch == a.snap.accountEpoch && reflect.DeepEqual(edit.work, cloneConfig(a.cfg.work))
+	if edit == nil || edit.epoch != a.snap.accountEpoch {
+		return false
+	}
+	if reflect.DeepEqual(edit.work, a.cfg.work) {
+		return true
+	}
+	return reflect.DeepEqual(edit.work, cloneConfig(a.cfg.work))
 }
 
 func (a *App) recordScopeRollback(before *configEdit) {
@@ -61,20 +66,34 @@ func (a *App) settingInput(input *ui.TextInputElement, change func()) {
 			return
 		}
 		a.cfg.typing = nil
-		if before.epoch == a.snap.accountEpoch && !a.matchesEdit(before) {
+		if before.epoch != a.snap.accountEpoch {
+			a.bump()
+			return
+		}
+		if !a.matchesEdit(before) {
+			a.recordScopeRollback(before)
 			a.applyConfigEdits()
-		} else if !a.isBusy("config.save") && !a.isBusy("config.preview") {
+			return
+		}
+		if a.cfg.queued != nil && !a.isBusy("config.save") && !a.isBusy("config.preview") {
 			a.flushConfigEdits()
 		}
+		a.bump()
 	}
 	ui.OnCleanup(func() {
-		if edit != nil && a.cfg.typing == edit {
+		if !a.exiting && edit != nil && a.cfg.typing == edit {
 			a.post(finish)
 		}
 	})
 	input.OnSubmit(finish).OnFocusLeave(finish).OnChange(func() {
 		if edit == nil || a.cfg.typing != edit {
-			edit = a.currentEdit()
+			if prev := a.cfg.typing; prev != nil && prev != edit && prev.epoch == a.snap.accountEpoch {
+				// Another input was unmounted before its deferred cleanup ran;
+				// inherit its pre-edit snapshot so auto-apply is preserved.
+				edit = prev
+			} else {
+				edit = a.currentEdit()
+			}
 			a.cfg.typing = edit
 		}
 		change()
@@ -86,7 +105,7 @@ func (a *App) settingInput(input *ui.TextInputElement, change func()) {
 func (a *App) applyConfigEdits() {
 	d := &a.cfg
 	defer a.bump()
-	if !d.loaded || a.exiting {
+	if !d.loaded || a.exiting || d.manualDraft || d.pendingRevert {
 		return
 	}
 	if d.reconfirm {
@@ -115,42 +134,26 @@ func (a *App) applyConfigEdits() {
 func (a *App) flushConfigEdits() {
 	d := &a.cfg
 	edit := d.queued
-	if edit == nil || d.pendingSave != nil {
+	if edit == nil {
 		return
 	}
-	if edit.epoch == a.snap.accountEpoch && d.typing != nil && !a.matchesEdit(edit) {
-		// The next field is still being typed. Committing it supersedes
-		// this snapshot. Undoing that input must still apply this one.
+	if !a.currentAccount(edit.epoch) || edit.epoch != a.snap.accountEpoch {
+		d.queued = nil
+		return
+	}
+	if d.confirm != nil || d.reconfirm || d.manualDraft || d.pendingRevert {
+		d.queued = nil
+		return
+	}
+	if d.pendingSave != nil || a.isBusy("config.save") || a.isBusy("config.preview") {
+		return
+	}
+	if !a.matchesEdit(edit) {
+		if d.typing == nil || d.typing.epoch != edit.epoch {
+			d.queued = nil
+		}
 		return
 	}
 	d.queued = nil
-	if d.confirm == nil && a.matchesEdit(edit) && a.currentAccount(edit.epoch) {
-		a.applyConfigEdits()
-	}
-}
-
-// Advance only an editor opened during our own successful write. Leave
-// credential operations, previews and unrelated service revisions pinned.
-func (a *App) advanceEditors(p saveProposal, saved api.ConfigSnapshot, stop bool) {
-	if !reflect.DeepEqual(p.config, cloneConfig(saved.Config)) {
-		return
-	}
-	m, r := &a.models, &a.repos
-	if (m.poolOpen || m.individualOpen) && m.rev == p.revision {
-		m.rev = saved.Revision
-	}
-	if m.provider.edit && m.provider.rev == p.revision {
-		m.provider.rev = saved.Revision
-	}
-	if (r.rule.edit || r.rule.person) && r.rule.rev == p.revision {
-		// An emergency stop disables auto-post on saved rules; keep an open
-		// rule editor pinned to the old revision only if its own draft still
-		// carries AutoPost=true (never by positional index into base.Routes).
-		if !(stop && r.rule.edit && r.rule.draft.AutoPost != nil && *r.rule.draft.AutoPost) {
-			r.rule.rev = saved.Revision
-		}
-	}
-	if (r.discovery || r.adding) && r.editorRev == p.revision {
-		r.editorRev = saved.Revision
-	}
+	a.applyConfigEdits()
 }

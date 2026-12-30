@@ -240,7 +240,15 @@ func (e *Engine) removeFromWatchDay(day int64, slot int) {
 	}
 }
 
+func normalizedPRIndexKey(pr string) string {
+	if k, err := state.ParsePRKey(pr); err == nil {
+		return k.String()
+	}
+	return pr
+}
+
 func (e *Engine) removeFromPR(pr string, pos int) {
+	pr = normalizedPRIndexKey(pr)
 	positions := e.attemptsByPR[pr]
 	idx := sort.SearchInts(positions, pos)
 	if idx >= len(positions) || positions[idx] != pos {
@@ -303,12 +311,13 @@ func (e *Engine) indexStartedAttempt(view *AttemptView) {
 		e.lastByRequest[view.RequestID] = view.ID
 	}
 	e.order = append(e.order, view.ID)
-	if view.PR != "" {
-		e.attemptsByPR[view.PR] = append(e.attemptsByPR[view.PR], pos)
+	prKey := normalizedPRIndexKey(view.PR)
+	if prKey != "" {
+		e.attemptsByPR[prKey] = append(e.attemptsByPR[prKey], pos)
 	}
 
 	meta := attemptIndexMeta{
-		pr:      view.PR,
+		pr:      prKey,
 		outcome: view.Outcome,
 	}
 	adjustCount(e.outcomeCounts, outcomeCountKey(view.Outcome), 1)

@@ -28,7 +28,7 @@ func TestAutoPostReplyDefersTransientIdentityRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := RunnerPublisher{Book: h.book, GitHub: &gh.Client{User: "me", BaseURL: server.URL, HTTP: server.Client()}, LoadForPost: func() (store.Config, error) { return cfg, nil }}
-	got := p.AutoPost(t.Context(), draft.ID, func(gh.PR) bool { return true })
+	got := p.AutoPost(t.Context(), draft.ID, func(gh.PR, store.Config) bool { return true })
 	if got.Status != PublicationDeferred || got.Reason != "github_read_server" || got.Account != "me" {
 		t.Fatalf("publication = %+v", got)
 	}
