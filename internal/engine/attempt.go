@@ -764,7 +764,10 @@ func (e *Engine) startAutoPost(pr *prState, attemptID, draftID, head string, tri
 			case head != "" && strings.EqualFold(e.book.CanceledHead(key), head) &&
 				publication.Status != "posted" && publication.ReviewID == 0 && publication.HTMLURL == "" &&
 				!publication.Reconcile && !e.hasPublishIntent(draftID):
-				e.settleAutoPost(pr, attemptID, draftID, head, trigger, autoPostGate{reason: policy.Reason(ReasonCanceledHead)}, publication)
+				if publication.Error != "" {
+					e.logf("attempt %s: auto-post superseded by cancel (prior failure: %s)", attemptID, publication.Error)
+				}
+				e.settleAutoPost(pr, attemptID, draftID, head, trigger, autoPostGate{reason: policy.Reason(ReasonCanceledHead)}, state.Publication{Status: "skipped"})
 			default:
 				e.recordPublication(pr, attemptID, draftID, publication)
 				if publication.Status == "skipped" {

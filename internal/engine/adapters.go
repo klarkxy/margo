@@ -353,6 +353,19 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 		}
 		return out
 	}
+	var pending *store.PublishPendingError
+	if errors.As(err, &pending) {
+		out.Status = "failed"
+		out.Error = llm.SanitizeErrorText(err.Error())
+		// The write result is unknown and the intent is still on the draft:
+		// the user reconciles before any new publish.
+		out.Reconcile = true
+		out.Warnings = append(out.Warnings, "To reconcile without reposting the review, run: "+pending.Command())
+		if p.Logf != nil {
+			p.Logf("auto-post draft %s: %s", draftID, out.Error)
+		}
+		return out
+	}
 	if errors.Is(err, runner.ErrAutoPostSkipped) {
 		if refusal.Status != "" {
 			return refusal

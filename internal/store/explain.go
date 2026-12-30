@@ -183,6 +183,23 @@ func explainMissingRuleInput(routes []RouteConfig, ctx RouteContext) (string, st
 	return "", ""
 }
 
+func explainMissingAutoPostInput(routes []RouteConfig, ctx RouteContext) string {
+	for _, r := range routes {
+		if r.Action == "" && r.AutoPost == nil {
+			continue
+		}
+		switch st, code, _ := matchRouteInputState(r, ctx); st {
+		case routeInputYes:
+			if r.AutoPost != nil || r.Action != "" {
+				return ""
+			}
+		case routeInputUnknown:
+			return code
+		}
+	}
+	return ""
+}
+
 // AutoPostRulesKnown reports whether the effective review action and auto-post
 // override for ctx can be determined without falling through any indeterminate
 // rule condition (missing identity, reviewers, author, or author role).
@@ -434,6 +451,8 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 			}
 			if undecidedSource != "" && hasRuleAutoPost {
 				add("review.auto_post", "unknown", undecidedSource, "")
+			} else if autoPostUnknown := explainMissingAutoPostInput(routes, routeCtx); autoPostUnknown != "" {
+				add("review.auto_post", "unknown", autoPostUnknown, "")
 			} else {
 				autoPostVal, autoPostSrc := cfg.EffectiveAutoPostFor(routeCtx)
 				add("review.auto_post", strconv.FormatBool(autoPostVal), autoPostSrc, "")
