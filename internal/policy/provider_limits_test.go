@@ -282,4 +282,32 @@ func TestDelayedDuplicateSettlementDoesNotResurrectExpiredResetOrQuota(t *testin
 	if !set.IsHealthy(ep, late.Add(time.Minute)) {
 		t.Fatalf("delayed ReportedLimitError 429 resurrected expired cooldown until %v", set.OpenUntil(ep, late.Add(time.Minute)))
 	}
+
+	// Joined wrapped ReportedLimitError 429s (as produced by direction/endpoint wrappers)
+	// must not double-count or advance generation, while an independent 502 in the same
+	// joined error must still record its transient failure.
+	const epWrapped = "p1/wrapped"
+	rl429 := &llm.HTTPError{StatusCode: 429, RetryAfter: 30 * time.Second, RetryAfterAt: late.Add(30 * time.Second), ExplicitReset: true}
+	set.RecordLimit(epWrapped, rl429, late)
+	genWrapped := set.Generation(epWrapped)
+	wrappedJoined := errors.Join(
+		fmt.Errorf("direction 1: %w", &review.ReportedLimitError{Err: rl429}),
+		&review.EndpointError{Endpoint: epWrapped, Err: &review.ReportedLimitError{Err: rl429}},
+	)
+	set.RecordError(epWrapped, wrappedJoined, ClassifyError(wrappedJoined), late.Add(time.Minute))
+	if set.Generation(epWrapped) != genWrapped {
+		t.Fatalf("wrapped ReportedLimitError 429s double-counted (gen %d -> %d)", genWrapped, set.Generation(epWrapped))
+	}
+	if !set.IsHealthy(epWrapped, late.Add(time.Minute)) {
+		t.Fatalf("wrapped ReportedLimitError 429s reopened expired cooldown until %v", set.OpenUntil(epWrapped, late.Add(time.Minute)))
+	}
+
+	withIndependent502 := errors.Join(
+		fmt.Errorf("direction 1: %w", &review.ReportedLimitError{Err: rl429}),
+		fmt.Errorf("direction 2: %w", &llm.HTTPError{StatusCode: 502, Body: "bad gateway"}),
+	)
+	set.RecordError(epWrapped, withIndependent502, ClassifyError(withIndependent502), late.Add(2*time.Minute))
+	if set.Generation(epWrapped) != genWrapped+1 {
+		t.Fatalf("independent 502 alongside wrapped ReportedLimitError not recorded (gen=%d, want %d)", set.Generation(epWrapped), genWrapped+1)
+	}
 }

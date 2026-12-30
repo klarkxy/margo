@@ -1315,11 +1315,13 @@ func endpointLimits(err error, at time.Time, defaultCooldown time.Duration, skip
 		}
 		if multi, ok := e.(interface{ Unwrap() []error }); ok {
 			for _, child := range multi.Unwrap() {
-				if skipReported {
-					if _, reported := child.(*review.ReportedLimitError); reported {
-						walk(child)
-						continue
-					}
+				if _, nestedMulti := child.(interface{ Unwrap() []error }); nestedMulti {
+					walk(child)
+					continue
+				}
+				if skipReported && (errors.As(child, new(*review.ReportedLimitError)) || errors.As(child, new(*review.ReportedAuthError))) {
+					walk(child)
+					continue
 				}
 				// Quota has its own deadline and can be reported twice, by
 				// both the worker and the review. Count independent transient
