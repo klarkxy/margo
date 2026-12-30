@@ -247,4 +247,26 @@ func TestStaleProbeLeaseReleaseIsNoOpAcrossGenerations(t *testing.T) {
 	if set.ProbeBlockedForCandidates([]string{ep}, afterAuth) {
 		t.Fatal("released probe should no longer block next probe")
 	}
+
+	// A sub-threshold transient failure that advances generation without
+	// clearing the active probe must still allow releasing that active lease.
+	const epSub = "p1/subthreshold"
+	set.RecordRateLimit(epSub, at, time.Minute)
+	subReady := at.Add(time.Minute + time.Second)
+	subAdm := set.AdmitEndpoint(epSub, "att-sub", subReady)
+	if !subAdm.Allowed || !subAdm.Lease.Valid() {
+		t.Fatalf("expected half-open lease on %s, got %+v", epSub, subAdm)
+	}
+	// Single transient failure (< threshold 3, no prior tripCooldown) bumps generation
+	// without re-opening or clearing probeID/probeGen.
+	set.Record(epSub, ErrClassProviderTransient, subReady.Add(time.Second))
+	if set.Generation(epSub) <= subAdm.Lease.Generation {
+		t.Fatal("expected sub-threshold failure to advance generation")
+	}
+	if !set.ReleaseProbeLease(subAdm.Lease) {
+		t.Fatal("releasing active probe lease after sub-threshold generation bump should succeed")
+	}
+	if set.ProbeBlockedForCandidates([]string{epSub}, subReady.Add(time.Second)) {
+		t.Fatal("probe lease remained stuck after release")
+	}
 }

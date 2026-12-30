@@ -14,9 +14,10 @@ var ErrEndpointProbeBlocked = errors.New("all model endpoints are temporarily un
 // EndpointAdmission is the atomic result of checking availability and claiming
 // a half-open probe lease (when needed) for one endpoint.
 type EndpointAdmission struct {
-	Allowed    bool
-	Probing    bool
-	Generation uint64
+	Allowed         bool
+	Probing         bool
+	Generation      uint64
+	LeaseGeneration uint64
 }
 
 // EndpointProbeController coordinates atomic half-open endpoint admission,
@@ -57,9 +58,11 @@ type endpointProbeState struct {
 	admitted     bool
 	probing      bool
 	generation   uint64
+	leaseGen     uint64
 	validated    bool
 	validatedGen uint64
 	inFlight     bool
+	inFlightSeq  uint64
 	waitCh       chan struct{}
 }
 
@@ -122,10 +125,16 @@ func (g *EndpointProbeGate) Admit(endpoint string) EndpointAdmission {
 	}
 	st.admitted = true
 	st.generation = adm.Generation
+	leaseGen := adm.LeaseGeneration
+	if leaseGen == 0 {
+		leaseGen = adm.Generation
+	}
 	if adm.Probing && (!st.validated || st.validatedGen != adm.Generation) {
 		st.probing = true
+		st.leaseGen = leaseGen
 	} else {
 		st.probing = false
+		st.leaseGen = 0
 		if st.waitCh != nil {
 			close(st.waitCh)
 			st.waitCh = nil
@@ -147,8 +156,9 @@ func (g *EndpointProbeGate) Release(endpoint string) {
 	var probing bool
 	var gen uint64
 	if st != nil {
-		probing, gen = st.probing, st.generation
+		probing, gen = st.probing, st.leaseGen
 		st.probing = false
+		st.leaseGen = 0
 		st.inFlight = false
 		if st.waitCh != nil {
 			close(st.waitCh)
@@ -180,9 +190,10 @@ func (g *EndpointProbeGate) ReleaseOthers(keepEndpoint string) {
 			continue
 		}
 		if st.probing {
-			toRelease = append(toRelease, releaseItem{ep: ep, gen: st.generation})
+			toRelease = append(toRelease, releaseItem{ep: ep, gen: st.leaseGen})
 		}
 		st.probing = false
+		st.leaseGen = 0
 		st.inFlight = false
 		if st.waitCh != nil {
 			close(st.waitCh)
@@ -286,8 +297,13 @@ func (g *EndpointProbeGate) AcquireTurn(ctx context.Context, endpoint string) (f
 				g.states[ep] = cur
 			}
 			cur.generation = adm.Generation
+			leaseGen := adm.LeaseGeneration
+			if leaseGen == 0 {
+				leaseGen = adm.Generation
+			}
 			if !adm.Probing || (cur.validated && cur.validatedGen == adm.Generation) {
 				cur.probing = false
+				cur.leaseGen = 0
 				if cur.waitCh != nil {
 					close(cur.waitCh)
 					cur.waitCh = nil
@@ -296,43 +312,49 @@ func (g *EndpointProbeGate) AcquireTurn(ctx context.Context, endpoint string) (f
 				waited = false
 				continue
 			}
+			cur.leaseGen = leaseGen
 			if cur.inFlight {
 				g.mu.Unlock()
 				continue
 			}
 			cur.inFlight = true
-			gen := cur.generation
+			cur.inFlightSeq++
+			gen, seq := cur.generation, cur.inFlightSeq
 			g.mu.Unlock()
 			var once sync.Once
 			return func(validated bool) {
-				once.Do(func() { g.finishProbeTurn(ep, gen, validated) })
+				once.Do(func() { g.finishProbeTurn(ep, gen, seq, validated) })
 			}, nil
 		}
 		st.inFlight = true
-		gen := st.generation
+		st.inFlightSeq++
+		gen, seq := st.generation, st.inFlightSeq
 		g.mu.Unlock()
 		var once sync.Once
 		return func(validated bool) {
-			once.Do(func() { g.finishProbeTurn(ep, gen, validated) })
+			once.Do(func() { g.finishProbeTurn(ep, gen, seq, validated) })
 		}, nil
 	}
 }
 
-func (g *EndpointProbeGate) finishProbeTurn(endpoint string, gen uint64, validated bool) {
+func (g *EndpointProbeGate) finishProbeTurn(endpoint string, gen, seq uint64, validated bool) {
 	if validated && g.ctrl != nil {
 		g.ctrl.RecordValidatedTurn(endpoint, gen)
 	}
 	g.mu.Lock()
-	if st := g.states[endpoint]; st != nil && st.generation == gen {
-		st.inFlight = false
-		if validated {
+	if st := g.states[endpoint]; st != nil {
+		if validated && st.generation == gen {
 			st.probing = false
+			st.leaseGen = 0
 			st.validated = true
 			st.validatedGen = gen
 		}
-		if st.waitCh != nil {
-			close(st.waitCh)
-			st.waitCh = nil
+		if st.inFlight && st.inFlightSeq == seq {
+			st.inFlight = false
+			if st.waitCh != nil {
+				close(st.waitCh)
+				st.waitCh = nil
+			}
 		}
 	}
 	g.mu.Unlock()

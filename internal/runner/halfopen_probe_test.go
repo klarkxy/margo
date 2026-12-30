@@ -102,7 +102,7 @@ func (a testAttemptProbeCtrl) Admit(endpoint string) review.EndpointAdmission {
 		return review.EndpointAdmission{Allowed: true, Probing: true, Generation: st.gen}
 	}
 	if st.probeID == a.attemptID {
-		return review.EndpointAdmission{Allowed: true, Probing: true, Generation: st.probeGen}
+		return review.EndpointAdmission{Allowed: true, Probing: true, Generation: st.gen, LeaseGeneration: st.probeGen}
 	}
 	return review.EndpointAdmission{Allowed: false, Generation: st.gen}
 }
@@ -111,7 +111,7 @@ func (a testAttemptProbeCtrl) Release(endpoint string, generation uint64) {
 	a.broker.mu.Lock()
 	defer a.broker.mu.Unlock()
 	st := a.broker.endpoints[endpoint]
-	if st == nil || st.probeID != a.attemptID || st.probeGen != generation || st.gen != generation {
+	if st == nil || st.probeID != a.attemptID || st.probeGen != generation {
 		return
 	}
 	st.probeID = ""

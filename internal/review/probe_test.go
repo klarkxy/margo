@@ -81,7 +81,7 @@ func (a *fakeAttemptProbeCtrl) Admit(endpoint string) EndpointAdmission {
 		return EndpointAdmission{Allowed: true, Probing: true, Generation: ep.gen}
 	}
 	if ep.probeID == a.attemptID {
-		return EndpointAdmission{Allowed: true, Probing: true, Generation: ep.probeGen}
+		return EndpointAdmission{Allowed: true, Probing: true, Generation: ep.gen, LeaseGeneration: ep.probeGen}
 	}
 	return EndpointAdmission{Allowed: false, Generation: ep.gen}
 }
@@ -90,7 +90,7 @@ func (a *fakeAttemptProbeCtrl) Release(endpoint string, generation uint64) {
 	a.root.mu.Lock()
 	defer a.root.mu.Unlock()
 	ep := a.root.endpoints[endpoint]
-	if ep == nil || ep.probeID != a.attemptID || ep.probeGen != generation || ep.gen != generation {
+	if ep == nil || ep.probeID != a.attemptID || ep.probeGen != generation {
 		return
 	}
 	ep.probeID = ""
@@ -594,6 +594,71 @@ func TestOverflowSpillAdmitsProbeAtomicallyAndFallsBackWhenClaimedByPeer(t *test
 			if err != nil {
 				t.Fatalf("spill worker %d failed: %v", i, err)
 			}
+		}
+	})
+
+	t.Run("generation bump during in-flight probe wakes waiters without deadlock", func(t *testing.T) {
+		ctrl := newFakeProbeController()
+		ctrl.setHalfOpen("p1/flaky", 5)
+		ctx := WithEndpointProbe(t.Context(), ctrl.forAttempt("att-1"))
+		gate := EndpointProbeFromContext(ctx)
+		if adm := gate.Admit("p1/flaky"); !adm.Allowed || !adm.Probing {
+			t.Fatalf("initial Admit = %+v", adm)
+		}
+
+		// Worker 1 acquires the single in-flight probe slot at generation 5.
+		rel1, err := gate.AcquireTurn(ctx, "p1/flaky")
+		if err != nil {
+			t.Fatalf("worker 1 AcquireTurn: %v", err)
+		}
+
+		// Worker 2 blocks waiting on <-waitCh.
+		w2Ready := make(chan func(bool), 1)
+		w2Err := make(chan error, 1)
+		go func() {
+			rel, err := gate.AcquireTurn(ctx, "p1/flaky")
+			if err != nil {
+				w2Err <- err
+				return
+			}
+			w2Ready <- rel
+		}()
+		time.Sleep(25 * time.Millisecond)
+
+		// While Worker 1 is in flight, a sub-threshold failure bumps generation
+		// (5 -> 6) without clearing probeID/probeGen, and a concurrent spill calls
+		// gate.Admit("p1/flaky"), updating st.generation to 6 while st.inFlight is true.
+		ctrl.mu.Lock()
+		ctrl.endpoints["p1/flaky"].gen = 6
+		ctrl.mu.Unlock()
+		if adm2 := gate.Admit("p1/flaky"); !adm2.Allowed || !adm2.Probing || adm2.Generation != 6 || adm2.LeaseGeneration != 5 {
+			t.Fatalf("concurrent Admit after sub-threshold bump = %+v", adm2)
+		}
+
+		// Worker 1 finishes its turn (stale gen 5): must NOT clear probing for gen 6,
+		// MUST clear st.inFlight and close waitCh so Worker 2 wakes with no deadlock!
+		rel1(true)
+
+		select {
+		case err := <-w2Err:
+			t.Fatalf("worker 2 failed: %v", err)
+		case rel2 := <-w2Ready:
+			// Worker 2 now runs at generation 6 and validates recovery cleanly.
+			ctrl.mu.Lock()
+			stillHalfOpen := ctrl.endpoints["p1/flaky"].halfOpen
+			ctrl.mu.Unlock()
+			if !stillHalfOpen {
+				t.Fatal("stale gen-5 turn must not have cleared gen-6 halfOpen")
+			}
+			rel2(true)
+			ctrl.mu.Lock()
+			cleared := !ctrl.endpoints["p1/flaky"].halfOpen
+			ctrl.mu.Unlock()
+			if !cleared {
+				t.Fatal("gen-6 validated turn did not clear halfOpen")
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("deadlock: worker 2 did not wake after generation bump during in-flight probe")
 		}
 	})
 }

@@ -607,9 +607,10 @@ func (c *engineProbeController) Admit(endpoint string) review.EndpointAdmission 
 		c.mu.Unlock()
 	}
 	return review.EndpointAdmission{
-		Allowed:    adm.Allowed,
-		Probing:    adm.Lease.Valid(),
-		Generation: adm.Generation,
+		Allowed:         adm.Allowed,
+		Probing:         adm.Lease.Valid(),
+		Generation:      adm.Generation,
+		LeaseGeneration: adm.Lease.Generation,
 	}
 }
 

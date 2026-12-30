@@ -1824,7 +1824,7 @@ func (s *BreakerSet) ReleaseProbeLease(lease ProbeLease) bool {
 	if b == nil {
 		return false
 	}
-	if b.probeID != lease.AttemptID || b.probeGen != lease.Generation || b.generation != lease.Generation {
+	if b.probeID != lease.AttemptID || b.probeGen != lease.Generation {
 		return false
 	}
 	b.probeID = ""
