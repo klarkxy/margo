@@ -279,67 +279,71 @@ func isQuotaExhaustedBody(body string) bool {
 	if strings.HasPrefix(trimmed, "{") {
 		var top map[string]any
 		if json.Unmarshal([]byte(trimmed), &top) == nil {
-			var objs []map[string]any
+			var nestedObjs []map[string]any
 			var errMsgs []string
-			hasStructured := false
 			if respObj, ok := top["response"].(map[string]any); ok {
 				if nested, ok := respObj["error"].(map[string]any); ok {
-					objs = append(objs, nested)
-					hasStructured = true
+					nestedObjs = append(nestedObjs, nested)
 				}
 			}
 			if nested, ok := top["error"].(map[string]any); ok {
-				objs = append(objs, nested)
-				hasStructured = true
+				nestedObjs = append(nestedObjs, nested)
 			} else if s, ok := top["error"].(string); ok && strings.TrimSpace(s) != "" {
 				errMsgs = append(errMsgs, strings.TrimSpace(s))
-				hasStructured = true
-			}
-			objs = append(objs, top)
-			if stringField(top, "message") != "" || stringField(top, "type") != "" || codeField(top, "code") != "" {
-				hasStructured = true
 			}
 
-			// Precedence 1: definitive request-specific errors never map to quota exhaustion.
-			invalidReq := false
-			for _, obj := range objs {
+			// Precedence 1: definitive request-specific error codes on the nested
+			// error object(s) never map to quota exhaustion.
+			nestedInvalidReq := false
+			for _, obj := range nestedObjs {
 				typ, code := stringField(obj, "type"), codeField(obj, "code")
 				if isDefinitiveRequestErrorToken(typ) || isDefinitiveRequestErrorToken(code) {
 					return false
 				}
 				if isInvalidRequestToken(typ) || isInvalidRequestToken(code) {
-					invalidReq = true
+					nestedInvalidReq = true
 				}
 			}
 
-			// Precedence 2: structured quota codes across response.error, error, and top-level.
-			for _, obj := range objs {
+			// Precedence 2: structured quota codes across response.error, error,
+			// and top-level envelope (checked before outer-envelope request tokens
+			// so an outer bad_request cannot mask a nested insufficient_quota).
+			for _, obj := range nestedObjs {
 				if quotaCode(stringField(obj, "type"), codeField(obj, "code"), trimmed) {
 					return true
 				}
 			}
-			if invalidReq {
+			if quotaCode(stringField(top, "type"), codeField(top, "code"), trimmed) {
+				return true
+			}
+			if nestedInvalidReq {
 				return false
 			}
+			if len(nestedObjs) == 0 {
+				topType, topCode := stringField(top, "type"), codeField(top, "code")
+				if isDefinitiveRequestErrorToken(topType) || isDefinitiveRequestErrorToken(topCode) ||
+					isInvalidRequestToken(topType) || isInvalidRequestToken(topCode) {
+					return false
+				}
+			}
 
-			// Precedence 3: explicit exhaustion wording inside structured error message(s)
-			// only (avoid scanning echoed request fields or arbitrary outer JSON).
-			if hasStructured {
-				for _, obj := range objs {
-					if msg := stringField(obj, "message"); msg != "" {
+			// Precedence 3: explicit exhaustion wording inside structured error
+			// description fields only (never fall through to scan echoed request
+			// or prompt payloads in valid JSON objects).
+			allObjs := append(nestedObjs, top)
+			for _, obj := range allObjs {
+				for _, field := range []string{"message", "detail", "reason", "description"} {
+					if msg := stringField(obj, field); msg != "" {
 						errMsgs = append(errMsgs, msg)
 					}
 				}
-				for _, msg := range errMsgs {
-					if hasExplicitExhaustionPhrase(msg, trimmed) {
-						return true
-					}
+			}
+			for _, msg := range errMsgs {
+				if hasExplicitExhaustionPhrase(msg, trimmed) {
+					return true
 				}
-				return false
 			}
-			if detail := stringField(top, "detail"); detail != "" {
-				return hasExplicitExhaustionPhrase(detail, trimmed)
-			}
+			return false
 		}
 	}
 	if isUsageLimitSummary(trimmed) && !shortUsageRate.MatchString(trimmed) {

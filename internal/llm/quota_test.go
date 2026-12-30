@@ -173,6 +173,24 @@ func TestHTTPErrorQuotaExhaustedClassification(t *testing.T) {
 			wantRetry: false,
 		},
 		{
+			name:      "403 json without error object ignores echoed request prompt",
+			err:       &HTTPError{StatusCode: 403, Body: `{"request":{"prompt":"insufficient user balance"},"trace":"abc"}`},
+			wantQuota: false,
+			wantRetry: false,
+		},
+		{
+			name:      "403 structured reason field with credit balance too low is quota",
+			err:       &HTTPError{StatusCode: 403, Body: `{"error":{"type":"billing_error","reason":"Your credit balance is too low to access the API"}}`},
+			wantQuota: true,
+			wantRetry: false,
+		},
+		{
+			name:      "403 outer bad_request does not mask nested insufficient_quota code",
+			err:       &HTTPError{StatusCode: 403, Body: `{"type":"bad_request","error":{"code":"insufficient_quota","message":"You exceeded your current quota"}}`},
+			wantQuota: true,
+			wantRetry: false,
+		},
+		{
 			name:      "402 paid feature is not quota",
 			err:       &HTTPError{StatusCode: 402, Body: `{"error":{"type":"billing_error","message":"Requires a premium feature"}}`},
 			wantQuota: false,

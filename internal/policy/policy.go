@@ -1283,13 +1283,16 @@ func endpointLimits(err error, at time.Time, defaultCooldown time.Duration, skip
 			}
 			var until time.Time
 			var authoritative bool
-			if sched := httpErr.ScheduledResetAt(at); !sched.IsZero() {
-				until = sched
-				if d := httpErr.RetryAfter; d > 0 && d < MinRateLimitCooldown {
-					until = until.Add(MinRateLimitCooldown - d)
+			if rateLimited {
+				if sched := httpErr.ScheduledResetAt(at); !sched.IsZero() {
+					until = sched
+					if d := httpErr.RetryAfter; d > 0 && d < MinRateLimitCooldown {
+						until = until.Add(MinRateLimitCooldown - d)
+					}
+					authoritative = true
 				}
-				authoritative = true
-			} else {
+			}
+			if until.IsZero() {
 				cooldown := clampRateLimitCooldown(httpErr.RetryAfter, defaultCooldown)
 				if httpErr.UsageWindowLimited() {
 					cooldown = MaxRateLimitCooldown
@@ -1436,7 +1439,8 @@ func (s *BreakerSet) Generation(endpoint string) uint64 {
 }
 
 // Generations captures the current monotonic failure generation for each
-// candidate endpoint at request admission.
+// candidate endpoint (and every existing breaker entry, in case dynamic route
+// resolution settles on a different endpoint) at request admission.
 func (s *BreakerSet) Generations(endpoints []string) map[string]uint64 {
 	if s == nil {
 		return nil
@@ -1446,12 +1450,15 @@ func (s *BreakerSet) Generations(endpoints []string) map[string]uint64 {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := make(map[string]uint64, len(endpoints))
+	out := make(map[string]uint64, len(endpoints)+len(s.breakers))
+	for key, b := range s.breakers {
+		if b != nil {
+			out[key] = b.generation
+		}
+	}
 	for _, ep := range endpoints {
 		key := normalizeEndpointKey(ep)
-		if b := s.breakers[key]; b != nil {
-			out[key] = b.generation
-		} else {
+		if _, ok := out[key]; !ok {
 			out[key] = 0
 		}
 	}

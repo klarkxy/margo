@@ -44,9 +44,11 @@ func TestUsageWindowRetryAfter(t *testing.T) {
 		longWindow         bool
 	}{
 		{"explicit", reset, "", 429, time.Hour + 3*time.Minute + 51*time.Second, false},
-		{"intermediate words", "usage exceeds frequency limit, please wait; will reset at 2026-12-26 11:03:51 UTC+8", "", 429, time.Hour + 3*time.Minute + 51*time.Second, false},
-		{"resets at clause", "Your usage limit has been reached. It resets at 2026-12-26 11:03:51 UTC+8.", "", 429, time.Hour + 3*time.Minute + 51*time.Second, false},
-		{"quota exceeded resets at", "quota exceeded; resets at 2026-12-26 08:30:00 UTC+05:30", "", 429, time.Hour, false},
+		{"intermediate words", "usage exceeds frequency limit, please wait, will reset at 2026-12-26 11:03:51 UTC+8", "", 429, time.Hour + 3*time.Minute + 51*time.Second, false},
+		{"resets at clause", "Your usage limit has been reached and resets at 2026-12-26 11:03:51 UTC+8.", "", 429, time.Hour + 3*time.Minute + 51*time.Second, false},
+		{"quota exceeded resets at", "quota exceeded, resets at 2026-12-26 08:30:00 UTC+05:30", "", 429, time.Hour, false},
+		{"cross sentence rejected", "Your quota tier is under review; the review queue will reset at 2026-12-26 11:03:51 UTC+8", "", 429, 0, false},
+		{"rpm with reset rejected", "Rate limit exceeded (RPM), usage will reset at 2026-12-26 11:03:51 UTC+8", "", 429, 0, false},
 		{"nested", `{"error":{"message":"Your quota will reset at 2026-12-25 23:00:30 UTC-03:00."}}`, "", 429, 30 * time.Second, false},
 		{"utc", "Your usage will reset at 2026-12-26 02:03:00 UTC.", "", 429, 3 * time.Minute, false},
 		{"header wins", reset, "7", 429, 7 * time.Second, false},

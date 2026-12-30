@@ -127,8 +127,8 @@ const (
 const MaxAllowanceDelay = maxAllowanceDelay
 
 var (
-	// Bounded non-capturing intermediate words preserve capture group indices for resetLocation().
-	usageReset        = regexp.MustCompile(`(?i)\b(?:usage|quota)(?:\s+[^\n]{0,120}?)?\s+(?:will\s+reset|resets?)\s+at\s+(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)` + resetZone)
+	// Bounded single-sentence non-capturing intermediate words preserve capture group indices for resetLocation().
+	usageReset        = regexp.MustCompile(`(?i)\b(?:usage|quota)(?:\s+[^\n.;]{0,120}?)?\s+(?:will\s+reset|resets?)\s+at\s+(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)` + resetZone)
 	usageLimitSummary = regexp.MustCompile(`(?i)^(?:[\w-]+/)?usage_limit_reached(?:/[\w-]+)?(?::|$)`)
 	shortUsageRate    = regexp.MustCompile(`(?i)\b(?:rpm|tpm|rps|tps)\b|per[ _-]?(?:minute|second)`)
 )
@@ -155,6 +155,9 @@ func resetLocation(m []string) *time.Location {
 }
 
 func usageResetDelay(body string, now time.Time) time.Duration {
+	if shortUsageRate.MatchString(body) {
+		return 0
+	}
 	m := usageReset.FindStringSubmatch(body)
 	loc := resetLocation(m)
 	if loc == nil {

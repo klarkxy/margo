@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/klarkxy/margo/internal/agent"
 	"github.com/klarkxy/margo/internal/llm"
@@ -95,6 +96,10 @@ func TestStreamAuthObservedBeforeCanceledFailureUsage(t *testing.T) {
 	}
 }
 
+type streamLimitRoundTrip func(*http.Request) (*http.Response, error)
+
+func (f streamLimitRoundTrip) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
 func TestStreamLimitReportedOncePerPhysicalErrorAcrossHTTPAndSSE(t *testing.T) {
 	t.Run("http 403 exhaustion reported live once and wrapped", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -151,6 +156,46 @@ func TestStreamLimitReportedOncePerPhysicalErrorAcrossHTTPAndSSE(t *testing.T) {
 		}
 		if len(observations) != 1 {
 			t.Fatalf("SSE live limit observations = %d, want 1", len(observations))
+		}
+	})
+
+	t.Run("http 429 limit still reported when parent ctx cancels during body read", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		r, w := io.Pipe()
+		go func() {
+			_, _ = io.WriteString(w, `{"error":{"type":"rate_limit_error","message":"slow down"}}`)
+			cancel()
+			_ = w.Close()
+		}()
+		var observations []error
+		ctx = WithEndpointLimit(ctx, func(endpoint string, err error) {
+			if endpoint != "p/model" {
+				t.Errorf("unexpected endpoint %q", endpoint)
+			}
+			observations = append(observations, err)
+		})
+		client := &llm.Client{
+			Provider: llm.Provider{Protocol: llm.ProtocolOpenAIChat, BaseURL: "https://provider.invalid"},
+			HTTPClient: &http.Client{Transport: streamLimitRoundTrip(func(*http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusTooManyRequests,
+					Header:     http.Header{"Retry-After": {"21600"}},
+					Body:       r,
+				}, nil
+			})},
+		}
+		_, err := runAgent(ctx, client, agent.RunConfig{Model: "model", CheckpointModel: "p/model", MaxTurns: 2}, []llm.Part{{Kind: llm.PartText, Text: "test"}})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if len(observations) != 1 {
+			t.Fatalf("canceled 429 live limit observations = %d, want 1", len(observations))
+		}
+		var httpErr *llm.HTTPError
+		if !errors.As(observations[0], &httpErr) || !httpErr.ExplicitReset || httpErr.RetryAfter != 6*time.Hour {
+			t.Fatalf("observed limit lost 6h Retry-After: %+v", observations[0])
 		}
 	})
 }

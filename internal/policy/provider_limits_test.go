@@ -173,6 +173,18 @@ func TestAuthoritativeScheduledResetHonoredUpTo7DaysWithout10mClamp(t *testing.T
 	if got := set.OpenUntil("p1/capped", at); !got.Equal(at.Add(llm.MaxAllowanceDelay)) {
 		t.Fatalf("30d explicit reset OpenUntil = %v, want 7d cap %v", got, at.Add(llm.MaxAllowanceDelay))
 	}
+
+	// Non-429 retryable 503 with long Retry-After stays bounded by MaxRateLimitCooldown
+	// so persisted RetryNotBefore stays consistent with breaker cooldown semantics.
+	err503 := &llm.HTTPError{
+		StatusCode:    503,
+		RetryAfter:    6 * time.Hour,
+		RetryAfterAt:  reset6h,
+		ExplicitReset: true,
+	}
+	if due := ProviderRetryTime(ClassifyError(err503), err503, 0, at); !due.Equal(at.Add(MaxRateLimitCooldown)) {
+		t.Fatalf("503 long Retry-After ProviderRetryTime = %v, want %v", due, at.Add(MaxRateLimitCooldown))
+	}
 }
 
 func TestBreakerGenerationGuardAndAuthoritativeResetProtection(t *testing.T) {
@@ -236,6 +248,15 @@ func TestBreakerGenerationGuardAndAuthoritativeResetProtection(t *testing.T) {
 	}
 	if set.ProbeBlockedForCandidates([]string{ep}, resetAt.Add(time.Second)) || !set.IsHealthy(ep, resetAt.Add(time.Second)) {
 		t.Fatal("post-reset recovery did not close breaker")
+	}
+
+	// Generations snapshot includes existing breakers outside the initial candidate
+	// list so dynamic route re-resolution still matches its true admission generation.
+	const otherEp = "p2/rerouted"
+	set.Record(otherEp, ErrClassProviderQuota, at)
+	gens := set.Generations([]string{ep})
+	if gens[otherEp] != set.Generation(otherEp) || gens[otherEp] == 0 {
+		t.Fatalf("Generations omitted existing breaker %s: got %d want %d", otherEp, gens[otherEp], set.Generation(otherEp))
 	}
 }
 

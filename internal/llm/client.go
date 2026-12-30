@@ -335,12 +335,12 @@ func (c *Client) doModelRequest(ctx context.Context, protocol string, req *http.
 		bodyTimer := time.AfterFunc(idle, cancel)
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		bodyTimer.Stop()
-		if ctx.Err() != nil {
-			return nil, nil, ctx.Err()
-		}
 		e := newProviderHTTPError(resp.StatusCode, resp.Header, received, string(b), apiKey(c.Provider))
 		classifyHTTPFieldRejection(e, protocol, b)
 		notifyStreamLimit(ctx, e, received)
+		if ctx.Err() != nil {
+			return nil, nil, ctx.Err()
+		}
 		return nil, nil, e
 	}
 	resp.Body = &streamBody{ReadCloser: resp.Body, cancel: cancel}
