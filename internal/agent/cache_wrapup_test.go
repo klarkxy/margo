@@ -1,6 +1,8 @@
 package agent
 
 import (
+	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -194,6 +196,90 @@ func TestEffortScopedTextCompletionRetryPreservesEffort(t *testing.T) {
 			if req.Effort != "high" {
 				t.Fatalf("req[%d].Effort = %q, want high", i, req.Effort)
 			}
+		}
+	})
+}
+
+type anthropicWireEffortStreamer struct {
+	*fakeStreamer
+}
+
+func (anthropicWireEffortStreamer) EffortScopedCache(string) bool { return true }
+
+func (anthropicWireEffortStreamer) EffectiveMaxTokens(model, effort string, limit int) int {
+	client := llm.Client{Provider: llm.Provider{Protocol: llm.ProtocolAnthropic}}
+	return client.EffectiveMaxTokens(model, effort, limit)
+}
+
+func TestEffortScopedWrapUpAndFormatRepairClearEffortOnlyOnWireOverflow(t *testing.T) {
+	t.Run("small window clears high effort on wrap-up when EffectiveMaxTokens overflows", func(t *testing.T) {
+		first := toolEvents("earlier", `{}`)
+		first[3].Usage = &llm.Usage{UncachedInput: 29_000}
+		base := &fakeStreamer{responses: [][]llm.Event{first, textEvents("ok", "stop")}}
+		stream := anthropicWireEffortStreamer{base}
+		cfg := RunConfig{
+			Model:         "claude-sonnet-4-5",
+			Effort:        "high",
+			ContextWindow: 32_768,
+			MaxTurns:      8,
+			Tools:         []Tool{testTool{name: "earlier", schema: `{"type":"object"}`, out: "small"}},
+		}
+		res, err := Run(t.Context(), stream, cfg, []llm.Part{{Text: "review"}})
+		if err != nil || res.Stats.StopReason != StopReasonContextWindow || len(base.requests) != 2 {
+			t.Fatalf("stats=%+v requests=%d err=%v", res.Stats, len(base.requests), err)
+		}
+		if base.requests[0].Effort != "high" {
+			t.Fatalf("turn 1 effort = %q, want high", base.requests[0].Effort)
+		}
+		if base.requests[1].Effort != "" {
+			t.Fatalf("small-window wrap-up effort = %q, want empty to avoid EffectiveMaxTokens overflow", base.requests[1].Effort)
+		}
+	})
+
+	t.Run("large window keeps high effort on wrap-up when EffectiveMaxTokens fits", func(t *testing.T) {
+		first := toolEvents("earlier", `{}`)
+		first[3].Usage = &llm.Usage{UncachedInput: 173_500}
+		base := &fakeStreamer{responses: [][]llm.Event{first, textEvents("ok", "stop")}}
+		stream := anthropicWireEffortStreamer{base}
+		cfg := RunConfig{
+			Model:         "claude-sonnet-4-5",
+			Effort:        "high",
+			ContextWindow: 200_000,
+			MaxTurns:      8,
+			Tools:         []Tool{testTool{name: "earlier", schema: `{"type":"object"}`, out: "small"}},
+		}
+		res, err := Run(t.Context(), stream, cfg, []llm.Part{{Text: "review"}})
+		if err != nil || res.Stats.StopReason != StopReasonContextWindow || len(base.requests) != 2 {
+			t.Fatalf("stats=%+v requests=%d err=%v", res.Stats, len(base.requests), err)
+		}
+		if base.requests[1].Effort != "high" {
+			t.Fatalf("large-window wrap-up effort = %q, want high", base.requests[1].Effort)
+		}
+	})
+
+	t.Run("small window clears high effort on structured format repair when EffectiveMaxTokens overflows", func(t *testing.T) {
+		bad := textEvents("not json", "stop")
+		bad[1].Usage = &llm.Usage{UncachedInput: 10_000}
+		base := &fakeStreamer{responses: [][]llm.Event{bad, textEvents(`{"ok":true}`, "stop")}}
+		stream := anthropicWireEffortStreamer{base}
+		cfg := RunConfig{
+			Model:         "claude-sonnet-4-5",
+			Effort:        "high",
+			ContextWindow: 32_768,
+			MaxTurns:      8,
+			Finish: func(text string) (json.RawMessage, error) {
+				if text == `{"ok":true}` {
+					return json.RawMessage(text), nil
+				}
+				return nil, errors.New("invalid json")
+			},
+		}
+		res, err := Run(t.Context(), stream, cfg, []llm.Part{{Text: "review"}})
+		if err != nil || res.Stats.FormatRetries != 1 || len(base.requests) != 2 {
+			t.Fatalf("stats=%+v requests=%d err=%v", res.Stats, len(base.requests), err)
+		}
+		if base.requests[1].Effort != "" {
+			t.Fatalf("small-window format repair effort = %q, want empty", base.requests[1].Effort)
 		}
 	})
 }

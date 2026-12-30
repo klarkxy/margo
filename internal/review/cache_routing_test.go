@@ -272,11 +272,12 @@ func TestEffortScopedStageAlignmentAcrossProtocols(t *testing.T) {
 }
 
 type heavyGateCheckStreamer struct {
-	d1Started  chan struct{}
-	d1Release  chan struct{}
-	d2Started  chan struct{}
-	dirCount   atomic.Int32
-	d2BeforeD1 atomic.Bool
+	d1Started       chan struct{}
+	d1Release       chan struct{}
+	d2Started       chan struct{}
+	dirCount        atomic.Int32
+	d2BeforeD1      atomic.Bool
+	dropPlannerOnce atomic.Bool
 }
 
 func (s *heavyGateCheckStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
@@ -285,6 +286,10 @@ func (s *heavyGateCheckStreamer) Stream(ctx context.Context, req llm.Request) it
 		text := task[len(task)-1].Text
 		switch {
 		case strings.Contains(text, "plan the review"):
+			if s.dropPlannerOnce.CompareAndSwap(true, false) {
+				yield(llm.Event{Kind: llm.EventDone, StopReason: "stop"}, nil)
+				return
+			}
 			events := terminalEvents("", `{"directions":[{"name":"a","focus":"a","questions":["a?"]},{"name":"b","focus":"b","questions":["b?"]}]}`)
 			events[1].Usage.CacheRead = 1000
 			for _, ev := range events {
@@ -334,9 +339,13 @@ func TestHeavyIntensityPlannerReviewerEffortMismatchKeepsLaunchGate(t *testing.T
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	done := make(chan error, 1)
+	type runOutcome struct {
+		res Result
+		err error
+	}
+	done := make(chan runOutcome, 1)
 	go func() {
-		_, err := Run(ctx, Options{
+		res, err := Run(ctx, Options{
 			Input:       surveyTestInput(t),
 			Client:      st,
 			Model:       "gateway/model",
@@ -344,12 +353,12 @@ func TestHeavyIntensityPlannerReviewerEffortMismatchKeepsLaunchGate(t *testing.T
 			Intensity:   store.IntensityHeavy,
 			Concurrency: 2,
 		})
-		done <- err
+		done <- runOutcome{res, err}
 	}()
 	select {
 	case <-st.d1Started:
-	case err := <-done:
-		t.Fatalf("Run exited before d1 started: %v", err)
+	case out := <-done:
+		t.Fatalf("Run exited before d1 started: err=%v failures=%+v", out.err, out.res.Failures)
 	case <-ctx.Done():
 		t.Fatal("timed out waiting for d1")
 	}
@@ -359,8 +368,72 @@ func TestHeavyIntensityPlannerReviewerEffortMismatchKeepsLaunchGate(t *testing.T
 	case <-time.After(40 * time.Millisecond):
 	}
 	close(st.d1Release)
-	if err := <-done; err != nil {
-		t.Fatalf("Run failed: %v", err)
+	out := <-done
+	if out.err != nil || len(out.res.Failures) != 0 || len(out.res.IncompleteDirections) != 0 {
+		t.Fatalf("Run failed: err=%v failures=%+v incomplete=%v", out.err, out.res.Failures, out.res.IncompleteDirections)
+	}
+	select {
+	case <-st.d2Started:
+	default:
+		t.Fatal("d2 never started after d1 released launchGate")
+	}
+	if got := st.dirCount.Load(); got != 2 {
+		t.Fatalf("dirCount = %d, want 2", got)
+	}
+	if st.d2BeforeD1.Load() {
+		t.Fatal("d2 bypassed launchGate before d1 emitted first response")
+	}
+}
+
+func TestPlannerStreamDropOnNonEffortScopedKeepsLaunchGate(t *testing.T) {
+	st := &heavyGateCheckStreamer{
+		d1Started: make(chan struct{}),
+		d1Release: make(chan struct{}),
+		d2Started: make(chan struct{}),
+	}
+	st.dropPlannerOnce.Store(true)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	type runOutcome struct {
+		res Result
+		err error
+	}
+	done := make(chan runOutcome, 1)
+	go func() {
+		res, err := Run(ctx, Options{
+			Input:       surveyTestInput(t),
+			Client:      st,
+			Model:       "gateway/model",
+			Plan:        "survey",
+			Intensity:   store.IntensityLight, // configured planner=medium, reviewer=medium, but drop steps planner down
+			Concurrency: 2,
+		})
+		done <- runOutcome{res, err}
+	}()
+	select {
+	case <-st.d1Started:
+	case out := <-done:
+		t.Fatalf("Run exited before d1 started: err=%v failures=%+v", out.err, out.res.Failures)
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for d1")
+	}
+	select {
+	case <-st.d2Started:
+		t.Fatal("d2 started concurrently despite planner stream drop stepping down effort")
+	case <-time.After(40 * time.Millisecond):
+	}
+	close(st.d1Release)
+	out := <-done
+	if out.err != nil || len(out.res.Failures) != 0 || len(out.res.IncompleteDirections) != 0 {
+		t.Fatalf("Run failed: err=%v failures=%+v incomplete=%v", out.err, out.res.Failures, out.res.IncompleteDirections)
+	}
+	select {
+	case <-st.d2Started:
+	default:
+		t.Fatal("d2 never started after d1 released launchGate")
+	}
+	if got := st.dirCount.Load(); got != 2 {
+		t.Fatalf("dirCount = %d, want 2", got)
 	}
 	if st.d2BeforeD1.Load() {
 		t.Fatal("d2 bypassed launchGate before d1 emitted first response")

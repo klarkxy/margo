@@ -406,6 +406,29 @@ func (opts Options) filterEffort(slot agentSlot) string {
 	return effectiveFilterEffort(opts.stageEffort(slot.Effort, stageConservativeFilter))
 }
 
+func filterPromptFits(client agent.Streamer, cfg agent.RunConfig, messages []llm.Message) bool {
+	if !cfg.PromptFits(messages) {
+		return false
+	}
+	wire, ok := client.(interface {
+		EffectiveMaxTokens(model, effort string, limit int) int
+	})
+	if !ok {
+		return true
+	}
+	win := cfg.ContextWindow
+	if win <= 0 {
+		win = agent.DefaultFallbackContextWindow
+	}
+	defs := make([]llm.ToolDef, 0, len(cfg.Tools))
+	for _, t := range cfg.Tools {
+		defs = append(defs, llm.ToolDef{Name: t.Name(), Description: t.Description(), Schema: t.Schema()})
+	}
+	input := agent.EstimatePromptTokens(cfg.System, defs, messages)
+	required := wire.EffectiveMaxTokens(cfg.Model, cfg.Effort, cfg.MaxTokens)
+	return input+required+64 <= win
+}
+
 func rangeTouchesDiffHunk(path string, start, end int, input *source.ReviewInput, diffIdx diffEvidenceIndex) bool {
 	if input == nil {
 		return false
@@ -1108,20 +1131,65 @@ func runConservativeFilter(
 	}
 	var initial []llm.Part
 	var cov *filterDiffCoverage
+	var histInitial []llm.Part
+	var histCov *filterDiffCoverage
 	if len(history) > 0 {
 		coveredInHistory := historyCoveredDiffFiles(history)
 		task, hCov := buildConservativeFilterTaskWithHistory(findings, evidence, opts.Input, common, opts.Language, true, coveredInHistory)
-		candInitial := []llm.Part{{Kind: llm.PartText, Text: task}}
-		if cfg.PromptFits(append(slices.Clip(history), llm.Message{Role: "user", Parts: candInitial})) {
+		histInitial = []llm.Part{{Kind: llm.PartText, Text: task}}
+		histCov = hCov
+		if filterPromptFits(slot.Client, cfg, append(slices.Clip(history), llm.Message{Role: "user", Parts: histInitial})) {
 			cfg.History = history
-			initial = candInitial
-			cov = hCov
+			initial = histInitial
+			cov = histCov
 		}
 	}
 	if len(initial) == 0 {
 		task, fCov := buildConservativeFilterTaskWithHistory(findings, evidence, opts.Input, common, opts.Language, false, nil)
-		initial = initialParts(common, task)
-		cov = fCov
+		freshInitial := initialParts(common, task)
+		if filterPromptFits(slot.Client, cfg, []llm.Message{{Role: "user", Parts: freshInitial}}) {
+			initial = freshInitial
+			cov = fCov
+		} else {
+			// When a protocol's thinking budget overflows a tight context
+			// window, try stepped-down effort (preferring inherited history
+			// first, then no-history) before falling back to empty effort.
+			var fallbacks []string
+			if low := effectiveFilterEffort(cfg.Effort); low != cfg.Effort {
+				fallbacks = append(fallbacks, low)
+			}
+			if cfg.Effort != "" && !slices.Contains(fallbacks, "") {
+				fallbacks = append(fallbacks, "")
+			}
+			fitted := false
+			for _, eff := range fallbacks {
+				cand := cfg
+				cand.Effort = eff
+				if len(histInitial) > 0 && filterPromptFits(slot.Client, cand, append(slices.Clip(history), llm.Message{Role: "user", Parts: histInitial})) {
+					cfg.Effort = eff
+					cfg.History = history
+					initial = histInitial
+					cov = histCov
+					fitted = true
+					break
+				}
+				if filterPromptFits(slot.Client, cand, []llm.Message{{Role: "user", Parts: freshInitial}}) {
+					cfg.Effort = eff
+					initial = freshInitial
+					cov = fCov
+					fitted = true
+					break
+				}
+			}
+			if !fitted {
+				if len(fallbacks) > 0 {
+					cfg.Effort = fallbacks[len(fallbacks)-1]
+				}
+				initial = freshInitial
+				cov = fCov
+			}
+			obs.SetModel(slotMetricsModel(slot), cfg.Effort, slot.spilled)
+		}
 	}
 	activeStart := time.Now()
 	res, err := runAgent(ctx, slot.Client, cfg, initial)

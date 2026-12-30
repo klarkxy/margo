@@ -1337,3 +1337,86 @@ func TestEffortScopedResumedSurveyConservativeFilterKeepsReviewerEffort(t *testi
 		}
 	}
 }
+
+type anthropicFilterWireStreamer struct {
+	*routeStreamer
+}
+
+func (anthropicFilterWireStreamer) EffortScopedCache(string) bool { return true }
+
+func (anthropicFilterWireStreamer) EffectiveMaxTokens(model, effort string, limit int) int {
+	client := llm.Client{Provider: llm.Provider{Protocol: llm.ProtocolAnthropic}}
+	return client.EffectiveMaxTokens(model, effort, limit)
+}
+
+func TestConservativeFilterStepsDownAnthropicHighEffortOnTightWindow(t *testing.T) {
+	input := testInput()
+	input.RepoDir = t.TempDir()
+	input.MainDir = input.RepoDir
+	if err := os.WriteFile(filepath.Join(input.RepoDir, "x.go"), []byte("fmt.Println(1)\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	plannerJSON := `{"assessment":{"verdict":"changes-requested","summary":"issues","direction":""},"directions":[{"name":"check","focus":"x.go","questions":["ok?"]}]}`
+	reviewerJSON := `{"findings":[{"kind":"bug","severity":"warning","path":"x.go","start_line":1,"end_line":1,"title":"Real defect","scenario":"check x.go","evidence":[{"path":"x.go","start_line":1,"end_line":1,"note":"line 1"}]}]}`
+	bugID := finding.Fingerprint(finding.KindBug, "x.go", "Real defect")
+	filterJSON := `{"analysis":[{"id":"` + bugID + `","protected_category":"none","repo_grounded_contradiction":true,"ground":"keep","reasoning":"valid"}],"comment_ids":[]}`
+
+	var filterEffort string
+	stream := anthropicFilterWireStreamer{&routeStreamer{handler: func(req llm.Request) []llm.Event {
+		last := req.Messages[len(req.Messages)-1]
+		task := last.Parts[len(last.Parts)-1].Text
+		switch {
+		case req.ToolChoice == llm.ToolChoiceNone || strings.Contains(task, "conservative secondary verification filter"):
+			filterEffort = req.Effort
+			return terminalEvents("", filterJSON)
+		case strings.Contains(task, "plan the review"):
+			return terminalEvents("", plannerJSON)
+		case strings.Contains(task, "review direction"):
+			return terminalEvents("", reviewerJSON)
+		default:
+			return terminalEvents("", "1. Purpose\nCheck x.go.\n2. Facts\nx.go:1.\n3. Open questions\nNone.")
+		}
+	}}}
+
+	// 32k context window with ~9k prompt: Anthropic high thinking requires 25,600
+	// tokens (9k + 25.6k > 32,768), so filter steps down to "low" (16,384).
+	input.Rules = append(input.Rules, source.RuleFile{Path: "AGENTS.md", Content: strings.Repeat("Repository rule text for filter budget test.\n", 250)})
+	res, err := Run(t.Context(), Options{
+		Input:         input,
+		Plan:          "survey",
+		Client:        stream,
+		Model:         "claude-sonnet-4-5",
+		EndpointModel: "anthropic/claude-sonnet-4-5",
+		Effort:        "high",
+		ContextWindow: 32_768,
+		Experiments:   Experiments{ConservativeFilter: true},
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if res.FilterReport == nil || !res.FilterReport.Enabled {
+		t.Fatalf("expected enabled FilterReport, got %+v", res.FilterReport)
+	}
+	if filterEffort != "low" {
+		t.Fatalf("tight-window Anthropic filter effort = %q, want low", filterEffort)
+	}
+
+	// On a 200k window, the same prompt + 25,600 thinking budget fits cleanly and keeps "high".
+	filterEffort = ""
+	res, err = Run(t.Context(), Options{
+		Input:         input,
+		Plan:          "survey",
+		Client:        stream,
+		Model:         "claude-sonnet-4-5",
+		EndpointModel: "anthropic/claude-sonnet-4-5",
+		Effort:        "high",
+		ContextWindow: 200_000,
+		Experiments:   Experiments{ConservativeFilter: true},
+	})
+	if err != nil {
+		t.Fatalf("200k Run failed: %v", err)
+	}
+	if filterEffort != "high" {
+		t.Fatalf("200k Anthropic filter effort = %q, want high", filterEffort)
+	}
+}

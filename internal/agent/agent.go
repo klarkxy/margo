@@ -331,6 +331,8 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 	}
 	var slowest time.Duration
 	completingText := false
+	lastPromptTokens := 0
+	lastPromptMsgCount := 0
 	for turn := startTurn; ; turn++ {
 		if err := ctx.Err(); err != nil {
 			return Result{Usage: deltaUsage, Messages: messages, Stats: resultStats()}, err
@@ -374,6 +376,13 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		}
 		if contextFuseActive || completingText {
 			turnMaxTokens = wrapUpMaxTokens(cfg.ContextWindow)
+		}
+		if effortScoped && (contextFuseActive || (stats.FormatRetries > 0 && !completingText)) {
+			estInput := EstimatePromptTokens(cfg.System, defs, messages)
+			if lastPromptTokens > 0 && lastPromptMsgCount >= 0 && lastPromptMsgCount <= len(messages) {
+				estInput = max(estInput, lastPromptTokens+EstimateMessagesTokens(messages[lastPromptMsgCount:]))
+			}
+			turnEffort = fitWireEffort(client, cfg.Model, turnEffort, turnMaxTokens, cfg.ContextWindow, estInput)
 		}
 		req := llm.Request{
 			Model:       cfg.Model,
@@ -484,7 +493,8 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		assistant, usage, stopReason := reply.message, reply.usage, reply.stopReason
 		deltaUsage.Add(usage)
 		progress.budgetOutput += usage.BudgetOutputTokens()
-		lastPromptTokens := usage.UncachedInput + usage.CacheRead + usage.CacheWrite
+		lastPromptTokens = usage.UncachedInput + usage.CacheRead + usage.CacheWrite
+		lastPromptMsgCount = reqMsgCount
 		estPromptTokens := 0
 		if cfg.Observer != nil && lastPromptTokens == 0 {
 			estPromptTokens = EstimatePromptTokens(cfg.System, req.Tools, req.Messages)
@@ -664,12 +674,15 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 				}
 			}
 			hardInputCap := win - wrapUpMaxTokens(win) - 32
+			compacted := 0
 			if remaining := estNextTokens - saved + reminderOverhead - hardInputCap; remaining > 0 {
-				compactTailForWrapUp(&messages, frozenEnd, remaining)
+				compacted = compactTailForWrapUp(&messages, frozenEnd, remaining)
 				if logged > len(messages) {
 					logged = len(messages)
 				}
 			}
+			lastPromptTokens = max(0, estNextTokens-saved-compacted+reminderOverhead)
+			lastPromptMsgCount = len(messages)
 		}
 		if !limitReminderUsed && limitReason != StopReasonNone {
 			limitReminderUsed = true
@@ -758,6 +771,30 @@ func toolDefs(tools []Tool) []llm.ToolDef {
 		out = append(out, llm.ToolDef{Name: t.Name(), Description: t.Description(), Schema: t.Schema()})
 	}
 	return out
+}
+
+// fitWireEffort clears effort to "" only when a protocol's thinking budget
+// raises EffectiveMaxTokens past the remaining context window while empty
+// effort still fits.
+func fitWireEffort(client Streamer, model, effort string, maxTokens, contextWindow, inputTokens int) string {
+	if effort == "" {
+		return ""
+	}
+	wire, ok := client.(interface {
+		EffectiveMaxTokens(model, effort string, limit int) int
+	})
+	if !ok {
+		return effort
+	}
+	win := effectiveSafetyContextWindow(contextWindow)
+	room := win - inputTokens - retryWindowMargin
+	if wire.EffectiveMaxTokens(model, effort, maxTokens) <= room {
+		return effort
+	}
+	if wire.EffectiveMaxTokens(model, "", maxTokens) <= room {
+		return ""
+	}
+	return effort
 }
 
 func toolUses(m llm.Message) []*llm.ToolUse {
