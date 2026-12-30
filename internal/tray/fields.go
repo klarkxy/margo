@@ -75,7 +75,7 @@ func (a *App) formDialog(title string, open *bool, body func(), accept string, v
 				fillW,
 				s.MaxHeight(func() s.Length { return s.Px(min(540, max(200, size.Get().Height-190))) }),
 			)
-			a.dialogButtons(open, accept, valid, false, save)
+			a.dialogButtons(open, accept, valid, false, func() { a.changeSetting(save) })
 		})
 	})
 }
@@ -114,8 +114,7 @@ func selectChoice(a *App, label string, value *string, choices []choice) ui.Elem
 	selSig := bindValue(a, func() string { return labelFor(*value) })
 	return cuiChoice.Dropdown(label, labels, selSig).Style(grow1, s.MaxWidth(320)).OnChange(func() {
 		if i := slices.Index(labels, selSig.Peek()); i >= 0 {
-			*value = choices[i].value
-			a.bump()
+			a.changeSetting(func() { *value = choices[i].value })
 		}
 	})
 }
@@ -145,8 +144,7 @@ func (a *App) tokensField(key string, value *[]string, options []string) {
 	sig := bindStrings(a, value)
 	fieldRow(label, a.T("field.enter"), func() {
 		ui.TokenField(sig, options).Label(label).Key(key).Style(grow1).OnChange(func() {
-			*value = slices.Clone(sig.Peek())
-			a.bump()
+			a.changeSetting(func() { *value = slices.Clone(sig.Peek()) })
 		})
 	})
 }
@@ -164,18 +162,20 @@ func (a *App) budgetField(key string, value *int64, inherited int64) {
 	}
 	sig := bindValue(a, format)
 	fieldRow(a.T("field.tokens"), "", func() {
-		ui.TextInput(sig).Placeholder(a.Tf("common.defaultV", placeholder)).
-			Key(key).Label(a.T("field.tokens")).Style(grow1, s.MaxWidth(260)).
-			OnChange(func() {
-				txt := strings.TrimSpace(sig.Peek())
-				if txt == "" {
-					*value = 0
-					a.bump()
-				} else if n, err := strconv.ParseInt(txt, 10, 64); err == nil && n >= 0 {
-					*value = n
-					a.bump()
-				}
-			})
+		input := ui.TextInput(sig).Placeholder(a.Tf("common.defaultV", placeholder))
+		input.Key(key).Label(a.T("field.tokens")).Style(grow1, s.MaxWidth(260))
+		a.settingInput(input, func() {
+			txt := strings.TrimSpace(sig.Peek())
+			if txt == "" {
+				*value = 0
+				a.bump()
+			} else if n, err := strconv.ParseInt(txt, 10, 64); err == nil && n >= 0 {
+				*value = n
+				a.bump()
+			} else {
+				sig.Set(format())
+			}
+		})
 		resetMark(a, func() bool { a.watch(); return *value != 0 }, func() {
 			*value = 0
 			a.bump()
@@ -225,16 +225,19 @@ func init() {
 
 func init() {
 	register(map[string]msg{
-		"opt.low":    {"低", "Low", "低"},
-		"opt.medium": {"中", "Medium", "中"},
-		"opt.high":   {"高", "High", "高"},
-		"opt.light":  {"轻量", "Light", "軽量"},
-		"opt.heavy":  {"深入", "Thorough", "詳細"},
-		"opt.survey": {"先调研", "Survey", "事前調査"},
-		"opt.groups": {"分组（兼容调研）", "Groups (survey alias)", "グループ（調査の旧名）"},
-		"opt.zh":     {"简体中文", "简体中文", "简体中文"},
-		"opt.en":     {"English", "English", "English"},
-		"opt.ja":     {"日本語", "日本語", "日本語"},
-		"opt.normal": {"正常", "Normal", "通常"},
+		"opt.low":      {"低", "Low", "低"},
+		"opt.medium":   {"中", "Medium", "中"},
+		"opt.high":     {"高", "High", "高"},
+		"opt.light":    {"轻量", "Light", "軽量"},
+		"opt.heavy":    {"深入", "Thorough", "詳細"},
+		"opt.survey":   {"先调研", "Survey", "事前調査"},
+		"opt.groups":   {"分组（兼容调研）", "Groups (survey alias)", "グループ（調査の旧名）"},
+		"opt.zh":       {"简体中文", "简体中文", "简体中文"},
+		"opt.en":       {"English", "English", "English"},
+		"opt.ja":       {"日本語", "日本語", "日本語"},
+		"opt.normal":   {"正常", "Normal", "通常"},
+		"opt.local":    {"本地", "Local", "ローカル"},
+		"opt.git-tree": {"git-tree", "git-tree", "git-tree"},
+		"opt.layerfs":  {"layerfs", "layerfs", "layerfs"},
 	})
 }

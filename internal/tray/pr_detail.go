@@ -24,7 +24,7 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
-func (a *App) collapsible(key, label string, open *bool, content func()) ui.Element {
+func (a *App) disclosureSignal(open *bool) *ui.Signal[bool] {
 	sig := bindSignal(a, open)
 	ui.Watch(sig.Get, func(v, prev bool) {
 		if v != prev && *open != v {
@@ -32,7 +32,11 @@ func (a *App) collapsible(key, label string, open *bool, content func()) ui.Elem
 			a.bump()
 		}
 	})
-	return ui.Collapsible(label, sig, content).Key(key).Style(fillW)
+	return sig
+}
+
+func (a *App) collapsible(key, label string, open *bool, content func()) ui.Element {
+	return ui.Collapsible(label, a.disclosureSignal(open), content).Key(key).Style(fillW)
 }
 
 func (a *App) loadTimeline(d *prDetails, key state.PRKey, before string) {
@@ -41,6 +45,9 @@ func (a *App) loadTimeline(d *prDetails, key state.PRKey, before string) {
 	}
 	d.loading = true
 	d.timelineErr = nil
+	if before == "" {
+		d.cache.entries = nil
+	}
 	var page api.Timeline
 	legacy := !a.snap.Status.Workbench
 	a.query("", func(ctx context.Context) error {
@@ -135,8 +142,9 @@ func (a *App) details(it PRItem) *prDetails {
 		sig += cur.NextAt.String()
 	}
 	p := a.prs.detail
-	if p == nil || p.key != it.Key || p.head != it.View.Head || p.draftID != id || p.account != a.identity() || p.signature != sig {
+	if p == nil || p.key != it.Key || p.head != it.View.Head || p.draftID != id || p.account != a.identity() || p.signature != sig || !p.cache.matches(a.snap) {
 		p = &prDetails{key: it.Key, head: it.View.Head, draftID: id, account: a.identity(), signature: sig, revision: it.View.AttemptsRevision, opened: map[string]*bool{}}
+		p.cache = prCacheState{key: it.View.Key, epoch: a.snap.accountEpoch, generation: a.snap.generation}
 		a.prs.detail = p
 		a.loadTimeline(p, it.View.Key, "")
 		a.loadDraft(p)
@@ -216,6 +224,7 @@ func (a *App) prDetail(key string) {
 				a.publicationStatus(it, d)
 				a.reviewGuidance(it, d)
 				a.prActions(it, d, menu)
+				a.prCacheSummary(it, d)
 				a.showReceipt(it)
 				if it.Kind == kindRunning {
 					a.liveReview(it, d)
@@ -290,6 +299,13 @@ func (a *App) liveReview(it PRItem, d *prDetails) {
 		return
 	}
 	if len(plan)+len(workers) == 0 {
+		if d.liveReplay != "" {
+			if d.liveRow == d.liveReplay {
+				d.liveRow = ""
+			}
+			d.liveReplay = ""
+			d.liveReplayStarted = time.Time{}
+		}
 		muted(a.T("stream.planning")).Style(fillW)
 		return
 	}
@@ -390,6 +406,10 @@ func (a *App) conclusion(d *prDetails, it PRItem) {
 							ui.Spacer()
 							a.askButton(a.T("guide.askFinding"), func() {
 								focus := reviewFocus(it)
+								if d.draft.HeadSHA != "" && !strings.EqualFold(d.draft.HeadSHA, focus.Head) {
+									focus.Head = d.draft.HeadSHA
+									focus.Attempt = ""
+								}
 								focus.Finding = f.ID
 								a.askAt(focus, a.T("guide.findingPrompt"))
 							})
@@ -422,6 +442,9 @@ func (a *App) timeline(d *prDetails, it PRItem) {
 	sectionTitle(a.T("pr.timeline"), func() {
 		ui.Spacer()
 		actionButton(a.T("common.refresh"), func() {
+			// Re-probe the cache endpoint on explicit refresh in case a
+			// transient identity-check 404 marked it unsupported.
+			d.cache.unsupported = false
 			a.loadTimeline(d, it.View.Key, "")
 			a.loadDraft(d)
 		}).Disabled(func() bool {
@@ -485,7 +508,9 @@ func (a *App) attemptRow(d *prDetails, at *engine.AttemptView) {
 	case "running":
 		t = toneInfo
 	}
-	values := []string{fmtClock(at.StartedAt), a.stage(outcome)}
+	usage := d.attemptCache(at)
+	label := strings.Join([]string{fmtClock(at.StartedAt), a.stage(outcome), a.cacheHit(usage)}, " · ")
+	var values []string
 	if at.Model != "" {
 		values = append(values, at.Model)
 	}
@@ -496,10 +521,15 @@ func (a *App) attemptRow(d *prDetails, at *engine.AttemptView) {
 		values = append(values, fmtTokens(at.Usage.Total())+" Token")
 	}
 	attempt := at
-	ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Center)).Children(func() {
-		dot(t)
-		a.collapsible(attempt.ID, strings.Join(values, "   "), d.expanded("attempt-"+attempt.ID), func() {
+	ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Start)).Children(func() {
+		dot(t).Style(s.Margin(sp2, 0, 0, 0))
+		a.cacheDisclosure(attempt.ID, label, strings.Join(values, " · "), d.expanded("attempt-"+attempt.ID), func() {
 			ui.Column().Style(s.Gap(sp2), fillW).Children(func() {
+				// Keep async cache loading/stage changes inside a stable
+				// container so sibling action buttons preserve focus paths.
+				ui.Column().Style(s.Gap(sp2), fillW).Children(func() {
+					a.attemptCacheDetails(d, attempt)
+				})
 				muted(strings.Join([]string{a.stage(string(attempt.Trigger)), shortHead(attempt.Head), attempt.ID}, "  ")).Style(fillW).Selectable()
 				if reason := a.failureText(attempt); reason != "" && reason != firstLine(attempt.Error) {
 					muted(reason).Style(fillW)

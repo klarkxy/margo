@@ -4,6 +4,12 @@
 
 This reference covers review settings, routing, resource limits, background behavior, and filesystem backends. For installation, provider setup, and everyday review tasks, start with the [user guide](guide.md).
 
+## Config files and upgrades
+
+Use `margo config path` to locate the file. New files use `"config_version": 1`. Write `routes` explicitly. Missing and empty route lists add no automatic review rules. A fresh install starts with a rule for your own PRs and automatic posting disabled. Legacy files retain their original interpretation.
+
+`margo config validate`, `margo config explain` and `margo config migrate` are read-only. Review the effective rules, model, exclusions and backup path. To convert the exact revision you inspected, use `margo config migrate --apply --revision <revision>`. The first desktop or CLI save of an old file also backs up its original bytes in the same directory. Restore that backup before returning to an earlier build.
+
 ## Provider and model overrides
 
 See [Connect a model](guide.md#connect-a-model) for the current presets and supported protocols. To list models, set a protocol override for one model, or route by repository or author:

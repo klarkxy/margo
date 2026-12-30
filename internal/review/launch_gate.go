@@ -7,9 +7,9 @@ import (
 )
 
 const (
-	defaultLaunchGateHoldTimeout = 45 * time.Second
+	defaultLaunchGateHoldTimeout = 120 * time.Second
 	minLaunchGateHoldTimeout     = 30 * time.Second
-	maxLaunchGateHoldTimeout     = 60 * time.Second
+	maxLaunchGateHoldTimeout     = 180 * time.Second
 )
 
 // launchGate is a one-shot broadcast barrier across fan-out workers in a
@@ -53,7 +53,7 @@ func newLaunchGate() *launchGate {
 func newLaunchGateForIdle(idleTimeout time.Duration) *launchGate {
 	hold := defaultLaunchGateHoldTimeout
 	if idleTimeout > 0 {
-		hold = min(maxLaunchGateHoldTimeout, max(minLaunchGateHoldTimeout, idleTimeout/2))
+		hold = min(maxLaunchGateHoldTimeout, max(minLaunchGateHoldTimeout, idleTimeout))
 	}
 	return newLaunchGateWithTimeout(hold)
 }
@@ -104,7 +104,7 @@ func (g *launchGate) AcquireDeferred(ctx context.Context) (launchGateLease, erro
 			gen := g.gen
 			hold := g.holdTimeout
 			g.mu.Unlock()
-			return g.newLeaderLease(gen, hold), nil
+			return g.newLeaderLease(ctx, gen, hold), nil
 		}
 		done := g.done
 		handoff := g.handoff
@@ -120,7 +120,41 @@ func (g *launchGate) AcquireDeferred(ctx context.Context) (launchGateLease, erro
 	}
 }
 
-func (g *launchGate) newLeaderLease(gen uint64, hold time.Duration) launchGateLease {
+// effectiveLaunchGateHold caps hold against half of the remaining review time
+// budget or context deadline so a stalled leader leaves headroom for sibling
+// workers when budget is tight, while preserving the full hold timeout when
+// ample budget remains.
+func effectiveLaunchGateHold(ctx context.Context, hold time.Duration) time.Duration {
+	if hold <= 0 || ctx == nil {
+		return hold
+	}
+	var rem time.Duration
+	hasRem := false
+	if budget, _ := ctx.Value(budgetKey{}).(*timeBudget); budget != nil {
+		if r, _, ok := budget.remaining(); ok {
+			rem = r
+			hasRem = true
+		}
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		if d := time.Until(deadline); !hasRem || d < rem {
+			rem = d
+			hasRem = true
+		}
+	}
+	if !hasRem {
+		return hold
+	}
+	if rem <= 0 {
+		return 0
+	}
+	if capHold := rem / 2; capHold < hold {
+		return capHold
+	}
+	return hold
+}
+
+func (g *launchGate) newLeaderLease(ctx context.Context, gen uint64, hold time.Duration) launchGateLease {
 	var finishOnce sync.Once
 	var armOnce sync.Once
 
@@ -144,12 +178,17 @@ func (g *launchGate) newLeaderLease(gen uint64, hold time.Duration) launchGateLe
 			return
 		}
 		armOnce.Do(func() {
+			d := effectiveLaunchGateHold(ctx, hold)
+			if d <= 0 {
+				open()
+				return
+			}
 			g.mu.Lock()
 			if !g.opened && g.claimed && g.gen == gen {
 				if g.timer != nil {
 					g.timer.Stop()
 				}
-				g.timer = time.AfterFunc(hold, open)
+				g.timer = time.AfterFunc(d, open)
 			}
 			g.mu.Unlock()
 		})

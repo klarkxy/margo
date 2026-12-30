@@ -48,6 +48,9 @@ func (a *App) currentFocus() assistant.Focus {
 	case PageUsage:
 		return assistant.Focus{Area: "usage", Window: metricWindows[clampFilter(a.usage.rangeIdx, len(metricWindows))]}
 	case PageSettings:
+		if strings.TrimSpace(a.settings.search) != "" {
+			return assistant.Focus{Area: "settings"}
+		}
 		groups := a.sections()
 		return assistant.Focus{Area: "settings", Section: groups[clampFilter(a.settings.section, len(groups))].id}
 	case PagePRs:
@@ -348,11 +351,14 @@ func (a *App) resolveAssistant(id string, accept bool) {
 			return
 		}
 		a.cfg.work = cloneConfig(*out.Config)
+		a.cfg.manualDraft = true
+		a.cfg.inlineEdit = nil
+		a.cfg.queued = nil
 		a.cfg.saveErr = ""
 		a.repos.rule.result = nil
 		a.repos.rule.showPreview = false
 		as.drawer = false
-		a.toast(a.T("guide.added"))
+		a.applyConfigEdits()
 	})
 }
 

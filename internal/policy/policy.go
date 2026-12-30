@@ -137,18 +137,19 @@ type DocFacts struct {
 }
 
 type AttemptSummary struct {
-	ID           string
-	Head         string
-	Trigger      Trigger
-	Retry        int
-	RequestID    string
-	Outcome      string
-	UserCanceled bool
-	FreshPending bool
-	ErrorClass   ErrorClass
-	StartedAt    time.Time
-	FinishedAt   time.Time
-	JobTimeout   time.Duration // Actual cap set at start. Zero for legacy journal entries.
+	ID             string
+	Head           string
+	Trigger        Trigger
+	Retry          int
+	RetryNotBefore time.Time
+	RequestID      string
+	Outcome        string
+	UserCanceled   bool
+	FreshPending   bool
+	ErrorClass     ErrorClass
+	StartedAt      time.Time
+	FinishedAt     time.Time
+	JobTimeout     time.Duration // Actual cap set at start. Zero for legacy journal entries.
 
 	PreflightOnly bool // EvPreflightFailed has no corresponding review start.
 }
@@ -365,9 +366,9 @@ func analyzeSequence(seq []AttemptSummary, maxRetries int) seqAnalysis {
 		// open observation must not reset the same head/request's retry budget.
 		// too_large and refused are settled per head: the same head is not
 		// retried, and a new head is judged again.
-		if (Transient(last.ErrorClass) || last.ErrorClass == ErrClassUnverified) && last.Retry < maxRetries {
+		if !last.UserCanceled && (last.resumableModelFailure() || last.ErrorClass == ErrClassGitHubTransient || last.ErrorClass == ErrClassUnverified) && last.Retry < maxRetries {
 			next := last.Retry + 1
-			return seqAnalysis{retryPending: true, nextRetry: next, due: last.FinishedAt.Add(retryBackoff(last, next))}
+			return seqAnalysis{retryPending: true, nextRetry: next, due: last.retryDue(next)}
 		}
 		return seqAnalysis{terminal: true, outcome: last.Outcome}
 	case state.OutcomeTimedOut:
@@ -477,8 +478,8 @@ func Decide(in Input) Decision {
 		return d
 	}
 	if req := in.Request; req != nil && req.Via == string(TriggerBatchRetry) {
-		if req.BatchAttemptID == in.LastFinishedID || resumesBatchHandoff(in, req) {
-			return batchRetry(in, d)
+		if decision, pending := pendingBatch(in, d); pending {
+			return decision
 		}
 		// A completed retry or newer attempt consumes the pinned request.
 		d.ClearRequest = true
@@ -522,6 +523,11 @@ func Decide(in Input) Decision {
 			d.Trigger = TriggerManual
 			d.RequestID = in.Request.ID
 			d.Params = params
+			if in.BreakerOpenUntil.After(in.Now) && in.BreakerOpenUntil.After(seq.due) {
+				d.Action, d.Reason, d.At = ActionWait, ReasonBreakerOpen, in.BreakerOpenUntil
+				d.Retry = seq.nextRetry
+				return d
+			}
 			if in.Now.Before(seq.due) {
 				d.Action, d.Reason = ActionWait, ReasonRetryBackoff
 				d.At = seq.due
@@ -696,8 +702,14 @@ func Decide(in Input) Decision {
 		if a.Outcome != state.OutcomeFailed && a.Outcome != state.OutcomeTimedOut {
 			continue
 		}
+		var due time.Time
 		if delay := longFailureDelay(a); delay > 0 {
-			due := a.FinishedAt.Add(delay)
+			due = a.FinishedAt.Add(delay)
+		}
+		if a.RetryNotBefore.After(due) {
+			due = a.RetryNotBefore
+		}
+		if !due.IsZero() {
 			waitUntil(due, ReasonRetryBackoff)
 			if !watchSeq.retryPending && d.Reason == ReasonRetryBackoff && d.At.Equal(due) {
 				d.FailedAttemptID = a.ID
@@ -747,19 +759,6 @@ func RecheckGate(in Input) (Reason, time.Time) {
 		}
 	})
 	return reason, at
-}
-
-// A batch is one-shot. Only an explicit handoff of this exact request can
-// continue it after a started attempt. A crash still consumes the attempt.
-func resumesBatchHandoff(in Input, req *state.Request) bool {
-	for i := len(in.Attempts) - 1; i >= 0; i-- {
-		a := in.Attempts[i]
-		if a.ID == in.LastFinishedID {
-			return a.Trigger == TriggerBatchRetry && a.RequestID == req.ID && strings.EqualFold(a.Head, req.Head) &&
-				a.Outcome == state.OutcomeInterrupted && a.ErrorClass == ErrClassHandoff
-		}
-	}
-	return false
 }
 
 func batchRetry(in Input, d Decision) Decision {
@@ -930,6 +929,10 @@ func ClassifyError(err error) ErrorClass {
 	}
 	if failure, ok := gh.ReadFailureOf(err); ok && failure.Kind == gh.ReadTimeout {
 		return ErrClassGitHubTransient
+	}
+	if errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, review.ErrReviewTimeout) &&
+		!errors.As(err, new(*llm.StreamBreakerError)) && (errors.As(err, new(*llm.TransportError)) || errors.As(err, new(*llm.StreamClosedError))) {
+		return ErrClassProviderTransient
 	}
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, review.ErrReviewTimeout) {
 		return ErrClassTimeout
@@ -1150,9 +1153,9 @@ func clampRateLimitCooldown(retryAfter, fallback time.Duration) time.Duration {
 // Inspect all failures for one endpoint. A joined error's first status can
 // hide another worker's authentication failure, quota or rate limit.
 type providerLimits struct {
-	auth, undatedQuota, rateLimited bool
-	transient                       bool
-	rateUntil, quotaUntil           time.Time
+	auth, undatedQuota, rateLimited   bool
+	transient                         bool
+	rateUntil, quotaUntil, retryUntil time.Time
 }
 
 func endpointLimits(err error, at time.Time, defaultCooldown time.Duration) providerLimits {
@@ -1187,20 +1190,26 @@ func endpointLimits(err error, at time.Time, defaultCooldown time.Duration) prov
 				}
 				return
 			}
-			if httpErr.StatusCode != http.StatusTooManyRequests {
+			rateLimited := httpErr.StatusCode == http.StatusTooManyRequests
+			if !rateLimited && (httpErr.RetryAfter <= 0 || !httpErr.Retryable()) {
 				return
 			}
-			limits.rateLimited = true
 			cooldown := clampRateLimitCooldown(httpErr.RetryAfter, defaultCooldown)
 			if httpErr.UsageWindowLimited() {
 				cooldown = MaxRateLimitCooldown
 			}
 			origin := at
-			if !httpErr.RetryAfterAt.IsZero() && httpErr.RetryAfter > 0 {
-				origin = httpErr.RetryAfterAt.Add(-httpErr.RetryAfter)
+			if received := httpErr.RetryAfterAt.Add(-httpErr.RetryAfter); !httpErr.RetryAfterAt.IsZero() && httpErr.RetryAfter > 0 && received.Before(at) {
+				origin = received
 			}
-			if until := origin.Add(cooldown); until.After(limits.rateUntil) {
-				limits.rateUntil = until
+			until := origin.Add(cooldown)
+			if rateLimited {
+				limits.rateLimited = true
+				if until.After(limits.rateUntil) {
+					limits.rateUntil = until
+				}
+			} else if until.After(limits.retryUntil) {
+				limits.retryUntil = until
 			}
 			return
 		}

@@ -17,7 +17,7 @@ type replyRecoveryPublisher struct {
 	writes int
 }
 
-func (p *replyRecoveryPublisher) AutoPost(ctx context.Context, id string, allow func(gh.PR) bool) state.Publication {
+func (p *replyRecoveryPublisher) AutoPost(ctx context.Context, id string, allow func(gh.PR, store.Config) bool) state.Publication {
 	if id != "child" {
 		p.t.Errorf("unexpected publication %s", id)
 		return state.Publication{Status: "failed"}

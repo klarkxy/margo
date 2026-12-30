@@ -450,7 +450,11 @@ func (a *App) prsView() {
 	splitSig := bindSignal(a, &p.split)
 	ui.Watch(splitSig.Get, func(v, prev float32) {
 		if v != prev && p.split != v {
+			wasCompact := p.split < 300
 			p.split = v
+			if (v < 300) != wasCompact {
+				a.bump()
+			}
 		}
 	})
 

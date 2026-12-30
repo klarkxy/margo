@@ -63,10 +63,7 @@ func (a *App) shell() {
 		})
 		ui.Column().Style(grow1, fillH).Children(func() {
 			a.alerts()
-			ui.Column().Style(growV, fillW).Disabled(func() bool {
-				a.watch()
-				return a.isBusy("config.save")
-			}).Children(func() {
+			ui.Column().Style(growV, fillW).Children(func() {
 				ui.DynamicOn(func() string {
 					a.watch()
 					if a.setupNeeded() {

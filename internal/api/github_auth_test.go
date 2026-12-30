@@ -562,3 +562,210 @@ func TestGitHubIdentitySwitchAndLogoutDisableRepoAutoPostTrueOnly(t *testing.T) 
 	}
 	checkRepoFlags("DeleteGitHubAccount(bot-b)", afterDelete)
 }
+
+func TestGitHubAutoPostFollowsActiveAccount(t *testing.T) {
+	secret.UseMemoryForTest(t)
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("GH_TOKEN", "")
+	t.Setenv("GITHUB_TOKEN", "")
+	github := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/user" {
+			http.NotFound(w, r)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"login": "bot-b"})
+	}))
+	defer github.Close()
+
+	for _, tc := range []struct {
+		name, active, configured, target string
+		keep                             bool
+	}{
+		{"disk already names target", "bot-a", "bot-b", "bot-b", false},
+		{"disk already uses default", "bot-a", "", "", false},
+		{"no active client", "", "bot-b", "bot-b", false},
+		{"same login", "BOT-B", "bot-b", "bot-b", true},
+		{"restore active login", "bot-b", "bot-a", "bot-b", true},
+	} {
+		for _, entry := range []string{"select", "save"} {
+			t.Run(tc.name+"/"+entry, func(t *testing.T) {
+				harness := enginetest.New(t, enginetest.Options{})
+				on, off := true, false
+				cfg := store.DefaultConfig()
+				cfg.GitHub.User = tc.configured
+				cfg.Watch.AutoPost = true
+				cfg.Repos = []store.RepoConfig{
+					{Name: "acme/app", AutoPost: &on},
+					{Name: "acme/lib", AutoPost: &off},
+				}
+				cfg.Routes = []store.RouteConfig{
+					{Name: "app", Repos: []string{"acme/app"}, Action: store.RouteActionReview, AutoPost: &on},
+					{Name: "lib", Repos: []string{"acme/lib"}, Action: store.RouteActionReview, AutoPost: &off},
+				}
+				if err := store.SaveConfig(cfg); err != nil {
+					t.Fatal(err)
+				}
+				var active *gh.Client
+				if tc.active != "" {
+					active = &gh.Client{User: tc.active, Token: "old-token", BaseURL: github.URL, HTTP: github.Client()}
+				}
+				h := NewServer(Backend{
+					Engine: harness.Engine,
+					GitHub: active,
+					NewGitHub: func(_ context.Context, user string) (*gh.Client, error) {
+						return &gh.Client{User: user, Token: "new-token", BaseURL: github.URL, HTTP: github.Client()}, nil
+					},
+				})
+				ctx := t.Context()
+				addr, stop, err := ListenIn(ctx, h, "", t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer stop()
+				client := NewClient("http://"+addr, h.token)
+				if entry == "select" {
+					_, err = client.SelectGitHubAccount(ctx, tc.target)
+				} else {
+					snap, loadErr := client.Config(ctx)
+					if loadErr != nil {
+						t.Fatal(loadErr)
+					}
+					snap.Config.GitHub.User = tc.target
+					_, err = client.SaveConfig(ctx, snap.Config, snap.Revision)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				saved, err := store.LoadConfig()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if saved.GitHub.User != tc.target || h.currentGitHub() == nil || !strings.EqualFold(h.activeGitHubUser(), tc.target) {
+					t.Fatalf("saved user = %q, active = %q", saved.GitHub.User, h.activeGitHubUser())
+				}
+				if saved.Watch.AutoPost != tc.keep {
+					t.Errorf("watch.auto_post = %t, want %t", saved.Watch.AutoPost, tc.keep)
+				}
+				checkOverrides := func(scope string, enabled, disabled *bool) {
+					t.Helper()
+					if tc.keep && (enabled == nil || !*enabled) {
+						t.Errorf("%s lost auto_post=true for the same account", scope)
+					}
+					if !tc.keep && enabled != nil {
+						t.Errorf("%s auto_post = %t after switch, want nil", scope, *enabled)
+					}
+					if disabled == nil || *disabled {
+						t.Errorf("%s lost explicit auto_post=false", scope)
+					}
+				}
+				checkOverrides("repo", saved.Repos[0].AutoPost, saved.Repos[1].AutoPost)
+				checkOverrides("route", saved.Routes[0].AutoPost, saved.Routes[1].AutoPost)
+			})
+		}
+	}
+}
+
+func TestSelectDefaultGitHubAccountChecksVerifiedIdentity(t *testing.T) {
+	secret.UseMemoryForTest(t)
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("GH_TOKEN", "")
+	t.Setenv("GITHUB_TOKEN", "")
+	github := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/user" {
+			http.NotFound(w, r)
+			return
+		}
+		switch r.Header.Get("Authorization") {
+		case "Bearer tok-a":
+			writeJSON(w, http.StatusOK, map[string]string{"login": "bot-a"})
+		case "Bearer tok-b":
+			writeJSON(w, http.StatusOK, map[string]string{"login": "bot-b"})
+		default:
+			w.WriteHeader(http.StatusUnauthorized)
+		}
+	}))
+	defer github.Close()
+
+	for _, tc := range []struct {
+		name       string
+		configured string
+		oldToken   string
+		newToken   string
+		keep       bool
+	}{
+		{"same default identity", "", "tok-a", "tok-a", true},
+		{"default identity switched", "", "tok-a", "tok-b", false},
+		{"named config switched to default with new identity", "bot-a", "tok-a", "tok-b", false},
+		{"named config switched to default with same identity", "bot-a", "tok-a", "tok-a", false},
+		{"unverifiable new default identity", "", "tok-a", "tok-bad", false},
+		{"unverifiable old default identity", "", "tok-bad", "tok-a", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			harness := enginetest.New(t, enginetest.Options{})
+			on, off := true, false
+			cfg := store.DefaultConfig()
+			cfg.GitHub.User = tc.configured
+			cfg.Watch.AutoPost = true
+			cfg.Repos = []store.RepoConfig{
+				{Name: "acme/app", AutoPost: &on},
+				{Name: "acme/lib", AutoPost: &off},
+			}
+			cfg.Routes = []store.RouteConfig{
+				{Name: "app", Repos: []string{"acme/app"}, Action: store.RouteActionReview, AutoPost: &on},
+				{Name: "lib", Repos: []string{"acme/lib"}, Action: store.RouteActionReview, AutoPost: &off},
+			}
+			if err := store.SaveConfig(cfg); err != nil {
+				t.Fatal(err)
+			}
+			active := &gh.Client{User: "", Token: tc.oldToken, BaseURL: github.URL, HTTP: github.Client()}
+			h := NewServer(Backend{
+				Engine: harness.Engine,
+				GitHub: active,
+				NewGitHub: func(_ context.Context, user string) (*gh.Client, error) {
+					return &gh.Client{User: user, Token: tc.newToken, BaseURL: github.URL, HTTP: github.Client()}, nil
+				},
+			})
+			ctx := t.Context()
+			addr, stop, err := ListenIn(ctx, h, "", t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stop()
+			client := NewClient("http://"+addr, h.token)
+			if _, err := client.SelectGitHubAccount(ctx, ""); err != nil {
+				t.Fatal(err)
+			}
+			saved, err := store.LoadConfig()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if saved.GitHub.User != "" {
+				t.Fatalf("saved user = %q, want default", saved.GitHub.User)
+			}
+			if saved.Watch.AutoPost != tc.keep {
+				t.Errorf("watch.auto_post = %t, want %t", saved.Watch.AutoPost, tc.keep)
+			}
+			if tc.keep {
+				if saved.Repos[0].AutoPost == nil || !*saved.Repos[0].AutoPost {
+					t.Errorf("repo auto_post=true lost when identity unchanged")
+				}
+				if saved.Routes[0].AutoPost == nil || !*saved.Routes[0].AutoPost {
+					t.Errorf("route auto_post=true lost when identity unchanged")
+				}
+			} else {
+				if saved.Repos[0].AutoPost != nil {
+					t.Errorf("repo auto_post = %t, want nil", *saved.Repos[0].AutoPost)
+				}
+				if saved.Routes[0].AutoPost != nil {
+					t.Errorf("route auto_post = %t, want nil", *saved.Routes[0].AutoPost)
+				}
+			}
+			if saved.Repos[1].AutoPost == nil || *saved.Repos[1].AutoPost {
+				t.Errorf("repo lost explicit auto_post=false")
+			}
+			if saved.Routes[1].AutoPost == nil || *saved.Routes[1].AutoPost {
+				t.Errorf("route lost explicit auto_post=false")
+			}
+		})
+	}
+}

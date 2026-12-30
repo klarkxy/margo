@@ -95,6 +95,7 @@ func ruleEffect(cfg store.Config, sample RuleExample, snap *engine.Snapshot, ove
 	if err != nil {
 		return nil, err
 	}
+	markUnknownOverrides(cfg, scope, override != "", eff)
 	// Keep only review and watch results. Never send unrelated local paths,
 	// log or provider settings to this panel.
 	eff = slices.DeleteFunc(eff, func(st store.EffectiveSetting) bool {
@@ -105,4 +106,73 @@ func ruleEffect(cfg store.Config, sample RuleExample, snap *engine.Snapshot, ove
 		return !strings.HasPrefix(st.Key, "review.")
 	})
 	return eff, nil
+}
+
+// markUnknownOverrides flags override fields whose effective value depends on a
+// preceding rule whose conditions cannot be resolved from the available PR facts.
+func markUnknownOverrides(cfg store.Config, scope store.ExplainScope, hasTimeoutOverride bool, eff []store.EffectiveSetting) {
+	me := strings.TrimSpace(scope.Me)
+	if me == "" {
+		me = strings.TrimSpace(cfg.GitHub.User)
+	}
+	routeCtx := store.RouteContext{
+		RepoName:           scope.RepoName,
+		RepoPath:           scope.RepoPath,
+		Author:             scope.Author,
+		AuthorAssociation:  scope.AuthorAssociation,
+		Me:                 me,
+		ReviewersKnown:     scope.ReviewersKnown,
+		RequestedReviewers: scope.RequestedReviewers,
+		HasPostedDraft:     scope.HasPostedDraft,
+	}
+	routes := store.EffectiveRoutes(cfg)
+	type fieldCheck struct {
+		key      string
+		stopAtOp bool
+		skip     bool
+		hasValue func(store.RouteConfig) bool
+	}
+	checks := []fieldCheck{
+		{key: "model", hasValue: func(r store.RouteConfig) bool { return strings.TrimSpace(r.Model) != "" }},
+		{key: "effort", hasValue: func(r store.RouteConfig) bool { return strings.TrimSpace(r.Effort) != "" }},
+		{key: "plan", hasValue: func(r store.RouteConfig) bool { return strings.TrimSpace(r.Plan) != "" }},
+		{key: "intensity", hasValue: func(r store.RouteConfig) bool { return strings.TrimSpace(r.Intensity) != "" }},
+		{key: "timeout", skip: hasTimeoutOverride, hasValue: func(r store.RouteConfig) bool { return strings.TrimSpace(r.Timeout) != "" }},
+		{key: "review.auto_post", stopAtOp: true, hasValue: func(r store.RouteConfig) bool { return r.AutoPost != nil }},
+	}
+	for _, check := range checks {
+		if check.skip {
+			continue
+		}
+		for _, r := range routes {
+			st := store.MatchRouteConditionsState(r, routeCtx)
+			if st == store.RouteMatchNo {
+				continue
+			}
+			if st == store.RouteMatchIdentityUnknown || st == store.RouteMatchReviewersUnknown {
+				if check.hasValue(r) {
+					src := "identity_unknown"
+					if st == store.RouteMatchReviewersUnknown {
+						src = "reviewers_unknown"
+					}
+					for i := range eff {
+						if eff[i].Key == check.key {
+							eff[i].Value = "unknown"
+							eff[i].Source = src
+							eff[i].Explicit = ""
+							break
+						}
+					}
+					break
+				}
+				continue
+			}
+			if check.hasValue(r) {
+				break
+			}
+			if check.stopAtOp && r.Action != "" {
+				break
+			}
+		}
+	}
 }

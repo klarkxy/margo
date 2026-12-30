@@ -5,6 +5,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	cuiChoice "github.com/ELY-Open-Source/CrychicUI/choice"
 	s "github.com/egoist/mygo/style"
@@ -73,16 +74,6 @@ func (a *App) modelOptions(pools bool) []string {
 	return slices.Compact(opts)
 }
 
-func modelRef(provider, model string) string {
-	if provider != "" {
-		return provider + "/" + model
-	}
-	if strings.Contains(model, "/") {
-		return "//" + model
-	}
-	return model
-}
-
 func (a *App) modelPicker(key string, value *string, inherited string) {
 	hint := a.T("model.choosePlaceholder")
 	if inherited != "" {
@@ -93,8 +84,7 @@ func (a *App) modelPicker(key string, value *string, inherited string) {
 		a.watch()
 		return a.modelOptions(true)
 	}).Placeholder(hint).Key(key).Label(a.T("field.model")).Style(grow1, s.MaxWidth(380)).OnChange(func() {
-		*value = valSig.Peek()
-		a.bump()
+		a.changeSetting(func() { *value = valSig.Peek() })
 	})
 }
 
@@ -104,6 +94,11 @@ func (a *App) protocolField(p *string) {
 
 func poolReferenced(cfg store.Config, name string) bool {
 	match := func(s string) bool { return strings.EqualFold(s, "@"+name) }
+	for key := range cfg.Models {
+		if match(key) {
+			return true
+		}
+	}
 	return match(cfg.Model) || slices.ContainsFunc(cfg.Repos, func(r store.RepoConfig) bool { return match(r.Model) }) ||
 		slices.ContainsFunc(cfg.Routes, func(r store.RouteConfig) bool { return match(r.Model) }) ||
 		slices.ContainsFunc(cfg.People, func(p store.PersonConfig) bool { return match(p.Model) })
@@ -132,6 +127,7 @@ func (a *App) poolsView() {
 			return
 		}
 		ui.Column().Style(fillW).Children(func() {
+			rejected := a.rejectedModels()
 			for _, name := range slices.Sorted(maps.Keys(cfg.Pools)) {
 				poolName := name
 				pool := cfg.Pools[poolName]
@@ -140,6 +136,9 @@ func (a *App) poolsView() {
 						ui.Text("@" + poolName).Style(s.FontWeight(s.Semibold))
 						members := strings.Join(pool.Models, " → ")
 						muted(members).Style(s.MaxLines(2)).Tooltip(members)
+						if issue := poolMembersIssue(*cfg, pool.Models, rejected); issue != "" {
+							ui.Text(a.T(issue)).Style(fillW, s.TextColor(colDangerInk))
+						}
 					})
 					muted(a.T("model." + fallback(pool.Strategy, store.PoolStrategyFailover)))
 					actionButton(a.T("common.edit"), func() {
@@ -148,7 +147,7 @@ func (a *App) poolsView() {
 					inUse := poolReferenced(*cfg, poolName)
 					rm := dangerButton(a.T("common.remove"), func() {
 						delete(cfg.Pools, poolName)
-						a.bump()
+						a.applyConfigEdits()
 					}).Disabled(inUse)
 					if inUse {
 						rm.Tooltip(a.T("model.inUse"))
@@ -170,7 +169,20 @@ func (a *App) poolDialog() {
 		if _, _, exists := store.LookupPool(cfg.Pools, m.name); exists && m.editing == "" {
 			return false
 		}
-		return store.ValidatePools(map[string]store.PoolConfig{m.name: *pool}) == nil
+		return store.ValidatePools(map[string]store.PoolConfig{m.name: *pool}) == nil &&
+			poolMembersIssue(*cfg, pool.Models, a.rejectedModels()) == ""
+	}
+	memberIssue := func(rejected map[string]bool) string {
+		if issue := concreteModelIssue(*cfg, m.member, rejected); issue != "" {
+			return issue
+		}
+		endpoint := store.CanonicalModelEndpoint(*cfg, m.member)
+		for _, member := range pool.Models {
+			if store.CanonicalModelEndpoint(*cfg, member) == endpoint {
+				return "model.duplicateMember"
+			}
+		}
+		return ""
 	}
 
 	overflowSig := bindSignal(a, &pool.Overflow)
@@ -214,11 +226,15 @@ func (a *App) poolDialog() {
 		ui.Dynamic(func() {
 			a.watch()
 			ui.Column().Style(fillW, s.Gap(sp1)).Children(func() {
+				rejected := a.rejectedModels()
 				for j, member := range pool.Models {
 					idx := j
 					mem := member
 					ui.Row().Key(idx).Style(fillW, s.Gap(sp2), s.Align(s.Center)).Children(func() {
-						ui.Text(fmt.Sprintf("%d    %s", idx+1, mem)).Style(s.SingleLine(true), grow1).Tooltip(mem)
+						label := ui.Text(fmt.Sprintf("%d    %s", idx+1, mem)).Style(s.SingleLine(true), grow1).Tooltip(mem)
+						if issue := concreteModelIssue(*cfg, mem, rejected); issue != "" {
+							label.Style(s.TextColor(colDangerInk)).Tooltip(a.T(issue))
+						}
 						plainIcon(a.T("rule.up"), "chevron-up", func() {
 							moveItem(pool.Models, idx, idx-1)
 							a.bump()
@@ -238,10 +254,10 @@ func (a *App) poolDialog() {
 			})
 		})
 		ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Center)).Children(func() {
-			ui.Combobox(memberSig, func() []string {
+			modelInput(memberSig, func() []string {
 				a.watch()
 				return a.modelOptions(false)
-			}).Placeholder("provider/model").Label(a.T("model.members")).Style(grow1).OnChange(func() {
+			}).Placeholder(a.T("model.idHint")).Label(a.T("model.members")).Style(grow1).OnChange(func() {
 				m.member = memberSig.Peek()
 				a.bump()
 			})
@@ -251,17 +267,24 @@ func (a *App) poolDialog() {
 				a.bump()
 			}).Disabled(func() bool {
 				a.watch()
-				return strings.TrimSpace(m.member) == "" || store.IsPoolSyntax(m.member) ||
-					slices.Contains(pool.Models, m.member) || store.ValidateModelSelection(*cfg, m.member) != nil
+				return m.member == "" || memberIssue(a.rejectedModels()) != ""
 			})
 		})
-		ui.Show(func() bool {
+		ui.Dynamic(func() {
 			a.watch()
-			return m.name != "" && len(pool.Models) > 0 && !valid()
-		}, func() {
-			ui.Text(a.T("model.invalid")).Style(s.TextColor(colDangerInk))
+			rejected := a.rejectedModels()
+			issue := poolMembersIssue(*cfg, pool.Models, rejected)
+			if issue == "" && m.member != "" {
+				issue = memberIssue(rejected)
+			}
+			if issue == "" && m.name != "" && len(pool.Models) > 0 && !valid() {
+				issue = "model.invalid"
+			}
+			if issue != "" {
+				ui.Text(a.T(issue)).Style(fillW, s.TextColor(colDangerInk))
+			}
 		})
-	}, a.T("common.done"), valid, func() {
+	}, a.T("common.done"), func() bool { return m.member == "" && valid() }, func() {
 		if cfg.Pools == nil {
 			cfg.Pools = map[string]store.PoolConfig{}
 		}
@@ -274,6 +297,18 @@ func (a *App) openSingle(name string) {
 	m.name, m.editing, m.individualOpen, m.rev = name, name, true, a.cfg.revision
 	m.single = a.cfg.work.Models[name]
 	a.bump()
+}
+
+// Old settings can intentionally define different overrides for two
+// spellings. Keep both editable, but prevent adding another alias.
+func modelAliasExists(cfg store.Config, name, editing string) bool {
+	endpoint := store.CanonicalModelEndpoint(cfg, name)
+	for key := range cfg.Models {
+		if key != editing && store.CanonicalModelEndpoint(cfg, key) == endpoint {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *App) individualView() {
@@ -295,19 +330,34 @@ func (a *App) individualView() {
 				modelName := name
 				v := cfg.Models[modelName]
 				ui.Row().Key("single-"+modelName).Style(fillW, s.Gap(sp2), s.Align(s.Center), s.Padding(sp2, 0)).Children(func() {
-					ui.Text(modelName).Style(s.SingleLine(true), grow1).Tooltip(modelName)
-					if v.MaxConcurrency > 0 {
-						muted(a.Tf("model.max", v.MaxConcurrency))
-					}
-					if v.Effort != "" {
-						muted(a.T("opt." + v.Effort))
-					}
+					ui.Column().Style(grow1, s.Gap(sp1)).Children(func() {
+						ui.Text(modelName).Style(fillW, s.SingleLine(true)).Tooltip(modelName)
+						var summary []string
+						if v.ContextWindow > 0 {
+							summary = append(summary, a.Tf("model.contextValue", v.ContextWindow))
+						}
+						if v.MaxOutput > 0 {
+							summary = append(summary, a.Tf("model.outputValue", v.MaxOutput))
+						}
+						if v.MaxConcurrency > 0 {
+							summary = append(summary, a.Tf("model.max", v.MaxConcurrency))
+						}
+						if v.Effort != "" {
+							summary = append(summary, a.T("opt."+v.Effort))
+						}
+						if len(summary) > 0 {
+							muted(strings.Join(summary, "   ·   ")).Style(fillW)
+						}
+						if modelAliasExists(*cfg, modelName, modelName) {
+							ui.Text(a.T("model.alias")).Style(fillW, s.TextColor(s.Palette.Warning))
+						}
+					})
 					actionButton(a.T("common.edit"), func() {
 						a.openSingle(modelName)
 					})
 					dangerButton(a.T("common.remove"), func() {
 						delete(cfg.Models, modelName)
-						a.bump()
+						a.applyConfigEdits()
 					})
 				})
 			}
@@ -334,27 +384,53 @@ func (a *App) modelDialogs() {
 	a.poolDialog()
 
 	nameSig := bindSignal(a, &m.name)
+	issue := func() string {
+		if m.editing == "" {
+			if key := concreteModelIssue(*cfg, m.name, a.rejectedModels()); key != "" {
+				return key
+			}
+			if modelAliasExists(*cfg, m.name, "") {
+				return "model.duplicateSetting"
+			}
+		}
+		if v := m.single.IdleTimeout; v != "" {
+			if d, err := time.ParseDuration(v); err != nil || d < 0 {
+				return "field.duration"
+			}
+		}
+		return ""
+	}
 	a.formDialog(a.T("model.individual"), &m.individualOpen, func() {
 		ui.Show(func() bool { a.watch(); return m.editing != "" }, func() {
 			kv(a.T("pr.model"), func() string { a.watch(); return m.name })
 		}, func() {
 			fieldRow(a.T("pr.model"), "", func() {
-				ui.Combobox(nameSig, func() []string {
+				modelInput(nameSig, func() []string {
 					a.watch()
 					return a.modelOptions(false)
-				}).Label(a.T("pr.model")).Style(grow1).OnChange(func() {
+				}).Placeholder(a.T("model.idHint")).Label(a.T("pr.model")).Style(grow1).OnChange(func() {
 					m.name = nameSig.Peek()
 					a.bump()
 				})
 			})
 		})
-		optInt(a, "model.concurrency", a.T("model.concurrency"), "", "", &m.single.MaxConcurrency, a.T("set.automatic"))
+		concrete := func() bool { a.watch(); return !store.IsPoolSyntax(m.editing) }
+		ui.Show(concrete, func() {
+			optInt(a, "model.context_window", a.T("model.contextWindow"), "", a.T("model.tokens"), &m.single.ContextWindow, a.T("set.automatic"))
+			optInt(a, "model.max_output", a.T("model.maxOutput"), "", a.T("model.tokens"), &m.single.MaxOutput, a.T("set.automatic"))
+			optInt(a, "model.concurrency", a.T("model.concurrency"), "", "", &m.single.MaxConcurrency, a.T("set.automatic"))
+		})
 		effortField(a, &m.single.Effort, cfg.Effort)
 		optText(a, "model.idle", a.T("field.idle"), a.T("field.duration"), &m.single.IdleTimeout, cfg.IdleTimeout)
-		a.protocolField(&m.single.Protocol)
+		ui.Show(concrete, func() { a.protocolField(&m.single.Protocol) })
+		ui.Dynamic(func() {
+			a.watch()
+			if key := issue(); m.name != "" && key != "" {
+				ui.Text(a.T(key)).Style(fillW, s.TextColor(colDangerInk))
+			}
+		})
 	}, a.T("common.done"), func() bool {
-		_, dup := cfg.Models[m.name]
-		return (m.editing != "" || !dup) && !store.IsPoolSyntax(m.name) && strings.TrimSpace(m.name) != "" && strings.TrimSpace(m.name) == m.name
+		return m.name != "" && issue() == ""
 	}, func() {
 		if cfg.Models == nil {
 			cfg.Models = map[string]store.ModelSettings{}
@@ -366,6 +442,18 @@ func (a *App) modelDialogs() {
 func init() {
 	register(map[string]msg{
 		"model.choosePlaceholder": {"选择或输入 provider/model 或 @模型池", "Choose provider/model or @pool", "provider/model または @プールを選択"},
+		"model.idHint":            {"模型名或 provider/model", "Model ID or provider/model", "モデル名または provider/model"},
+		"model.needProvider":      {"请先添加供应商", "Add a provider first", "先にプロバイダーを追加してください"},
+		"model.badName":           {"请检查模型名和供应商名称", "Check the model ID and provider name", "モデル名とプロバイダー名を確認してください"},
+		"model.noTools":           {"该模型不支持工具调用", "This model does not support tool calls", "このモデルはツール呼び出しに対応していません"},
+		"model.duplicateMember":   {"模型池已包含此模型", "This model is already in the pool", "このモデルは既にプールに含まれています"},
+		"model.duplicateSetting":  {"该模型已有设置，请编辑已有条目", "Settings already exist for this model. Edit the existing entry.", "このモデルには設定があります。既存の項目を編集してください。"},
+		"model.alias":             {"另有设置指向同一模型", "Another entry targets this model", "同じモデルを指す設定が他にもあります"},
+		"model.contextWindow":     {"上下文窗口", "Context window", "コンテキスト長"},
+		"model.maxOutput":         {"最大输出", "Max output", "最大出力"},
+		"model.contextValue":      {"上下文 %d", "Context %d", "コンテキスト %d"},
+		"model.outputValue":       {"输出 %d", "Output %d", "出力 %d"},
+		"model.tokens":            {"Token", "tokens", "トークン"},
 		"model.pools":             {"模型池", "Model pools", "モデルプール"},
 		"model.newPool":           {"添加模型池", "Add pool", "プール追加"},
 		"model.inUse":             {"请先替换使用此模型池的配置", "Replace references to this pool first", "先にこのプールの参照を解除してください"},

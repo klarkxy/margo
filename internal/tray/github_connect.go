@@ -368,7 +368,7 @@ func init() {
 		"gh.delete":          {"移除 %s 以及保存在本机的对应凭据？", "Remove %s and its saved credentials from this computer?", "%s とその保存済みの認証情報を削除しますか？"},
 		"gh.login":           {"登录", "Sign in", "ログイン"},
 		"gh.tokenHelp":       {"验证通过后，Token 会存入系统凭据库。切换账号将停用自动发布。", "After verification the token goes to the system credential store. Switching accounts disables automatic posting.", "確認後、トークンはシステムの資格情報に保存されます。アカウント変更時に自動公開は停止します。"},
-		"gh.saveFirst":       {"切换账号前请先保存或放弃配置更改", "Save or discard edits before changing accounts", "アカウントを変える前に設定を保存または破棄してください"},
+		"gh.saveFirst":       {"有设置尚未生效，请先处理再切换账号。", "Resolve pending settings before switching accounts.", "未適用の設定を確認してからアカウントを切り替えてください。"},
 		"gh.signFailed":      {"登录失败，请检查 Token 和凭据库", "Sign-in failed. Check the token and credential store.", "認証情報またはトークンを確認してください"},
 	})
 }

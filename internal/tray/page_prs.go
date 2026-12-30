@@ -1,6 +1,8 @@
 package tray
 
 import (
+	"time"
+
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
@@ -34,6 +36,8 @@ type prsPage struct {
 }
 
 type prDetails struct {
+	cache prCacheState
+
 	key, head, draftID, account, signature string
 	revision                               uint64
 	timeline                               api.Timeline
@@ -43,6 +47,7 @@ type prDetails struct {
 	dropped                                map[string]bool
 	opened                                 map[string]*bool
 	liveRow, liveReplay                    string
+	liveReplayStarted                      time.Time
 	liveGroup                              string
 }
 
@@ -59,9 +64,13 @@ func (d *prDetails) disclosure(key string, open bool) *bool {
 
 type manualForm struct {
 	retryID, lastAttemptID, head, account string
-	open                                  bool
+	open, advanced                        bool
 	repo, number                          string
 	params                                state.ReviewParams
+}
+
+func (m manualForm) hasAdvancedParams() bool {
+	return m.params.Plan != "" || m.params.Intensity != "" || m.params.FSBackend != ""
 }
 
 type reviewDialog struct {

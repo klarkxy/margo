@@ -328,16 +328,45 @@ func (a *App) statusMenu(rows *ui.Memo[[]PRItem], compact func() bool) {
 	p := &a.prs
 	title := func() string {
 		a.watch()
+		current := a.snap.workbenchCurrent()
 		if p.wait != "" {
+			if !current {
+				return a.T(string(p.wait))
+			}
 			return a.waitBucketLabel(waitBucketCount{p.wait, len(rows.Get())})
 		}
 		if p.scope != "" {
+			if !current {
+				return a.T(string(p.scope))
+			}
 			return a.scopeLabel(scopeCount{p.scope, len(rows.Get())})
 		}
 		return a.T("queue.filter")
 	}
 	active := func() bool { a.watch(); return p.scope != "" }
-	menu := ui.MenuBase(ui.NewSignal(false))
+	menuOpen := ui.NewSignal(false)
+	menu := ui.MenuBase(menuOpen)
+	// Close an open menu if a poll or search changes its items, counts or state
+	// so stale status/wait choices are never left clickable.
+	ui.Watch(func() string {
+		a.watch()
+		var b strings.Builder
+		fmt.Fprintf(&b, "%t|%s|%s", a.snap.workbenchCurrent(), p.scope, p.wait)
+		for _, c := range a.scopeCounts() {
+			fmt.Fprintf(&b, "|s:%s=%d", c.scope, c.count)
+		}
+		for _, c := range a.waitBucketCounts() {
+			fmt.Fprintf(&b, "|w:%s=%d", c.bucket, c.count)
+		}
+		if removed := len(a.removedItems()); removed > 0 || p.scope == queueRemoved {
+			fmt.Fprintf(&b, "|r:%d=%d", removed, a.filteredRemovedCount())
+		}
+		return b.String()
+	}, func(cur, prev string) {
+		if cur != prev && menuOpen.Peek() {
+			menuOpen.Set(false)
+		}
+	})
 	kit.Press(menu.Trigger.Label(a.T("queue.filter")).Description(title).Tooltip(title)).Style(
 		s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(sp1), s.Padding(sp2, sp1), s.MinWidth(0),
 		s.TextColor(s.Palette.TextMuted), s.Hover(s.TextColor(s.Palette.Text)),

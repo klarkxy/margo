@@ -344,6 +344,7 @@ func (a *App) providerDialogs() {
 		func() {
 			if g.index >= 0 && g.index < len(cfg.Providers) && cfg.Providers[g.index].Name == g.name {
 				cfg.Providers = slices.Delete(cfg.Providers, g.index, g.index+1)
+				a.applyConfigEdits()
 				delete(a.models.catalog, g.name)
 			}
 		},
@@ -481,6 +482,7 @@ func (a *App) providerDialogs() {
 				}, func() {
 					actionButton(a.T("model.choose"), func() {
 						cfg.Model = modelRef(g.name, g.testedModel)
+						a.applyConfigEdits()
 						g.test = false
 						a.bump()
 					})

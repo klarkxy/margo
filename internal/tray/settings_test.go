@@ -1,6 +1,8 @@
 package tray
 
 import (
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/egoist/mygo/ui"
@@ -133,5 +135,49 @@ func TestAdvancedSettingsReopenWhenCustomizedAfterFolded(t *testing.T) {
 	syncFrame(a, tt)
 	if !tt.HasText(a.T("set.keep")) {
 		t.Fatalf("general advanced section did not reopen on live customization: %q", tt.Texts())
+	}
+}
+
+func TestSettingsSummaryUsesEngineDefaults(t *testing.T) {
+	a := newTestApp(sampleClient())
+	a.drain()
+	a.cfg.work = store.Config{Concurrency: 10, Watch: store.WatchConfig{MaxJobs: 2}}
+	want := a.Tf("overview.delay", "5m", 10) + "  ·  " + a.T("overview.ci")
+	if got := a.settingsSummary("schedule"); got != want {
+		t.Fatalf("legacy watch.max_jobs won: %q", got)
+	}
+	a.cfg.work.Concurrency = 0
+	a.cfg.work.Watch.MaxJobs = 71
+	if !strings.Contains(a.settingsSummary("schedule"), a.Tf("overview.delay", "5m", store.DefaultConfig().Concurrency)) {
+		t.Fatal("engine fallback missing")
+	}
+	w, err := store.ResolveWatch(store.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.settingsSummary("limits") != a.Tf("overview.quota", w.PerHour, w.PerDay) {
+		t.Fatal("watch defaults differ")
+	}
+	a.cfg.work.Watch.Limits.TokensPerDay = 123456789
+	a.cfg.work.Watch.Debounce = "unfinished"
+	if !strings.Contains(a.settingsSummary("limits"), "123456789") {
+		t.Fatal("a partial duration hid or rounded the exact budget")
+	}
+	for _, label := range []string{"opt.light", "opt.zh", "opt.survey"} {
+		if !strings.Contains(a.settingsSummary("review"), a.T(label)) {
+			t.Errorf("review summary missed %s", label)
+		}
+	}
+	a.cfg.work.Routes = store.DefaultRoutes()
+	if a.settingsSummary("rules") != a.T("overview.mine") {
+		t.Fatal("default routing is not shown")
+	}
+	a.cfg.work.Routes[0].Who = nil
+	if a.settingsSummary("rules") != a.T("overview.all") {
+		t.Fatal("unrestricted routing is not shown")
+	}
+	a.cfg.work.Routes = slices.Delete(a.cfg.work.Routes, 0, 1)
+	if a.settingsSummary("rules") != a.T("overview.noReview") {
+		t.Fatal("no active routes reported as active")
 	}
 }

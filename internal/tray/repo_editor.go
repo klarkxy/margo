@@ -60,9 +60,16 @@ func (a *App) repoDetailFor(name string) {
 
 	ui.Watch(func() uint64 { return a.watch() }, func(_, _ uint64) {
 		if !store.EqualRepoConfig(draft, last) {
-			a.storeRepo(store.CloneRepoConfig(draft))
-			last = store.CloneRepoConfig(draft)
-			a.bump()
+			if a.cfg.typing == nil {
+				a.changeSetting(func() {
+					a.storeRepo(store.CloneRepoConfig(draft))
+					last = store.CloneRepoConfig(draft)
+				})
+			} else {
+				a.storeRepo(store.CloneRepoConfig(draft))
+				last = store.CloneRepoConfig(draft)
+				a.bump()
+			}
 			return
 		}
 		cur := a.currentRepoConfig(name)
@@ -181,6 +188,7 @@ func (a *App) repoDetailFor(name string) {
 									dangerButton(a.T("common.remove"), func() {
 										if i < len(cfg.Repos) {
 											cfg.Repos = slices.Delete(cfg.Repos, i, i+1)
+											a.applyConfigEdits()
 											a.closeRepo()
 										}
 									})
@@ -260,6 +268,7 @@ func (a *App) repoDetailFor(name string) {
 							ids := store.RepoIndices(*cfg, name)
 							if len(ids) == 1 {
 								cfg.Repos = slices.Delete(cfg.Repos, ids[0], ids[0]+1)
+								a.applyConfigEdits()
 								a.closeRepo()
 							}
 						})

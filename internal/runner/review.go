@@ -87,18 +87,14 @@ func writerOrDiscard(w io.Writer) io.Writer {
 func resolveMemberDefaults(cfg store.Config, candidate string, opts ReviewOptions) (string, time.Duration) {
 	effort := opts.Effort
 	idle := opts.IdleTimeout
-	bareID := candidate
-	if _, mID, err := llm.ParseModelSelection(candidate); err == nil && mID != "" {
-		bareID = mID
-	}
-	ms, _ := store.LookupModelSettings(cfg.Models, candidate, bareID)
+	ms := store.ResolveModelSettings(cfg, candidate)
 	if ms.Effort != "" && (opts.EffortSource == "" || opts.EffortSource == "default" || opts.EffortSource == "config") {
 		if opts.Effort == "" || opts.EffortSource == "config" || opts.EffortSource == "default" {
 			effort = ms.Effort
 		}
 	}
 	if ms.IdleTimeout != "" && (opts.IdleSource == "" || opts.IdleSource == "default" || opts.IdleSource == "config") {
-		if parsed, err := time.ParseDuration(ms.IdleTimeout); err == nil && parsed > 0 {
+		if parsed, err := store.ResolveIdleTimeout(ms.IdleTimeout, "idle_timeout"); err == nil {
 			idle = parsed
 		}
 	}

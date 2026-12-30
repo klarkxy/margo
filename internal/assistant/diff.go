@@ -45,9 +45,16 @@ func diffConfigs(a, b store.Config) []FieldChange {
 		if reflect.DeepEqual(before, after) {
 			return
 		}
-		l, lObj := before.(map[string]any)
-		r, rObj := after.(map[string]any)
-		if lObj || rObj {
+		oldRows, _ := before.([]repoRow)
+		newRows, _ := after.([]repoRow)
+		if len(oldRows) != 0 || len(newRows) != 0 {
+			out = append(out, diffRepoRows(path, oldRows, newRows)...)
+			return
+		}
+		l, _ := before.(map[string]any)
+		r, _ := after.(map[string]any)
+		// An empty model override still shadows a bare model ID.
+		if len(l) > 0 || len(r) > 0 {
 			keys := slices.AppendSeq(slices.Collect(maps.Keys(l)), maps.Keys(r))
 			slices.Sort(keys)
 			for _, k := range slices.Compact(keys) {
@@ -88,13 +95,48 @@ func configFields(cfg store.Config) map[string]any {
 	dec.UseNumber()
 	var fields map[string]any
 	_ = dec.Decode(&fields)
-	for _, repo := range repos {
-		// One row per repository rather than a cascade of array index
-		// changes on insertion. Include every override, including globs.
+	for i, repo := range repos {
+		key := "repo:" + repo.Name
+		rows, _ := fields[key].([]repoRow)
 		row, _ := json.Marshal(repo)
-		fields["repo:"+repo.Name] = json.RawMessage(row)
+		fields[key] = append(rows, repoRow{i + 1, string(row)})
 	}
 	return fields
+}
+
+type repoRow struct {
+	index int
+	value string
+}
+
+func diffRepoRows(field string, before, after []repoRow) []FieldChange {
+	duplicate := len(before) > 1 || len(after) > 1
+	// Match each unchanged row once, regardless of shifts in the repo list.
+	// Only the remaining rows can represent edits, additions or removals.
+	before = slices.DeleteFunc(before, func(old repoRow) bool {
+		i := slices.IndexFunc(after, func(r repoRow) bool { return r.value == old.value })
+		if i < 0 {
+			return false
+		}
+		after = slices.Delete(after, i, i+1)
+		return true
+	})
+	var out []FieldChange
+	for i := 0; i < max(len(before), len(after)); i++ {
+		change := FieldChange{Field: field, Before: "—", After: "—"}
+		var index int
+		if i < len(after) {
+			index, change.After = after[i].index, after[i].value
+		}
+		if i < len(before) {
+			index, change.Before = before[i].index, before[i].value
+		}
+		if duplicate {
+			change.Field += fmt.Sprintf(" #%d", index)
+		}
+		out = append(out, change)
+	}
+	return out
 }
 
 func changeValue(v any) string {

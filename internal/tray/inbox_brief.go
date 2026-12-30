@@ -2,12 +2,20 @@ package tray
 
 import (
 	"fmt"
+	"slices"
 	"time"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
 )
+
+func completedAt(it PRItem) time.Time {
+	if it.View.Last != nil && !it.View.Last.FinishedAt.IsZero() {
+		return it.View.Last.FinishedAt
+	}
+	return it.Activity
+}
 
 // Show only new, actionable observations. This view uses the last local
 // snapshot, so there are no extra polls, model calls or desktop alerts.
@@ -59,9 +67,12 @@ func (a *App) inboxBrief() {
 				if !it.Historical && !snap.isRemoved(it) && it.Kind == kindDone {
 					rows = append(rows, it)
 				}
-				if len(rows) == 3 {
-					break
-				}
+			}
+			slices.SortStableFunc(rows, func(x, y PRItem) int {
+				return completedAt(y).Compare(completedAt(x))
+			})
+			if len(rows) > 3 {
+				rows = rows[:3]
 			}
 			if len(rows) > 0 {
 				sectionTitle(a.T("brief.latest"), nil)
@@ -71,7 +82,7 @@ func (a *App) inboxBrief() {
 						ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Center)).Children(func() {
 							label, tone := a.itemStatusChip(it)
 							chip(label, tone)
-							muted(fmt.Sprintf("%s  ·  %s", it.Key, a.rowTime(it))).Style(grow1, s.SingleLine(true)).Tooltip(it.Key)
+							muted(fmt.Sprintf("%s  ·  %s", it.Key, a.relTime(completedAt(it)))).Style(grow1, s.SingleLine(true)).Tooltip(it.Key)
 							ghostButton(a.T("history.openPR"), func() { a.openPR(it.Repo, it.Number) })
 						})
 					})

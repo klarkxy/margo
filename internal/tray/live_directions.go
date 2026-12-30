@@ -3,6 +3,7 @@ package tray
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/ELY-Open-Source/CrychicUI/icon"
 	s "github.com/egoist/mygo/style"
@@ -112,10 +113,18 @@ func liveRows(attempt string, plan []review.LiveDirection, workers []review.Live
 
 func (app *App) directionRows(d *prDetails, attempt string, plan []review.LiveDirection, workers []review.LiveWorker, running bool) {
 	var current, waiting, finished, earlier []liveRow
-	for _, r := range liveRows(attempt, plan, workers) {
-		// Follow a legacy replay as it leaves or rejoins its plan row.
+	rows := liveRows(attempt, plan, workers)
+	prevReplay := d.liveReplay
+	replayFound := false
+	for _, r := range rows {
+		// Follow a legacy replay as it leaves or rejoins its plan row, but
+		// match StartedAt so a later worker reusing an expired ID cannot
+		// hijack the open selection.
 		if d.liveReplay != "" && r.worker.ID != "" {
-			if workerRowKey(attempt, r.worker) == d.liveReplay {
+			sameReplay := workerRowKey(attempt, r.worker) == d.liveReplay &&
+				(d.liveReplayStarted.IsZero() || r.worker.StartedAt.IsZero() || r.worker.StartedAt.Equal(d.liveReplayStarted))
+			if sameReplay {
+				replayFound = true
 				d.liveRow = r.key
 			} else if r.key == d.liveRow {
 				d.liveRow = d.liveReplay
@@ -135,6 +144,13 @@ func (app *App) directionRows(d *prDetails, attempt string, plan []review.LiveDi
 			waiting = append(waiting, r)
 		default:
 			current = append(current, r)
+		}
+	}
+	if prevReplay != "" && !replayFound {
+		d.liveReplay = ""
+		d.liveReplayStarted = time.Time{}
+		if d.liveRow == prevReplay {
+			d.liveRow = ""
 		}
 	}
 	draw := func(rows []liveRow, group string) {
@@ -192,6 +208,7 @@ func (app *App) directionRow(d *prDetails, r liveRow, group string) {
 		d.liveGroup = group
 		if w.PassID == 0 && w.ID != "" {
 			d.liveReplay = workerRowKey(w.AttemptID, w)
+			d.liveReplayStarted = w.StartedAt
 		}
 	}
 	ui.Column().Key(r.key).Style(fillW).Children(func() {
@@ -201,6 +218,7 @@ func (app *App) directionRow(d *prDetails, r liveRow, group string) {
 				Style(s.Direction(s.Horizontal), s.Hover(s.Background(s.Palette.SurfaceHover)), s.Pressed(s.Background(colAccentSoft))).
 				OnClick(func() {
 					d.liveReplay = ""
+					d.liveReplayStarted = time.Time{}
 					if open {
 						d.liveRow = ""
 					} else {
