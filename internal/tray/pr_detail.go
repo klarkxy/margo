@@ -518,6 +518,9 @@ func (a *App) liveKey(st prDetailState) prLiveKey {
 		}
 		if !w.UpdatedAt.IsZero() {
 			h.writeUint64(uint64(w.UpdatedAt.UnixNano()))
+			if recent && d.liveRow != "" {
+				h.writeString(a.relTime(w.UpdatedAt))
+			}
 		}
 		if w.Usage != nil {
 			h.writeUint64(uint64(w.Usage.UncachedInput))

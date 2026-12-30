@@ -13,6 +13,7 @@ import (
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/policy"
+	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -215,8 +216,11 @@ func TestPRDetailUnrelatedBumpsSkipConclusionAndTimeline(t *testing.T) {
 	// 3. Folding and reopening a severity group does not trigger a global bump or rebuild conclusion.
 	click(t, tt, group)
 	settleFrames(tt)
-	if *d.opened["severity-critical"] {
-		t.Fatal("severity group did not fold")
+	if a.prs.detail != d {
+		t.Fatal("folding severity group replaced prDetails instance")
+	}
+	if open, ok := a.prs.detail.opened["severity-critical"]; !ok || open == nil || *open {
+		t.Fatalf("severity group did not fold: ok=%v open=%v", ok, open)
 	}
 	if got := mdCalls.Load(); got != 0 {
 		t.Fatalf("folding severity group re-invoked renderMD %d times", got)
@@ -229,8 +233,11 @@ func TestPRDetailUnrelatedBumpsSkipConclusionAndTimeline(t *testing.T) {
 	if got := mdCalls.Load(); got != 0 {
 		t.Fatalf("unrelated SyncUI ticks re-invoked renderMD %d times", got)
 	}
-	if *d.opened["severity-critical"] {
-		t.Fatal("unrelated SyncUI ticks reopened folded severity group")
+	if a.prs.detail != d {
+		t.Fatal("unrelated SyncUI ticks replaced prDetails instance")
+	}
+	if open, ok := a.prs.detail.opened["severity-critical"]; !ok || open == nil || *open {
+		t.Fatalf("unrelated SyncUI ticks reopened folded severity group: ok=%v open=%v", ok, open)
 	}
 }
 
@@ -380,5 +387,67 @@ func TestPRDetailKeySensitivity(t *testing.T) {
 	tOffline := a.timelineKey(st)
 	if tOnline == tOffline {
 		t.Fatal("timelineKey did not change when Online flipped")
+	}
+
+	// Recent worker rows with an expanded row include relative-time text in the digest.
+	a.snap.Online = true
+	a.snap.LiveLoaded = true
+	a.snap.LiveErr = nil
+	a.snap.Live.Workers = []review.LiveWorker{{
+		ID:        "w-recent",
+		AttemptID: "att-recent",
+		PR:        "example/chat#7",
+		State:     review.WorkerDone,
+		UpdatedAt: now.Add(-30 * time.Second),
+	}}
+	recentSt := prDetailState{
+		ok: true,
+		it: PRItem{
+			Key:  "example/chat#7",
+			Kind: kindDone,
+			View: engine.PRView{
+				Last: &engine.AttemptView{
+					ID:         "att-recent",
+					FinishedAt: now.Add(-10 * time.Second),
+				},
+			},
+		},
+		detail: d,
+	}
+	kRecentCollapsed := a.liveKey(recentSt)
+	d.liveRow = "worker-att-recent-w-recent"
+	kRecentExpanded := a.liveKey(recentSt)
+	if !kRecentExpanded.recent || kRecentExpanded.digest == kRecentCollapsed.digest {
+		t.Fatalf("expected expanded recent liveKey to include relative timestamp in digest: collapsed=%+v expanded=%+v",
+			kRecentCollapsed, kRecentExpanded)
+	}
+}
+
+func TestLiveDirectionsExpandedGroupRebuildSkipsRedundantBump(t *testing.T) {
+	a, tt := newWindow(t, sampleClient())
+	showManyDirections(a)
+	syncFrame(a, tt)
+	settleFrames(tt)
+
+	finished := a.Tf("stream.finished", 9)
+	click(t, tt, finished)
+	settleFrames(tt)
+
+	// Force a live section rebuild while the finished group is already expanded.
+	a.snap.Live.Workers[0].Turn++
+	revBefore := a.ensureRev().Peek()
+	a.bump()
+	tt.Frame()
+	if got := a.ensureRev().Peek(); got != revBefore+1 {
+		t.Fatalf("rebuilding live section with expanded group triggered extra bump: rev %d -> %d (want %d)",
+			revBefore, got, revBefore+1)
+	}
+
+	// Collapsing the group must still bump so hoisted selections stay reactive.
+	revBeforeCollapse := a.ensureRev().Peek()
+	click(t, tt, finished)
+	settleFrames(tt)
+	if got := a.ensureRev().Peek(); got <= revBeforeCollapse {
+		t.Fatalf("collapsing live stream group did not trigger bump: rev %d -> %d", revBeforeCollapse, got)
 	}
 }

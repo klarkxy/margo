@@ -180,7 +180,12 @@ func (app *App) directionRows(d *prDetails, attempt string, plan []review.LiveDi
 		}
 		if len(rows) > 0 {
 			sig := app.disclosureSignal(open)
+			ready := false
 			ui.Watch(sig.Get, func(v, prev bool) {
+				if !ready {
+					ready = true
+					return
+				}
 				if v != prev {
 					app.bump()
 				}
