@@ -268,6 +268,9 @@ func (opts Options) effectiveScaleBudget() reviewScaleBudget {
 }
 
 func (opts Options) stageEffort(explicit string, stage reviewStage) string {
+	if (stage == stageSurvey || stage == stagePlanner) && agent.EffortScopedCache(opts.Client, opts.Model) {
+		stage = stageReviewer
+	}
 	return resolveStageEffort(explicit, stage, opts.Intensity)
 }
 
@@ -721,10 +724,15 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 					cp.recordDirectionsDone(directions, plannerAssessment, plannerReport, cache, verbatim)
 				}
 				// A successful, single-turn Planner just warmed this exact prefix.
-				// Keep the barrier for new prefixes, spillover, low reuse, and
-				// unknown usage.
+				// Keep the barrier for new prefixes, spillover, effort mismatches
+				// (including non-effort-scoped in-turn stream drop step-downs),
+				// low reuse, and unknown usage.
+				plannerEffort := opts.stageEffort(opts.Effort, stagePlanner)
+				reviewerEffort := opts.stageEffort(opts.Effort, stageReviewer)
+				effortScoped := agent.EffortScopedCache(opts.Client, opts.Model)
+				effortAligned := plannerEffort == reviewerEffort && (effortScoped || plannerReport.Stats.StreamDrops == 0)
 				if verbatim && cache.warm && plannerUsage.CacheRead > 0 && plannerUsage.CacheHitRate() >= handoffWarmPlannerHitRate &&
-					plannerReport.Stats.Turns == 1 && len(opts.Overflow) == 0 {
+					plannerReport.Stats.Turns == 1 && len(opts.Overflow) == 0 && effortAligned {
 					gate = nil
 				}
 				for i, direction := range directions {
@@ -1763,7 +1771,7 @@ func runDirectionReviewersWithCheckpoint(
 					wrapUp.MarkFinished(liveIdx)
 				}
 			}()
-			forceLowEffort := false
+			streamBreakerRetry := false
 
 			for attempt := 0; ; attempt++ {
 				slotPrio := priorityFanout
@@ -1792,7 +1800,7 @@ func runDirectionReviewersWithCheckpoint(
 					reports[i].Model = ""
 					slot.report(&reports[i])
 					effort := opts.stageEffort(slot.Effort, stageReviewer)
-					if forceLowEffort {
+					if streamBreakerRetry && !agent.EffortScopedCache(slot.Client, slot.Model) {
 						effort = capWorkerRetryEffort(effort)
 					}
 					obs.SetModel(slotMetricsModel(slot), effort, slot.spilled)
@@ -1871,8 +1879,8 @@ func runDirectionReviewersWithCheckpoint(
 				}
 				gateLease.release()
 				wrapUp.pauseForRetry(liveIdx)
-				if shouldStepDownWorkerRetryEffort(attemptErr) {
-					forceLowEffort = true
+				if isStreamBreakerRetry(attemptErr) {
+					streamBreakerRetry = true
 				}
 				if logger != nil {
 					logger.Log("worker_retry", map[string]any{
@@ -1880,7 +1888,7 @@ func runDirectionReviewersWithCheckpoint(
 						"max_retries":       opts.WorkerRetries,
 						"delay_ms":          delay.Milliseconds(),
 						"model":             slot.Name,
-						"effort_stepped_dn": forceLowEffort,
+						"effort_stepped_dn": streamBreakerRetry && !agent.EffortScopedCache(slot.Client, slot.Model),
 						"error":             llm.SanitizeErrorText(attemptErr.Error()),
 					})
 				}

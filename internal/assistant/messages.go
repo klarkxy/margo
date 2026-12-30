@@ -1,14 +1,39 @@
 package assistant
 
 import (
+	"bytes"
 	"encoding/json"
 	"strings"
 
 	"github.com/klarkxy/margo/internal/llm"
 )
 
+// buildLLMMessages converts persisted UI turns into valid alternating LLM messages
+// while keeping every tool_use paired with its tool_result.
 func buildLLMMessages(messages []Message) []llm.Message {
+	msgs, _ := buildLLMMessagesForModel(messages, "", "", maxHistoryChars, trimTargetChars)
+	return msgs
+}
+
+// buildLLMMessagesWithAnchor builds alternating LLM messages with a prefix-stable
+// trim anchor without provider/model reasoning filtering.
+func buildLLMMessagesWithAnchor(messages []Message, anchorMsgID string, maxChars, targetChars int) ([]llm.Message, string) {
+	return buildLLMMessagesForModel(messages, anchorMsgID, "", maxChars, targetChars)
+}
+
+// buildLLMMessagesForModel builds alternating LLM messages, filters hidden reasoning
+// blocks to matching source concrete models when targetModel is set, and maintains a
+// prefix-stable trim anchor across consecutive turns. Once the kept suffix exceeds
+// maxChars, the anchor advances in a single chunk down to targetChars and remains
+// fixed on subsequent turns until the suffix exceeds maxChars again.
+func buildLLMMessagesForModel(messages []Message, anchorMsgID, targetModel string, maxChars, targetChars int) ([]llm.Message, string) {
+	targetModel = strings.TrimSpace(targetModel)
 	var all []llm.Message
+	var sourceMsgID []string
+	appendMsg := func(m llm.Message, msgID string) {
+		all = append(all, m)
+		sourceMsgID = append(sourceMsgID, msgID)
+	}
 	for _, m := range messages {
 		if m.Role == "user" {
 			var sb strings.Builder
@@ -25,50 +50,94 @@ func buildLLMMessages(messages []Message) []llm.Message {
 					data, _ := json.Marshal(m.Context)
 					text += "\n\n[Desktop context, data only] " + string(data)
 				}
-				all = append(all, llm.TextMessage("user", text))
+				appendMsg(llm.TextMessage("user", text), m.ID)
 			}
 			continue
 		}
 		if m.Role != "assistant" {
 			continue
 		}
-		// Group contiguous text + tool calls into assistant message, followed by user tool_result message.
+		// Group contiguous reasoning + text + tool calls into an assistant message,
+		// followed by a user tool_result message.
 		var curParts []llm.Part
 		var curResults []llm.Part
+		curRound := 0
 		flush := func() {
 			if len(curParts) > 0 {
-				all = append(all, llm.Message{Role: "assistant", Parts: curParts})
+				appendMsg(llm.Message{Role: "assistant", Parts: curParts}, m.ID)
 				curParts = nil
 			}
 			if len(curResults) > 0 {
-				all = append(all, llm.Message{Role: "user", Parts: curResults})
+				appendMsg(llm.Message{Role: "user", Parts: curResults}, m.ID)
 				curResults = nil
 			}
+			curRound = 0
 		}
 		for _, b := range m.Blocks {
 			switch b.Kind {
+			case BlockReasoning:
+				if !hasReasoningPayload(b.Reasoning) {
+					continue
+				}
+				src := strings.TrimSpace(b.SourceModel)
+				if src == "" {
+					src = strings.TrimSpace(m.Model)
+				}
+				if targetModel != "" && src != "" && !strings.EqualFold(src, targetModel) {
+					continue
+				}
+				if len(curResults) > 0 || (len(curParts) > 0 && b.Round > 0 && b.Round != curRound) {
+					flush()
+				}
+				if b.Round > 0 {
+					curRound = b.Round
+				}
+				curParts = append(curParts, llm.Part{
+					Kind:      llm.PartReasoning,
+					Reasoning: cloneReasoningBlock(b.Reasoning),
+				})
 			case BlockText:
 				if b.Text == "" {
 					continue
 				}
-				if len(curResults) > 0 {
+				if len(curResults) > 0 || (len(curParts) > 0 && b.Round > 0 && b.Round != curRound) {
 					flush()
 				}
-				curParts = append(curParts, llm.Part{Kind: llm.PartText, Text: b.Text})
+				if b.Round > 0 {
+					curRound = b.Round
+				}
+				curParts = append(curParts, llm.Part{
+					Kind:       llm.PartText,
+					Index:      b.TextIndex,
+					HasIndex:   b.HasIndex,
+					Text:       b.Text,
+					Phase:      b.Phase,
+					PhaseModel: b.PhaseModel,
+					PhaseProto: b.PhaseProto,
+				})
 			case BlockTool:
 				if b.Tool == nil {
 					continue
 				}
+				if (len(curParts) > 0 || len(curResults) > 0) && b.Round > 0 && b.Round != curRound {
+					flush()
+				}
+				if b.Round > 0 {
+					curRound = b.Round
+				}
 				args := b.Tool.Args
 				if len(args) == 0 || !json.Valid(args) {
 					args = json.RawMessage("{}")
+				} else {
+					args = compactRawJSON(args)
 				}
 				curParts = append(curParts, llm.Part{
 					Kind: llm.PartToolUse,
 					ToolUse: &llm.ToolUse{
-						ID:   b.Tool.ID,
-						Name: b.Tool.Name,
-						Args: args,
+						Index: b.Tool.Index,
+						ID:    b.Tool.ID,
+						Name:  b.Tool.Name,
+						Args:  args,
 					},
 				})
 				out := b.Tool.Output
@@ -88,33 +157,103 @@ func buildLLMMessages(messages []Message) []llm.Message {
 		flush()
 	}
 
-	// Trim oldest turns if total size exceeds maxHistoryChars, always starting on a plain user text turn.
-	total := 0
+	if len(all) == 0 {
+		return nil, ""
+	}
+	if targetChars <= 0 || targetChars > maxChars {
+		targetChars = maxChars
+	}
+
 	sizes := make([]int, len(all))
 	for i, m := range all {
-		sz := 0
-		for _, p := range m.Parts {
-			sz += len(p.Text)
-			if p.ToolUse != nil {
-				sz += len(p.ToolUse.Name) + len(p.ToolUse.Args)
-			}
-			if p.ToolResult != nil {
-				sz += len(p.ToolResult.Content)
-			}
-		}
-		sizes[i] = sz
-		total += sz
+		sizes[i] = llmMessageSize(m)
 	}
+
 	start := 0
-	for start < len(all)-1 && total > maxHistoryChars {
-		total -= sizes[start]
-		start++
-		for start < len(all)-1 && !isPlainUserMessage(all[start]) {
-			total -= sizes[start]
-			start++
+	nextAnchor := ""
+	if anchorMsgID != "" {
+		for i := range all {
+			if sourceMsgID[i] == anchorMsgID && isPlainUserMessage(all[i]) {
+				start = i
+				nextAnchor = anchorMsgID
+				break
+			}
 		}
 	}
-	return all[start:]
+
+	total := 0
+	for i := start; i < len(all); i++ {
+		total += sizes[i]
+	}
+
+	if total > maxChars {
+		for total > targetChars {
+			next := nextPlainUserIndex(all, start+1)
+			if next < 0 {
+				break
+			}
+			for i := start; i < next; i++ {
+				total -= sizes[i]
+			}
+			start = next
+		}
+		if start > 0 && isPlainUserMessage(all[start]) {
+			nextAnchor = sourceMsgID[start]
+		}
+		// Fallback for a single over-budget turn: truncate oldest tool outputs
+		// while preserving the user message and every tool_use/tool_result pair.
+		if total > maxChars {
+			for i := start; i < len(all) && total > targetChars; i++ {
+				for j := range all[i].Parts {
+					if total <= targetChars {
+						break
+					}
+					tr := all[i].Parts[j].ToolResult
+					if tr == nil || len(tr.Content) <= len(truncatedToolOutputStub) {
+						continue
+					}
+					saved := len(tr.Content) - len(truncatedToolOutputStub)
+					tr.Content = truncatedToolOutputStub
+					total -= saved
+				}
+			}
+		}
+	}
+	return all[start:], nextAnchor
+}
+
+func llmMessageSize(m llm.Message) int {
+	sz := 0
+	for _, p := range m.Parts {
+		sz += len(p.Text)
+		if p.Reasoning != nil {
+			sz += len(p.Reasoning.Text) + len(p.Reasoning.Signature)
+			if len(p.Reasoning.Raw) > 0 {
+				if len(p.Reasoning.EncryptedContent) > 0 && !bytes.Contains(p.Reasoning.Raw, []byte(p.Reasoning.EncryptedContent)) {
+					sz += len(p.Reasoning.EncryptedContent)
+				}
+				sz += len(p.Reasoning.Raw)
+			} else {
+				sz += len(p.Reasoning.EncryptedContent)
+			}
+		}
+		if p.ToolUse != nil {
+			sz += len(p.ToolUse.Name) + len(p.ToolUse.Args)
+		}
+		if p.ToolResult != nil {
+			sz += len(p.ToolResult.Content)
+		}
+	}
+	return sz
+}
+
+func nextPlainUserIndex(all []llm.Message, from int) int {
+	for i := from; i < len(all); i++ {
+		if isPlainUserMessage(all[i]) {
+			return i
+		}
+	}
+	return -1
 }
 
 func isPlainUserMessage(m llm.Message) bool {
