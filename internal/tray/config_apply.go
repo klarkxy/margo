@@ -54,7 +54,7 @@ func (a *App) changeSetting(change func()) {
 // Track the original draft once per edit. Keep the working value current
 // for validation and conflict detection, but don't write a partially typed
 // duration, model limit or label. Enter and focus loss share one commit.
-func (a *App) settingInput(input *ui.TextInputElement, change func()) {
+func (a *App) settingInput(input *ui.TextInputElement, text *ui.Signal[string], value func() string, change func()) {
 	var edit *configEdit
 	finish := func() {
 		if edit == nil {
@@ -85,7 +85,13 @@ func (a *App) settingInput(input *ui.TextInputElement, change func()) {
 			a.post(finish)
 		}
 	})
-	input.OnSubmit(finish).OnFocusLeave(finish).OnChange(func() {
+	input.OnSubmit(finish).OnFocusLeave(finish)
+	// Undo and redo update the text signal without firing OnChange.
+	// Values mirrored from a service refresh already match the draft.
+	ui.Watch(text.Get, func(shown, _ string) {
+		if shown == value() {
+			return
+		}
 		if edit == nil || a.cfg.typing != edit {
 			if prev := a.cfg.typing; prev != nil && prev != edit && prev.epoch == a.snap.accountEpoch {
 				// Another input was unmounted before its deferred cleanup ran;

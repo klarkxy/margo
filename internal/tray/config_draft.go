@@ -221,7 +221,7 @@ func optText(a *App, key, label, help string, value *string, inherited string) {
 	fieldRow(label, help, func() {
 		input := ui.TextInput(sig).Placeholder(placeholder)
 		input.Key(key).Label(label).Style(grow1, s.MaxWidth(360))
-		a.settingInput(input, func() {
+		a.settingInput(input, sig, func() string { return *value }, func() {
 			*value = sig.Peek()
 			a.bump()
 		})
@@ -248,7 +248,7 @@ func optInt(a *App, key, label, help, unit string, value *int, inherited string)
 	fieldRow(label, help, func() {
 		input := ui.TextInput(sig).Placeholder(placeholder)
 		input.Key(key).Label(label).Style(s.Width(140))
-		a.settingInput(input, func() {
+		a.settingInput(input, sig, format, func() {
 			text := strings.TrimSpace(sig.Peek())
 			if text == "" {
 				*value = 0
