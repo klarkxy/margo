@@ -72,6 +72,7 @@ func TestRecheckRepairsCoverageInPlace(t *testing.T) {
 	}{
 		{"omitted", `{"rechecks":[{"id":"f1","status":"open"}]}`, false},
 		{"conflict", `{"rechecks":[{"id":"f1","status":"open"},{"id":"f2","status":"resolved"},{"id":"f2","status":"open"}]}`, false},
+		{"case-variant invalid status", `{"rechecks":[{"id":"f1","status":"open"},{"id":"f2","status":"open","Status":"pending"}]}`, false},
 		{"still missing", `{"rechecks":[{"id":"f1","status":"open"}]}`, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -494,5 +495,35 @@ func TestRecheckCheckpointOwnership(t *testing.T) {
 				t.Fatalf("lost prior evidence: %+v", got)
 			}
 		})
+	}
+}
+
+func TestRecheckTurnLimitDuringCoverageRepairRetries(t *testing.T) {
+	in := recheckOnlyInput(t)
+	in.Prior = append(in.Prior, source.PriorFinding{Finding: findingForTest("f2")})
+	// Exhaust 58 tool turns, then return incomplete rechecks on turns 59 and 60
+	// so turn 61 fails with agent.ErrTurnLimit during coverage repair.
+	responses := make([][]llm.Event, 0, 60)
+	for i := 0; i < 58; i++ {
+		responses = append(responses, wrapUpRead("r", llm.Usage{}))
+	}
+	responses = append(responses,
+		terminalEvents("", `{"rechecks":[{"id":"f1","status":"open"}]}`),
+		terminalEvents("", `{"rechecks":[{"id":"f1","status":"open"}]}`),
+	)
+	client := &sequenceStreamer{responses: responses}
+	res, err := Run(t.Context(), Options{
+		Input:           in,
+		Client:          client,
+		Model:           "fake",
+		Language:        "en",
+		RetryIncomplete: true,
+	})
+	var inc *IncompleteRetryableError
+	if !errors.As(err, &inc) || !slices.Equal(inc.FailedAgents, []string{"recheck"}) || !errors.Is(err, agent.ErrTurnLimit) {
+		t.Fatalf("turn-limit coverage repair not retryable: err=%v rechecks=%+v coverage=%+v", err, res.Rechecks, res.Coverage)
+	}
+	if len(res.Failures) != 1 || res.Coverage == nil || res.Coverage.RunFailure == nil || res.Coverage.RunFailure.Classification != store.FailureTurnLimit {
+		t.Fatalf("unexpected coverage failure: failures=%+v coverage=%+v", res.Failures, res.Coverage)
 	}
 }

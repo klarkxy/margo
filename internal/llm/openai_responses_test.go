@@ -1776,3 +1776,106 @@ func TestOpenAIResponsesInvalidValueAndIncludeErrorDoNotPoisonCache(t *testing.T
 		})
 	}
 }
+
+func TestOpenAIResponsesSplitsSharedReviewPrefix(t *testing.T) {
+	t.Run("splits L1+L2 from L3 task identically across roles and preserves multi-turn replay", func(t *testing.T) {
+		for _, l1Cache := range []bool{false, true} {
+			name := "survey_prefix"
+			if l1Cache {
+				name = "initial_prefix"
+			}
+			t.Run(name, func(t *testing.T) {
+				makeReq := func(task string, extra ...Message) Request {
+					msgs := []Message{{
+						Role: "user",
+						Parts: []Part{
+							{Kind: PartText, Text: "L1 repo rules\n", Cache: l1Cache},
+							{Kind: PartText, Text: "L2 change diff\n", Cache: true},
+							{Kind: PartText, Text: task},
+						},
+					}}
+					msgs = append(msgs, extra...)
+					return Request{
+						Model:     "gpt-5",
+						System:    "L0 system",
+						Effort:    "medium",
+						SessionID: "review-sess-1",
+						Tools:     []ToolDef{{Name: "read_file", Description: "read", Schema: json.RawMessage(`{"type":"object"}`)}},
+						Messages:  msgs,
+					}
+				}
+
+				reqA := makeReq("direction A task")
+				reqB := makeReq("conservative filter task")
+				bA := captureWireRequest(t, ProtocolOpenAIResponses, reqA)
+				bB := captureWireRequest(t, ProtocolOpenAIResponses, reqB)
+
+				// Original caller message slice must not be mutated.
+				if len(reqA.Messages) != 1 || len(reqA.Messages[0].Parts) != 3 || !reqA.Messages[0].Parts[1].Cache {
+					t.Fatalf("caller request mutated: %+v", reqA.Messages)
+				}
+
+				inA := bA["input"].([]any)
+				inB := bB["input"].([]any)
+				if len(inA) != 2 || len(inB) != 2 {
+					t.Fatalf("expected 2 split user messages, got lenA=%d lenB=%d", len(inA), len(inB))
+				}
+				rawA0, _ := json.Marshal(inA[0])
+				rawB0, _ := json.Marshal(inB[0])
+				if string(rawA0) != string(rawB0) {
+					t.Fatalf("shared L1+L2 user message drifted:\nA=%s\nB=%s", rawA0, rawB0)
+				}
+				firstParts := inA[0].(map[string]any)["content"].([]any)
+				taskParts := inA[1].(map[string]any)["content"].([]any)
+				if len(firstParts) != 2 || len(taskParts) != 1 {
+					t.Fatalf("unexpected part split: first=%d task=%d", len(firstParts), len(taskParts))
+				}
+				if taskParts[0].(map[string]any)["text"] != "direction A task" {
+					t.Fatalf("second user message text = %#v", taskParts[0])
+				}
+
+				// Multi-turn replay after split preserves inline encrypted_content and phase alignment.
+				reqTurn2 := makeReq("direction A task",
+					Message{
+						Role: "assistant",
+						Parts: []Part{
+							{Kind: PartReasoning, Reasoning: &ReasoningBlock{Index: 0, Protocol: ProtocolOpenAIResponses, Model: "gpt-5", EncryptedContent: "enc_1", Raw: json.RawMessage(`{"id":"rs_1","type":"reasoning","encrypted_content":"enc_1"}`)}},
+							{Kind: PartText, Index: 1, HasIndex: true, Text: "checking", Phase: "commentary", PhaseModel: "gpt-5", PhaseProto: ProtocolOpenAIResponses},
+							{Kind: PartToolUse, ToolUse: &ToolUse{Index: 2, ID: "call_1", Name: "read_file", Args: json.RawMessage(`{"path":"a.go"}`)}},
+						},
+					},
+					Message{
+						Role:  "user",
+						Parts: []Part{{Kind: PartToolResult, ToolResult: &ToolResult{ToolUseID: "call_1", Content: "file body"}}},
+					},
+				)
+				b2 := captureWireRequest(t, ProtocolOpenAIResponses, reqTurn2)
+				in2 := b2["input"].([]any)
+				if len(in2) != 6 {
+					t.Fatalf("turn 2 input len = %d, want 6 (L1+L2, L3, reasoning, commentary, call, output): %#v", len(in2), in2)
+				}
+				if in2[2].(map[string]any)["type"] != "reasoning" || in2[2].(map[string]any)["encrypted_content"] != "enc_1" {
+					t.Fatalf("turn 2 reasoning misaligned: %#v", in2[2])
+				}
+				if in2[3].(map[string]any)["phase"] != "commentary" {
+					t.Fatalf("turn 2 phase misaligned: %#v", in2[3])
+				}
+			})
+		}
+	})
+
+	t.Run("does not split unmarked, mixed, empty-task, or assistant messages", func(t *testing.T) {
+		for _, m := range []Message{
+			TextMessage("user", "task"),
+			{Role: "user", Parts: []Part{{Kind: PartText, Text: "L1"}, {Kind: PartText, Text: "L2"}, {Kind: PartText, Text: "task"}}},
+			{Role: "user", Parts: []Part{{Kind: PartText, Text: "L1"}, {Kind: PartText, Text: "L2", Cache: true}, {Kind: PartText, Text: ""}}},
+			{Role: "user", Parts: []Part{{Kind: PartText, Text: "L1"}, {Kind: PartText, Text: "L2", Cache: true}, {Kind: PartToolResult, ToolResult: &ToolResult{ToolUseID: "c1", Content: "ok"}}}},
+			{Role: "assistant", Parts: []Part{{Kind: PartText, Text: "a"}, {Kind: PartText, Text: "b", Cache: true}, {Kind: PartText, Text: "c"}}},
+		} {
+			got := splitResponsesReviewPrefix([]Message{m})
+			if len(got) != 1 {
+				t.Fatalf("unexpectedly split message %+v into %d messages", m, len(got))
+			}
+		}
+	})
+}
