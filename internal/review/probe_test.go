@@ -468,7 +468,7 @@ func TestOverflowSpillAdmitsProbeAtomicallyAndFallsBackWhenClaimedByPeer(t *test
 		}
 	})
 
-	t.Run("reopened live breaker stops waiting sibling without second probe request", func(t *testing.T) {
+	t.Run("reopened live breaker stops all waiting siblings without second probe request", func(t *testing.T) {
 		ctrl := newFakeProbeController()
 		ctrl.setHalfOpen("p1/flaky", 5)
 		ctx := WithEndpointProbe(t.Context(), ctrl.forAttempt("att-1"))
@@ -479,24 +479,29 @@ func TestOverflowSpillAdmitsProbeAtomicallyAndFallsBackWhenClaimedByPeer(t *test
 		if err != nil {
 			t.Fatalf("worker 1 AcquireTurn: %v", err)
 		}
-		w2ErrCh := make(chan error, 1)
-		go func() {
-			_, err := gate.AcquireTurn(ctx, "p1/flaky")
-			w2ErrCh <- err
-		}()
-		time.Sleep(25 * time.Millisecond)
+		const waiters = 4
+		errCh := make(chan error, waiters)
+		for range waiters {
+			go func() {
+				_, werr := gate.AcquireTurn(ctx, "p1/flaky")
+				errCh <- werr
+			}()
+		}
+		time.Sleep(30 * time.Millisecond)
 
 		// Simulate live 429/quota re-opening the breaker before worker 1 releases unvalidated.
 		ctrl.setOpen("p1/flaky", 6)
 		rel1(false)
 
-		select {
-		case err := <-w2ErrCh:
-			if !errors.Is(err, ErrEndpointProbeBlocked) {
-				t.Fatalf("waiting sibling error = %v, want ErrEndpointProbeBlocked", err)
+		for i := range waiters {
+			select {
+			case err := <-errCh:
+				if !errors.Is(err, ErrEndpointProbeBlocked) {
+					t.Fatalf("waiting sibling %d error = %v, want ErrEndpointProbeBlocked", i+1, err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatalf("waiting sibling %d did not wake after breaker reopened", i+1)
 			}
-		case <-time.After(3 * time.Second):
-			t.Fatal("waiting sibling did not wake after breaker reopened")
 		}
 	})
 

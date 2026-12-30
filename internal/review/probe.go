@@ -57,6 +57,7 @@ func EndpointProbeFromContext(ctx context.Context) *EndpointProbeGate {
 type endpointProbeState struct {
 	admitted     bool
 	probing      bool
+	blocked      bool
 	generation   uint64
 	leaseGen     uint64
 	validated    bool
@@ -124,6 +125,7 @@ func (g *EndpointProbeGate) Admit(endpoint string) EndpointAdmission {
 		g.states[ep] = st
 	}
 	st.admitted = true
+	st.blocked = false
 	st.generation = adm.Generation
 	leaseGen := adm.LeaseGeneration
 	if leaseGen == 0 {
@@ -232,6 +234,10 @@ func (g *EndpointProbeGate) AcquireTurn(ctx context.Context, endpoint string) (f
 	for {
 		g.mu.Lock()
 		st := g.states[ep]
+		if st != nil && st.blocked {
+			g.mu.Unlock()
+			return nil, &EndpointError{Endpoint: ep, Err: ErrEndpointProbeBlocked}
+		}
 		if st == nil || !st.probing {
 			needReport := st != nil && st.admitted && (!st.validated || st.validatedGen != st.generation)
 			var gen uint64
@@ -281,7 +287,9 @@ func (g *EndpointProbeGate) AcquireTurn(ctx context.Context, endpoint string) (f
 			if !adm.Allowed {
 				g.mu.Lock()
 				if cur := g.states[ep]; cur != nil {
+					cur.blocked = true
 					cur.probing = false
+					cur.leaseGen = 0
 					if cur.waitCh != nil {
 						close(cur.waitCh)
 						cur.waitCh = nil
@@ -296,6 +304,7 @@ func (g *EndpointProbeGate) AcquireTurn(ctx context.Context, endpoint string) (f
 				cur = &endpointProbeState{admitted: true}
 				g.states[ep] = cur
 			}
+			cur.blocked = false
 			cur.generation = adm.Generation
 			leaseGen := adm.LeaseGeneration
 			if leaseGen == 0 {
