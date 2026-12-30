@@ -561,6 +561,10 @@ func (e *Engine) healthyKey(key string) bool {
 	return e.breakers.IsHealthy(key, e.clock.Now())
 }
 
+func (e *Engine) healthyKeyForAttempt(key, attemptID string) bool {
+	return e.breakers.IsAvailableFor(key, attemptID, e.clock.Now())
+}
+
 func (e *Engine) recordEndpointAuth(key string, success bool) {
 	if e.breakers.RecordAuth(key, success, e.clock.Now()) {
 		e.send(func() { e.decideAndDispatch(nil) })

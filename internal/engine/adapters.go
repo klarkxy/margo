@@ -37,6 +37,7 @@ type RunnerExecutor struct {
 	// Only engine-owned hooks consume private breaker keys. Callers
 	// supplying either hook continue to receive canonical model names.
 	engineHealth, engineFailover bool
+	healthyAttempt               func(key, attemptID string) bool
 }
 
 func (x *RunnerExecutor) bindEngine(e *Engine) {
@@ -44,7 +45,7 @@ func (x *RunnerExecutor) bindEngine(e *Engine) {
 		x.Pool = e.pool
 	}
 	if x.IsEndpointHealthy == nil {
-		x.IsEndpointHealthy, x.engineHealth = e.healthyKey, true
+		x.IsEndpointHealthy, x.healthyAttempt, x.engineHealth = e.healthyKey, e.healthyKeyForAttempt, true
 	}
 	if x.OnFailover == nil {
 		x.OnFailover, x.engineFailover = e.recordFailureForKey, true
@@ -60,7 +61,12 @@ func (x RunnerExecutor) bindEndpoints(deps *runner.Deps) {
 		return store.CanonicalModelEndpoint(cfg, name)
 	}
 	if x.IsEndpointHealthy != nil {
-		deps.IsEndpointHealthy = func(name string) bool { return x.IsEndpointHealthy(key(name, x.engineHealth)) }
+		if x.engineHealth && x.healthyAttempt != nil && deps.AttemptID != "" {
+			attemptID := deps.AttemptID
+			deps.IsEndpointHealthy = func(name string) bool { return x.healthyAttempt(key(name, true), attemptID) }
+		} else {
+			deps.IsEndpointHealthy = func(name string) bool { return x.IsEndpointHealthy(key(name, x.engineHealth)) }
+		}
 	}
 	if x.OnFailover != nil {
 		deps.OnFailover = func(name string, err error) { x.OnFailover(key(name, x.engineFailover), err) }

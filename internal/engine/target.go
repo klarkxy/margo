@@ -165,6 +165,9 @@ func (e *Engine) dispatchRechecks(keys []state.PRKey, now time.Time) {
 					continue
 				}
 			}
+			if e.breakerProbeBlocksPR(pr, now) {
+				break
+			}
 			lane := e.pool.TryReserveLane(e.admissionEndpointsForPR(pr)...)
 			if lane == nil {
 				break

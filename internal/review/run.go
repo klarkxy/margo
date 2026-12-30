@@ -75,6 +75,7 @@ type Options struct {
 	metrics        *MetricsCollector
 	scaleBudget    reviewScaleBudget
 	budgetTracker  *softBudgetTracker
+	passTracker    *passEndpointTracker
 }
 
 type Failure struct {
@@ -563,6 +564,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	}
 	result := Result{LogDir: artifacts.Dir, Excluded: initialExcluded}
 
+	opts.passTracker = newPassEndpointTracker(opts.checkpointEndpoint(), opts.canFailover)
 	gate := newLaunchGateForIdle(opts.IdleTimeout)
 	recheckCh := make(chan recheckOutcome, 1)
 	recheckStarted := false
@@ -1096,7 +1098,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		var breakerStopped []string
 		for _, outcome := range reviewers {
 			var breakerErr *llm.StreamBreakerError
-			if outcome.err != nil && errors.As(outcome.err, &breakerErr) {
+			if outcome.err != nil && !errors.As(outcome.err, new(*endpointTrippedError)) && errors.As(outcome.err, &breakerErr) {
 				label := outcome.agentName
 				if outcome.direction != "" {
 					label = fmt.Sprintf("%s (%s)", outcome.agentName, outcome.direction)
@@ -1775,6 +1777,14 @@ func runDirectionReviewersWithCheckpoint(
 			streamBreakerRetry := false
 
 			for attempt := 0; ; attempt++ {
+				if trippedErr := opts.passTracker.trippedError(opts.checkpointEndpoint()); trippedErr != nil {
+					if retryErr != nil {
+						fail(fmt.Errorf("direction %d: %w", k, retryErr))
+					} else {
+						fail(fmt.Errorf("direction %d: %w", k, trippedErr))
+					}
+					return
+				}
 				slotPrio := priorityFanout
 				if attempt == 0 && gateLease.isLeader {
 					slotPrio = priorityCritical
@@ -1786,6 +1796,15 @@ func runDirectionReviewersWithCheckpoint(
 					fail(fmt.Errorf("direction %d: %w", k, err))
 					return
 				}
+				if trippedErr := opts.passTracker.trippedError(slot.Name); trippedErr != nil {
+					slot.release()
+					errToReport := slot.wrap(trippedErr)
+					if retryErr != nil {
+						errToReport = retryErr
+					}
+					fail(fmt.Errorf("direction %d: %w", k, errToReport))
+					return
+				}
 				if retryErr != nil && !workerRetryFits(ctx, 0) {
 					slot.release()
 					fail(fmt.Errorf("direction %d: %w", k, retryErr))
@@ -1793,6 +1812,7 @@ func runDirectionReviewersWithCheckpoint(
 				}
 				wrapUpEntered = true
 				var timing workerTurnTiming
+				slotName := slot.Name
 
 				found, res, attemptErr := func() ([]finding.Candidate, agent.Result, error) {
 					defer slot.release()
@@ -1840,7 +1860,12 @@ func runDirectionReviewersWithCheckpoint(
 						CanFailover:           opts.canFailover,
 						Logger:                logger,
 						Observer:              agentObserverInterface(obs),
-						OnLiveEvent:           timing.observe(onDirLiveEvent),
+						OnLiveEvent: timing.observe(func(ev agent.LiveEvent) {
+							if ev.Kind == agent.LiveEventTurnDone {
+								opts.passTracker.recordSuccess(slotName)
+							}
+							onDirLiveEvent(ev)
+						}),
 						OnToolResults: func([]llm.Message, []*llm.ToolUse, []llm.Part) {
 							wrapUp.afterTools(liveIdx, timing.slowest)
 						},
@@ -1871,6 +1896,7 @@ func runDirectionReviewersWithCheckpoint(
 					return found, res, nil
 				}()
 				if attemptErr == nil {
+					opts.passTracker.recordSuccess(slot.Name)
 					for j := range found {
 						found[j].Group = k
 					}
@@ -1882,13 +1908,21 @@ func runDirectionReviewersWithCheckpoint(
 					return
 				}
 
+				tripped := opts.passTracker.recordFailure(slot.Name, name, attemptErr)
 				delay, retry := shouldRetryWorkerInPass(ctx, opts, slot, attemptErr, res.Stats, attempt+1)
 				retryErr = slot.wrap(attemptErr)
-				if !retry || timing.stalled(attemptErr, slot.IdleTimeout) {
+				if tripped || !retry || timing.stalled(attemptErr, slot.IdleTimeout) {
+					if !tripped && ctx.Err() == nil && !slot.spilled {
+						gateLease.handoff()
+					}
 					fail(fmt.Errorf("direction %d: %w", k, retryErr))
 					return
 				}
-				gateLease.release()
+				if !slot.spilled {
+					gateLease.handoff()
+				} else {
+					gateLease.release()
+				}
 				wrapUp.pauseForRetry(liveIdx)
 				if isStreamBreakerRetry(attemptErr) {
 					streamBreakerRetry = true
@@ -1904,8 +1938,12 @@ func runDirectionReviewersWithCheckpoint(
 					})
 				}
 				liveWorker.Retrying(attempt+1, opts.WorkerRetries, delay, attemptErr)
-				if waitErr := waitWorkerRetry(ctx, delay); waitErr != nil {
-					fail(fmt.Errorf("direction %d: %w", k, waitErr))
+				if waitErr, aborted := waitWorkerRetryOrAbort(ctx, delay, opts.passTracker.trippedCh(slot.Name)); waitErr != nil || aborted {
+					if waitErr != nil {
+						fail(fmt.Errorf("direction %d: %w", k, waitErr))
+					} else {
+						fail(fmt.Errorf("direction %d: %w", k, retryErr))
+					}
 					return
 				}
 				liveWorker.Requeued(attempt+1, opts.WorkerRetries, opts.checkpointEndpoint())

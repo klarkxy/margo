@@ -557,7 +557,17 @@ func runRecheckWithCheckpoint(
 		required = prior
 	}
 
+	onRecheckLiveEvent := wrapLiveEventWithBudget(liveWorker.OnAgentEvent, opts.budgetTracker)
+
 	for attempt := 0; ; attempt++ {
+		if trippedErr := opts.passTracker.trippedError(opts.checkpointEndpoint()); trippedErr != nil {
+			if retryErr != nil {
+				finish(retryErr)
+			} else {
+				finish(trippedErr)
+			}
+			return out
+		}
 		slotPrio := priorityFanout
 		if attempt == 0 && gateLease.isLeader {
 			slotPrio = priorityCritical
@@ -567,6 +577,16 @@ func runRecheckWithCheckpoint(
 		obs.RecordQueueWait(time.Since(slotStart))
 		if err != nil {
 			finish(err)
+			return out
+		}
+		if trippedErr := opts.passTracker.trippedError(slot.Name); trippedErr != nil {
+			slot.release()
+			errToReport := slot.wrap(trippedErr)
+			if retryErr != nil {
+				errToReport = retryErr
+			}
+			slot = agentSlot{}
+			finish(errToReport)
 			return out
 		}
 
@@ -579,6 +599,7 @@ func runRecheckWithCheckpoint(
 		}
 
 		var timing workerTurnTiming
+		slotName := slot.Name
 		out.rechecks = nil
 		attemptErr := func() error {
 			defer slot.release()
@@ -627,15 +648,20 @@ func runRecheckWithCheckpoint(
 					fileReader.recordToolResults(prior, calls, results)
 					wrapUp.afterTools(0, timing.slowest)
 				},
-				MaxTurns:        60,
-				ContextWindow:   slot.ContextWindow,
-				ToolOutputCap:   reviewToolOutputCap,
-				TurnOutputCap:   reviewTurnOutputCap,
-				IdleTimeout:     slot.IdleTimeout,
-				CanFailover:     opts.canFailover,
-				Logger:          logger,
-				Observer:        agentObserverInterface(obs),
-				OnLiveEvent:     timing.observe(wrapLiveEventWithBudget(liveWorker.OnAgentEvent, opts.budgetTracker)),
+				MaxTurns:      60,
+				ContextWindow: slot.ContextWindow,
+				ToolOutputCap: reviewToolOutputCap,
+				TurnOutputCap: reviewTurnOutputCap,
+				IdleTimeout:   slot.IdleTimeout,
+				CanFailover:   opts.canFailover,
+				Logger:        logger,
+				Observer:      agentObserverInterface(obs),
+				OnLiveEvent: timing.observe(func(ev agent.LiveEvent) {
+					if ev.Kind == agent.LiveEventTurnDone {
+						opts.passTracker.recordSuccess(slotName)
+					}
+					onRecheckLiveEvent(ev)
+				}),
 				History:         history,
 				OnFirstResponse: onFirstResponse,
 			}
@@ -739,18 +765,27 @@ func runRecheckWithCheckpoint(
 			return nil
 		}()
 		if attemptErr == nil {
+			opts.passTracker.recordSuccess(slot.Name)
 			out.report = report
 			cp.recordRecheckDone(out.rechecks, report)
 			return out
 		}
 
+		tripped := opts.passTracker.recordFailure(slot.Name, "recheck", attemptErr)
 		delay, retry := shouldRetryWorkerInPass(ctx, opts, slot, attemptErr, report.Stats, attempt+1)
-		if !retry || timing.stalled(attemptErr, slot.IdleTimeout) {
+		if tripped || !retry || timing.stalled(attemptErr, slot.IdleTimeout) {
+			if !tripped && ctx.Err() == nil && !slot.spilled {
+				gateLease.handoff()
+			}
 			finish(attemptErr)
 			return out
 		}
 		retryErr = slot.wrap(attemptErr)
-		gateLease.release()
+		if !slot.spilled {
+			gateLease.handoff()
+		} else {
+			gateLease.release()
+		}
 		wrapUp.pauseForRetry(0)
 		if ownsTurn {
 			resetFailedRecheck(cp, attemptErr, report.Stats)
@@ -769,9 +804,14 @@ func runRecheckWithCheckpoint(
 			})
 		}
 		liveWorker.Retrying(attempt+1, opts.WorkerRetries, delay, attemptErr)
+		trippedCh := opts.passTracker.trippedCh(slot.Name)
 		slot = agentSlot{}
-		if waitErr := waitWorkerRetry(ctx, delay); waitErr != nil {
-			finish(waitErr)
+		if waitErr, aborted := waitWorkerRetryOrAbort(ctx, delay, trippedCh); waitErr != nil || aborted {
+			if waitErr != nil {
+				finish(waitErr)
+			} else {
+				finish(retryErr)
+			}
 			return out
 		}
 		liveWorker.Requeued(attempt+1, opts.WorkerRetries, opts.checkpointEndpoint())

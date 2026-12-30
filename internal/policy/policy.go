@@ -1057,12 +1057,15 @@ const (
 	DefaultRateLimitCooldown = 2 * time.Minute
 	MinRateLimitCooldown     = 30 * time.Second
 	MaxRateLimitCooldown     = 10 * time.Minute
+	MaxBreakerCooldown       = 30 * time.Minute
+	breakerEscalationReset   = time.Hour
 )
 
 type Breaker struct {
 	Threshold         int
 	Window            time.Duration
 	Cooldown          time.Duration
+	MaxCooldown       time.Duration
 	QuotaCooldown     time.Duration
 	RateLimitCooldown time.Duration
 
@@ -1073,7 +1076,11 @@ type Breaker struct {
 	lastFailure   time.Time
 	open          bool
 	openUntil     time.Time
+	tripCooldown  time.Duration
 	cooldownUntil time.Time
+	halfOpen      bool
+	authHalfOpen  bool
+	probeID       string
 }
 
 func NewBreaker() *Breaker {
@@ -1081,6 +1088,7 @@ func NewBreaker() *Breaker {
 		Threshold:         3,
 		Window:            10 * time.Minute,
 		Cooldown:          5 * time.Minute,
+		MaxCooldown:       MaxBreakerCooldown,
 		QuotaCooldown:     DefaultQuotaCooldown,
 		RateLimitCooldown: DefaultRateLimitCooldown,
 	}
@@ -1091,7 +1099,12 @@ func (b *Breaker) resetFailures() {
 	b.lastFailure = time.Time{}
 	b.open = false
 	b.openUntil = time.Time{}
+	b.tripCooldown = 0
 	b.cooldownUntil = time.Time{}
+	b.halfOpen = false
+	if !b.authHalfOpen {
+		b.probeID = ""
+	}
 }
 
 func (b *Breaker) Record(class ErrorClass, at time.Time) {
@@ -1107,6 +1120,8 @@ func (b *Breaker) Record(class ErrorClass, at time.Time) {
 		}
 		b.lastFailure = at
 		b.open = true
+		b.halfOpen = true
+		b.probeID = ""
 		if until := at.Add(cd); until.After(b.openUntil) {
 			b.openUntil = until
 		}
@@ -1125,9 +1140,31 @@ func (b *Breaker) Record(class ErrorClass, at time.Time) {
 		}
 	}
 	b.failures = kept
-	if b.Threshold > 0 && len(b.failures) >= b.Threshold {
+	base := b.Cooldown
+	maxCD := b.MaxCooldown
+	if maxCD <= 0 {
+		maxCD = max(base, MaxBreakerCooldown)
+	} else if maxCD < base {
+		maxCD = base
+	}
+	if b.tripCooldown > 0 && !b.openUntil.IsZero() && at.Sub(b.openUntil) >= breakerEscalationReset {
+		b.tripCooldown = 0
+	}
+	// A failure after a prior transient trip's cooldown expired (without any
+	// intervening recovery) immediately re-opens with doubled cooldown up to
+	// MaxCooldown. Concurrent failures while still open extend without doubling.
+	reopenAfterCooldown := b.tripCooldown > 0 && !b.openUntil.IsZero() && !at.Before(b.openUntil)
+	if reopenAfterCooldown || (b.Threshold > 0 && len(b.failures) >= b.Threshold) {
+		switch {
+		case reopenAfterCooldown:
+			b.tripCooldown = min(maxCD, max(base, 2*b.tripCooldown))
+		case b.tripCooldown == 0:
+			b.tripCooldown = base
+		}
 		b.open = true
-		if until := at.Add(b.Cooldown); until.After(b.openUntil) {
+		b.halfOpen = true
+		b.probeID = ""
+		if until := at.Add(b.tripCooldown); until.After(b.openUntil) {
 			b.openUntil = until
 		}
 	}
@@ -1247,8 +1284,24 @@ func (b *Breaker) RecordRateLimit(at time.Time, retryAfter time.Duration) {
 func (b *Breaker) recordRateLimitUntil(at, until time.Time) {
 	if until.After(at) && until.After(b.cooldownUntil) {
 		b.cooldownUntil = until
+		b.halfOpen = true
+		b.probeID = ""
 	}
 	b.Record(ErrClassProviderTransient, at)
+}
+
+func (b *Breaker) needsProbe(now time.Time) bool {
+	return (b.halfOpen || b.authHalfOpen) && b.OpenUntil(now).IsZero()
+}
+
+func (b *Breaker) isAvailableFor(attemptID string, now time.Time) bool {
+	if !b.OpenUntil(now).IsZero() {
+		return false
+	}
+	if b.needsProbe(now) && b.probeID != "" && (attemptID == "" || b.probeID != attemptID) {
+		return false
+	}
+	return true
 }
 
 func (b *Breaker) OpenUntil(now time.Time) time.Time {
@@ -1353,6 +1406,8 @@ func (s *BreakerSet) RecordError(endpoint string, err error, class ErrorClass, a
 	// worker's independent rejection on this endpoint.
 	if limits.quotaUntil.After(at) && limits.quotaUntil.After(b.cooldownUntil) {
 		b.cooldownUntil = limits.quotaUntil
+		b.halfOpen = true
+		b.probeID = ""
 	}
 	if limits.undatedQuota || class == ErrClassProviderQuota && limits.quotaUntil.IsZero() {
 		b.Record(ErrClassProviderQuota, at)
@@ -1389,6 +1444,94 @@ func (s *BreakerSet) OpenUntil(endpoint string, now time.Time) time.Time {
 
 func (s *BreakerSet) IsHealthy(endpoint string, now time.Time) bool {
 	return s.OpenUntil(endpoint, now).IsZero()
+}
+
+// IsAvailableFor reports whether endpoint is closed and not currently gated
+// by another attempt's half-open recovery probe.
+func (s *BreakerSet) IsAvailableFor(endpoint, attemptID string, now time.Time) bool {
+	if s == nil {
+		return true
+	}
+	key := normalizeEndpointKey(endpoint)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, ok := s.breakers[key]
+	if !ok {
+		return true
+	}
+	return b.isAvailableFor(attemptID, now)
+}
+
+// ProbeBlockedForCandidates reports whether at least one candidate has exited
+// cooldown into half-open probing and every non-open candidate is currently
+// claimed by an active probe.
+func (s *BreakerSet) ProbeBlockedForCandidates(endpoints []string, now time.Time) bool {
+	if s == nil {
+		return false
+	}
+	if len(endpoints) == 0 {
+		endpoints = []string{""}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	probing := false
+	for _, ep := range endpoints {
+		b, ok := s.breakers[normalizeEndpointKey(ep)]
+		if !ok {
+			return false
+		}
+		if !b.OpenUntil(now).IsZero() {
+			continue
+		}
+		if b.needsProbe(now) && b.probeID != "" {
+			probing = true
+			continue
+		}
+		return false
+	}
+	return probing
+}
+
+// ClaimProbes reserves half-open probe slots on candidate endpoints whose
+// cooldown has elapsed and that do not already have an active probe.
+func (s *BreakerSet) ClaimProbes(endpoints []string, attemptID string, now time.Time) bool {
+	if s == nil || attemptID == "" {
+		return false
+	}
+	if len(endpoints) == 0 {
+		endpoints = []string{""}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	claimed := false
+	for _, ep := range endpoints {
+		b, ok := s.breakers[normalizeEndpointKey(ep)]
+		if !ok {
+			continue
+		}
+		if b.needsProbe(now) && b.probeID == "" {
+			b.probeID = attemptID
+			claimed = true
+		}
+	}
+	return claimed
+}
+
+// ReleaseProbe releases every half-open probe reservation owned by attemptID.
+func (s *BreakerSet) ReleaseProbe(attemptID string) bool {
+	if s == nil || attemptID == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	released := false
+	for _, b := range s.breakers {
+		if b.probeID == attemptID {
+			b.probeID = ""
+			released = true
+		}
+	}
+	return released
 }
 
 // OpenUntilForCandidates returns zero if at least one candidate endpoint is

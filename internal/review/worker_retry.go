@@ -64,6 +64,12 @@ func workerRetryMinBudget() time.Duration {
 	return workerRetryMinRemaining
 }
 
+func workerRetryMaxWait() time.Duration {
+	workerRetryMu.RLock()
+	defer workerRetryMu.RUnlock()
+	return workerRetryMaxDelay
+}
+
 // A resumed checkpoint and a failed turn both contribute to Stats.Turns.
 // Only a live TurnDone proves progress in this worker attempt.
 type workerTurnTiming struct {
@@ -195,19 +201,33 @@ func shouldRetryWorkerInPass(ctx context.Context, opts Options, slot agentSlot, 
 }
 
 func waitWorkerRetry(ctx context.Context, delay time.Duration) error {
+	err, _ := waitWorkerRetryOrAbort(ctx, delay, nil)
+	return err
+}
+
+func waitWorkerRetryOrAbort(ctx context.Context, delay time.Duration, abort <-chan struct{}) (error, bool) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return err, false
+	}
+	if abort != nil {
+		select {
+		case <-abort:
+			return nil, true
+		default:
+		}
 	}
 	if delay <= 0 {
-		return nil
+		return nil, false
 	}
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
-		return ctx.Err()
+		return ctx.Err(), false
+	case <-abort:
+		return nil, true
 	case <-timer.C:
-		return nil
+		return nil, false
 	}
 }
 
