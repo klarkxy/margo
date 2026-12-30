@@ -142,10 +142,12 @@ func (a *App) proposalCurrent(p *saveProposal) bool {
 
 func restoreScope(dst *store.Config, src store.Config) {
 	saved := cloneConfig(src)
+	dst.GitHub.User = saved.GitHub.User
 	dst.Watch.Owners = saved.Watch.Owners
 	dst.Watch.IncludeForks = saved.Watch.IncludeForks
 	dst.Watch.AutoPost = saved.Watch.AutoPost
 	dst.Watch.Authors = saved.Watch.Authors
+	dst.Watch.Who = saved.Watch.Who
 	dst.Repos = saved.Repos
 	dst.Routes = saved.Routes
 	dst.People = saved.People

@@ -330,13 +330,16 @@ func TestReconnectReconfirmCancelRevertsScopeExpansion(t *testing.T) {
 	if !a.cfg.reconfirm || a.cfg.rollback != nil {
 		t.Fatalf("expected reconfirm=true and cleared rollback after reconnect")
 	}
+	// A second scope edit made during reconfirm must not become the rollback
+	// baseline for the pre-reconnect AutoPost expansion.
+	a.changeSetting(func() { a.cfg.work.Watch.IncludeForks = true })
 	a.navigate(PageSettings)
 	tt := openTester(t, a.View, 1180, 760, ui.TesterOptions{})
 	click(t, tt, a.T("cfg.applyPending"))
 	framesUntil(t, tt, func() bool { return a.cfg.confirm != nil })
 	settleFrames(tt)
 	click(t, tt, a.T("common.cancel"))
-	if a.cfg.work.Watch.AutoPost || a.cfg.work.Timeout != "19m" {
-		t.Fatalf("cancel after reconfirm failed to revert scope or lost timeout: auto=%v timeout=%q", a.cfg.work.Watch.AutoPost, a.cfg.work.Timeout)
+	if a.cfg.work.Watch.AutoPost || a.cfg.work.Watch.IncludeForks || a.cfg.work.Timeout != "19m" {
+		t.Fatalf("cancel after reconfirm failed to revert scope or lost timeout: auto=%v forks=%v timeout=%q", a.cfg.work.Watch.AutoPost, a.cfg.work.Watch.IncludeForks, a.cfg.work.Timeout)
 	}
 }

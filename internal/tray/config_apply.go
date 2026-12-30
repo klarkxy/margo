@@ -26,7 +26,8 @@ func (a *App) matchesEdit(edit *configEdit) bool {
 func (a *App) recordScopeRollback(before *configEdit) {
 	// Edits coalesced during preview share one confirmation. A second
 	// expansion must not become the rollback point for the first one.
-	if a.cfg.rollback == nil && affectsScope(before.work, a.cfg.work) && a.cfg.work.AnyAutoPostEnabled() {
+	// During reconfirm, the confirmation baseline is d.base (rebuilt on apply).
+	if !a.cfg.reconfirm && a.cfg.rollback == nil && affectsScope(before.work, a.cfg.work) && a.cfg.work.AnyAutoPostEnabled() {
 		a.cfg.rollback = before
 	}
 }
@@ -143,18 +144,9 @@ func (a *App) advanceEditors(p saveProposal, saved api.ConfigSnapshot, stop bool
 	}
 	if (r.rule.edit || r.rule.person) && r.rule.rev == p.revision {
 		// An emergency stop disables auto-post on saved rules; keep an open
-		// rule editor pinned to the old revision if its draft or saved rule
-		// had auto-post enabled so submitting cannot silently re-introduce it.
-		ruleStopConflict := false
-		if stop && r.rule.edit {
-			if r.rule.draft.AutoPost != nil && *r.rule.draft.AutoPost {
-				ruleStopConflict = true
-			} else if i := r.rule.index; i >= 0 && i < len(a.cfg.base.Routes) && i < len(saved.Config.Routes) &&
-				!reflect.DeepEqual(a.cfg.base.Routes[i].AutoPost, saved.Config.Routes[i].AutoPost) {
-				ruleStopConflict = true
-			}
-		}
-		if !ruleStopConflict {
+		// rule editor pinned to the old revision only if its own draft still
+		// carries AutoPost=true (never by positional index into base.Routes).
+		if !(stop && r.rule.edit && r.rule.draft.AutoPost != nil && *r.rule.draft.AutoPost) {
 			r.rule.rev = saved.Revision
 		}
 	}

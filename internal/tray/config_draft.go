@@ -159,7 +159,7 @@ func (a *App) saveBar() {
 					return a.T("common.retry")
 				}, func() {
 					if a.configReady() && !a.snap.accountPending {
-						if d.reconfirm && d.rollback == nil && affectsScope(d.base, d.work) && d.work.AnyAutoPostEnabled() {
+						if d.reconfirm && affectsScope(d.base, d.work) && d.work.AnyAutoPostEnabled() {
 							d.rollback = &configEdit{work: cloneConfig(d.base), epoch: a.snap.accountEpoch}
 						}
 						d.reconfirm = false
