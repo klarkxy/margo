@@ -509,3 +509,29 @@ func TestConfigValidateReportsInheritMigrationNoticeOnFirstRun(t *testing.T) {
 		t.Fatalf("validation rewrote the file: %v", err)
 	}
 }
+
+func TestConfigValidateReportsDuplicateKeyOnceWithPath(t *testing.T) {
+	isolateConfigTest(t)
+	writeTestConfig(t, `{"model":"gateway/a","MODEL":"gateway/b"}`)
+	var code int
+	out := captureStdout(t, func() { code = runConfig([]string{"validate", "--json"}) })
+	if code == 0 {
+		t.Fatalf("expected non-zero exit for duplicate key, got %s", out)
+	}
+	var got struct {
+		Valid    bool `json:"valid"`
+		Problems []struct {
+			Path    string `json:"path"`
+			Message string `json:"message"`
+		} `json:"problems"`
+	}
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("json %q: %v", out, err)
+	}
+	if got.Valid || len(got.Problems) != 1 {
+		t.Fatalf("expected single duplicate-key problem, got %+v", got)
+	}
+	if got.Problems[0].Path != "model" || got.Problems[0].Message != "duplicate config key at model" {
+		t.Fatalf("unexpected problem: %+v", got.Problems[0])
+	}
+}
