@@ -2,6 +2,7 @@ package review
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"iter"
@@ -269,13 +270,48 @@ func TestReviewerCustomIntervalAcrossResume(t *testing.T) {
 		t.Fatalf("expected 11 reminders up to turn 46, got %d", got)
 	}
 	next, res := wrapUpAttempt(t, opts, wrapUpRead("read-47", llm.Usage{}), terminalEvents("", `{"findings":[]}`))
-	if hintCount(next[0], reviewerTurnMessage) != 0 || hintCount(next[1], reviewerTurnMessage) != 1 || next[1].ToolChoice == llm.ToolChoiceNone {
-		t.Fatal("expected only the turn 47 reminder after resume")
+	gotJSON, err := json.Marshal(next[0].Messages)
+	if err != nil {
+		t.Fatalf("marshal resumed messages: %v", err)
+	}
+	wantJSON, err := json.Marshal(first[len(first)-1].Messages)
+	if err != nil {
+		t.Fatalf("marshal interrupted messages: %v", err)
+	}
+	if string(gotJSON) != string(wantJSON) || !reflect.DeepEqual(agent.ExtractCacheMarks(next[0].Messages), agent.ExtractCacheMarks(first[len(first)-1].Messages)) {
+		t.Fatal("resumed direction mutated historical reminder prefix")
+	}
+	if hintCount(next[0], reviewerTurnMessage) != 11 || hintCount(next[1], reviewerTurnMessage) != 12 || next[1].ToolChoice == llm.ToolChoiceNone {
+		t.Fatalf("expected 11 preserved historical reminders and turn 47 reminder after resume, got %d and %d",
+			hintCount(next[0], reviewerTurnMessage), hintCount(next[1], reviewerTurnMessage))
 	}
 	if got := agentReportByName(t, res, "reviewer-d1").Stats.Turns; got != 48 {
 		t.Fatalf("resumed at wrong turn: %d", got)
 	}
 	checkWrapUpPrefix(t, first[0], next...)
+}
+
+func TestStripLegacyWrapUpPreservesHistoricalTurns(t *testing.T) {
+	msgs := []llm.Message{
+		llm.TextMessage("user", "task"),
+		llm.TextMessage("assistant", "turn 1"),
+		{Role: "user", Parts: []llm.Part{
+			{Kind: llm.PartToolResult, ToolResult: &llm.ToolResult{ToolUseID: "a", Content: "hist"}},
+			{Kind: llm.PartText, Text: surveyTurnMessage},
+		}},
+		llm.TextMessage("assistant", "turn 2"),
+		{Role: "user", Parts: []llm.Part{
+			{Kind: llm.PartToolResult, ToolResult: &llm.ToolResult{ToolUseID: "b", Content: "tail"}},
+			{Kind: llm.PartText, Text: directionOutputMessage},
+		}},
+	}
+	stripLegacyWrapUp(msgs)
+	if len(msgs[2].Parts) != 2 || msgs[2].Parts[1].Text != surveyTurnMessage {
+		t.Fatalf("historical reminder was stripped: %+v", msgs[2].Parts)
+	}
+	if len(msgs[4].Parts) != 1 || msgs[4].Parts[0].ToolResult.Content != "tail" {
+		t.Fatalf("uncommitted trailing reminder was not stripped: %+v", msgs[4].Parts)
+	}
 }
 
 func TestWrapUpResumeSeedsOnlyAcceptedCheckpoint(t *testing.T) {

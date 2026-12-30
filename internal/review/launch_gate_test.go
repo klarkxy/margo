@@ -425,8 +425,14 @@ func TestNewLaunchGateForIdleBoundsHoldTimeout(t *testing.T) {
 	if got := newLaunchGateForIdle(20 * time.Second).holdTimeout; got != minLaunchGateHoldTimeout {
 		t.Fatalf("idle=20s hold=%v want %v", got, minLaunchGateHoldTimeout)
 	}
-	if got := newLaunchGateForIdle(90 * time.Second).holdTimeout; got != 45*time.Second {
-		t.Fatalf("idle=90s hold=%v want 45s", got)
+	if got := newLaunchGateForIdle(90 * time.Second).holdTimeout; got != 90*time.Second {
+		t.Fatalf("idle=90s hold=%v want 90s", got)
+	}
+	if got := newLaunchGateForIdle(2 * time.Minute).holdTimeout; got != 2*time.Minute {
+		t.Fatalf("idle=2m hold=%v want 2m", got)
+	}
+	if got := newLaunchGateForIdle(3 * time.Minute).holdTimeout; got != maxLaunchGateHoldTimeout {
+		t.Fatalf("idle=3m hold=%v want %v", got, maxLaunchGateHoldTimeout)
 	}
 	if got := newLaunchGateForIdle(5 * time.Minute).holdTimeout; got != maxLaunchGateHoldTimeout {
 		t.Fatalf("idle=5m hold=%v want %v", got, maxLaunchGateHoldTimeout)

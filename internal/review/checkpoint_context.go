@@ -212,17 +212,21 @@ func restoredPlannerHistory(opts Options, common CommonPrompts, tools []agent.To
 }
 
 // Older snapshots predate explicit attempt-only part markers. Only recognize
-// our exact inline soft messages after real tool results, never user input.
+// our exact inline soft messages on an uncommitted trailing user tool turn so
+// already-completed historical turns keep their cached prefix intact.
 func stripLegacyWrapUp(messages []llm.Message) {
-	for i, msg := range messages {
-		n := len(msg.Parts)
-		if msg.Role != "user" || n < 2 || msg.Parts[0].ToolResult == nil || msg.Parts[n-1].Kind != llm.PartText {
-			continue
-		}
-		switch msg.Parts[n-1].Text {
-		case defaultPeerWrapUpMessage, defaultSoftBudgetWrapUpMessage, defaultSoftTimeWrapUpMessage, legacyReviewerTurnMessage, surveyTimeMessage, legacySurveyTurnMessage, surveyTurnMessage, surveySecondTurnMessage, directionOutputMessage:
-			messages[i].Parts = msg.Parts[: n-1 : n-1]
-		}
+	if len(messages) == 0 {
+		return
+	}
+	i := len(messages) - 1
+	msg := messages[i]
+	n := len(msg.Parts)
+	if msg.Role != "user" || n < 2 || msg.Parts[0].ToolResult == nil || msg.Parts[n-1].Kind != llm.PartText {
+		return
+	}
+	switch msg.Parts[n-1].Text {
+	case defaultPeerWrapUpMessage, defaultSoftBudgetWrapUpMessage, defaultSoftTimeWrapUpMessage, legacyReviewerTurnMessage, surveyTimeMessage, legacySurveyTurnMessage, surveyTurnMessage, surveySecondTurnMessage, directionOutputMessage:
+		messages[i].Parts = msg.Parts[: n-1 : n-1]
 	}
 }
 

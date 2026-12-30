@@ -7,9 +7,9 @@ import (
 )
 
 const (
-	defaultLaunchGateHoldTimeout = 45 * time.Second
+	defaultLaunchGateHoldTimeout = 120 * time.Second
 	minLaunchGateHoldTimeout     = 30 * time.Second
-	maxLaunchGateHoldTimeout     = 60 * time.Second
+	maxLaunchGateHoldTimeout     = 180 * time.Second
 )
 
 // launchGate is a one-shot broadcast barrier across fan-out workers in a
@@ -53,7 +53,7 @@ func newLaunchGate() *launchGate {
 func newLaunchGateForIdle(idleTimeout time.Duration) *launchGate {
 	hold := defaultLaunchGateHoldTimeout
 	if idleTimeout > 0 {
-		hold = min(maxLaunchGateHoldTimeout, max(minLaunchGateHoldTimeout, idleTimeout/2))
+		hold = min(maxLaunchGateHoldTimeout, max(minLaunchGateHoldTimeout, idleTimeout))
 	}
 	return newLaunchGateWithTimeout(hold)
 }
