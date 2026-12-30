@@ -72,6 +72,22 @@ func (h *Handler) githubAccountChanges(configured, target string) bool {
 	return target != "" || strings.TrimSpace(configured) != ""
 }
 
+// Selecting default credentials builds a new client whose underlying token may
+// belong to another GitHub user. Keep auto-post only when both the file and
+// live client already used default credentials and both clients verify as the
+// same login.
+func (h *Handler) defaultGitHubAccountChanges(configured, prevLogin, nextLogin string, nextClient *gh.Client) bool {
+	if h.githubAccountChanges(configured, "") || strings.TrimSpace(configured) != "" {
+		return true
+	}
+	if nextClient == nil {
+		return true
+	}
+	prevLogin = strings.TrimSpace(prevLogin)
+	nextLogin = strings.TrimSpace(nextLogin)
+	return prevLogin == "" || nextLogin == "" || !strings.EqualFold(prevLogin, nextLogin)
+}
+
 func (h *Handler) restartRequiredFor(cfg store.Config) bool {
 	configured := strings.TrimSpace(cfg.GitHub.User)
 	cur := h.currentGitHub()
@@ -594,6 +610,14 @@ func (h *Handler) registerGitHubAuth(configFile *ConfigFile) {
 			err = h.activateDedicatedAccountLocked(r.Context(), configFile, targetLogin, "", false)
 		} else {
 			verifyCtx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+			prevLogin := ""
+			if cur := h.currentGitHub(); cur != nil && strings.TrimSpace(cur.User) == "" {
+				prevToken := cur.CurrentToken()
+				login, _ := h.verifiedIdentity(verifyCtx, false)
+				if prevToken != "" && cur.CurrentToken() == prevToken {
+					prevLogin = login
+				}
+			}
 			client, cerr := h.buildClientForUser(verifyCtx, "")
 			verified := ""
 			if cerr == nil && client != nil {
@@ -607,7 +631,7 @@ func (h *Handler) registerGitHubAuth(configFile *ConfigFile) {
 			}
 			var saved store.Config
 			saved, err = h.saveGitHubConfigLocked(configFile, func(cfg *store.Config) {
-				if h.githubAccountChanges(cfg.GitHub.User, "") {
+				if h.defaultGitHubAccountChanges(cfg.GitHub.User, prevLogin, verified, client) {
 					cfg.DisableAllAutoPost()
 				}
 				cfg.GitHub.User = ""

@@ -664,3 +664,108 @@ func TestGitHubAutoPostFollowsActiveAccount(t *testing.T) {
 		}
 	}
 }
+
+func TestSelectDefaultGitHubAccountChecksVerifiedIdentity(t *testing.T) {
+	secret.UseMemoryForTest(t)
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("GH_TOKEN", "")
+	t.Setenv("GITHUB_TOKEN", "")
+	github := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/user" {
+			http.NotFound(w, r)
+			return
+		}
+		switch r.Header.Get("Authorization") {
+		case "Bearer tok-a":
+			writeJSON(w, http.StatusOK, map[string]string{"login": "bot-a"})
+		case "Bearer tok-b":
+			writeJSON(w, http.StatusOK, map[string]string{"login": "bot-b"})
+		default:
+			w.WriteHeader(http.StatusUnauthorized)
+		}
+	}))
+	defer github.Close()
+
+	for _, tc := range []struct {
+		name       string
+		configured string
+		oldToken   string
+		newToken   string
+		keep       bool
+	}{
+		{"same default identity", "", "tok-a", "tok-a", true},
+		{"default identity switched", "", "tok-a", "tok-b", false},
+		{"named config switched to default with new identity", "bot-a", "tok-a", "tok-b", false},
+		{"named config switched to default with same identity", "bot-a", "tok-a", "tok-a", false},
+		{"unverifiable new default identity", "", "tok-a", "tok-bad", false},
+		{"unverifiable old default identity", "", "tok-bad", "tok-a", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			harness := enginetest.New(t, enginetest.Options{})
+			on, off := true, false
+			cfg := store.DefaultConfig()
+			cfg.GitHub.User = tc.configured
+			cfg.Watch.AutoPost = true
+			cfg.Repos = []store.RepoConfig{
+				{Name: "acme/app", AutoPost: &on},
+				{Name: "acme/lib", AutoPost: &off},
+			}
+			cfg.Routes = []store.RouteConfig{
+				{Name: "app", Repos: []string{"acme/app"}, Action: store.RouteActionReview, AutoPost: &on},
+				{Name: "lib", Repos: []string{"acme/lib"}, Action: store.RouteActionReview, AutoPost: &off},
+			}
+			if err := store.SaveConfig(cfg); err != nil {
+				t.Fatal(err)
+			}
+			active := &gh.Client{User: "", Token: tc.oldToken, BaseURL: github.URL, HTTP: github.Client()}
+			h := NewServer(Backend{
+				Engine: harness.Engine,
+				GitHub: active,
+				NewGitHub: func(_ context.Context, user string) (*gh.Client, error) {
+					return &gh.Client{User: user, Token: tc.newToken, BaseURL: github.URL, HTTP: github.Client()}, nil
+				},
+			})
+			ctx := t.Context()
+			addr, stop, err := ListenIn(ctx, h, "", t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stop()
+			client := NewClient("http://"+addr, h.token)
+			if _, err := client.SelectGitHubAccount(ctx, ""); err != nil {
+				t.Fatal(err)
+			}
+			saved, err := store.LoadConfig()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if saved.GitHub.User != "" {
+				t.Fatalf("saved user = %q, want default", saved.GitHub.User)
+			}
+			if saved.Watch.AutoPost != tc.keep {
+				t.Errorf("watch.auto_post = %t, want %t", saved.Watch.AutoPost, tc.keep)
+			}
+			if tc.keep {
+				if saved.Repos[0].AutoPost == nil || !*saved.Repos[0].AutoPost {
+					t.Errorf("repo auto_post=true lost when identity unchanged")
+				}
+				if saved.Routes[0].AutoPost == nil || !*saved.Routes[0].AutoPost {
+					t.Errorf("route auto_post=true lost when identity unchanged")
+				}
+			} else {
+				if saved.Repos[0].AutoPost != nil {
+					t.Errorf("repo auto_post = %t, want nil", *saved.Repos[0].AutoPost)
+				}
+				if saved.Routes[0].AutoPost != nil {
+					t.Errorf("route auto_post = %t, want nil", *saved.Routes[0].AutoPost)
+				}
+			}
+			if saved.Repos[1].AutoPost == nil || *saved.Repos[1].AutoPost {
+				t.Errorf("repo lost explicit auto_post=false")
+			}
+			if saved.Routes[1].AutoPost == nil || *saved.Routes[1].AutoPost {
+				t.Errorf("route lost explicit auto_post=false")
+			}
+		})
+	}
+}
