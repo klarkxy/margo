@@ -2,6 +2,7 @@ package review
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"iter"
@@ -269,13 +270,125 @@ func TestReviewerCustomIntervalAcrossResume(t *testing.T) {
 		t.Fatalf("expected 11 reminders up to turn 46, got %d", got)
 	}
 	next, res := wrapUpAttempt(t, opts, wrapUpRead("read-47", llm.Usage{}), terminalEvents("", `{"findings":[]}`))
-	if hintCount(next[0], reviewerTurnMessage) != 0 || hintCount(next[1], reviewerTurnMessage) != 1 || next[1].ToolChoice == llm.ToolChoiceNone {
-		t.Fatal("expected only the turn 47 reminder after resume")
+	gotJSON, err := json.Marshal(next[0].Messages)
+	if err != nil {
+		t.Fatalf("marshal resumed messages: %v", err)
+	}
+	wantJSON, err := json.Marshal(first[len(first)-1].Messages)
+	if err != nil {
+		t.Fatalf("marshal interrupted messages: %v", err)
+	}
+	if string(gotJSON) != string(wantJSON) || !reflect.DeepEqual(agent.ExtractCacheMarks(next[0].Messages), agent.ExtractCacheMarks(first[len(first)-1].Messages)) {
+		t.Fatal("resumed direction mutated historical reminder prefix")
+	}
+	if hintCount(next[0], reviewerTurnMessage) != 11 || hintCount(next[1], reviewerTurnMessage) != 12 || next[1].ToolChoice == llm.ToolChoiceNone {
+		t.Fatalf("expected 11 preserved historical reminders and turn 47 reminder after resume, got %d and %d",
+			hintCount(next[0], reviewerTurnMessage), hintCount(next[1], reviewerTurnMessage))
 	}
 	if got := agentReportByName(t, res, "reviewer-d1").Stats.Turns; got != 48 {
 		t.Fatalf("resumed at wrong turn: %d", got)
 	}
 	checkWrapUpPrefix(t, first[0], next...)
+}
+
+func TestStripLegacyWrapUpPreservesHistoricalTurns(t *testing.T) {
+	msgs := []llm.Message{
+		llm.TextMessage("user", "task"),
+		llm.TextMessage("assistant", "turn 1"),
+		{Role: "user", Parts: []llm.Part{
+			{Kind: llm.PartToolResult, ToolResult: &llm.ToolResult{ToolUseID: "a", Content: "hist"}},
+			{Kind: llm.PartText, Text: surveyTurnMessage},
+		}},
+		llm.TextMessage("assistant", "turn 2"),
+		{Role: "user", Parts: []llm.Part{
+			{Kind: llm.PartToolResult, ToolResult: &llm.ToolResult{ToolUseID: "b", Content: "tail"}},
+			{Kind: llm.PartText, Text: directionOutputMessage},
+		}},
+	}
+	stripLegacyWrapUp(msgs)
+	if len(msgs[2].Parts) != 2 || msgs[2].Parts[1].Text != surveyTurnMessage {
+		t.Fatalf("historical reminder was stripped: %+v", msgs[2].Parts)
+	}
+	if len(msgs[4].Parts) != 1 || msgs[4].Parts[0].ToolResult.Content != "tail" {
+		t.Fatalf("uncommitted trailing reminder was not stripped: %+v", msgs[4].Parts)
+	}
+}
+
+func TestLegacySurveyCheckpointInfersWrapUpCausesWithoutDuplicateHint(t *testing.T) {
+	opts := Options{Input: makeDiffInput(t, 1, 20), Model: "home", Language: "en", Plan: "survey", Checkpoints: NewCheckpointStore(t.TempDir())}
+	common := BuildCommon(opts.Input, opts.Language)
+	key := ComputeInputFingerprint(common, opts)
+
+	// Legacy Survey checkpoint (empty WrapUpCauses) with 11 completed turns and
+	// a historical surveyTurnMessage preserved on turn 10.
+	msgs := []llm.Message{{Role: "user", Parts: surveyInitialParts(common, surveyTaskForOpts(common, opts, nil))}}
+	for i := 1; i <= 11; i++ {
+		id := fmt.Sprintf("call-%d", i)
+		msgs = append(msgs,
+			llm.Message{Role: "assistant", Parts: []llm.Part{{Kind: llm.PartToolUse, ToolUse: &llm.ToolUse{ID: id, Name: "list_dir", Args: json.RawMessage(`{"path":"."}`)}}}},
+		)
+		parts := []llm.Part{{Kind: llm.PartToolResult, ToolResult: &llm.ToolResult{ToolUseID: id, Content: "a.go"}}}
+		if i == 10 {
+			parts = append(parts, llm.Part{Kind: llm.PartText, Text: surveyTurnMessage})
+		}
+		msgs = append(msgs, llm.Message{Role: "user", Parts: parts})
+	}
+	if err := opts.Checkpoints.Save(&Checkpoint{
+		Key:     key,
+		Version: checkpointFormatVersion,
+		InProgressAgents: map[string]agent.TurnCheckpoint{
+			"survey": {
+				Model:          opts.checkpointEndpoint(),
+				CompletedTurns: 11,
+				BaseHistoryLen: 0,
+				Messages:       msgs,
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Resume: historical surveyTurnMessage stays intact in turn 10, and inferred
+	// WrapUpCauses=["soft_turn"] prevents emitting a duplicate surveyTurnMessage.
+	reqs, _ := wrapUpAttempt(t, opts,
+		wrapUpRead("call-12", llm.Usage{Output: 5}),
+		terminalEvents("", "Survey facts."),
+		terminalEvents("", directionsJSON(1)),
+		terminalEvents("", `{"findings":[]}`),
+	)
+	if got := hintCount(reqs[0], surveyTurnMessage); got != 1 {
+		t.Fatalf("expected 1 preserved historical surveyTurnMessage on turn 12, got %d", got)
+	}
+	if got := hintCount(reqs[1], surveyTurnMessage); got != 1 {
+		t.Fatalf("legacy checkpoint emitted duplicate surveyTurnMessage on turn 13: got %d", got)
+	}
+
+	// Inherited history reminders before baseHistoryLen and plain user messages
+	// must never pollute inferred causes.
+	withInherited := []llm.Message{
+		llm.TextMessage("user", surveyTurnMessage),
+		llm.TextMessage("assistant", "survey"),
+		{Role: "user", Parts: []llm.Part{
+			{Kind: llm.PartToolResult, ToolResult: &llm.ToolResult{ToolUseID: "s1", Content: "survey-read"}},
+			{Kind: llm.PartText, Text: surveyTurnMessage},
+		}},
+		llm.TextMessage("assistant", "survey summary"),
+		llm.TextMessage("user", "direction task"),
+		llm.TextMessage("assistant", "dir-1"),
+		{Role: "user", Parts: []llm.Part{
+			{Kind: llm.PartToolResult, ToolResult: &llm.ToolResult{ToolUseID: "d1", Content: "dir-read"}},
+			{Kind: llm.PartText, Text: directionOutputMessage},
+		}},
+		llm.TextMessage("assistant", "dir-2"),
+		{Role: "user", Parts: []llm.Part{
+			{Kind: llm.PartToolResult, ToolResult: &llm.ToolResult{ToolUseID: "d2", Content: "tail"}},
+			{Kind: llm.PartText, Text: surveyTimeMessage},
+		}},
+	}
+	causes := inferLegacyWrapUpCauses(withInherited, 4)
+	if !slices.Equal(causes, []string{"soft_output"}) {
+		t.Fatalf("inferred causes = %v, want [soft_output]", causes)
+	}
 }
 
 func TestWrapUpResumeSeedsOnlyAcceptedCheckpoint(t *testing.T) {

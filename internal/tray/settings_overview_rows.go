@@ -24,8 +24,8 @@ func (a *App) settingsSummary(id string) string {
 			}
 		}
 		var included, excluded int
-		for name, ids := range store.RepoIndex(*cfg) {
-			if len(ids) != 1 || !store.ValidRepoName(name) {
+		for _, ids := range store.RepoIndex(*cfg) {
+			if len(ids) != 1 || !store.ValidRepoName(cfg.Repos[ids[0]].Name) {
 				continue
 			}
 			switch cfg.Repos[ids[0]].EffectiveWatchMode() {

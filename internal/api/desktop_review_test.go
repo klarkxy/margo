@@ -86,15 +86,16 @@ func TestRuleComparisonAuthenticatedAndReadOnly(t *testing.T) {
 func TestAssistantFocusFiltersHistoricalAndLiveData(t *testing.T) {
 	f := assistant.Focus{PR: "acme/app#1", Head: "h", Attempt: "attempt"}
 	at := engine.AttemptView{PR: f.PR, Head: f.Head, ID: f.Attempt, ReviewLogin: "reviewer", LogDir: "private-log-location"}
-	clean, ok := focusAttempt(at, f, "reviewer")
+	scope := assistantReviewScope{login: "reviewer"}
+	clean, ok := scope.focusAttempt(at, f)
 	if !ok || clean.LogDir != "" {
 		t.Fatal("attempt was not sanitized")
 	}
-	if _, ok := focusAttempt(at, f, "other"); ok {
+	if _, ok := (assistantReviewScope{login: "other"}).focusAttempt(at, f); ok {
 		t.Fatal("account mismatch")
 	}
 	for _, bad := range []assistant.Focus{{PR: "acme/app#2", Head: f.Head, Attempt: f.Attempt}, {PR: f.PR, Head: "next", Attempt: f.Attempt}, {PR: f.PR, Head: f.Head, Attempt: "later"}} {
-		if _, ok := focusAttempt(at, bad, "reviewer"); ok {
+		if _, ok := scope.focusAttempt(at, bad); ok {
 			t.Fatalf("mismatched focus %+v", bad)
 		}
 	}

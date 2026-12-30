@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -212,8 +213,8 @@ func gitRunExec(ctx context.Context, dir string, args ...string) (string, error)
 			msg = err.Error()
 		}
 		runErr := fmt.Errorf("git %s: %s", strings.Join(args, " "), msg)
-		if ctx.Err() == nil && gitx.IsNetworkSubcommand(args) && gitx.IsTransientOutput(msg) {
-			return stdout.String(), &gitx.TransientError{Err: runErr}
+		if ctx.Err() == nil && gitx.IsNetworkSubcommand(args) {
+			runErr = gitx.WrapNetworkError(runErr, msg)
 		}
 		return stdout.String(), runErr
 	}
@@ -235,9 +236,8 @@ var logf = func(format string, args ...any) {
 	fmt.Fprintf(os.Stderr, "margo: "+format+"\n", args...)
 }
 
-// gitFetch runs one network fetch under its own deadline. A fetch that runs out
-// of its own time is reported as transient, so the policy layer retries it
-// instead of the caller waiting again; a cancelled parent context is not.
+// Retry a dropped transfer once with the same refspecs and remaining deadline.
+// Stalls, throttling and exhausted retries belong to the policy layer.
 func gitFetch(ctx context.Context, dir string, args ...string) (string, error) {
 	fetchCtx, cancel := context.WithTimeout(ctx, fetchTimeout)
 	defer cancel()
@@ -246,7 +246,14 @@ func gitFetch(ctx context.Context, dir string, args ...string) (string, error) {
 		"-c", fmt.Sprintf("http.lowSpeedTime=%d", fetchLowSpeedTime),
 	}, args...)
 	out, err := gitRun(fetchCtx, dir, full...)
-	if err != nil && ctx.Err() == nil && fetchCtx.Err() != nil {
+	var transient *gitx.TransientError
+	if errors.As(err, &transient) && transient.Interrupted && fetchCtx.Err() == nil {
+		out, err = gitRun(fetchCtx, dir, full...)
+	}
+	if ctx.Err() != nil {
+		return out, ctx.Err()
+	}
+	if err != nil && fetchCtx.Err() != nil {
 		return out, &gitx.TransientError{Err: fmt.Errorf("git %s: timed out after %s", strings.Join(args, " "), fetchTimeout)}
 	}
 	return out, err
@@ -1199,8 +1206,12 @@ func ExcludeDiffSet(set *diff.Set) {
 	_ = excludeFiles(set, nil)
 }
 
+const (
+	MaxDiffFileLines   = 3000
+	MaxDiffReviewLines = 20000
+)
+
 func excludeFiles(set *diff.Set, generated map[string]bool) error {
-	const maxFileLines, maxReviewLines = 3000, 20000
 	total := 0
 	for _, f := range set.Files {
 		switch {
@@ -1215,15 +1226,15 @@ func excludeFiles(set *diff.Set, generated map[string]bool) error {
 		case generated[f.Path] || f.Generated:
 			f.Generated = true
 			f.ExcludedReason = diff.ExclusionGenerated
-		case f.ChangedLines() > maxFileLines:
+		case f.ChangedLines() > MaxDiffFileLines:
 			f.ExcludedReason = diff.ExclusionSizeLimit
 		}
 		if f.ExcludedReason == "" {
 			total += f.ChangedLines()
 		}
 	}
-	if total > maxReviewLines {
-		limitReviewLines(set, maxReviewLines)
+	if total > MaxDiffReviewLines {
+		limitReviewLines(set, MaxDiffReviewLines)
 	}
 	return nil
 }

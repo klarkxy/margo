@@ -3,6 +3,7 @@ package tray
 import (
 	"strings"
 
+	"github.com/ELY-Open-Source/CrychicUI/icon"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/review"
@@ -33,49 +34,191 @@ func (app *App) attemptPlan(pr, attemptID string) []review.LiveDirection {
 	return nil
 }
 
-func (app *App) directionRows(detail *prDetails, plan []review.LiveDirection, workers []review.LiveWorker) {
-	shown := make(map[string]bool)
-	for _, dir := range plan {
-		direction := dir
-		detailGroup(func() {
-			matched := false
-			for _, w := range workers {
-				if w.Name != direction.WorkerName || w.Label != "" && w.Label != direction.Label {
-					continue
-				}
-				matched, shown[w.ID] = true, true
-				worker := w
-				worker.Label = direction.Label
-				app.workerRow(detail.key, worker).Key(worker.ID)
+// A planned direction outlives the worker's short replay window. Keep its
+// focus and final state visible even when the stream is no longer available.
+type liveRow struct {
+	key       string
+	direction review.LiveDirection
+	worker    review.LiveWorker
+}
+
+func (r liveRow) expandable() bool {
+	d, w := r.direction, r.worker
+	return d.Focus != "" || len(d.Questions)+len(d.Files) > 0 || w.ID != "" || w.Error != "" || w.LastActivity != ""
+}
+
+func liveRows(attempt string, plan []review.LiveDirection, workers []review.LiveWorker) []liveRow {
+	rows := make([]liveRow, 0, len(plan)+len(workers))
+	shown := make([]bool, len(workers))
+	for _, d := range plan {
+		r := liveRow{key: "plan-" + attempt + "-" + d.WorkerName, direction: d,
+			worker: review.LiveWorker{Label: d.Label, Name: d.WorkerName, State: review.WorkerState(fallback(d.State, "queued"))}}
+		// Multiple passes can retain streams with the same name. Attach the
+		// live (otherwise most recent) worker and keep earlier replays separate.
+		best := -1
+		for i, w := range workers {
+			if shown[i] || w.Name != d.WorkerName || (w.Label != "" && w.Label != d.Label) {
+				continue
 			}
-			if !matched {
-				ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Center)).Children(func() {
-					ui.Text(direction.Label).Style(grow1, s.FontWeight(s.Semibold)).Selectable()
-					state := fallback(direction.State, "queued")
-					chip(app.stage(state), workerTone(review.WorkerState(state)))
-				})
+			if best < 0 || workers[best].State.Terminal() && !w.State.Terminal() ||
+				workers[best].State.Terminal() == w.State.Terminal() && w.StartedAt.After(workers[best].StartedAt) {
+				best = i
 			}
-			if direction.Focus != "" || len(direction.Questions)+len(direction.Files) > 0 {
-				app.collapsible("focus-"+direction.WorkerName, app.T("stream.focus"), detail.expanded("focus-"+direction.WorkerName), func() {
-					ui.Column().Style(fillW, s.Gap(sp2), s.Padding(sp1, 0)).Children(func() {
-						if direction.Focus != "" {
-							ui.Text(direction.Focus).Style(fillW, s.LineHeight(1.4)).Selectable()
-						}
-						for _, question := range direction.Questions {
-							ui.Text("• " + question).Style(fillW).Selectable()
-						}
-						if len(direction.Files) > 0 {
-							muted(strings.Join(direction.Files, "\n")).Style(fillW).Selectable()
-						}
-					})
-				})
+		}
+		if best >= 0 {
+			shown[best] = true
+			r.worker = workers[best]
+			r.worker.Label = d.Label
+			// A completed stream does not guarantee complete coverage.
+			if d.State == "failed" && r.worker.State == review.WorkerDone {
+				r.worker.State = review.WorkerFailed
 			}
-		}).Key(direction.WorkerName)
+		}
+		rows = append(rows, r)
 	}
-	for _, w := range workers {
-		if !shown[w.ID] {
-			worker := w
-			detailGroup(func() { app.workerRow(detail.key, worker) }).Key(worker.ID)
+	for i, w := range workers {
+		if !shown[i] {
+			rows = append(rows, liveRow{key: "worker-" + attempt + "-" + w.ID, worker: w})
 		}
 	}
+	return rows
+}
+
+func (app *App) directionRows(d *prDetails, attempt string, plan []review.LiveDirection, workers []review.LiveWorker, running bool) {
+	var current, waiting, finished []liveRow
+	for _, r := range liveRows(attempt, plan, workers) {
+		switch r.worker.State {
+		case review.WorkerDone, "reused":
+			finished = append(finished, r)
+		case review.WorkerQueued:
+			waiting = append(waiting, r)
+		default:
+			current = append(current, r)
+		}
+	}
+	draw := func(rows []liveRow, folded bool) {
+		for _, r := range rows {
+			app.directionRow(d, r, folded)
+		}
+	}
+	group := func(name string, rows []liveRow, fold bool) {
+		if len(rows) == 0 {
+			return
+		}
+		if !fold {
+			draw(rows, false)
+			return
+		}
+		key := name + "-" + attempt
+		open := d.expanded(key)
+		// Keep an expanded task in view when it finishes during a refresh.
+		if !*open && d.liveRow != "" && !d.liveFolded {
+			for i, r := range rows {
+				if r.key == d.liveRow && r.expandable() {
+					app.directionRow(d, r, false)
+					rows = append(rows[:i], rows[i+1:]...)
+					break
+				}
+			}
+		}
+		if len(rows) > 0 {
+			app.collapsible(key, app.Tf(name, len(rows)), open, func() {
+				ui.Column().Style(fillW).Children(func() { draw(rows, true) })
+			})
+		}
+	}
+	ui.Column().Style(fillW).Children(func() {
+		draw(current, false)
+		group("stream.queued", waiting, running && len(waiting) > 3)
+		group("stream.finished", finished, running)
+	})
+}
+
+func (app *App) directionRow(d *prDetails, r liveRow, folded bool) {
+	w := r.worker
+	label := app.workerLabel(w)
+	status := app.workerStateLabel(w)
+	color := workerTone(w.State)
+	if w.State == review.WorkerDone || w.State == "reused" || w.State == review.WorkerQueued {
+		color = toneNeutral
+	} else if w.Turn > 0 {
+		status = app.Tf("pr.workerTurn", w.Turn, status)
+	}
+	canOpen := r.expandable()
+	open := canOpen && d.liveRow == r.key
+	ui.Column().Key(r.key).Style(fillW).Children(func() {
+		var row ui.Element
+		if canOpen {
+			row = ui.ButtonBase().Label(label+"  "+status).Role(ui.RoleToggleButton).Checked(open).
+				Style(s.Direction(s.Horizontal), s.Hover(s.Background(s.Palette.SurfaceHover)), s.Pressed(s.Background(colAccentSoft))).
+				OnClick(func() {
+					if open {
+						d.liveRow = ""
+					} else {
+						d.liveRow = r.key
+						d.liveFolded = folded
+					}
+					app.bump()
+				})
+		} else {
+			row = ui.Row()
+		}
+		row.Style(fillW, s.Gap(sp2), s.Align(s.Center), s.Padding(sp2, 0)).Children(func() {
+			if canOpen {
+				glyph := "chevron-right"
+				if open {
+					glyph = "chevron-down"
+				}
+				ui.Icon(icon.Must(glyph)).Style(s.Width(14), s.Height(14), s.NoShrink(true), s.TextColor(colFaint))
+			} else {
+				ui.Box().Style(s.Width(14), s.NoShrink(true))
+			}
+			ui.Text(label).TooltipTruncated().Style(grow1, s.MaxLines(2), s.TextColor(s.Palette.Text))
+			chip(status, color)
+		})
+		if w.Error != "" {
+			ui.Text(firstLine(w.Error)).Tooltip(w.Error).Style(fillW, s.Padding(0, 0, sp1, 22), s.FontSize(fsSmall), s.TextColor(colDangerInk), s.MaxLines(2)).Selectable()
+		} else if w.State == review.WorkerRetrying && w.LastActivity != "" {
+			muted(firstLine(w.LastActivity)).Tooltip(w.LastActivity).Style(fillW, s.Padding(0, 0, sp1, 22), s.SingleLine(true)).Selectable()
+		}
+		if len(w.ActiveTools) > 0 && (open || r.direction.WorkerName == "") {
+			tools := strings.Join(w.ActiveTools, ", ")
+			muted(tools).Tooltip(tools).Style(fillW, s.Padding(0, 0, sp1, 22), s.SingleLine(true)).Selectable()
+		}
+		if open {
+			app.directionDetails(d.key, r)
+		}
+	})
+}
+
+func (app *App) directionDetails(pr string, r liveRow) {
+	w, d := r.worker, r.direction
+	ui.Column().Style(fillW, s.Gap(sp2), s.Padding(0, 0, sp3, 22)).Children(func() {
+		if w.ID != "" {
+			ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Center)).Children(func() {
+				model := fallback(w.Model, w.HomeModel)
+				muted(model).TruncateMiddle().TooltipTruncated().Style(grow1, s.SingleLine(true)).Selectable()
+				if !w.UpdatedAt.IsZero() {
+					muted(app.relTime(w.UpdatedAt)).Tooltip(app.Tf("pr.updated", fmtClock(w.UpdatedAt))).Style(s.NoShrink(true))
+				}
+				actionButton(app.T("stream.view"), func() { app.openWorkerStream(pr, w) }).
+					Label(app.Tf("stream.openWorker", app.workerLabel(w))).Disabled(func() bool {
+					app.watch()
+					return w.AttemptID == "" || !app.snap.Online
+				}).Style(s.NoShrink(true))
+			})
+		}
+		if w.Usage != nil {
+			app.workerUsage(*w.Usage)
+		}
+		if d.Focus != "" {
+			ui.Text(d.Focus).Style(fillW, s.LineHeight(1.4)).Selectable()
+		}
+		for _, q := range d.Questions {
+			ui.Text("• " + q).Style(fillW).Selectable()
+		}
+		if len(d.Files) > 0 {
+			muted(strings.Join(d.Files, "\n")).Style(fillW).Selectable()
+		}
+	})
 }

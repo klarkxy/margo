@@ -229,7 +229,7 @@ func (a *App) usageView() {
 					if m.DoneJobs+m.ErrorJobs == 0 {
 						return "—"
 					}
-					return fmt.Sprintf("%.1f%%", m.SuccessRate*100)
+					return fmt.Sprintf("%.1f%%", 100*float64(m.ErrorJobs)/float64(m.DoneJobs+m.ErrorJobs))
 				}, func() string {
 					a.watch()
 					m := a.snap.Metrics
@@ -547,7 +547,7 @@ func init() {
 		"usage.finished":    {"审查次数", "Reviews", "レビュー数"},
 		"usage.io":          {"输入 %s · 输出 %s", "In %s · Out %s", "入力 %s · 出力 %s"},
 		"usage.result":      {"成功 %d · 失败 %d", "%d passed · %d failed", "成功 %d · 失敗 %d"},
-		"usage.rate":        {"成功率", "Success rate", "成功率"},
+		"usage.rate":        {"失败率", "Failure rate", "失敗率"},
 		"usage.avg":         {"平均耗时 %s", "Average %s", "平均 %s"},
 		"usage.repos":       {"按仓库", "By repository", "リポジトリ別"},
 		"usage.models":      {"按模型", "By model", "モデル別"},

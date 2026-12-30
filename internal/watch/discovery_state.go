@@ -124,12 +124,16 @@ const (
 )
 
 func (w *Watcher) autoHoldLocked(key string) string {
+	return w.autoHoldForExplicitLocked(key, w.discovery.explicit[key])
+}
+
+func (w *Watcher) autoHoldForExplicitLocked(key string, explicit bool) string {
 	if w.repoAccess[key].Blocked {
 		return string(policy.ReasonAccessBlocked)
 	}
 	owner, _, _ := splitRepo(key)
 	d := &w.discovery
-	if !d.explicit[key] {
+	if !explicit {
 		row := d.owners[owner]
 		withinGrace := !w.discoveryAt[owner].IsZero() && !row.LastCompleteAt.IsZero() && w.now().Sub(row.LastCompleteAt) < ownerRefreshTTL+ownerRefreshGrace
 		expired := row.State == "complete" && !row.LastCompleteAt.IsZero() && w.now().Sub(row.LastCompleteAt) >= ownerRefreshTTL+ownerRefreshGrace

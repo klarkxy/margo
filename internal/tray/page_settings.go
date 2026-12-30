@@ -291,8 +291,7 @@ func (a *App) sections() []settingsSection {
 				debugSig := bindSignal(a, &cfg.Logs.Debug)
 				ui.Row().Style(fillW, s.Gap(sp2), s.Padding(sp2, 0), s.Align(s.Center)).Children(func() {
 					cuiChoice.Toggle(a.T("set.debug"), debugSig).OnChange(func() {
-						cfg.Logs.Debug = debugSig.Peek()
-						a.applyConfigEdits()
+						a.changeSetting(func() { cfg.Logs.Debug = debugSig.Peek() })
 					})
 				})
 			}},

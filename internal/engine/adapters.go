@@ -95,11 +95,6 @@ func (x RunnerExecutor) prepare(ctx context.Context, cfg store.Config, a Attempt
 		maxRetries = policy.EffectiveMaxRetries(watchSettings)
 	}
 	retriesRemaining := max(0, maxRetries-a.Retry)
-	if a.Trigger == policy.TriggerBatchRetry {
-		// Batch retries are one-shot attempts; drop truncated directions rather than
-		// failing with IncompleteRetryableError when no follow-up batch retry exists.
-		retriesRemaining = 0
-	}
 	client := x.githubClient()
 	if a.retryBinding != nil {
 		var err error
@@ -123,6 +118,22 @@ func (x RunnerExecutor) prepare(ctx context.Context, cfg store.Config, a Attempt
 		CanWriteReview:   x.CanWriteReview,
 	}
 	x.bindEndpoints(&deps)
+	var failoverMu sync.Mutex
+	var failoverLimits map[string]error
+	prevFailover := deps.OnFailover
+	deps.OnFailover = func(name string, err error) {
+		if err != nil {
+			failoverMu.Lock()
+			if failoverLimits == nil {
+				failoverLimits = map[string]error{}
+			}
+			failoverLimits[name] = errors.Join(failoverLimits[name], err)
+			failoverMu.Unlock()
+		}
+		if prevFailover != nil {
+			prevFailover(name, err)
+		}
+	}
 	checks := replyChecks{client: deps.GitHub, attempt: a, closed: map[int64]bool{}, rejected: map[state.RecheckKey]bool{}, excluded: map[int64]bool{}}
 	req := runner.PRRequest{
 		Owner: a.PR.Owner, Repo: a.PR.Repo, Number: a.PR.Number,
@@ -141,6 +152,7 @@ func (x RunnerExecutor) prepare(ctx context.Context, cfg store.Config, a Attempt
 	result, err := runner.PreparePRReview(perf.WithJob(ctx, pj), deps, req)
 	out := ExecResult{
 		endpointLimits: result.Review.EndpointLimits(),
+		failoverLimits: failoverLimits,
 		closedRequests: checks.closed,
 		rejected:       checks.rejected,
 		Language:       result.Language,
@@ -253,6 +265,7 @@ type RunnerPublisher struct {
 	NewGitHub            func(context.Context, string) (*gh.Client, error)
 	Book                 *state.Book
 	LoadForPost          func() (store.Config, error)
+	LoadForAutoPost      func() (store.Config, string, error)
 	CanWriteReview       func(owner, repo string) error
 	WriteReviewAvailable func(owner, repo string) bool
 	Logf                 func(format string, args ...any)
@@ -269,8 +282,8 @@ func incompletePublication(draftID string, pending bool) state.Publication {
 	return state.Publication{Status: "skipped", Reason: ReasonDraftIncomplete, Warnings: []string{warning}}
 }
 
-func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow func(gh.PR) bool) state.Publication {
-	cfg, err := p.loadForPost()
+func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow func(gh.PR, store.Config) bool) state.Publication {
+	cfg, diskUser, err := p.loadForAutoPost()
 	if err != nil {
 		return state.Publication{Status: "failed", Error: llm.SanitizeErrorText(err.Error())}
 	}
@@ -278,9 +291,11 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 		return state.Publication{Status: "skipped", Reason: ReasonAutoPostDisabled}
 	}
 	isReply := false
+	hasIntent := false
 	if p.Book != nil {
 		if draft, derr := p.Book.LoadDraft(draftID); derr == nil {
 			isReply = draft.Reply != nil
+			hasIntent = draft.PublishIntent != nil
 			if !cfg.EffectiveAutoPost(draft.Owner+"/"+draft.Repo) && !cfg.HasAnyRouteAutoPostEnabled() {
 				return state.Publication{Status: "skipped", Reason: ReasonAutoPostDisabled}
 			}
@@ -293,10 +308,33 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 	}
 	ghClient := p.githubClient()
 	if ghClient != nil && !strings.EqualFold(strings.TrimSpace(cfg.GitHub.User), strings.TrimSpace(ghClient.User)) {
-		return state.Publication{Status: "skipped"}
+		return state.Publication{Status: "skipped", Reason: ReasonAccountChanged}
+	}
+	if !hasIntent && !strings.EqualFold(strings.TrimSpace(diskUser), strings.TrimSpace(cfg.GitHub.User)) {
+		return state.Publication{Status: "skipped", Reason: ReasonAccountChanged}
+	}
+	// Config may change while the runner verifies the pull or reply thread.
+	// Read strictly again outside the actor, immediately before BeginPublish.
+	var refusal state.Publication
+	check := func(live gh.PR) bool {
+		if allow == nil {
+			return false
+		}
+		current, currentDiskUser, err := p.loadForAutoPost()
+		if err != nil {
+			refusal = state.Publication{Status: "failed", Error: llm.SanitizeErrorText(err.Error())}
+			return false
+		}
+		if !strings.EqualFold(strings.TrimSpace(current.GitHub.User), strings.TrimSpace(cfg.GitHub.User)) ||
+			!strings.EqualFold(strings.TrimSpace(currentDiskUser), strings.TrimSpace(current.GitHub.User)) ||
+			(ghClient != nil && !strings.EqualFold(strings.TrimSpace(current.GitHub.User), strings.TrimSpace(ghClient.User))) {
+			refusal = state.Publication{Status: "skipped", Reason: ReasonAccountChanged}
+			return false
+		}
+		return allow(live, current)
 	}
 	posted, err := runner.Post(ctx, runner.Deps{
-		Config: cfg, Ledger: p.Book, GitHub: ghClient, NewGitHub: p.NewGitHub, SkipDraft: true, AllowAutoPost: allow,
+		Config: cfg, Ledger: p.Book, GitHub: ghClient, NewGitHub: p.NewGitHub, SkipDraft: true, AllowAutoPost: check,
 		CanWriteReview: p.CanWriteReview, WriteReviewAvailable: p.WriteReviewAvailable, Now: p.Now,
 	}, draftID, nil, func(store.Draft, string) bool { return true })
 	out := state.Publication{Status: "posted", ReviewID: posted.ReviewID, HTMLURL: posted.HTMLURL, Warnings: posted.Warnings}
@@ -319,7 +357,31 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 	if posted.DraftIncomplete || errors.Is(err, store.ErrRecheckPending) {
 		return incompletePublication(draftID, errors.Is(err, store.ErrRecheckPending))
 	}
+	if errors.Is(err, runner.ErrPartialAbandon) {
+		out.Status = "failed"
+		out.Error = llm.SanitizeErrorText(err.Error())
+		if p.Logf != nil {
+			p.Logf("auto-post draft %s: %s", draftID, out.Error)
+		}
+		return out
+	}
+	var pending *store.PublishPendingError
+	if errors.As(err, &pending) {
+		out.Status = "failed"
+		out.Error = llm.SanitizeErrorText(err.Error())
+		// The write result is unknown and the intent is still on the draft:
+		// the user reconciles before any new publish.
+		out.Reconcile = true
+		out.Warnings = append(out.Warnings, "To reconcile without reposting the review, run: "+pending.Command())
+		if p.Logf != nil {
+			p.Logf("auto-post draft %s: %s", draftID, out.Error)
+		}
+		return out
+	}
 	if errors.Is(err, runner.ErrAutoPostSkipped) {
+		if refusal.Status != "" {
+			return refusal
+		}
 		return state.Publication{Status: "skipped", Warnings: []string{"Auto-post skipped: review eligibility could not be confirmed. The draft remains local."}}
 	}
 	if errors.Is(err, runner.ErrDraftPR) {
@@ -333,14 +395,6 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 		// for its receipt instead of recording a failure the user cannot act
 		// on.
 		return state.Publication{Status: PublicationDeferred, Reason: ReasonDraftBusy, Account: publishAccountOf(cfg, ghClient)}
-	}
-	if errors.Is(err, runner.ErrPartialAbandon) {
-		out.Status = "failed"
-		out.Error = llm.SanitizeErrorText(err.Error())
-		if p.Logf != nil {
-			p.Logf("auto-post draft %s: %s", draftID, out.Error)
-		}
-		return out
 	}
 	if errors.Is(err, runner.ErrRefused) {
 		text := err.Error()
@@ -431,6 +485,14 @@ func (p RunnerPublisher) loadForPost() (store.Config, error) {
 		return p.LoadForPost()
 	}
 	return store.LoadConfig()
+}
+
+func (p RunnerPublisher) loadForAutoPost() (store.Config, string, error) {
+	if p.LoadForAutoPost != nil {
+		return p.LoadForAutoPost()
+	}
+	cfg, err := p.loadForPost()
+	return cfg, cfg.GitHub.User, err
 }
 
 func (p RunnerPublisher) githubClient() *gh.Client {
