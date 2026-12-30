@@ -322,6 +322,13 @@ func (e *Engine) configChanged(githubChanged bool) {
 	e.send(func() {
 		previous := e.cfg.GitHub.User
 		e.reloadConfig()
+		if githubChanged {
+			for _, pr := range e.prs {
+				if ra := pr.running; ra != nil && ra.target == nil {
+					ra.pendingRevoked = true
+				}
+			}
+		}
 		if githubChanged || !strings.EqualFold(previous, e.cfg.GitHub.User) {
 			e.recheckReceipts = true
 		}
