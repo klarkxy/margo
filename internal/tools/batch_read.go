@@ -1,22 +1,18 @@
 package tools
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"os"
-	"strconv"
 	"strings"
 	"sync"
 	"unicode/utf8"
 
 	"github.com/klarkxy/margo/internal/codefs"
 	"github.com/klarkxy/margo/internal/gitx"
-	"github.com/klarkxy/margo/internal/perf"
 	"github.com/klarkxy/margo/internal/readlimit"
 )
 
@@ -303,91 +299,58 @@ func (env Env) preloadBaseFiles(ctx context.Context, rels []string) map[string]e
 }
 
 func preloadGitBase(ctx context.Context, repoDir, baseRev string, rels []string, rejectBinary bool, cache *fileReadCache, storeBlob func(string, FileBlob)) map[string]error {
-	cmd, err := gitx.Command(ctx, repoDir, "cat-file", "--batch")
-	if err != nil {
-		return nil
-	}
-	if len(cmd.Env) == 0 {
-		cmd.Env = append(os.Environ(), "LC_ALL=C")
-	} else {
-		cmd.Env = append(cmd.Env, "LC_ALL=C")
-	}
-
-	var stdinBuf strings.Builder
 	specs := make([]string, len(rels))
 	for i, rel := range rels {
-		spec := baseRev + ":" + rel
-		specs[i] = spec
-		stdinBuf.WriteString(spec)
-		stdinBuf.WriteByte('\n')
+		specs[i] = baseRev + ":" + rel
 	}
-	cmd.Stdin = strings.NewReader(stdinBuf.String())
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	mp, stdout, done, err := perf.StartStdoutPipe(ctx, cmd)
+	batch, err := gitx.OpenBatch(ctx, repoDir, specs, gitx.BatchOptions{})
 	if err != nil {
 		return nil
 	}
-	finished := false
-	defer func() {
-		if !finished {
-			_ = mp.Terminate()
-			_ = stdout.Close()
-			_ = mp.Wait()
-		}
-		done()
-	}()
+	defer batch.Abort()
 
-	br := bufio.NewReader(stdout)
 	errs := map[string]error{}
-	for i, rel := range rels {
+	for _, rel := range rels {
 		readlimit.Record(ctx, false)
-		line, err := br.ReadString('\n')
+		entry, err := batch.Next()
 		if err != nil {
 			return errs
 		}
-		header := strings.TrimSuffix(line, "\n")
-		if header == specs[i]+" missing" {
+		if entry.Status == gitx.BatchMissing {
 			errs[rel] = fmt.Errorf("read base %s: path %s does not exist in %s", rel, rel, baseRev)
 			continue
 		}
-		fields := strings.Fields(header)
-		if len(fields) != 3 {
+		if entry.Status != gitx.BatchFound {
 			return errs
 		}
-		objType := fields[1]
-		size, err := strconv.ParseInt(fields[2], 10, 64)
-		if err != nil || size < 0 {
-			return errs
-		}
-		if objType != "blob" {
-			if _, err := io.CopyN(io.Discard, br, size+1); err != nil {
+		if entry.Type != "blob" {
+			if err := batch.FinishEntry(); err != nil {
 				return errs
 			}
-			errs[rel] = fmt.Errorf("read base %s: path is a %s, not a file", rel, objType)
+			errs[rel] = fmt.Errorf("read base %s: path is a %s, not a file", rel, entry.Type)
 			continue
 		}
-		if size > maxBatchBlobBytes {
-			errs[rel] = fmt.Errorf("read base %s: file size %d exceeds %d-byte limit", rel, size, maxBatchBlobBytes)
-			if size > maxBatchBlobBytes*2 {
+		if entry.Size > maxBatchBlobBytes {
+			errs[rel] = fmt.Errorf("read base %s: file size %d exceeds %d-byte limit", rel, entry.Size, maxBatchBlobBytes)
+			if entry.Size > maxBatchBlobBytes*2 {
 				return errs
 			}
-			if _, err := io.CopyN(io.Discard, br, size+1); err != nil {
+			if err := batch.FinishEntry(); err != nil {
 				return errs
 			}
 			continue
 		}
-		buf := make([]byte, size)
-		if _, err := io.ReadFull(br, buf); err != nil {
+		buf := make([]byte, entry.Size)
+		if _, err := io.ReadFull(entry.Body, buf); err != nil {
 			return errs
 		}
-		if delim, err := br.ReadByte(); err != nil || delim != '\n' {
+		if err := batch.FinishEntry(); err != nil {
 			return errs
 		}
 		if rejectBinary && (bytes.IndexByte(buf, 0) >= 0 || !utf8.Valid(buf)) {
-			errs[rel] = fmt.Errorf("read base %s: binary file (%d bytes)", rel, size)
+			errs[rel] = fmt.Errorf("read base %s: binary file (%d bytes)", rel, entry.Size)
 			if storeBlob != nil {
-				storeBlob(rel, FileBlob{Size: size, Binary: true})
+				storeBlob(rel, FileBlob{Size: entry.Size, Binary: true})
 			}
 			continue
 		}
@@ -396,12 +359,11 @@ func preloadGitBase(ctx context.Context, repoDir, baseRev string, rels []string,
 			cache.putBase(rel, content)
 		}
 		if storeBlob != nil {
-			storeBlob(rel, FileBlob{Content: content, Size: size})
+			storeBlob(rel, FileBlob{Content: content, Size: entry.Size})
 		}
 	}
 
-	finished = true
-	_ = mp.Wait()
+	_ = batch.Close()
 	return errs
 }
 

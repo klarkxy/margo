@@ -1,21 +1,17 @@
 package source
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"io"
 	"os"
 	pathpkg "path"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"unicode"
 
 	"github.com/klarkxy/margo/internal/codefs"
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/gitx"
-	"github.com/klarkxy/margo/internal/perf"
 	"github.com/klarkxy/margo/internal/repopath"
 )
 
@@ -501,78 +497,40 @@ func batchReadBlobHeaders(ctx context.Context, dir, rev string, paths []string, 
 	if len(batchPaths) == 0 {
 		return out
 	}
-	cmd, err := gitx.Command(ctx, dir, "cat-file", "--batch")
+	specs := make([]string, len(batchPaths))
+	for i, p := range batchPaths {
+		specs[i] = rev + ":" + p
+	}
+	batch, err := gitx.OpenBatch(ctx, dir, specs, gitx.BatchOptions{WaitDelay: gitWaitDelay})
 	if err != nil {
 		return out
 	}
-	cmd.WaitDelay = gitWaitDelay
-	var stdin bytes.Buffer
-	for _, p := range batchPaths {
-		stdin.WriteString(rev)
-		stdin.WriteByte(':')
-		stdin.WriteString(p)
-		stdin.WriteByte('\n')
-	}
-	cmd.Stdin = &stdin
-	mp, stdoutPipe, done, err := perf.StartStdoutPipe(ctx, cmd)
-	if err != nil {
-		return out
-	}
-	defer done()
+	defer batch.Abort()
 	parsed := make(map[string][]byte, len(batchPaths))
-	r := bufio.NewReader(stdoutPipe)
-	parseOK := true
 	for _, p := range batchPaths {
-		if ctx.Err() != nil {
-			parseOK = false
-			break
-		}
-		header, err := r.ReadString('\n')
+		entry, err := batch.Next()
 		if err != nil {
-			parseOK = false
-			break
+			return out
 		}
-		header = strings.TrimRight(header, "\r\n")
-		if strings.HasSuffix(header, " missing") || strings.HasSuffix(header, " ambiguous") {
+		if entry.Status != gitx.BatchFound {
 			continue
 		}
-		fields := strings.Fields(header)
-		if len(fields) != 3 {
-			parseOK = false
-			break
-		}
-		size, err := strconv.ParseInt(fields[2], 10, 64)
-		if err != nil || size < 0 {
-			parseOK = false
-			break
-		}
-		toRead := min(size, limit)
+		toRead := min(entry.Size, limit)
 		buf := make([]byte, toRead)
-		if _, err := io.ReadFull(r, buf); err != nil {
-			parseOK = false
-			break
+		if _, err := io.ReadFull(entry.Body, buf); err != nil {
+			return out
 		}
-		if size > toRead {
-			if _, err := io.CopyN(io.Discard, r, size-toRead); err != nil {
-				parseOK = false
-				break
-			}
+		if err := batch.FinishEntry(); err != nil {
+			return out
 		}
-		if b, err := r.ReadByte(); err != nil || b != '\n' {
-			parseOK = false
-			break
-		}
-		if fields[1] == "blob" {
+		if entry.Type == "blob" {
 			parsed[p] = buf
 		}
 	}
-	if !parseOK || ctx.Err() != nil {
-		_ = mp.Terminate()
-		_ = stdoutPipe.Close()
-		_ = mp.Wait()
+	if ctx.Err() != nil {
 		return out
 	}
-	if err := mp.Wait(); err != nil {
+	if err := batch.Close(); err != nil {
 		return out
 	}
 	for p, buf := range parsed {
