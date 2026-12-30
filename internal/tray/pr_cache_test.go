@@ -252,3 +252,62 @@ func checkPRCacheDisclosure(t *testing.T, dir, name, lang string, w, h float32, 
 		t.Fatal("reopening an attempt lost its data or fetched a sibling")
 	}
 }
+
+func TestPRCacheValidationAttributionAndNegativeCount(t *testing.T) {
+	if got := cacheCount(-123); got != "-123" {
+		t.Fatalf("cacheCount(-123) = %q, want -123", got)
+	}
+	if got := cacheCount(-12345); got != "-12,345" {
+		t.Fatalf("cacheCount(-12345) = %q, want -12,345", got)
+	}
+	d := &prDetails{account: "reviewer"}
+	badUsage := &engine.AttemptView{
+		ID:          "bad",
+		ReviewLogin: "reviewer",
+		Usage:       &state.Usage{UncachedInput: -10, CacheRead: 100},
+	}
+	if got := d.attemptCache(badUsage); got.Input != 0 || got.Reported != 0 || got.Attempts != 1 {
+		t.Fatalf("negative usage was accepted: %+v", got)
+	}
+	mixed := &engine.AttemptView{
+		ID:          "mixed",
+		ReviewLogin: "reviewer",
+		Publish:     &state.Publication{Account: "other"},
+		Usage:       &state.Usage{UncachedInput: 200, CacheRead: 800},
+	}
+	if got := d.attemptCache(mixed); got.Attempts != 0 || got.Input != 0 || got.Read != 0 {
+		t.Fatalf("conflicting review/publish attribution leaked cache usage: %+v", got)
+	}
+	d.timeline.Events = []api.TimelineEvent{{Attempt: badUsage}, {Attempt: mixed}}
+	got, _ := d.loadedCache(PRItem{})
+	if got.Attempts != 1 || got.Reported != 0 || got.Input != 0 {
+		t.Fatalf("loadedCache leaked invalid or conflicting attempts: %+v", got)
+	}
+}
+
+func TestPRCacheRefreshClearsUnsupportedAndSameLoginCaseFold(t *testing.T) {
+	f := sampleClient()
+	var calls int
+	a := newTestApp(f)
+	a.drain()
+	a.client = &cacheTestClient{f, func(key state.PRKey, id string) (api.PRCacheDetail, error) {
+		calls++
+		if calls == 1 {
+			return api.PRCacheDetail{}, &api.Error{Status: http.StatusNotFound, Message: "not found"}
+		}
+		return api.PRCacheDetail{PR: key.String(), AttemptID: id, Attempts: 1, Reported: 1, Input: 1000, Read: 900}, nil
+	}}
+	tt := openTester(t, a.View, 1168, 720, ui.TesterOptions{})
+	framesUntil(t, tt, func() bool { return a.prs.detail != nil && a.prs.detail.cache.unsupported })
+	// Simulate case-only login change before clicking refresh.
+	a.snap.AuthLoaded = true
+	a.snap.Auth.VerifiedLogin = strings.ToUpper(a.identity())
+	syncFrame(a, tt)
+	click(t, tt, a.T("common.refresh"))
+	framesUntil(t, tt, func() bool {
+		return a.prs.detail != nil && !a.prs.detail.cache.unsupported && a.prs.detail.cache.entries[""].ready()
+	})
+	if got := a.prs.detail.cache.entries[""].detail.Read; got != 900 {
+		t.Fatalf("after manual refresh Read = %d, want 900", got)
+	}
+}

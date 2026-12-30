@@ -455,6 +455,9 @@ func (a *App) timeline(d *prDetails, it PRItem) {
 	sectionTitle(a.T("pr.timeline"), func() {
 		ui.Spacer()
 		actionButton(a.T("common.refresh"), func() {
+			// Re-probe the cache endpoint on explicit refresh in case a
+			// transient identity-check 404 marked it unsupported.
+			d.cache.unsupported = false
 			a.loadTimeline(d, it.View.Key, "")
 			a.loadDraft(d)
 		}).Disabled(func() bool {
@@ -535,7 +538,11 @@ func (a *App) attemptRow(d *prDetails, at *engine.AttemptView) {
 		dot(t).Style(s.Margin(sp2, 0, 0, 0))
 		a.cacheDisclosure(attempt.ID, label, strings.Join(values, " · "), d.expanded("attempt-"+attempt.ID), func() {
 			ui.Column().Style(s.Gap(sp2), fillW).Children(func() {
-				a.attemptCacheDetails(d, attempt)
+				// Keep async cache loading/stage changes inside a stable
+				// container so sibling action buttons preserve focus paths.
+				ui.Column().Style(s.Gap(sp2), fillW).Children(func() {
+					a.attemptCacheDetails(d, attempt)
+				})
 				muted(strings.Join([]string{a.stage(string(attempt.Trigger)), shortHead(attempt.Head), attempt.ID}, "  ")).Style(fillW).Selectable()
 				if reason := a.failureText(attempt); reason != "" && reason != firstLine(attempt.Error) {
 					muted(reason).Style(fillW)

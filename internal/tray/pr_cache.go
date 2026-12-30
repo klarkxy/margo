@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 
@@ -43,7 +44,7 @@ func (a *App) loadPRCache(d *prDetails, id string) *prCacheEntry {
 	c := &d.cache
 	client, ok := a.client.(prCacheClient)
 	if !ok || c.unsupported || !a.snap.Status.Workbench || !a.snap.Online || a.snap.accountPending ||
-		a.prs.detail != d || !c.matches(a.snap) || a.identity() != d.account || !a.currentAccount(c.epoch) {
+		a.prs.detail != d || !c.matches(a.snap) || !sameLogin(a.identity(), d.account) || !a.currentAccount(c.epoch) {
 		return nil
 	}
 	if entry := c.entries[id]; entry != nil {
@@ -61,8 +62,11 @@ func (a *App) loadPRCache(d *prDetails, id string) *prCacheEntry {
 		result, err = client.PRCache(ctx, key, id)
 		return err
 	}, a.accountCallback(func(err error) {
-		if a.prs.detail != d || !a.snap.Online || a.snap.accountPending || !c.matches(a.snap) ||
-			a.identity() != d.account || c.entries[id] != entry {
+		if a.prs.detail != d || c.entries[id] != entry {
+			return
+		}
+		if !a.snap.Online || a.snap.accountPending || !c.matches(a.snap) || !sameLogin(a.identity(), d.account) {
+			delete(c.entries, id)
 			return
 		}
 		entry.loading = false
@@ -80,21 +84,60 @@ func (a *App) loadPRCache(d *prDetails, id string) *prCacheEntry {
 	return entry
 }
 
-func cacheUsage(at *engine.AttemptView) api.PRCacheDetail {
-	detail := api.PRCacheDetail{Attempts: 1}
-	if u := at.Usage; u != nil {
-		detail.Read, detail.Write = int64(u.CacheRead), int64(u.CacheWrite)
-		detail.Input = int64(u.UncachedInput) + detail.Read + detail.Write
-		if detail.Input > 0 {
-			detail.Reported = 1
+// Match the local cache API's attribution check before using embedded attempt
+// usage as a fallback: reject conflicting review/publish accounts and
+// unattributed account-change skips.
+func cacheAttemptOwned(at *engine.AttemptView, account string) bool {
+	if at == nil {
+		return false
+	}
+	if at.ReviewLogin != "" && !sameLogin(at.ReviewLogin, account) {
+		return false
+	}
+	if at.Publish != nil {
+		if at.Publish.Account != "" && !sameLogin(at.Publish.Account, account) {
+			return false
+		}
+		if at.ReviewLogin == "" && at.Publish.Account == "" &&
+			(at.Publish.Reason == engine.ReasonAccountChanged || at.Publish.Reason == engine.ReasonAccountUnverified) {
+			return false
 		}
 	}
+	return true
+}
+
+func addCacheUsage(d *api.PRCacheDetail, u *state.Usage) {
+	d.Attempts++
+	if u == nil {
+		return
+	}
+	input := d.Input
+	for _, n := range [...]int{u.UncachedInput, u.CacheRead, u.CacheWrite} {
+		if n < 0 || int64(n) > math.MaxInt64-input {
+			return
+		}
+		input += int64(n)
+	}
+	if input > d.Input {
+		d.Reported++
+		d.Input = input
+		d.Read += int64(u.CacheRead)
+		d.Write += int64(u.CacheWrite)
+	}
+}
+
+func cacheUsage(at *engine.AttemptView) api.PRCacheDetail {
+	var detail api.PRCacheDetail
+	addCacheUsage(&detail, at.Usage)
 	return detail
 }
 
 func (d *prDetails) attemptCache(at *engine.AttemptView) api.PRCacheDetail {
 	if entry := d.cache.entries[at.ID]; at.ID != "" && entry.ready() {
 		return entry.detail
+	}
+	if !cacheAttemptOwned(at, d.account) {
+		return api.PRCacheDetail{}
 	}
 	return cacheUsage(at)
 }
@@ -104,21 +147,16 @@ func (d *prDetails) attemptCache(at *engine.AttemptView) api.PRCacheDetail {
 func (d *prDetails) loadedCache(it PRItem) (api.PRCacheDetail, string) {
 	var total api.PRCacheDetail
 	for _, ev := range d.timeline.Events {
-		if ev.Attempt == nil {
+		if ev.Attempt == nil || !cacheAttemptOwned(ev.Attempt, d.account) {
 			continue
 		}
-		v := cacheUsage(ev.Attempt)
-		total.Attempts++
-		total.Reported += v.Reported
-		total.Input += v.Input
-		total.Read += v.Read
-		total.Write += v.Write
+		addCacheUsage(&total, ev.Attempt.Usage)
 	}
 	if total.Attempts == 0 {
-		if at := it.View.Running; at != nil {
+		if at := it.View.Running; at != nil && cacheAttemptOwned(at, d.account) {
 			return cacheUsage(at), "prcache.current"
 		}
-		if at := it.View.Last; at != nil {
+		if at := it.View.Last; at != nil && cacheAttemptOwned(at, d.account) {
 			return cacheUsage(at), "prcache.last"
 		}
 	}
@@ -139,10 +177,15 @@ func (a *App) cacheHit(v api.PRCacheDetail) string {
 // Keep exact token counts legible in expanded rows.
 func cacheCount(n int64) string {
 	digits := fmt.Sprint(n)
+	prefix := ""
+	if strings.HasPrefix(digits, "-") {
+		prefix = "-"
+		digits = digits[1:]
+	}
 	for i := len(digits) - 3; i > 0; i -= 3 {
 		digits = digits[:i] + "," + digits[i:]
 	}
-	return digits
+	return prefix + digits
 }
 
 func (a *App) cacheInput(input, read int64) string {
