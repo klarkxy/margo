@@ -297,7 +297,6 @@ func TestWorkbenchShotsGuided(t *testing.T) {
 			a = newTestApp(f)
 			a.drain()
 			a.jumpSettings("schedule")
-			a.settings.section = 3
 			a.askAt(assistant.Focus{Area: "settings", Section: "schedule"}, "")
 			tt, done = newScopedTester(t, a.View, dim.w, dim.h, ui.TesterOptions{Dark: dark})
 			framesUntil(t, tt, func() bool { return a.assistant.snap.Proposal != nil })

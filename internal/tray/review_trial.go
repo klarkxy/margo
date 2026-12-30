@@ -372,7 +372,7 @@ func (a *App) acceptTrial(t *reviewTrial) {
 		a.prs.manual.params.FollowAutoPost = false
 	} else {
 		a.cfg.work = cloneConfig(t.candidate)
-		a.cfg.manualDraft = true
+		a.cfg.manualDraft = false
 		a.cfg.inlineEdit = nil
 		a.cfg.queued = nil
 		a.cfg.saveErr = ""
