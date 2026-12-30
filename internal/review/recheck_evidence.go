@@ -47,7 +47,30 @@ func decodeRechecks(raw json.RawMessage) ([]recheckResponse, error) {
 	return payload.Rechecks, nil
 }
 
-func validateRebuttals(raw json.RawMessage) error {
+func indexRechecks(rechecks []recheckResponse) map[string]recheckResponse {
+	byID := make(map[string]recheckResponse, len(rechecks))
+	for _, raw := range rechecks {
+		if previous, duplicate := byID[raw.ID]; duplicate && previous != raw {
+			// Conflicts stay invalid even if a later entry repeats the
+			// original. Identical decisions carry no extra information.
+			byID[raw.ID] = recheckResponse{}
+			continue
+		}
+		byID[raw.ID] = raw
+	}
+	return byID
+}
+
+func isValidRecheckStatus(status string) bool {
+	switch status {
+	case finding.RecheckOpen, finding.RecheckUnclear, finding.RecheckResolved, finding.RecheckRebutted:
+		return true
+	default:
+		return false
+	}
+}
+
+func validateRecheckReply(raw json.RawMessage, required []source.PriorFinding) error {
 	rechecks, err := decodeRechecks(raw)
 	if err != nil {
 		return err
@@ -58,6 +81,18 @@ func validateRebuttals(raw json.RawMessage) error {
 		}
 		if strings.TrimSpace(item.Note) == "" || item.Evidence.normalizedPath() == "" || !item.Evidence.validLine() {
 			return fmt.Errorf("rebutted recheck %q requires a non-empty note and evidence with a repository-relative path and a valid line number", item.ID)
+		}
+	}
+	if len(required) > 0 {
+		byID := indexRechecks(rechecks)
+		var missing []string
+		for _, item := range required {
+			if !isValidRecheckStatus(byID[item.Finding.ID].Status) {
+				missing = append(missing, item.Finding.ID)
+			}
+		}
+		if len(missing) > 0 {
+			return fmt.Errorf("missing or conflicting recheck decisions for %q. Return the complete list with one decision per original finding ID. Use unclear when evidence is insufficient", missing)
 		}
 	}
 	return nil
@@ -515,6 +550,12 @@ func runRecheckWithCheckpoint(
 	var retryErr error
 	baseToolset := toolset
 	streamBreakerRetry := false
+	// Spend the existing format retry allowance before repeating a review.
+	// The final reply still goes through normal partial-result handling.
+	var required []source.PriorFinding
+	if opts.RetryIncomplete && !opts.TargetOnly {
+		required = prior
+	}
 
 	for attempt := 0; ; attempt++ {
 		slotPrio := priorityFanout
@@ -578,7 +619,7 @@ func runRecheckWithCheckpoint(
 				System:          common.System,
 				Tools:           attemptToolset,
 				Finish:          jsonFinish(rechecksSchemaFor(opts.Experiments.ReasoningFirst), logger),
-				RetryFinish:     validateRebuttals,
+				RetryFinish:     func(raw json.RawMessage) error { return validateRecheckReply(raw, required) },
 				OnReadPage:      fileReader.recordPage,
 				WrapUpSignal:    wrapUp.Signal(0),
 				OnStart:         func(cp *agent.TurnCheckpoint) { wrapUp.start(0, cp) },
@@ -625,20 +666,11 @@ func runRecheckWithCheckpoint(
 			if isTruncatedStop(res.Stats) {
 				return errTruncatedRecheck
 			}
-			byID := map[string]recheckResponse{}
 			rechecks, err := decodeRechecks(res.Raw)
 			if err != nil {
 				return err
 			}
-			for _, raw := range rechecks {
-				if previous, duplicate := byID[raw.ID]; duplicate && previous != raw {
-					// A conflicting ID stays invalid even if a later entry repeats
-					// the original. Identical decisions carry no extra information.
-					byID[raw.ID] = recheckResponse{}
-					continue
-				}
-				byID[raw.ID] = raw
-			}
+			byID := indexRechecks(rechecks)
 			if opts.TargetOnly && len(byID) != 1 {
 				byID = nil
 			}

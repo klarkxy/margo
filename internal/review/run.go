@@ -961,7 +961,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 				retryCauses = append(retryCauses, errors.New(truncationFailureReason(outcome.stats)))
 			}
 		}
-		if incompleteAgent(recheckErr, false) || (opts.RetryIncomplete && (errors.Is(recheckErr, errTruncatedRecheck) || recheckClass == store.FailureFormat)) {
+		if incompleteAgent(recheckErr, false) || (opts.RetryIncomplete && (errors.Is(recheckErr, errTruncatedRecheck) || recheckClass == store.FailureFormat || recheckClass == store.FailureTurnLimit)) {
 			failedAgents = append(failedAgents, "recheck")
 			retryCauses = append(retryCauses, recheckErr)
 		}
