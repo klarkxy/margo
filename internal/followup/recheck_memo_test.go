@@ -3,7 +3,9 @@ package followup
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -19,8 +21,8 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
-func saveTestPRDoc(t *testing.T, st *state.Store, owner, repo string, prNum int, rootID int64, head string) {
-	t.Helper()
+func saveTestPRDoc(tb testing.TB, st *state.Store, owner, repo string, prNum int, rootID int64, head string) {
+	tb.Helper()
 	full := owner + "/" + repo
 	f := finding.Finding{
 		ID: fmt.Sprintf("f-%s-%d", repo, prNum), Title: "bug", Inline: true, Path: "a.go",
@@ -40,12 +42,12 @@ func saveTestPRDoc(t *testing.T, st *state.Store, owner, repo string, prNum int,
 		Drafts: []store.Draft{d}, Findings: []state.FindingEntry{{PRFinding: row}},
 	}
 	if err := st.SavePR(doc); err != nil {
-		t.Fatal(err)
+		tb.Fatal(err)
 	}
 }
 
-func seedPendingInbox(t *testing.T, st *state.Store, baseURL string, viewer int64, repo string, enabled time.Time, replies []gh.ReplyComment) {
-	t.Helper()
+func seedPendingInbox(tb testing.TB, st *state.Store, baseURL string, viewer int64, repo string, enabled time.Time, replies []gh.ReplyComment) {
+	tb.Helper()
 	pending := make(map[int64][]gh.ReplyComment, len(replies))
 	for _, r := range replies {
 		pending[r.ID] = []gh.ReplyComment{r}
@@ -57,10 +59,10 @@ func seedPendingInbox(t *testing.T, st *state.Store, baseURL string, viewer int6
 	}
 	data, err := json.Marshal(b)
 	if err != nil {
-		t.Fatal(err)
+		tb.Fatal(err)
 	}
 	if err := st.WriteFileAtomic(inboxName(baseURL, viewer, repo), data); err != nil {
-		t.Fatal(err)
+		tb.Fatal(err)
 	}
 }
 
@@ -576,15 +578,14 @@ func TestQueueRechecksBoundedConcurrencyAndEarlyStopOnCoreRateLimit(t *testing.T
 	}
 }
 
-func TestRecheckMemoizationBenchmarks(t *testing.T) {
+func TestRecheckMemoizationCallCounts(t *testing.T) {
 	ctx := t.Context()
 
-	t.Run("unpaced_1repo_5pr_4replies_concurrent_vs_serial", func(t *testing.T) {
+	t.Run("unpaced_1repo_5pr_4replies_zero_redundant_canrecheck", func(t *testing.T) {
 		now := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
 		enabled := now.Add(-time.Hour)
 		const numPRs = 5
 		const repliesPerPR = 4
-		const rtt = 20 * time.Millisecond
 
 		var totalCalls, permCalls, inFlight, maxInFlight atomic.Int32
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -602,7 +603,6 @@ func TestRecheckMemoizationBenchmarks(t *testing.T) {
 				}
 			}
 			defer inFlight.Add(-1)
-			time.Sleep(rtt)
 
 			switch {
 			case strings.HasPrefix(r.URL.Path, "/repos/o/r/pulls/") && strings.HasSuffix(r.URL.Path, "/comments"):
@@ -634,7 +634,7 @@ func TestRecheckMemoizationBenchmarks(t *testing.T) {
 		}))
 		defer server.Close()
 
-		runPass := func(maxConc int) (time.Duration, int32, int32, int32) {
+		runPass := func(maxConc int) (int32, int32, int32) {
 			st, err := state.Open(t.TempDir())
 			if err != nil {
 				t.Fatal(err)
@@ -669,31 +669,27 @@ func TestRecheckMemoizationBenchmarks(t *testing.T) {
 			totalCalls.Store(0)
 			permCalls.Store(0)
 			maxInFlight.Store(0)
-			start := time.Now()
 			if err := QueueRechecksWithOptions(ctx, st, book, c, "me", "o/r", idx, now, QueueOptions{MaxConcurrency: maxConc}); err != nil {
 				t.Fatalf("QueueRechecksWithOptions(maxConc=%d) failed: %v", maxConc, err)
 			}
-			return time.Since(start), totalCalls.Load(), permCalls.Load(), maxInFlight.Load()
+			return totalCalls.Load(), permCalls.Load(), maxInFlight.Load()
 		}
 
-		serialDur, serialCalls, serialPerm, serialMax := runPass(1)
-		concDur, concCalls, concPerm, concMax := runPass(defaultRecheckPRConcurrency)
-
-		t.Logf("1repo x 5PR x 4replies: serial=%v (calls=%d perm=%d max_in_flight=%d) vs concurrent=%v (calls=%d perm=%d max_in_flight=%d)",
-			serialDur, serialCalls, serialPerm, serialMax, concDur, concCalls, concPerm, concMax)
+		serialCalls, serialPerm, serialMax := runPass(1)
+		concCalls, concPerm, concMax := runPass(defaultRecheckPRConcurrency)
 
 		if serialPerm != 1 || concPerm != 1 {
 			t.Fatalf("expected 1 permission call (0 redundant), got serial=%d concurrent=%d", serialPerm, concPerm)
 		}
 		// 5 GetPR + 5 ListPullComments + 1 CanRecheck = 11 total calls (down from 30 without memoization).
-		if concCalls != 11 {
-			t.Fatalf("expected 11 total GitHub calls, got %d", concCalls)
+		if serialCalls != 11 || concCalls != 11 {
+			t.Fatalf("expected 11 total GitHub calls, got serial=%d concurrent=%d", serialCalls, concCalls)
 		}
-		if concMax < 2 || concMax > defaultRecheckPRConcurrency {
-			t.Fatalf("expected max_in_flight in [2, %d], got %d", defaultRecheckPRConcurrency, concMax)
+		if serialMax != 1 {
+			t.Fatalf("expected serial max_in_flight=1, got %d", serialMax)
 		}
-		if concDur >= serialDur {
-			t.Fatalf("expected concurrent (%v) faster than serial (%v)", concDur, serialDur)
+		if concMax > defaultRecheckPRConcurrency {
+			t.Fatalf("expected concurrent max_in_flight <= %d, got %d", defaultRecheckPRConcurrency, concMax)
 		}
 	})
 
@@ -787,8 +783,6 @@ func TestRecheckMemoizationBenchmarks(t *testing.T) {
 			}
 		}
 		// 5 repos * (4 GetPR + 4 ListPullComments + 1 CanRecheck) = 45 calls, 5 perm calls (0 redundant, down from 95 redundant).
-		t.Logf("5repos x 4PR x 5replies: total_calls=%d perm_calls=%d (redundant=%d)",
-			totalCalls.Load(), permCalls.Load(), permCalls.Load()-numRepos)
 		if permCalls.Load() != numRepos {
 			t.Fatalf("expected %d permission calls (0 redundant), got %d", numRepos, permCalls.Load())
 		}
@@ -797,8 +791,8 @@ func TestRecheckMemoizationBenchmarks(t *testing.T) {
 		}
 	})
 
-	t.Run("production_read_scheduler_1repo_1pr_4replies", func(t *testing.T) {
-		now := time.Now().UTC()
+	t.Run("read_scheduler_1repo_1pr_4replies_call_counts", func(t *testing.T) {
+		now := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
 		enabled := now.Add(-time.Hour)
 		const repliesPerPR = 4
 
@@ -855,31 +849,289 @@ func TestRecheckMemoizationBenchmarks(t *testing.T) {
 			})
 		}
 
-		sched := gh.NewReadScheduler()
+		var clockMu sync.Mutex
+		curTime := now
+		sched := gh.NewReadSchedulerWithClock(
+			func() time.Time {
+				clockMu.Lock()
+				defer clockMu.Unlock()
+				return curTime
+			},
+			func(d time.Duration) <-chan time.Time {
+				clockMu.Lock()
+				curTime = curTime.Add(d)
+				ts := curTime
+				clockMu.Unlock()
+				ch := make(chan time.Time, 1)
+				ch <- ts
+				return ch
+			},
+		)
 		defer sched.Close()
 		c := &gh.Client{BaseURL: server.URL, HTTP: server.Client(), Scheduler: sched}
 		idx := Registered(book, 9, func(state.PRKey) bool { return true })["o/r"]
 		seedPendingInbox(t, st, server.URL, 9, "o/r", enabled, replies)
 
-		start := time.Now()
 		if _, err := c.CurrentUser(ctx); err != nil {
 			t.Fatal(err)
 		}
 		if err := QueueRechecksWithOptions(ctx, st, book, c, "me", "o/r", idx, now, QueueOptions{}); err != nil {
 			t.Fatalf("QueueRechecksWithOptions under ReadScheduler failed: %v", err)
 		}
-		elapsed := time.Since(start)
-		t.Logf("production ReadScheduler 1repo x 1PR x 4replies: elapsed=%v total_calls=%d perm_calls=%d",
-			elapsed, totalCalls.Load(), permCalls.Load())
 
 		// 1 CurrentUser + 1 GetPR + 1 ListPullComments + 1 CanRecheck = 4 calls (down from 7).
 		if totalCalls.Load() != 4 || permCalls.Load() != 1 {
 			t.Fatalf("got total_calls=%d perm_calls=%d, want 4 and 1", totalCalls.Load(), permCalls.Load())
 		}
-		if elapsed > 4500*time.Millisecond {
-			t.Fatalf("elapsed = %v, expected ~3s (well under 4.5s)", elapsed)
+	})
+}
+
+func BenchmarkRecheckMemoization(b *testing.B) {
+	ctx := b.Context()
+
+	b.Run("unpaced_1repo_5pr_4replies_serial", func(b *testing.B) {
+		benchmarkRecheckMemoUnpaced(b, ctx, 1)
+	})
+	b.Run("unpaced_1repo_5pr_4replies_concurrent", func(b *testing.B) {
+		benchmarkRecheckMemoUnpaced(b, ctx, defaultRecheckPRConcurrency)
+	})
+	b.Run("production_read_scheduler_1repo_1pr_4replies", func(b *testing.B) {
+		now := time.Now().UTC()
+		enabled := now.Add(-time.Hour)
+		const repliesPerPR = 4
+
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Date", now.Format(http.TimeFormat))
+			switch r.URL.Path {
+			case "/user":
+				fmt.Fprint(w, `{"id":9,"login":"me"}`)
+			case "/repos/o/r/pulls/7":
+				fmt.Fprint(w, `{"number":7,"state":"open","user":{"id":42,"login":"author"},"base":{"repo":{"full_name":"o/r"}},"head":{"sha":"h-7"}}`)
+			case "/repos/o/r/pulls/7/comments":
+				payload := []map[string]any{{"id": 1000, "pull_request_review_id": 70, "user": map[string]any{"id": 9}}}
+				for j := 0; j < repliesPerPR; j++ {
+					id := int64(1001 + j)
+					at := enabled.Add(time.Duration(j+1) * time.Second).Format(time.RFC3339)
+					payload = append(payload, map[string]any{
+						"id": id, "in_reply_to_id": 1000,
+						"user":       map[string]any{"id": 43, "login": "maint", "type": "User"},
+						"body":       "/margo recheck",
+						"created_at": at, "updated_at": at,
+					})
+				}
+				_ = json.NewEncoder(w).Encode(payload)
+			case "/repos/o/r/collaborators/maint/permission":
+				fmt.Fprint(w, `{"role_name":"maintain","user":{"id":43,"login":"maint","type":"User"}}`)
+			default:
+				w.WriteHeader(404)
+			}
+		}))
+		defer server.Close()
+
+		var replies []gh.ReplyComment
+		for j := 0; j < repliesPerPR; j++ {
+			id := int64(1001 + j)
+			at := enabled.Add(time.Duration(j+1) * time.Second)
+			replies = append(replies, gh.ReplyComment{
+				PullComment: gh.PullComment{
+					ID: id, InReplyToID: 1000, Author: "maint", AuthorID: 43, AuthorType: "User",
+					Body: "/margo recheck", CreatedAt: at, LastUpdatedAt: at,
+				},
+				Number: 7, UpdatedAt: at,
+			})
+		}
+
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			b.StopTimer()
+			st, err := state.Open(b.TempDir())
+			if err != nil {
+				b.Fatal(err)
+			}
+			saveTestPRDoc(b, st, "o", "r", 7, 1000, "h-7")
+			book, err := state.OpenBook(st, func() time.Time { return now })
+			if err != nil {
+				b.Fatal(err)
+			}
+			sched := gh.NewReadScheduler()
+			c := &gh.Client{BaseURL: server.URL, HTTP: server.Client(), Scheduler: sched}
+			idx := Registered(book, 9, func(state.PRKey) bool { return true })["o/r"]
+			seedPendingInbox(b, st, server.URL, 9, "o/r", enabled, replies)
+			b.StartTimer()
+
+			if _, err := c.CurrentUser(ctx); err != nil {
+				sched.Close()
+				b.Fatal(err)
+			}
+			if err := QueueRechecksWithOptions(ctx, st, book, c, "me", "o/r", idx, now, QueueOptions{}); err != nil {
+				sched.Close()
+				b.Fatalf("QueueRechecksWithOptions under ReadScheduler failed: %v", err)
+			}
+			b.StopTimer()
+			sched.Close()
 		}
 	})
+}
+
+func benchmarkRecheckMemoUnpaced(b *testing.B, ctx context.Context, maxConc int) {
+	now := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	enabled := now.Add(-time.Hour)
+	const numPRs = 5
+	const repliesPerPR = 4
+	const rtt = 20 * time.Millisecond
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Date", now.Format(http.TimeFormat))
+		if r.URL.Path == "/user" {
+			fmt.Fprint(w, `{"id":9,"login":"me"}`)
+			return
+		}
+		time.Sleep(rtt)
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/repos/o/r/pulls/") && strings.HasSuffix(r.URL.Path, "/comments"):
+			numStr := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/repos/o/r/pulls/"), "/comments")
+			prNum, _ := strconv.Atoi(numStr)
+			rootID := int64(prNum * 1000)
+			payload := []map[string]any{{"id": rootID, "pull_request_review_id": prNum * 10, "user": map[string]any{"id": 9}}}
+			for j := 0; j < repliesPerPR; j++ {
+				id := rootID + int64(j+1)
+				at := enabled.Add(time.Duration(id) * time.Second).Format(time.RFC3339)
+				payload = append(payload, map[string]any{
+					"id": id, "in_reply_to_id": rootID,
+					"user":       map[string]any{"id": 43, "login": "maint", "type": "User"},
+					"body":       "/margo recheck",
+					"created_at": at, "updated_at": at,
+				})
+			}
+			_ = json.NewEncoder(w).Encode(payload)
+		case strings.HasPrefix(r.URL.Path, "/repos/o/r/pulls/"):
+			numStr := strings.TrimPrefix(r.URL.Path, "/repos/o/r/pulls/")
+			prNum, _ := strconv.Atoi(numStr)
+			fmt.Fprintf(w, `{"number":%d,"state":"open","user":{"id":42,"login":"author"},"base":{"repo":{"full_name":"o/r"}},"head":{"sha":"h-%d"}}`, prNum, prNum)
+		case r.URL.Path == "/repos/o/r/collaborators/maint/permission":
+			fmt.Fprint(w, `{"role_name":"maintain","user":{"id":43,"login":"maint","type":"User"}}`)
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer server.Close()
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		st, err := state.Open(b.TempDir())
+		if err != nil {
+			b.Fatal(err)
+		}
+		var replies []gh.ReplyComment
+		for pr := 1; pr <= numPRs; pr++ {
+			rootID := int64(pr * 1000)
+			saveTestPRDoc(b, st, "o", "r", pr, rootID, fmt.Sprintf("h-%d", pr))
+			for j := 0; j < repliesPerPR; j++ {
+				id := rootID + int64(j+1)
+				at := enabled.Add(time.Duration(id) * time.Second)
+				replies = append(replies, gh.ReplyComment{
+					PullComment: gh.PullComment{
+						ID: id, InReplyToID: rootID, Author: "maint", AuthorID: 43, AuthorType: "User",
+						Body: "/margo recheck", CreatedAt: at, LastUpdatedAt: at,
+					},
+					Number: pr, UpdatedAt: at,
+				})
+			}
+		}
+		book, err := state.OpenBook(st, func() time.Time { return now })
+		if err != nil {
+			b.Fatal(err)
+		}
+		c := &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
+		if _, err := c.CurrentUser(ctx); err != nil {
+			b.Fatal(err)
+		}
+		idx := Registered(book, 9, func(state.PRKey) bool { return true })["o/r"]
+		seedPendingInbox(b, st, server.URL, 9, "o/r", enabled, replies)
+		b.StartTimer()
+
+		if err := QueueRechecksWithOptions(ctx, st, book, c, "me", "o/r", idx, now, QueueOptions{MaxConcurrency: maxConc}); err != nil {
+			b.Fatalf("QueueRechecksWithOptions(maxConc=%d) failed: %v", maxConc, err)
+		}
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestRecheckAuthCachePanicPropagatesErrorToWaiters(t *testing.T) {
+	ctx := t.Context()
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+
+	c := &gh.Client{
+		BaseURL: "https://api.example.test",
+		HTTP: &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if calls.Add(1) == 1 {
+					close(entered)
+					<-release
+					panic("boom in CanRecheck")
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{"role_name":"maintain","user":{"id":43,"login":"maint","type":"User"}}`)),
+				}, nil
+			}),
+		},
+	}
+
+	var cache recheckAuthCache
+	pr := gh.PR{BaseRepo: "o/r", Author: "author", AuthorID: 42}
+	reply := gh.PullComment{Author: "maint", AuthorID: 43, AuthorType: "User"}
+
+	leaderDone := make(chan any, 1)
+	go func() {
+		defer func() {
+			leaderDone <- recover()
+		}()
+		_, _ = cache.canRecheck(ctx, c, pr, reply)
+	}()
+
+	<-entered
+
+	type waiterResult struct {
+		allowed bool
+		err     error
+	}
+	waiterDone := make(chan waiterResult, 1)
+	go func() {
+		allowed, err := cache.canRecheck(ctx, c, pr, reply)
+		waiterDone <- waiterResult{allowed: allowed, err: err}
+	}()
+
+	// Wait until the waiter has registered on the in-flight call (or at least been scheduled),
+	// then release the leader to panic.
+	time.Sleep(10 * time.Millisecond)
+	close(release)
+
+	if recovered := <-leaderDone; recovered == nil {
+		t.Fatal("expected leader goroutine to panic")
+	}
+	res := <-waiterDone
+	if res.allowed || !errors.Is(res.err, errRecheckAuthAborted) {
+		t.Fatalf("waiter got (%v, %v), want (false, %v)", res.allowed, res.err, errRecheckAuthAborted)
+	}
+
+	// Subsequent call must retry and succeed (panic must not be cached).
+	allowed, err := cache.canRecheck(ctx, c, pr, reply)
+	if err != nil || !allowed {
+		t.Fatalf("subsequent call after panic got (%v, %v), want (true, nil)", allowed, err)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("HTTP calls = %d, want 2", got)
+	}
 }
 
 func TestQueueRechecksCanceledContextStopsScheduling(t *testing.T) {

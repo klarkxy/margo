@@ -2,11 +2,14 @@ package followup
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 
 	"github.com/klarkxy/margo/internal/gh"
 )
+
+var errRecheckAuthAborted = errors.New("recheck authorization lookup aborted")
 
 type recheckAuthKey struct {
 	baseRepo string
@@ -80,7 +83,9 @@ func (a *recheckAuthCache) canRecheck(ctx context.Context, c *gh.Client, pr gh.P
 	defer func() {
 		a.mu.Lock()
 		delete(a.inflight, key)
-		if completed && err == nil {
+		if !completed {
+			err = errRecheckAuthAborted
+		} else if err == nil {
 			if a.resolved == nil {
 				a.resolved = make(map[recheckAuthKey]bool)
 			}
