@@ -73,7 +73,23 @@ func (a *App) visiblePRs() []PRItem {
 			out = append([]PRItem{it}, out...)
 		}
 	}
+	if p.filter == prFilterActive && (p.scope == "" || p.scope == queueWaiting) {
+		// Preserve inbox activity order within each group.
+		slices.SortStableFunc(out, func(x, y PRItem) int {
+			return activePRRank(x) - activePRRank(y)
+		})
+	}
 	return out
+}
+
+func activePRRank(it PRItem) int {
+	if it.Kind == kindRunning {
+		return 0
+	}
+	if waitBucketFor(it) == waitReady {
+		return 1
+	}
+	return 2
 }
 
 // Notifications and manual requests can arrive before the next poll. Keep
