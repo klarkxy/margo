@@ -192,6 +192,7 @@ func TestSettingsSearchPathsAndUniqueEditors(t *testing.T) {
 		{"watch.include_forks", "overview.watch", "repo.forks"},
 		{"watch.limits.per_day", "overview.limits", "service.dayStarts"},
 		{"watch.max_retries", "set.advanced", "set.retries"},
+		{"fs.layerfs.root", "set.advanced", "set.backend"},
 		{a.T("set.labels"), "overview.post", "set.reviewer"},
 		{a.T("rule.addPerson"), "overview.which", "rule.addPerson"},
 		{a.T("set.defaultModel"), "overview.model", "model.providers"},
@@ -201,6 +202,16 @@ func TestSettingsSearchPathsAndUniqueEditors(t *testing.T) {
 		settleFrames(tt)
 		if !settingsDisclosure(t, tt, a.T(tc.title)).Expanded || !tt.HasExactText(a.T(tc.field)) {
 			t.Fatalf("search %q missed %s: %q", tc.query, tc.field, tt.Texts())
+		}
+	}
+	a.cfg.work.FS.Backend = "layerfs"
+	for _, key := range strings.Fields(layerFSFieldKeys) {
+		for _, query := range []string{a.T(key), strings.Replace(key, "set.", "fs.", 1)} {
+			a.settings.search = query
+			syncFrame(a, tt)
+			if !tt.HasExactText(a.T("set.layerfs.root")) || !tt.HasExactText(a.T("set.layerfs.edit")) {
+				t.Fatalf("query %q did not reach LayerFS", query)
+			}
 		}
 	}
 	a.settings.search = "no-such-option"

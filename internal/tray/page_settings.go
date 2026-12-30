@@ -148,6 +148,7 @@ func (a *App) sections() []settingsSection {
 	w := &cfg.Watch
 	defaults := store.DefaultConfig()
 	watch, _ := store.ResolveWatch(defaults)
+	const layerSearch = layerFSFieldKeys + " set.layerfs.title set.layerfs.edit fs.layerfs.root fs.layerfs.wsl_distro fs.layerfs.sync_timeout fs.layerfs.call_timeout fs.layerfs.command fs.layerfs.args"
 	// The first key is the translated caption. Additional static keys make
 	// the same control searchable by its configuration path.
 	label := func(keys string, value *string) settingsField {
@@ -305,9 +306,10 @@ func (a *App) sections() []settingsSection {
 				})
 			}},
 			number("set.debugRuns logs.max_debug_runs", &cfg.Logs.MaxDebugRuns, strconv.Itoa(store.DefaultMaxDebugLogRuns)),
-			{"set.backend fs.backend", func() {
+			{"set.backend fs.backend " + layerSearch, func() {
 				optChoice(a, a.T("set.backend"), "", &cfg.FS.Backend, a.choices("local", "git-tree", "layerfs"), "local")
 			}},
+			{layerSearch, a.layerFSFields},
 		}},
 		{id: "about", fields: []settingsField{
 			{"service.version set.configPath set.logs set.copy set.setup", func() { a.about() }},
