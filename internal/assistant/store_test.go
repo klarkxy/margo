@@ -29,6 +29,12 @@ func TestLoadRejectsInconsistentDesktopApproval(t *testing.T) {
 		"different action":      func(d *desktopApproval) { d.Tool.Confirm.Action = ConfirmActionDiscardDraft },
 		"completed tool":        func(d *desktopApproval) { d.Tool.Status = ToolStatusDone },
 		"resolved confirmation": func(d *desktopApproval) { d.Tool.Confirm.Resolved = "approved" },
+		"mismatched post target": func(d *desktopApproval) {
+			d.Action.Post.DraftID = "d2"
+		},
+		"mismatched post summary": func(d *desktopApproval) {
+			d.Tool.Confirm.Summary = "Publish draft d2 to acme/app#1 as @bot."
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var file conversationFile
@@ -54,4 +60,85 @@ func TestLoadRejectsInconsistentDesktopApproval(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("mismatched discard payload target rejected", func(t *testing.T) {
+		discardDir := t.TempDir()
+		svc := NewService(Options{Backend: newFakeBackend(), StateDir: discardDir, Stream: scriptedStream(
+			desktopCall("manage_draft", `{"action":"discard","draft_id":"d1"}`),
+		)})
+		if _, err := svc.Compose(ComposeRequest{Text: "discard"}); err != nil {
+			t.Fatal(err)
+		}
+		waitIdle(t, svc)
+		discardPath := filepath.Join(discardDir, conversationFileName)
+		raw, err := os.ReadFile(discardPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var file conversationFile
+		if err := json.Unmarshal(raw, &file); err != nil {
+			t.Fatal(err)
+		}
+		file.DesktopPending.Action.Discard.DraftID = "d2"
+		changed, err := json.Marshal(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(discardPath, changed, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		b := newFakeBackend()
+		reloaded := NewService(Options{Backend: b, StateDir: discardDir})
+		if reloaded.NeedsDecision() {
+			t.Fatalf("expected tampered discard approval to be rejected")
+		}
+		if _, err := reloaded.Confirm(t.Context(), file.DesktopPending.Action.ID, true); !errors.Is(err, ErrConfirmNotFound) {
+			t.Fatalf("expected ErrConfirmNotFound, got %v", err)
+		}
+	})
+
+	t.Run("stale desktop_pending does not resurrect rejected approval", func(t *testing.T) {
+		staleDir := t.TempDir()
+		svc := NewService(Options{Backend: newFakeBackend(), StateDir: staleDir, Stream: scriptedStream(
+			desktopCall("manage_draft", `{"action":"post","draft_id":"d1"}`),
+		)})
+		if _, err := svc.Compose(ComposeRequest{Text: "publish"}); err != nil {
+			t.Fatal(err)
+		}
+		snap := waitIdle(t, svc)
+		confirmID := snap.Messages[1].Blocks[0].Tool.Confirm.ID
+		stalePath := filepath.Join(staleDir, conversationFileName)
+		rawBefore, err := os.ReadFile(stalePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var beforeFile conversationFile
+		if err := json.Unmarshal(rawBefore, &beforeFile); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.Confirm(t.Context(), confirmID, false); err != nil {
+			t.Fatal(err)
+		}
+		rawAfter, err := os.ReadFile(stalePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var afterFile conversationFile
+		if err := json.Unmarshal(rawAfter, &afterFile); err != nil {
+			t.Fatal(err)
+		}
+		afterFile.DesktopPending = beforeFile.DesktopPending
+		corrupted, err := json.Marshal(afterFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(stalePath, corrupted, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		reloaded := NewService(Options{Backend: newFakeBackend(), StateDir: staleDir})
+		tb := reloaded.Snapshot().Messages[1].Blocks[0].Tool
+		if reloaded.NeedsDecision() || tb.Status != ToolStatusRejected || tb.Confirm == nil || tb.Confirm.Resolved != "rejected" {
+			t.Fatalf("stale desktop_pending overwrote rejected tool: %+v", tb)
+		}
+	})
 }

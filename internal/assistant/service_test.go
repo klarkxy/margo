@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"iter"
 	"slices"
 	"strings"
@@ -528,39 +529,56 @@ func (b *stoppedQueueBackend) SetPaused(ctx context.Context, paused bool) error 
 	return b.reply
 }
 
+func (b *stoppedQueueBackend) BatchRetryFailed(ctx context.Context, _ string) (any, error) {
+	close(b.applied)
+	<-ctx.Done()
+	return nil, b.reply
+}
+
 func TestStopDuringQueueWrite(t *testing.T) {
 	for _, tt := range []struct {
 		name   string
+		args   string
 		reply  error
 		status string
 		result string
+		isErr  bool
+		paused bool
 	}{
-		{"lost reply", context.Canceled, ToolStatusError, "unknown"},
-		{"success", nil, ToolStatusDone, "paused"},
+		{"lost reply", `{"action":"pause_watch"}`, context.Canceled, ToolStatusError, "unknown", true, true},
+		{"success", `{"action":"pause_watch"}`, nil, ToolStatusDone, "paused", false, true},
+		{"preview canceled before commit", `{"action":"batch_retry_failed"}`, fmt.Errorf("%w: %w", ErrNotCommitted, context.Canceled), ToolStatusRejected, "canceled_by_user", false, false},
+		{"validation error racing stop", `{"action":"batch_retry_failed"}`, errors.New("invalid repository"), ToolStatusError, "", true, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			b := &stoppedQueueBackend{newFakeBackend(), make(chan struct{}), tt.reply}
 			dir := t.TempDir()
 			s := NewService(Options{Backend: b, StateDir: dir, Stream: scriptedStream(
-				desktopCall("manage_queue", `{"action":"pause_watch"}`),
+				desktopCall("manage_queue", tt.args),
 			)})
-			if _, err := s.SendMessage("pause", ""); err != nil {
+			if _, err := s.SendMessage("queue", ""); err != nil {
 				t.Fatal(err)
 			}
 			select {
 			case <-b.applied:
 			case <-time.After(5 * time.Second):
 				s.Stop()
-				t.Fatal("queue write never started")
+				t.Fatal("queue call never started")
 			}
 			s.Stop()
 			waitIdle(t, s)
 			for _, svc := range []*Service{s, NewService(Options{Backend: b, StateDir: dir})} {
 				tb := svc.Snapshot().Messages[1].Blocks[0].Tool
-				var out struct{ Status string }
-				if !b.paused || svc.NeedsDecision() || tb.Status != tt.status || tb.IsError != (tt.reply != nil) ||
+				var out struct {
+					Status string
+					Error  string
+				}
+				if b.paused != tt.paused || svc.NeedsDecision() || tb.Status != tt.status || tb.IsError != tt.isErr ||
 					json.Unmarshal([]byte(tb.Output), &out) != nil || out.Status != tt.result {
 					t.Fatalf("incorrect queue result after stop: %+v", tb)
+				}
+				if tt.result == "" && !strings.Contains(out.Error, "invalid repository") {
+					t.Fatalf("expected preserved error message, got %+v", tb)
 				}
 			}
 		})

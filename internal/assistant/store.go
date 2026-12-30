@@ -1,20 +1,25 @@
 package assistant
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
+	"strings"
 	"time"
 )
 
 const (
-	conversationFileName = "assistant.json"
-	conversationVersion  = 1
-	maxPersistedMessages = 80
+	conversationFileName      = "assistant.json"
+	conversationVersion       = 1
+	maxPersistedMessages      = 80
+	desktopPlaceholderSummary = "Desktop confirmation unavailable"
+	desktopPlaceholderOutput  = `{"status":"unavailable"}`
 )
 
 func newID(prefix string) string {
@@ -43,9 +48,80 @@ func (d *desktopApproval) valid() bool {
 		return false
 	}
 	a, t := d.Action, d.Tool
-	return a.MessageID != "" && a.ToolID != "" && a.ToolID == t.ID &&
-		a.ID != "" && a.ID == t.Confirm.ID && a.Action != "" && a.Action == t.Confirm.Action &&
-		t.Status == ToolStatusPendingConfirm && t.Confirm.Resolved == ""
+	if a.MessageID == "" || a.ToolID == "" || a.ToolID != t.ID ||
+		a.ID == "" || a.ID != t.Confirm.ID || a.Action == "" || a.Action != t.Confirm.Action ||
+		t.Status != ToolStatusPendingConfirm || t.Confirm.Resolved != "" {
+		return false
+	}
+	var want *ConfirmInfo
+	switch a.Action {
+	case ConfirmActionPostDraft:
+		if t.Name != "manage_draft" || a.Post == nil || a.Post.DraftID == "" || a.Post.PR == "" || a.Post.ExpectedLogin == "" {
+			return false
+		}
+		var args struct {
+			Action  string `json:"action"`
+			DraftID string `json:"draft_id"`
+		}
+		if err := json.Unmarshal(t.Args, &args); err != nil || args.Action != "post" || strings.TrimSpace(args.DraftID) != a.Post.DraftID {
+			return false
+		}
+		want = postDraftConfirmInfo(a.ID, a.Post)
+	case ConfirmActionDiscardDraft:
+		if t.Name != "manage_draft" || a.Discard == nil || a.Discard.DraftID == "" || a.Discard.PR == "" {
+			return false
+		}
+		var args struct {
+			Action  string `json:"action"`
+			DraftID string `json:"draft_id"`
+		}
+		if err := json.Unmarshal(t.Args, &args); err != nil || args.Action != "discard" || strings.TrimSpace(args.DraftID) != a.Discard.DraftID {
+			return false
+		}
+		want = discardDraftConfirmInfo(a.ID, a.Discard)
+	case ConfirmActionAcceptInvite:
+		if t.Name != "accept_repo_invitation" || a.Invitation == nil || a.Invitation.Repo == "" || a.Invitation.ExpectedLogin == "" {
+			return false
+		}
+		var args struct {
+			Repo string `json:"repo"`
+		}
+		if err := json.Unmarshal(t.Args, &args); err != nil || !strings.EqualFold(strings.TrimSpace(args.Repo), a.Invitation.Repo) {
+			return false
+		}
+		want = acceptInvitationConfirmInfo(a.ID, a.Invitation)
+	default:
+		return false
+	}
+	return reflect.DeepEqual(t.Confirm, want)
+}
+
+func sameRawJSON(a, b json.RawMessage) bool {
+	if len(bytes.TrimSpace(a)) == 0 && len(bytes.TrimSpace(b)) == 0 {
+		return true
+	}
+	var ca, cb bytes.Buffer
+	if err := json.Compact(&ca, a); err != nil {
+		return bytes.Equal(bytes.TrimSpace(a), bytes.TrimSpace(b))
+	}
+	if err := json.Compact(&cb, b); err != nil {
+		return bytes.Equal(bytes.TrimSpace(a), bytes.TrimSpace(b))
+	}
+	return bytes.Equal(ca.Bytes(), cb.Bytes())
+}
+
+func isDesktopPlaceholder(tb, original *ToolBlock) bool {
+	if tb == nil || original == nil {
+		return false
+	}
+	return tb.ID == original.ID &&
+		tb.Name == original.Name &&
+		sameRawJSON(tb.Args, original.Args) &&
+		tb.Status == ToolStatusRejected &&
+		tb.Confirm == nil &&
+		!tb.IsError &&
+		tb.Summary == desktopPlaceholderSummary &&
+		tb.Output == desktopPlaceholderOutput
 }
 
 func loadConversation(dir string) persistedConversation {
@@ -61,13 +137,15 @@ func loadConversation(dir string) persistedConversation {
 		return freshConversation()
 	}
 	conv := file.persistedConversation
-	if d := file.DesktopPending; d.valid() {
+	if d := file.DesktopPending; conv.Pending == nil && d.valid() {
 		for i := range conv.Messages {
 			m := &conv.Messages[i]
-			if m.ID == d.Action.MessageID && d.Index >= 0 && d.Index < len(m.Blocks) {
-				if tb := m.Blocks[d.Index].Tool; tb != nil && tb.ID == d.Action.ToolID {
+			if m.Role == "assistant" && m.ID == d.Action.MessageID && d.Index >= 0 && d.Index < len(m.Blocks) {
+				b := &m.Blocks[d.Index]
+				if b.Kind == BlockTool && isDesktopPlaceholder(b.Tool, d.Tool) {
 					d.Action.Desktop = true
-					conv.Pending, m.Blocks[d.Index].Tool = d.Action, d.Tool
+					conv.Pending, b.Tool = d.Action, d.Tool
+					break
 				}
 			}
 		}
@@ -125,6 +203,7 @@ func saveConversation(dir string, conv persistedConversation) error {
 	file := conversationFile{persistedConversation: conv}
 	if p := file.Pending; p != nil && p.Desktop {
 		file.Pending = nil
+	saveLoop:
 		for i, m := range conv.Messages {
 			if m.ID != p.MessageID {
 				continue
@@ -135,8 +214,8 @@ func saveConversation(dir string, conv persistedConversation) error {
 					file.Messages = slices.Clone(conv.Messages)
 					file.Messages[i].Blocks = slices.Clone(m.Blocks)
 					file.Messages[i].Blocks[j].Tool = &ToolBlock{ID: tb.ID, Name: tb.Name, Args: tb.Args,
-						Status: ToolStatusRejected, Summary: "Desktop confirmation unavailable", Output: `{"status":"unavailable"}`}
-					break
+						Status: ToolStatusRejected, Summary: desktopPlaceholderSummary, Output: desktopPlaceholderOutput}
+					break saveLoop
 				}
 			}
 		}

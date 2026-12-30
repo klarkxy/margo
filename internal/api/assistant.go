@@ -458,6 +458,9 @@ func (b *apiAssistantBackend) BatchRetryFailed(ctx context.Context, repo string)
 	filter := engine.BatchFilter{Repo: strings.TrimSpace(repo)}
 	preview, err := b.h.engine.PreviewBatchRetry(ctx, filter)
 	if err != nil {
+		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+			return nil, fmt.Errorf("%w: %w", assistant.ErrNotCommitted, err)
+		}
 		return nil, err
 	}
 	var ids []string
