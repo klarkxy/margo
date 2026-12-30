@@ -18,6 +18,7 @@ const (
 	conversationFileName      = "assistant.json"
 	conversationVersion       = 1
 	maxPersistedMessages      = 80
+	persistTrimTargetMessages = maxPersistedMessages * 65 / 100
 	desktopPlaceholderSummary = "Desktop confirmation unavailable"
 	desktopPlaceholderOutput  = `{"status":"unavailable"}`
 )
@@ -157,10 +158,20 @@ func loadConversation(dir string) persistedConversation {
 		conv.Messages = []Message{}
 	}
 	// Any tool left in running state from a crashed service becomes an interrupted error.
+	// Compact json.RawMessage fields so MarshalIndent on disk does not alter wire bytes after reload.
 	for i := range conv.Messages {
 		for j := range conv.Messages[i].Blocks {
+			if rb := conv.Messages[i].Blocks[j].Reasoning; rb != nil && len(rb.Raw) > 0 {
+				rb.Raw = compactRawJSON(rb.Raw)
+			}
 			tb := conv.Messages[i].Blocks[j].Tool
-			if tb != nil && tb.Status == ToolStatusRunning {
+			if tb == nil {
+				continue
+			}
+			if len(tb.Args) > 0 {
+				tb.Args = compactRawJSON(tb.Args)
+			}
+			if tb.Status == ToolStatusRunning {
 				tb.Status = ToolStatusError
 				tb.IsError = true
 				if tb.Output == "" {
@@ -172,7 +183,30 @@ func loadConversation(dir string) persistedConversation {
 			}
 		}
 	}
+	if conv.TrimStartMessageID != "" && !hasUserMessageID(conv.Messages, conv.TrimStartMessageID) {
+		conv.TrimStartMessageID = ""
+	}
 	return conv
+}
+
+func compactRawJSON(raw json.RawMessage) json.RawMessage {
+	var buf bytes.Buffer
+	if err := json.Compact(&buf, raw); err != nil {
+		return raw
+	}
+	return json.RawMessage(buf.Bytes())
+}
+
+func hasUserMessageID(messages []Message, id string) bool {
+	if id == "" {
+		return false
+	}
+	for _, m := range messages {
+		if m.Role == "user" && m.ID == id {
+			return true
+		}
+	}
+	return false
 }
 
 func freshConversation() persistedConversation {
@@ -180,6 +214,44 @@ func freshConversation() persistedConversation {
 		Version:   conversationVersion,
 		SessionID: newID("asst"),
 		Messages:  []Message{},
+	}
+}
+
+func trimPersistedMessages(conv *persistedConversation) {
+	if conv == nil || len(conv.Messages) <= maxPersistedMessages {
+		return
+	}
+	target := persistTrimTargetMessages
+	if target <= 0 || target > maxPersistedMessages {
+		target = maxPersistedMessages
+	}
+	start := len(conv.Messages) - target
+	if start < 0 {
+		start = 0
+	}
+	for start < len(conv.Messages) && conv.Messages[start].Role != "user" {
+		start++
+	}
+	if conv.Pending != nil && conv.Pending.MessageID != "" {
+		for i, m := range conv.Messages {
+			if m.ID == conv.Pending.MessageID {
+				// Never trim past the pending confirmation message or its preceding user prompt.
+				limit := i
+				if limit > 0 && conv.Messages[limit-1].Role == "user" {
+					limit--
+				}
+				if start > limit {
+					start = limit
+				}
+				break
+			}
+		}
+	}
+	if start > 0 && start < len(conv.Messages) {
+		conv.Messages = append([]Message(nil), conv.Messages[start:]...)
+		if conv.TrimStartMessageID != "" && !hasUserMessageID(conv.Messages, conv.TrimStartMessageID) {
+			conv.TrimStartMessageID = ""
+		}
 	}
 }
 
@@ -191,15 +263,7 @@ func saveConversation(dir string, conv persistedConversation) error {
 		return err
 	}
 	conv.Version = conversationVersion
-	if len(conv.Messages) > maxPersistedMessages {
-		start := len(conv.Messages) - maxPersistedMessages
-		for start < len(conv.Messages) && conv.Messages[start].Role != "user" {
-			start++
-		}
-		if start < len(conv.Messages) {
-			conv.Messages = append([]Message(nil), conv.Messages[start:]...)
-		}
-	}
+	trimPersistedMessages(&conv)
 	file := conversationFile{persistedConversation: conv}
 	if p := file.Pending; p != nil && p.Desktop {
 		file.Pending = nil
@@ -220,12 +284,14 @@ func saveConversation(dir string, conv persistedConversation) error {
 			}
 		}
 	}
-	data, err := json.MarshalIndent(file, "", "  ")
-	if err != nil {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(file); err != nil {
 		return err
 	}
-	data = append(data, '\n')
-	return writeAtomic(dir, conversationFileName, data)
+	return writeAtomic(dir, conversationFileName, buf.Bytes())
 }
 
 func writeAtomic(dir, name string, data []byte) error {

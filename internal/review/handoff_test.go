@@ -190,6 +190,26 @@ func TestShouldSlimSurveyHistoryGating(t *testing.T) {
 	if shouldSlimSurveyHistory(opts, medSurvey, homeEp, 2, true) {
 		t.Fatal("moderate survey with 2 workers should stay unslimmed when cache is warm")
 	}
+
+	// Large-window models (>300k, e.g. 1M) scale the fanout ceiling proportionally
+	// with handoffSurveyTokenCap so moderate multi-worker fanout does not slim prematurely.
+	largeEp := Endpoint{Name: "home", ContextWindow: 1_048_576}
+	if shouldSlimSurveyHistory(opts, medSurvey, largeEp, 6, true) {
+		t.Fatal("1M window should scale fanout ceiling and keep 50k*6 survey unslimmed when warm")
+	}
+	bigSurvey := agent.Result{
+		Text: "survey summary",
+		Messages: []llm.Message{
+			{Role: "user", Parts: []llm.Part{{Kind: llm.PartText, Text: strings.Repeat("a", 800_000)}}}, // ~200k tokens
+			{Role: "assistant", Parts: []llm.Part{{Kind: llm.PartText, Text: "survey summary"}}},
+		},
+	}
+	if shouldSlimSurveyHistory(opts, bigSurvey, largeEp, 5, true) {
+		t.Fatal("1M window should keep 200k*5 (~1M <= 1.11M) survey unslimmed when warm")
+	}
+	if !shouldSlimSurveyHistory(opts, bigSurvey, largeEp, 7, true) {
+		t.Fatal("1M window should still slim when aggregate fanout exceeds scaled ceiling")
+	}
 }
 
 func TestMeasuredSurveyFanoutRequiresMeasuredSavingsAndKeepsWindowLimits(t *testing.T) {
@@ -221,14 +241,17 @@ func TestMeasuredSurveyFanoutRequiresMeasuredSavingsAndKeepsWindowLimits(t *test
 		{"other provider warm measured", "other", 272_000, warm, true},
 		{"no fresh usage", "provider", 272_000, plannerCache{warm: true}, false},
 		{"expired", "provider", 272_000, surveyCache(false, oneTurn, measured), false},
-		{"multiple planner turns", "provider", 272_000, surveyCache(true, agent.Stats{Turns: 2}, measured), false},
+		{"multiple planner turns warm", "provider", 272_000, surveyCache(true, agent.Stats{Turns: 2}, measured), true},
+		{"multiple planner turns oversized prompt", "provider", 272_000, surveyCache(true, agent.Stats{Turns: 2}, llm.Usage{CacheRead: 95_000}), false},
 		{"different effort on retry", "provider", 272_000, surveyCache(true, agent.Stats{Turns: 1, StreamDrops: 1}, measured), false},
-		{"low reuse", "provider", 272_000, surveyCache(true, oneTurn, llm.Usage{CacheRead: 32_000, UncachedInput: 23_000}), false},
+		{"moderate reuse (small diff task >20%)", "provider", 272_000, surveyCache(true, oneTurn, llm.Usage{CacheRead: 32_000, UncachedInput: 23_000}), true},
+		{"low reuse", "provider", 272_000, surveyCache(true, oneTurn, llm.Usage{CacheRead: 20_000, UncachedInput: 35_000}), false},
+		{"context compacted planner", "provider", 272_000, surveyCache(true, agent.Stats{Turns: 2, StopReason: agent.StopReasonContextWindow}, measured), false},
 		{"reported prompt too large", "provider", 272_000, surveyCache(true, oneTurn, llm.Usage{CacheRead: 95_000}), false},
 		{"window too small", "provider", 100_000, warm, false},
 		{"reported input exceeds share", "provider", 120_000, warm, false},
-		{"1M flash window retains 250k survey", "provider", 1_048_576, surveyCache(true, oneTurn, llm.Usage{CacheRead: 245_000, UncachedInput: 5_000}), true},
-		{"1M flash window slims >400k survey", "provider", 1_048_576, surveyCache(true, oneTurn, llm.Usage{CacheRead: 405_000, UncachedInput: 5_000}), false},
+		{"1M window retains 250k survey", "provider", 1_048_576, surveyCache(true, oneTurn, llm.Usage{CacheRead: 245_000, UncachedInput: 5_000}), true},
+		{"1M window slims >400k survey", "provider", 1_048_576, surveyCache(true, oneTurn, llm.Usage{CacheRead: 405_000, UncachedInput: 5_000}), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			opts := Options{Model: "test-model", EndpointModel: "provider/test-model", ContextWindow: tc.window,
@@ -332,7 +355,9 @@ func TestWarmSurveyDoesNotRetainLargeUncitedOutput(t *testing.T) {
 		want              bool
 	}{
 		{1_000, 100, true},
-		{1_000, 1_500, false},
+		{2_000, 10_000, true},
+		{4_000, 15_000, true},
+		{2_000, 20_000, false},
 		{20_000, 25_000, false},
 		{50_000, 35_000, false},
 	} {

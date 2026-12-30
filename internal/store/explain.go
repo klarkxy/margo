@@ -35,114 +35,196 @@ type EffectiveSetting struct {
 	Note     string `json:"note,omitempty"`
 }
 
-func explainMissingRuleInput(routes []RouteConfig, ctx RouteContext) (string, string) {
+type routeInputState uint8
+
+const (
+	routeInputNo routeInputState = iota
+	routeInputYes
+	routeInputUnknown
+)
+
+func matchRouteInputState(r RouteConfig, ctx RouteContext) (routeInputState, string, string) {
+	if !matchRouteRepos(r.Repos, ctx.RepoName, ctx.RepoPath) {
+		return routeInputNo, "", ""
+	}
 	authorEmpty := strings.TrimSpace(ctx.Author) == ""
 	roleEmpty := strings.TrimSpace(ctx.AuthorAssociation) == ""
+	authorsCode, authorsNote := "", ""
+	if len(r.Authors) > 0 {
+		hasPos, posMatched := false, false
+		posMissingCode, posMissingNote := "", ""
+		negMissingCode, negMissingNote := "", ""
+		negMatched := false
+		for _, raw := range r.Authors {
+			pat, neg := strings.CutPrefix(strings.TrimSpace(raw), "!")
+			matched := MatchAuthorPattern(pat, ctx.Author, ctx.AuthorAssociation)
+			missingCode, missingNote := "", ""
+			if !matched {
+				if pat == "*" || pat == "@*" {
+					if authorEmpty && roleEmpty {
+						missingCode, missingNote = "author_unknown", "pass --author to evaluate author conditions"
+					}
+				} else if IsGitHubAuthorRole(pat) {
+					if roleEmpty {
+						missingCode, missingNote = "role_unknown", "pass --role to evaluate author role conditions"
+					}
+				} else if authorEmpty {
+					missingCode, missingNote = "author_unknown", "pass --author to evaluate author conditions"
+				}
+			}
+			if neg {
+				if matched {
+					negMatched = true
+					break
+				}
+				if missingCode != "" && negMissingCode == "" {
+					negMissingCode, negMissingNote = missingCode, missingNote
+				}
+				continue
+			}
+			hasPos = true
+			if matched {
+				posMatched = true
+			} else if missingCode != "" && posMissingCode == "" {
+				posMissingCode, posMissingNote = missingCode, missingNote
+			}
+		}
+		if negMatched {
+			return routeInputNo, "", ""
+		}
+		if hasPos && !posMatched {
+			if posMissingCode == "" {
+				return routeInputNo, "", ""
+			}
+			authorsCode, authorsNote = posMissingCode, posMissingNote
+		} else if negMissingCode != "" {
+			authorsCode, authorsNote = negMissingCode, negMissingNote
+		}
+	}
+	whoCode, whoNote := "", ""
+	if len(r.Who) > 0 {
+		hasPos, posMatched := false, false
+		posCode, posNote := "", ""
+		negCode, negNote := "", ""
+		negMatched := false
+		record := func(dstCode, dstNote *string, code, note string) {
+			if *dstCode == "" {
+				*dstCode, *dstNote = code, note
+			}
+		}
+		for _, raw := range r.Who {
+			core, neg := strings.CutPrefix(strings.TrimSpace(raw), "!")
+			st := evalWhoToken(core, ctx)
+			missingCode, missingNote := "", ""
+			if core == RouteWhoMe && authorEmpty && strings.TrimSpace(ctx.Me) != "" {
+				if neg {
+					missingCode, missingNote = "author_unknown", "pass --author to evaluate who: !me conditions"
+				} else {
+					missingCode, missingNote = "author_unknown", "pass --author to evaluate who: me conditions"
+				}
+			} else if st == whoIdentityUnknown {
+				missingCode = "identity_unknown"
+			} else if st == whoReviewersUnknown {
+				missingCode = "reviewers_unknown"
+			}
+			if neg {
+				if st == whoMatched {
+					negMatched = true
+					break
+				}
+				if missingCode != "" {
+					record(&negCode, &negNote, missingCode, missingNote)
+				}
+				continue
+			}
+			hasPos = true
+			if st == whoMatched {
+				posMatched = true
+			} else if missingCode != "" {
+				record(&posCode, &posNote, missingCode, missingNote)
+			}
+		}
+		if negMatched {
+			return routeInputNo, "", ""
+		}
+		if hasPos && !posMatched {
+			if posCode == "" {
+				return routeInputNo, "", ""
+			}
+			whoCode, whoNote = posCode, posNote
+		} else if negCode != "" {
+			whoCode, whoNote = negCode, negNote
+		}
+	}
+	if authorsCode != "" {
+		return routeInputUnknown, authorsCode, authorsNote
+	}
+	if whoCode != "" {
+		return routeInputUnknown, whoCode, whoNote
+	}
+	return routeInputYes, "", ""
+}
+
+func explainMissingRuleInput(routes []RouteConfig, ctx RouteContext) (string, string) {
 	for _, r := range routes {
 		if r.Action == "" {
 			continue
 		}
-		if !matchRouteRepos(r.Repos, ctx.RepoName, ctx.RepoPath) {
-			continue
-		}
-		if len(r.Authors) > 0 {
-			hasPos, posMatched := false, false
-			posMissingCode, posMissingNote := "", ""
-			negMissingCode, negMissingNote := "", ""
-			negMatched := false
-			for _, raw := range r.Authors {
-				pat, neg := strings.CutPrefix(strings.TrimSpace(raw), "!")
-				isRole := IsGitHubAuthorRole(pat)
-				matched := MatchAuthorPattern(pat, ctx.Author, ctx.AuthorAssociation)
-				missingCode, missingNote := "", ""
-				if !matched {
-					if isRole && roleEmpty {
-						missingCode, missingNote = "role_unknown", "pass --role to evaluate author role conditions"
-					} else if !isRole && authorEmpty {
-						missingCode, missingNote = "author_unknown", "pass --author to evaluate author conditions"
-					}
-				}
-				if neg {
-					if matched {
-						negMatched = true
-						break
-					}
-					if missingCode != "" && negMissingCode == "" {
-						negMissingCode, negMissingNote = missingCode, missingNote
-					}
-					continue
-				}
-				hasPos = true
-				if matched {
-					posMatched = true
-				} else if missingCode != "" && posMissingCode == "" {
-					posMissingCode, posMissingNote = missingCode, missingNote
-				}
+		switch st, code, note := matchRouteInputState(r, ctx); st {
+		case routeInputYes:
+			return "", ""
+		case routeInputUnknown:
+			if code == "author_unknown" || code == "role_unknown" {
+				return code, note
 			}
-			if negMatched {
-				continue
-			}
-			if hasPos && !posMatched {
-				if posMissingCode != "" {
-					return posMissingCode, posMissingNote
-				}
-				continue
-			}
-			if negMissingCode != "" {
-				return negMissingCode, negMissingNote
-			}
-		}
-		if len(r.Who) > 0 {
-			hasPos, posMatched := false, false
-			posMissingAuthor := false
-			negMissingAuthor := false
-			negMatched := false
-			for _, raw := range r.Who {
-				core, neg := strings.CutPrefix(strings.TrimSpace(raw), "!")
-				st := evalWhoToken(core, ctx)
-				if core == RouteWhoMe && authorEmpty && strings.TrimSpace(ctx.Me) != "" {
-					if neg {
-						negMissingAuthor = true
-					} else {
-						hasPos = true
-						posMissingAuthor = true
-					}
-					continue
-				}
-				if neg {
-					if st == whoMatched {
-						negMatched = true
-						break
-					}
-					continue
-				}
-				hasPos = true
-				if st == whoMatched {
-					posMatched = true
-				}
-			}
-			if negMatched {
-				continue
-			}
-			if hasPos && !posMatched {
-				if posMissingAuthor {
-					return "author_unknown", "pass --author to evaluate who: me conditions"
-				}
-				if matchRouteWhoState(r.Who, ctx) == whoNotMatched {
-					continue
-				}
-				return "", ""
-			}
-			if negMissingAuthor {
-				return "author_unknown", "pass --author to evaluate who: !me conditions"
-			}
-		}
-		if matchRouteWhoState(r.Who, ctx) == whoMatched {
 			return "", ""
 		}
-		return "", ""
 	}
 	return "", ""
+}
+
+func explainMissingAutoPostInput(routes []RouteConfig, ctx RouteContext) string {
+	for _, r := range routes {
+		if r.Action == "" && r.AutoPost == nil {
+			continue
+		}
+		switch st, code, _ := matchRouteInputState(r, ctx); st {
+		case routeInputYes:
+			if r.AutoPost != nil || r.Action != "" {
+				return ""
+			}
+		case routeInputUnknown:
+			return code
+		}
+	}
+	return ""
+}
+
+// AutoPostRulesKnown reports whether the effective review action and auto-post
+// override for ctx can be determined without falling through any indeterminate
+// rule condition (missing identity, reviewers, author, or author role).
+func AutoPostRulesKnown(routes []RouteConfig, ctx RouteContext) bool {
+	autoPostDecided := false
+	for _, r := range routes {
+		if r.Action == "" && r.AutoPost == nil {
+			continue
+		}
+		if r.Action == "" && autoPostDecided {
+			continue
+		}
+		switch st, _, _ := matchRouteInputState(r, ctx); st {
+		case routeInputYes:
+			if r.AutoPost != nil {
+				autoPostDecided = true
+			}
+			if r.Action != "" {
+				return true
+			}
+		case routeInputUnknown:
+			return false
+		}
+	}
+	return true
 }
 
 func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
@@ -369,6 +451,8 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 			}
 			if undecidedSource != "" && hasRuleAutoPost {
 				add("review.auto_post", "unknown", undecidedSource, "")
+			} else if autoPostUnknown := explainMissingAutoPostInput(routes, routeCtx); autoPostUnknown != "" {
+				add("review.auto_post", "unknown", autoPostUnknown, "")
 			} else {
 				autoPostVal, autoPostSrc := cfg.EffectiveAutoPostFor(routeCtx)
 				add("review.auto_post", strconv.FormatBool(autoPostVal), autoPostSrc, "")
@@ -494,9 +578,23 @@ const (
 )
 
 func LegacyConfigNotices(data []byte) ([]ConfigNotice, error) {
+	if err := validateConfigKeys(data); err != nil {
+		return nil, err
+	}
 	var raw map[string]any
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return nil, err
+	}
+	// Show the same exclusions before the first save as after a legacy
+	// migration, without relying on a preceding write from LoadConfig.
+	version, versionErr := ConfigFileVersion(data)
+	if versionErr == nil && version == 0 && raw["rules_migrated"] != true && raw["repos"] != nil {
+		if converted, _, err := migrateLegacyRules(data); err == nil && converted != nil {
+			var preview map[string]any
+			if err := json.Unmarshal(converted, &preview); err == nil {
+				raw = preview
+			}
+		}
 	}
 	out := []ConfigNotice{}
 	for i, item := range configRawArray(raw["repos"]) {
@@ -559,7 +657,7 @@ var configType = reflect.TypeOf(configOnDisk{})
 
 func UnknownConfigKeys(data []byte) ([]UnknownKey, error) {
 	var raw any
-	if err := json.Unmarshal(data, &raw); err != nil {
+	if err := unmarshalConfigJSON(data, &raw); err != nil {
 		return nil, err
 	}
 	var out []UnknownKey

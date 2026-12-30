@@ -307,7 +307,7 @@ type countingPublisher struct {
 	posted  []string
 }
 
-func (p *countingPublisher) AutoPost(ctx context.Context, draftID string, allow func(gh.PR) bool) state.Publication {
+func (p *countingPublisher) AutoPost(ctx context.Context, draftID string, allow func(gh.PR, store.Config) bool) state.Publication {
 	p.metrics.mu.Lock()
 	p.metrics.publishCalls++
 	p.metrics.mu.Unlock()

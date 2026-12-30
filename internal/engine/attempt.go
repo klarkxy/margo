@@ -61,10 +61,11 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 	if req := e.book.Request(pr.key); req != nil && req.ID == d.RequestID {
 		attempt.ExpectedHead = req.Head
 		attempt.cliRetry = req.Via == ViaCLIRetry
-		if owner := req.ReviewAccount(); owner != "" || req.AwaitingAccount {
-			// CLI receipts and tray retries use different persisted fields.
-			// Pin the client before rechecking the owner, including the
-			// in-process identity for requests admitted before discovery.
+		if owner := confirmedReviewAccount(req); owner != "" || req.AwaitingAccount {
+			// CLI receipts, tray retries and batch retries use different
+			// persisted fields. Pin the client before rechecking the owner,
+			// including the in-process identity for requests admitted before
+			// discovery.
 			attempt.retryBinding = e.readClient().PinReads(owner)
 			if owner != "" && !strings.EqualFold(owner, e.requestLogin(req)) ||
 				req.AwaitingAccount && !e.matchesRequestOwner(pr, req) {
@@ -144,6 +145,7 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 		target:         target,
 		lane:           lane,
 		version:        e.pullVersion(pr.key),
+		pendingScope:   e.scopeRevision,
 		attempt:        attempt,
 		cancel:         cancel,
 		startedAt:      now,
@@ -227,9 +229,14 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	// Decide whether the shortened job reached its deadline exactly once.
 	// While waiting for the inbox writer, a cancellation or push can still
 	// suppress publication of the completed draft.
+	var partialDraftDeadline bool
 	if !ra.awaitingHandoff && result.retryIfTime != nil && result.Err == nil {
 		spent := ra.attempt.JobTimeout > 0 && now.Sub(ra.startedAt) >= ra.attempt.JobTimeout
-		if (!spent && !errors.Is(ra.causeCtx.Err(), context.DeadlineExceeded)) || ra.cause != "" || result.Draft == nil {
+		partialDraftDeadline = spent || errors.Is(ra.causeCtx.Err(), context.DeadlineExceeded)
+		noFollowUp := partialDraftDeadline ||
+			ra.attempt.Retry >= policy.EffectiveMaxRetries(e.settings) ||
+			ra.stopAfterHold && ra.attempt.Trigger == policy.TriggerBatchRetry
+		if !noFollowUp || ra.cause != "" || result.Draft == nil {
 			result.Err = result.retryIfTime
 			result.Draft = nil
 		}
@@ -421,8 +428,15 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 			}
 		}
 	}
+	endpoint, failures := ra.endpointFailures(result, outcome)
+	if outcome == state.OutcomeFailed && ra.target == nil && !ra.stopAfterHold && ra.attempt.Retry < policy.EffectiveMaxRetries(e.settings) &&
+		!errors.Is(result.Err, context.Canceled) && !errors.Is(result.Err, runner.ErrRefused) && !errors.Is(result.Err, runner.ErrUsage) {
+		failoverFailures := ra.groupEndpointErrors(result.failoverLimits)
+		ev.RetryNotBefore = ra.providerRetryTime(errClass, endpoint, failures, failoverFailures, e.breakers, now)
+	}
 	if err := e.store.AppendAttempt(ev); err != nil {
 		e.logf("finish attempt %s: %v", id, err)
+		failures = nil
 		outcome = state.OutcomeInterrupted
 		errClass = policy.ErrClassInternal
 		errText = "could not save attempt completion; restart the service to recover"
@@ -448,32 +462,10 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		leaveRepo()
 	}
 
-	selection := strings.TrimSpace(result.Model)
-	if selection == "" {
-		selection = ra.selection
-	}
-	endpoint := breakerKeyFor(ra.endpointConfig, selection)
 	prevBreaker := e.breakers.OpenUntil(endpoint, now)
 	breakerChanged := false
-	var failures map[string]error
-	switch outcome {
-	case state.OutcomeSucceeded:
-		failures = result.endpointLimits
-	case state.OutcomeFailed, state.OutcomeTimedOut:
-		failures = review.EndpointFailuresWithLimits(result.Err, selection, result.endpointLimits)
-		if len(failures) == 0 {
-			e.breakers.RecordError(endpoint, result.Err, errClass, now)
-		}
-	}
-	// Aggregate aliases before either resetting or tripping a breaker. The
-	// journal, draft and checkpoint retain the original selection.
-	if len(failures) > 0 {
-		grouped := make(map[string]error, len(failures))
-		for name, cause := range failures {
-			key := breakerKeyFor(ra.endpointConfig, name)
-			grouped[key] = errors.Join(grouped[key], cause)
-		}
-		failures = grouped
+	if len(failures) == 0 && (outcome == state.OutcomeFailed || outcome == state.OutcomeTimedOut) {
+		e.breakers.RecordError(endpoint, result.Err, errClass, now)
 	}
 	if outcome == state.OutcomeSucceeded && failures[endpoint] == nil && (result.Draft == nil || !result.Draft.HasReviewFailures()) {
 		e.breakers.RecordReviewSuccess(endpoint)
@@ -548,7 +540,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	e.indexFinishedAttempt(pr, view)
 	pr.summaries = append(pr.summaries, policy.AttemptSummary{
 		ID: id, Head: head, Trigger: ra.attempt.Trigger, Retry: ra.attempt.Retry,
-		RequestID: ra.attempt.RequestID, FreshPending: ev.FreshPending,
+		RequestID: ra.attempt.RequestID, FreshPending: ev.FreshPending, RetryNotBefore: ev.RetryNotBefore,
 		Outcome: outcome, UserCanceled: userCanceled, ErrorClass: errClass,
 		StartedAt: ra.startedAt, FinishedAt: now, JobTimeout: ra.attempt.JobTimeout,
 	})
@@ -565,11 +557,17 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		e.publishSnapshot("recovery_failed")
 		return
 	}
+	if ra.stopAfterHold && ra.attempt.Trigger == policy.TriggerBatchRetry && outcome != state.OutcomeSucceeded {
+		if err := e.clearBatchRequest(key, ra.attempt.RequestID); err != nil {
+			e.logf("clear stopped batch request %s: %v", key, err)
+			e.armBatchTimer()
+		}
+	}
 	if verifiedClosed {
 		_ = e.closePull(key)
 	} else if errClass == policy.ErrClassUnverified && (current || (ra.version.requested && ra.version.requestID == e.pullVersion(key).requestID)) {
 		pr.requireVerification("execution_unverified")
-	} else if current && result.Pull != nil && result.Pull.Number == key.Number && result.Pull.State == "open" && result.Pull.HeadSHA != "" {
+	} else if current && !pr.verificationPending && result.Pull != nil && result.Pull.Number == key.Number && result.Pull.State == "open" && result.Pull.HeadSHA != "" {
 		// Preparation fetched this pull before the model ran. A different
 		// process may already have observed and checkpointed a newer push.
 		e.updateOpenPull(key, *result.Pull, now)
@@ -620,7 +618,11 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 			}
 			e.recordPublication(pr, id, draftID, state.Publication{Status: "skipped", Reason: why})
 		case result.retryIfTime != nil:
-			e.recordPublication(pr, id, draftID, state.Publication{Status: "skipped", Reason: ReasonDraftIncomplete, Warnings: []string{"The job deadline expired. Completed directions are saved locally for manual review."}})
+			msg := "Review ended without remaining retries. Completed directions are saved locally for manual review."
+			if partialDraftDeadline {
+				msg = "The job deadline expired. Completed directions are saved locally for manual review."
+			}
+			e.recordPublication(pr, id, draftID, state.Publication{Status: "skipped", Reason: ReasonDraftIncomplete, Warnings: []string{msg}})
 		case ev.Publish != nil:
 			e.queueDeferred(pr, id, draftID, head, delivery, *ev.Publish)
 		case result.Draft != nil && result.Draft.BlocksAutoPost():
@@ -651,6 +653,71 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	} else {
 		e.decideAndDispatch([]state.PRKey{key})
 	}
+}
+
+func (ra *runningAttempt) groupEndpointErrors(errs map[string]error) map[string]error {
+	if len(errs) == 0 {
+		return nil
+	}
+	// Aggregate aliases before either resetting or tripping a breaker. The
+	// journal, draft and checkpoint retain the original selection.
+	grouped := make(map[string]error, len(errs))
+	for name, cause := range errs {
+		key := breakerKeyFor(ra.endpointConfig, name)
+		grouped[key] = errors.Join(grouped[key], cause)
+	}
+	return grouped
+}
+
+func (ra *runningAttempt) endpointFailures(result ExecResult, outcome string) (string, map[string]error) {
+	selection := strings.TrimSpace(result.Model)
+	if selection == "" {
+		selection = ra.selection
+	}
+	endpoint := breakerKeyFor(ra.endpointConfig, selection)
+	var failures map[string]error
+	switch outcome {
+	case state.OutcomeSucceeded:
+		failures = result.endpointLimits
+	case state.OutcomeFailed, state.OutcomeTimedOut:
+		failures = review.EndpointFailuresWithLimits(result.Err, selection, result.endpointLimits)
+	}
+	return endpoint, ra.groupEndpointErrors(failures)
+}
+
+func (ra *runningAttempt) providerRetryTime(class policy.ErrorClass, endpoint string, failures, failoverFailures map[string]error, breakers *policy.BreakerSet, now time.Time) time.Time {
+	if class != policy.ErrClassProviderTransient || !store.IsPoolSyntax(ra.selection) {
+		return policy.ProviderRetryTime(class, failures[endpoint], ra.attempt.Retry, now)
+	}
+	candidates, _, _, err := store.ExpandModelCandidates(ra.endpointConfig, ra.selection)
+	if err != nil {
+		return time.Time{}
+	}
+	var first time.Time
+	for _, name := range candidates {
+		key := breakerKeyFor(ra.endpointConfig, name)
+		candErr := errors.Join(failures[key], failoverFailures[key])
+		var due time.Time
+		if candErr != nil {
+			candClass := policy.ErrClassProviderTransient
+			if errors.As(candErr, new(*llm.StreamBreakerError)) {
+				candClass = policy.ErrClassProviderStreamBreaker
+			}
+			due = policy.ProviderRetryTime(candClass, candErr, ra.attempt.Retry, now)
+		}
+		if breakers != nil {
+			if openUntil := breakers.OpenUntil(key, now); openUntil.After(due) {
+				due = openUntil
+			}
+		}
+		if due.IsZero() {
+			return time.Time{}
+		}
+		if first.IsZero() || due.Before(first) {
+			first = due
+		}
+	}
+	return first
 }
 
 func (result *ExecResult) completedReview() bool {
@@ -709,7 +776,7 @@ func (e *Engine) startAutoPost(pr *prState, attemptID, draftID, head string, tri
 		var refused *autoPostGate
 		// Check before dispatch and again with the runner's live GetPR
 		// before starting a new publish intent. No extra network read.
-		allow := func(live *gh.PR) bool {
+		allow := func(live *gh.PR, current store.Config) bool {
 			gate, err := callActorDuringDrain(e, ctx, live != nil, func() (autoPostGate, error) {
 				// A deferred draft may only resume under its own account. The
 				// check runs again here, after the queue was read, so a switch
@@ -717,7 +784,7 @@ func (e *Engine) startAutoPost(pr *prState, attemptID, draftID, head string, tri
 				if reason := e.accountRefusal(account); reason != "" {
 					return autoPostGate{reason: reason}, nil
 				}
-				return e.autoPostGate(pr, key, version, trigger, head, live), nil
+				return e.autoPostGate(pr, key, version, trigger, head, live, current), nil
 			})
 			if err != nil {
 				if g := gateRefusal(err); g != nil {
@@ -734,8 +801,8 @@ func (e *Engine) startAutoPost(pr *prState, attemptID, draftID, head string, tri
 			}
 			return true
 		}
-		if allow(nil) {
-			gate := func(live gh.PR) bool { return allow(&live) }
+		if allow(nil, store.Config{}) {
+			gate := func(live gh.PR, current store.Config) bool { return allow(&live, current) }
 			publication = e.publisher.AutoPost(ctx, draftID, gate)
 		}
 		cancel()
@@ -759,8 +826,15 @@ func (e *Engine) startAutoPost(pr *prState, attemptID, draftID, head string, tri
 					publication.RetryAt = e.clock.Now().Add(time.Minute)
 				}
 				e.queueDeferred(pr, attemptID, draftID, head, trigger, publication)
-			case refused != nil:
+			case refused != nil && publication.ReviewID == 0 && publication.HTMLURL == "":
 				e.settleAutoPost(pr, attemptID, draftID, head, trigger, *refused, publication)
+			case head != "" && strings.EqualFold(e.book.CanceledHead(key), head) &&
+				publication.Status != "posted" && publication.ReviewID == 0 && publication.HTMLURL == "" &&
+				!publication.Reconcile && !e.hasPublishIntent(draftID):
+				if publication.Error != "" {
+					e.logf("attempt %s: auto-post superseded by cancel (prior failure: %s)", attemptID, publication.Error)
+				}
+				e.settleAutoPost(pr, attemptID, draftID, head, trigger, autoPostGate{reason: policy.Reason(ReasonCanceledHead)}, state.Publication{Status: "skipped"})
 			default:
 				e.recordPublication(pr, attemptID, draftID, publication)
 				if publication.Status == "skipped" {
@@ -777,4 +851,12 @@ func (e *Engine) startAutoPost(pr *prState, attemptID, draftID, head string, tri
 			e.decideAndDispatch([]state.PRKey{key})
 		})
 	}()
+}
+
+func (e *Engine) hasPublishIntent(draftID string) bool {
+	if draftID == "" || e.book == nil {
+		return false
+	}
+	d, err := e.book.LoadDraft(draftID)
+	return err == nil && d.PublishIntent != nil
 }

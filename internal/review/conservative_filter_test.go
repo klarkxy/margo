@@ -1223,3 +1223,200 @@ func TestConservativeFilterRunsConcurrentlyWithRecheckAndSkipsHistoryCoveredDiff
 		}
 	})
 }
+
+type effortScopedFilterStreamer struct {
+	*routeStreamer
+	scoped bool
+}
+
+func (s effortScopedFilterStreamer) EffortScopedCache(string) bool { return s.scoped }
+
+type effortScopedErrStreamer struct {
+	*routeErrStreamer
+	scoped bool
+}
+
+func (s effortScopedErrStreamer) EffortScopedCache(string) bool { return s.scoped }
+
+func TestEffortScopedResumedSurveyConservativeFilterKeepsReviewerEffort(t *testing.T) {
+	input := testInput()
+	input.RepoDir = t.TempDir()
+	input.MainDir = input.RepoDir
+	if err := os.WriteFile(filepath.Join(input.RepoDir, "x.go"), []byte("fmt.Println(1)\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cpStore := NewCheckpointStore(t.TempDir())
+
+	plannerJSON := `{"assessment":{"verdict":"changes-requested","summary":"issues","direction":""},"directions":[{"name":"check","focus":"x.go","questions":["ok?"]}]}`
+	reviewerJSON := `{"findings":[{"kind":"bug","severity":"warning","path":"x.go","start_line":1,"end_line":1,"title":"Real defect","scenario":"check x.go","evidence":[{"path":"x.go","start_line":1,"end_line":1,"note":"line 1"}]}]}`
+	bugID := finding.Fingerprint(finding.KindBug, "x.go", "Real defect")
+	filterJSON := `{"analysis":[{"id":"` + bugID + `","protected_category":"none","repo_grounded_contradiction":true,"ground":"keep","reasoning":"valid"}],"comment_ids":[]}`
+
+	// Pass 1: Survey completes and checkpoints, then Planner fails fast so Pass 2 resumes with surv=0.
+	pass1Stream := effortScopedErrStreamer{
+		routeErrStreamer: &routeErrStreamer{handler: func(req llm.Request) ([]llm.Event, error) {
+			last := req.Messages[len(req.Messages)-1]
+			task := last.Parts[len(last.Parts)-1].Text
+			if strings.Contains(task, "plan the review") {
+				return nil, &llm.RequestError{Err: errors.New("stop after survey")}
+			}
+			return terminalEvents("", "1. Purpose\nCheck x.go.\n2. Facts\nx.go:1.\n3. Open questions\nNone."), nil
+		}},
+		scoped: true,
+	}
+	_, _ = Run(t.Context(), Options{
+		Input:         input,
+		Plan:          "survey",
+		Client:        pass1Stream,
+		Model:         "gpt-5",
+		EndpointModel: "openai/gpt-5",
+		Intensity:     "heavy",
+		Checkpoints:   cpStore,
+		Experiments:   Experiments{ConservativeFilter: true},
+	})
+
+	// Pass 2 (surv=0): Survey is restored from checkpoint; Planner, Reviewer, and ConservativeFilter must all use "high".
+	var mu sync.Mutex
+	var stages []struct {
+		name   string
+		effort string
+	}
+	pass2Stream := effortScopedFilterStreamer{
+		routeStreamer: &routeStreamer{handler: func(req llm.Request) []llm.Event {
+			last := req.Messages[len(req.Messages)-1]
+			task := last.Parts[len(last.Parts)-1].Text
+			stage := "survey"
+			var reply string
+			switch {
+			case req.ToolChoice == llm.ToolChoiceNone || strings.Contains(task, "conservative secondary verification filter"):
+				stage = "filter"
+				reply = filterJSON
+			case strings.Contains(task, "plan the review"):
+				stage = "planner"
+				reply = plannerJSON
+			case strings.Contains(task, "review direction"):
+				stage = "reviewer"
+				reply = reviewerJSON
+			default:
+				reply = "1. Purpose\nCheck x.go.\n2. Facts\nx.go:1.\n3. Open questions\nNone."
+			}
+			mu.Lock()
+			stages = append(stages, struct{ name, effort string }{stage, req.Effort})
+			mu.Unlock()
+			return terminalEvents("", reply)
+		}},
+		scoped: true,
+	}
+	res, err := Run(t.Context(), Options{
+		Input:         input,
+		Plan:          "survey",
+		Client:        pass2Stream,
+		Model:         "gpt-5",
+		EndpointModel: "openai/gpt-5",
+		Intensity:     "heavy",
+		Checkpoints:   cpStore,
+		Experiments:   Experiments{ConservativeFilter: true},
+	})
+	if err != nil {
+		t.Fatalf("resumed Run failed: %v", err)
+	}
+	if res.FilterReport == nil || !res.FilterReport.Enabled {
+		t.Fatalf("expected FilterReport enabled, got %+v", res.FilterReport)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(stages) != 3 {
+		t.Fatalf("expected 3 live stages on surv=0 resume (planner, reviewer, filter), got %+v", stages)
+	}
+	for _, st := range stages {
+		if st.name == "survey" {
+			t.Fatalf("expected survey restored from checkpoint (surv=0), got stages=%+v", stages)
+		}
+		if st.effort != "high" {
+			t.Fatalf("stage %s used effort %q on effort-scoped resumed run, want high (stages=%+v)", st.name, st.effort, stages)
+		}
+	}
+}
+
+type anthropicFilterWireStreamer struct {
+	*routeStreamer
+}
+
+func (anthropicFilterWireStreamer) EffortScopedCache(string) bool { return true }
+
+func (anthropicFilterWireStreamer) EffectiveMaxTokens(model, effort string, limit int) int {
+	client := llm.Client{Provider: llm.Provider{Protocol: llm.ProtocolAnthropic}}
+	return client.EffectiveMaxTokens(model, effort, limit)
+}
+
+func TestConservativeFilterStepsDownAnthropicHighEffortOnTightWindow(t *testing.T) {
+	input := testInput()
+	input.RepoDir = t.TempDir()
+	input.MainDir = input.RepoDir
+	if err := os.WriteFile(filepath.Join(input.RepoDir, "x.go"), []byte("fmt.Println(1)\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	plannerJSON := `{"assessment":{"verdict":"changes-requested","summary":"issues","direction":""},"directions":[{"name":"check","focus":"x.go","questions":["ok?"]}]}`
+	reviewerJSON := `{"findings":[{"kind":"bug","severity":"warning","path":"x.go","start_line":1,"end_line":1,"title":"Real defect","scenario":"check x.go","evidence":[{"path":"x.go","start_line":1,"end_line":1,"note":"line 1"}]}]}`
+	bugID := finding.Fingerprint(finding.KindBug, "x.go", "Real defect")
+	filterJSON := `{"analysis":[{"id":"` + bugID + `","protected_category":"none","repo_grounded_contradiction":true,"ground":"keep","reasoning":"valid"}],"comment_ids":[]}`
+
+	var filterEffort string
+	stream := anthropicFilterWireStreamer{&routeStreamer{handler: func(req llm.Request) []llm.Event {
+		last := req.Messages[len(req.Messages)-1]
+		task := last.Parts[len(last.Parts)-1].Text
+		switch {
+		case req.ToolChoice == llm.ToolChoiceNone || strings.Contains(task, "conservative secondary verification filter"):
+			filterEffort = req.Effort
+			return terminalEvents("", filterJSON)
+		case strings.Contains(task, "plan the review"):
+			return terminalEvents("", plannerJSON)
+		case strings.Contains(task, "review direction"):
+			return terminalEvents("", reviewerJSON)
+		default:
+			return terminalEvents("", "1. Purpose\nCheck x.go.\n2. Facts\nx.go:1.\n3. Open questions\nNone.")
+		}
+	}}}
+
+	// 32k context window with ~9k prompt: Anthropic high thinking requires 25,600
+	// tokens (9k + 25.6k > 32,768), so filter steps down to "low" (16,384).
+	input.Rules = append(input.Rules, source.RuleFile{Path: "AGENTS.md", Content: strings.Repeat("Repository rule text for filter budget test.\n", 250)})
+	res, err := Run(t.Context(), Options{
+		Input:         input,
+		Plan:          "survey",
+		Client:        stream,
+		Model:         "claude-sonnet-4-5",
+		EndpointModel: "anthropic/claude-sonnet-4-5",
+		Effort:        "high",
+		ContextWindow: 32_768,
+		Experiments:   Experiments{ConservativeFilter: true},
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if res.FilterReport == nil || !res.FilterReport.Enabled {
+		t.Fatalf("expected enabled FilterReport, got %+v", res.FilterReport)
+	}
+	if filterEffort != "low" {
+		t.Fatalf("tight-window Anthropic filter effort = %q, want low", filterEffort)
+	}
+
+	// On a 200k window, the same prompt + 25,600 thinking budget fits cleanly and keeps "high".
+	filterEffort = ""
+	res, err = Run(t.Context(), Options{
+		Input:         input,
+		Plan:          "survey",
+		Client:        stream,
+		Model:         "claude-sonnet-4-5",
+		EndpointModel: "anthropic/claude-sonnet-4-5",
+		Effort:        "high",
+		ContextWindow: 200_000,
+		Experiments:   Experiments{ConservativeFilter: true},
+	})
+	if err != nil {
+		t.Fatalf("200k Run failed: %v", err)
+	}
+	if filterEffort != "high" {
+		t.Fatalf("200k Anthropic filter effort = %q, want high", filterEffort)
+	}
+}

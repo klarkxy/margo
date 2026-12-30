@@ -73,6 +73,40 @@ type Observer interface {
 	OnTurn(TurnEvent)
 }
 
+// StreamObserver is optional. Stream failures and backoff are independent
+// of completed turns, even when a run ends without an assistant message.
+type StreamObserver interface {
+	OnStreamMetrics(StreamMetrics)
+}
+
+// StreamMetrics includes the last failed attempt. RetryWaitMs measures actual
+// backoff (including interrupted waits), while Retries counts requests started.
+type StreamMetrics struct {
+	IdleBeforeHeaders StreamIdleMetrics `json:"idle_before_headers,omitzero"`
+	IdleBeforeOutput  StreamIdleMetrics `json:"idle_before_output,omitzero"`
+	IdleAfterOutput   StreamIdleMetrics `json:"idle_after_output,omitzero"`
+	Retries           int               `json:"retries"`
+	RetryWaitMs       int64             `json:"retry_wait_ms"`
+}
+
+type StreamIdleMetrics struct {
+	Count       int   `json:"count"`
+	RetryWaitMs int64 `json:"retry_wait_ms"`
+}
+
+func (m *StreamMetrics) Add(other StreamMetrics) {
+	m.IdleBeforeHeaders.add(other.IdleBeforeHeaders)
+	m.IdleBeforeOutput.add(other.IdleBeforeOutput)
+	m.IdleAfterOutput.add(other.IdleAfterOutput)
+	m.Retries += other.Retries
+	m.RetryWaitMs += other.RetryWaitMs
+}
+
+func (m *StreamIdleMetrics) add(other StreamIdleMetrics) {
+	m.Count += other.Count
+	m.RetryWaitMs += other.RetryWaitMs
+}
+
 // ObserverFunc adapts a plain function to Observer.
 type ObserverFunc func(TurnEvent)
 

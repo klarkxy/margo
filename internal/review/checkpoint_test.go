@@ -412,8 +412,17 @@ func TestRecheckTurnCheckpointPreservesDeduplicatedReadEvidence(t *testing.T) {
 		Input: input, Client: backup, Model: "m2", EndpointModel: "p2/m2",
 		Plan: "groups", Checkpoints: cpStore, RetryIncomplete: true,
 	})
-	if !errors.Is(err, errIncompleteRecheck) || len(backup.requests) != 1 || !strings.Contains(lastText(backup.requests[0]), "rechecker") {
+	if !errors.Is(err, errIncompleteRecheck) || len(backup.requests) != 3 || !strings.Contains(lastText(backup.requests[0]), "rechecker") {
 		t.Fatalf("fallback did not start a fresh recheck: calls=%d err=%v", len(backup.requests), err)
+	}
+	for _, req := range backup.requests {
+		for _, m := range req.Messages {
+			for _, p := range m.Parts {
+				if p.Kind == llm.PartToolResult {
+					t.Fatal("fallback correction inherited the original endpoint's read")
+				}
+			}
+		}
 	}
 
 	// The original endpoint must still resume at turn 2 and validate caller.go:1.

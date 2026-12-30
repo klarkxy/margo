@@ -414,6 +414,10 @@ func (a *App) conclusion(d *prDetails, it PRItem) {
 							ui.Spacer()
 							a.askButton(a.T("guide.askFinding"), func() {
 								focus := reviewFocus(it)
+								if d.draft.HeadSHA != "" && !strings.EqualFold(d.draft.HeadSHA, focus.Head) {
+									focus.Head = d.draft.HeadSHA
+									focus.Attempt = ""
+								}
 								focus.Finding = f.ID
 								a.askAt(focus, a.T("guide.findingPrompt"))
 							})

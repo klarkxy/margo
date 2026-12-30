@@ -1553,8 +1553,13 @@ func TestFullReviewDuringCanRecheckPreservesCommands(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("deferred publication did not resume after CanRecheck")
 	}
-	e.pubWG.Wait()
-	h.barrier()
+	// The reply may post first. Its completion can start the deferred review
+	// on the actor, so waiting on pubWG here would race with the next Add.
+	h.waitPubsIdle()
+	review, ok := e.Attempt(a.ID)
+	if !ok || review.Publish == nil || review.Publish.Status != "posted" {
+		t.Fatalf("deferred review %s was not posted: %+v", v.DraftID, review.Publish)
+	}
 	reloaded, err := e.book.LoadDraft(v.DraftID)
 	if err != nil {
 		t.Fatal(err)

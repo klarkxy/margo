@@ -187,9 +187,6 @@ func concreteModelBareKey(cfg store.Config, model, canon string) string {
 }
 
 func applyConcreteModelSettings(cfg *store.Config, model, protocol string, effort *string, maxConcurrency *int) string {
-	if cfg.Models == nil {
-		cfg.Models = map[string]store.ModelSettings{}
-	}
 	canon := store.CanonicalModelEndpoint(*cfg, model)
 	bare := concreteModelBareKey(*cfg, model, canon)
 	isDoubleSlash := strings.HasPrefix(model, "//")
@@ -199,62 +196,17 @@ func applyConcreteModelSettings(cfg *store.Config, model, protocol string, effor
 		store.ValidateModelSelection(*cfg, bare) == nil &&
 		store.CanonicalModelEndpoint(*cfg, bare) != canon
 
-	// Pick a storage key visible to both LookupModelSettings (selection, bare)
-	// and ModelConcurrency (selection, canon, bare). Avoid moving an existing
-	// bare key to canon (which breaks bare LookupModelSettings) or creating a
-	// canon key that shadows an existing bare key's protocol/effort. For //
-	// selections, store under bare only when bare does not collide with another
-	// configured provider.
-	var settingsKey string
-	switch {
-	case isDoubleSlash:
-		if bare != "" && !bareCollides {
-			settingsKey = bare
-		} else {
-			settingsKey = model
-		}
-	case func() bool { _, ok := cfg.Models[model]; return ok }():
-		settingsKey = model
-	case bare != "" && !bareCollides && func() bool { _, ok := cfg.Models[bare]; return ok }():
+	// A bare key can be the fallback for multiple providers. Only an explicit
+	// edit of that key may change it, including when clearing an override.
+	settingsKey := model
+	ms, exists := cfg.Models[model]
+	_, hasFallback := cfg.Models[bare]
+	clearing := maxConcurrency != nil && *maxConcurrency == 0
+	if !clearing && !bareCollides && bare != model &&
+		isDoubleSlash && exists && !hasFallback && len(cfg.Providers) == 1 {
+		// Migrating a legacy //ID to a bare ID is safe only with one provider.
 		settingsKey = bare
-	case canon != "" && func() bool { _, ok := cfg.Models[canon]; return ok }():
-		// Only reuse canon when the caller already passed canon or a qualified
-		// form; bare callers would miss canon in LookupModelSettings.
-		if model == canon {
-			settingsKey = canon
-		} else {
-			settingsKey = model
-		}
-	default:
-		settingsKey = model
-		if settingsKey == "" {
-			settingsKey = canon
-		}
-	}
-
-	ms := cfg.Models[settingsKey]
-	if isDoubleSlash && !bareCollides && settingsKey != model {
-		if legacy, ok := cfg.Models[model]; ok {
-			if ms.Protocol == "" {
-				ms.Protocol = legacy.Protocol
-			}
-			if ms.Effort == "" {
-				ms.Effort = legacy.Effort
-			}
-			if ms.IdleTimeout == "" {
-				ms.IdleTimeout = legacy.IdleTimeout
-			}
-			if ms.MaxConcurrency == 0 {
-				ms.MaxConcurrency = legacy.MaxConcurrency
-			}
-			if ms.ContextWindow == 0 {
-				ms.ContextWindow = legacy.ContextWindow
-			}
-			if ms.MaxOutput == 0 {
-				ms.MaxOutput = legacy.MaxOutput
-			}
-			delete(cfg.Models, model)
-		}
+		delete(cfg.Models, model)
 	}
 	if strings.EqualFold(protocol, "auto") {
 		ms.Protocol = ""
@@ -270,36 +222,51 @@ func applyConcreteModelSettings(cfg *store.Config, model, protocol string, effor
 		}
 	}
 	if maxConcurrency != nil {
-		ms.MaxConcurrency = *maxConcurrency
-		if *maxConcurrency == 0 {
-			siblings := []string{model, canon}
-			if !bareCollides {
-				siblings = append(siblings, bare)
+		// A new //ID limit belongs to the first provider's worker bucket, and
+		// if canon already carries a concurrency limit, keep updating canon
+		// instead of writing a shadowed limit onto bare after migration.
+		// Keep explicitly stored //ID overrides addressable for removal.
+		canonHasLimit := model != canon && cfg.Models[canon].MaxConcurrency > 0
+		if isDoubleSlash && !bareCollides && model != canon && ((settingsKey == model && ms.MaxConcurrency == 0) || canonHasLimit) {
+			if settingsKey != canon {
+				putModelSettings(cfg, settingsKey, ms)
 			}
-			for _, sibling := range siblings {
-				if sibling == "" || sibling == settingsKey {
-					continue
-				}
-				if sib, ok := cfg.Models[sibling]; ok && sib.MaxConcurrency > 0 {
-					sib.MaxConcurrency = 0
-					if sib == (store.ModelSettings{}) {
-						delete(cfg.Models, sibling)
-					} else {
-						cfg.Models[sibling] = sib
-					}
-				}
-			}
+			settingsKey = canon
+			ms = cfg.Models[canon]
 		}
+		ms.MaxConcurrency = *maxConcurrency
 	}
+	putModelSettings(cfg, settingsKey, ms)
+	return settingsKey
+}
+
+func putModelSettings(cfg *store.Config, settingsKey string, ms store.ModelSettings) {
 	if ms == (store.ModelSettings{}) {
 		delete(cfg.Models, settingsKey)
 		if len(cfg.Models) == 0 {
 			cfg.Models = nil
 		}
 	} else {
+		if cfg.Models == nil {
+			cfg.Models = map[string]store.ModelSettings{}
+		}
 		cfg.Models[settingsKey] = ms
 	}
-	return settingsKey
+}
+
+func reportInheritedConcurrency(cfg store.Config, model string, requested *int) {
+	if requested == nil || *requested != 0 {
+		return
+	}
+	ms := store.ResolveModelSettings(cfg, model)
+	if ms.MaxConcurrency > 0 {
+		msg := helpText{
+			"warning: %q still has an inherited concurrency limit of %d from models[%q].\n",
+			"警告：%q 仍受继承的并发上限 %d 约束，来源为 models[%q]。\n",
+			"警告: %q には同時実行数の上限 %d が models[%q] から引き続き継承されます。\n",
+		}
+		fmt.Fprintf(os.Stderr, msg[cliHelpLanguage()], model, ms.MaxConcurrency, ms.ConcurrencyKey)
+	}
 }
 
 func saveConcreteModelSettings(cfg store.Config, revision, model, protocol string, effort *string, maxConcurrency *int) error {
@@ -312,6 +279,7 @@ func saveConcreteModelSettings(cfg store.Config, revision, model, protocol strin
 		configPath = "config.json"
 	}
 	fmt.Printf("model settings saved: %s (in %s)\n", settingsKey, configPath)
+	reportInheritedConcurrency(cfg, model, maxConcurrency)
 	return nil
 }
 
@@ -348,7 +316,16 @@ func saveModelSelection(cfg store.Config, revision string, target modelTarget, m
 	} else {
 		fmt.Printf("default model saved: %s (global default in %s)\n", model, configPath)
 	}
+	reportInheritedConcurrency(cfg, model, maxConcurrency)
 	return nil
+}
+
+func init() {
+	helpFlagText["models/max-concurrency"] = helpText{
+		"Cap concurrent workers for this model. 0 clears this override. Inherited and global worker limits still apply.",
+		"设置此模型的并发工作数上限。0 清除当前覆盖，继承的上限和全局工作数上限仍生效。",
+		"モデルの同時ワーカー数の上限。0 で個別設定を解除します。継承した上限と全体の上限は引き続き適用されます。",
+	}
 }
 
 func runModels(args []string) int {
@@ -362,7 +339,7 @@ func runModels(args []string) int {
 	providerFlag := fs.String("provider", "", "filter listed models to a specific provider")
 	protocolFlag := fs.String("protocol", "", "optional protocol override for this model (auto, openai-chat, openai-responses, anthropic)")
 	effortFlag := fs.String("effort", "", "optional effort override (low, medium, high)")
-	concurrencyFlag := fs.Int("max-concurrency", 0, "optional cap on concurrent workers for this model (0 restores unlimited)")
+	concurrencyFlag := fs.Int("max-concurrency", 0, helpFlagText["models/max-concurrency"][helpEnglish])
 	jsonOut := fs.Bool("json", false, "write JSON model list")
 	valueFlags := map[string]bool{"set": true, "model": true, "repo": true, "author": true, "filter": true, "provider": true, "protocol": true, "effort": true, "max-concurrency": true}
 	if err := parseCLIFlags(fs, interspersedFlagArgs(args, valueFlags)); err != nil {

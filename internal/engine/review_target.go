@@ -37,6 +37,16 @@ func (e *Engine) RetryFailed(ctx context.Context, k state.PRKey, p state.ReviewP
 	return receipt.AttemptID, err
 }
 
+func confirmedReviewAccount(req *state.Request) string {
+	if req == nil {
+		return ""
+	}
+	if req.Via == string(policy.TriggerBatchRetry) {
+		return req.BatchAccount
+	}
+	return req.ReviewAccount()
+}
+
 func (e *Engine) matchesCancel(k state.PRKey, t ReviewTarget, head string) bool {
 	pr := e.prs[k]
 	if pr == nil || pr.publishing || e.recoveryFailed || !strings.EqualFold(t.Head, head) ||
@@ -50,8 +60,14 @@ func (e *Engine) matchesCancel(k state.PRKey, t ReviewTarget, head string) bool 
 	if t.Account != "" && e.me != "" && e.retryLogin() == "" {
 		return false
 	}
-	if req != nil && req.RetryAccount != "" && !strings.EqualFold(req.RetryAccount, e.retryLogin()) {
-		return false
+	if req != nil {
+		retryAccount := req.RetryAccount
+		if req.Via == string(policy.TriggerBatchRetry) {
+			retryAccount = req.BatchAccount
+		}
+		if retryAccount != "" && !strings.EqualFold(retryAccount, e.retryLogin()) {
+			return false
+		}
 	}
 	running := pr.running
 	if running == nil {
