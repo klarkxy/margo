@@ -26,13 +26,13 @@ func TestTextCompletionReservesExplicitOutputLimit(t *testing.T) {
 	next := []llm.Message{llm.TextMessage("assistant", "cut"), llm.TextMessage("user", "Finish.")}
 	const room = 512
 	input := cfg.ContextWindow - retryWindowMargin - EstimateMessagesTokens(next) - room
-	check := func(client Streamer, want StopReason) {
+	check := func(client Streamer, want StopReason, wantCap int) {
 		t.Helper()
-		if got := prepareTextCompletion(client, &cfg, 1, 0, input, req, next); got != want || cfg.Effort != req.Effort {
-			t.Errorf("stop reason %q, effort %q, want %q and %q", got, cfg.Effort, want, req.Effort)
+		if gotCap, got := prepareTextCompletion(client, &cfg, 1, 0, input, req, next); got != want || gotCap != wantCap || cfg.Effort != req.Effort {
+			t.Errorf("cap %d stop reason %q, effort %q, want %d %q and %q", gotCap, got, cfg.Effort, wantCap, want, req.Effort)
 		}
 	}
-	check(&fakeStreamer{}, StopReasonContextWindow)
+	check(&fakeStreamer{}, StopReasonContextWindow, 0)
 	for _, limit := range []int{0, room + 1, room} {
 		resolved, err := llm.ClientForModel(t.Context(), store.Config{
 			Providers: []store.ProviderConfig{{Name: "test", Protocol: llm.ProtocolOpenAIChat, BaseURL: "https://output.invalid"}},
@@ -42,11 +42,72 @@ func TestTextCompletionReservesExplicitOutputLimit(t *testing.T) {
 			t.Fatal(err)
 		}
 		if limit == room {
-			check(resolved.Client, StopReasonNone)
+			check(resolved.Client, StopReasonNone, room)
 		} else {
-			check(resolved.Client, StopReasonContextWindow)
+			check(resolved.Client, StopReasonContextWindow, 0)
 		}
 	}
+}
+
+type dynamicOutputLimitStream struct {
+	*fakeStreamer
+	limit int
+}
+
+func (s *dynamicOutputLimitStream) EffectiveMaxTokens(_ string, _ string, limit int) int {
+	if s.limit > 0 {
+		if limit <= 0 || s.limit < limit {
+			return s.limit
+		}
+	}
+	return limit
+}
+
+func TestTextCompletionKeepsRoomCapWhenCatalogChanges(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const (
+			win  = 32000
+			room = 512
+		)
+		next := []llm.Message{llm.TextMessage("assistant", "cut"), llm.TextMessage("user", "Finish.")}
+		prompt := win - retryWindowMargin - EstimateMessagesTokens(next) - room
+		first := textEvents("cut", "length")
+		first[1].Usage.UncachedInput = prompt
+		stream := &dynamicOutputLimitStream{
+			fakeStreamer: &fakeStreamer{responses: [][]llm.Event{
+				first,
+				{{Kind: llm.EventDone, StopReason: "stop"}},
+				textEvents("complete", "stop"),
+			}},
+			limit: room,
+		}
+		cfg := runCfg()
+		cfg.ContextWindow = win
+		cfg.Effort = "high"
+		cfg.TextCompletion = &TextCompletion{
+			Prompt:     "Finish.",
+			Incomplete: func(text string, _ llm.Usage) bool { return text == "cut" },
+		}
+		// Simulate the remote catalog expiring or raising its limit after
+		// completion admission (before turn 2 sends or during stream retry).
+		cfg.OnLiveEvent = func(ev LiveEvent) {
+			if ev.Kind == LiveEventTurnStart && ev.Turn == 2 {
+				stream.limit = 8192
+			}
+		}
+		res, err := Run(t.Context(), stream, cfg, []llm.Part{{Kind: llm.PartText, Text: "Survey."}})
+		if err != nil || res.Text != "complete" || len(stream.requests) != 3 {
+			t.Fatalf("requests=%d text=%q err=%v", len(stream.requests), res.Text, err)
+		}
+		for i, req := range stream.requests[1:] {
+			if req.MaxTokens != room {
+				t.Fatalf("attempt %d MaxTokens = %d, want %d", i+1, req.MaxTokens, room)
+			}
+			if eff := stream.EffectiveMaxTokens(req.Model, req.Effort, req.MaxTokens); eff > room {
+				t.Fatalf("attempt %d effective max tokens = %d > room %d", i+1, eff, room)
+			}
+		}
+	})
 }
 
 func TestTextCompletionRetryFitsWireLimit(t *testing.T) {

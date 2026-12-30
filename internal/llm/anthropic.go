@@ -58,8 +58,12 @@ func anthropicOutputTokens(limit, budget, ceiling int) (int, int) {
 }
 
 // Anthropic allows at most 4 cache_control breakpoints per request; the system
-// prompt uses 1, leaving 3 for messages.
-const maxAnthropicMessageBreakpoints = 3
+// prompt uses 1 when present, leaving 3 for messages. Anthropic's cache lookup
+// checks up to 20 content blocks before each breakpoint.
+const (
+	maxAnthropicMessageBreakpoints = 3
+	anthropicCacheLookbackBlocks   = 20
+)
 
 func anthropicEphemeralCache() fantasy.ProviderOptions {
 	return anthropic.NewProviderCacheControlOptions(&anthropic.ProviderCacheControlOptions{
@@ -68,8 +72,13 @@ func anthropicEphemeralCache() fantasy.ProviderOptions {
 }
 
 type anthropicPartRef struct {
-	msgIdx  int
-	partIdx int
+	msgIdx   int
+	partIdx  int
+	blockPos int
+}
+
+func (r anthropicPartRef) samePart(o anthropicPartRef) bool {
+	return r.msgIdx == o.msgIdx && r.partIdx == o.partIdx
 }
 
 func setAnthropicPartCache(prompt fantasy.Prompt, ref anthropicPartRef) {
@@ -87,9 +96,11 @@ func setAnthropicPartCache(prompt fantasy.Prompt, ref anthropicPartRef) {
 	}
 }
 
-func toAnthropicFantasyPrompt(req Request, includeThinking bool) fantasy.Prompt {
+func toAnthropicFantasyPrompt(req Request, includeThinking bool, thinkingFromMsgIdx int) fantasy.Prompt {
 	prompt := make(fantasy.Prompt, 0, len(req.Messages)+1)
+	maxMsgBreakpoints := maxAnthropicMessageBreakpoints + 1
 	if req.System != "" {
+		maxMsgBreakpoints = maxAnthropicMessageBreakpoints
 		prompt = append(prompt, fantasy.Message{
 			Role: fantasy.MessageRoleSystem,
 			Content: []fantasy.MessagePart{
@@ -98,19 +109,36 @@ func toAnthropicFantasyPrompt(req Request, includeThinking bool) fantasy.Prompt 
 		})
 	}
 
+	// Identify the exclusive message boundary of the previous turn's request so
+	// wide parallel tool turns (>20 content blocks) retain a breakpoint at the
+	// previous turn's cached tail within Anthropic's 20-block lookback window.
+	prevBoundaryMsgIdx := -1
+	if len(req.Messages) >= 3 && req.Messages[len(req.Messages)-1].Role != "assistant" && req.Messages[len(req.Messages)-2].Role == "assistant" {
+		prevBoundaryMsgIdx = len(req.Messages) - 2
+	} else if len(req.Messages) >= 2 {
+		prevBoundaryMsgIdx = len(req.Messages) - 1
+	}
+
 	var explicitCached []anthropicPartRef
 	hasLastCacheable := false
 	var lastCacheable anthropicPartRef
+	hasPrevTurnEnd := false
+	var prevTurnEnd anthropicPartRef
+	blockPos := 0
 
-	recordCacheable := func(ref anthropicPartRef, explicit bool) {
+	recordCacheable := func(reqMsgIdx int, ref anthropicPartRef, explicit bool) {
 		if explicit {
 			explicitCached = append(explicitCached, ref)
+		}
+		if prevBoundaryMsgIdx > 0 && reqMsgIdx < prevBoundaryMsgIdx {
+			prevTurnEnd = ref
+			hasPrevTurnEnd = true
 		}
 		lastCacheable = ref
 		hasLastCacheable = true
 	}
 
-	for _, m := range req.Messages {
+	for reqMsgIdx, m := range req.Messages {
 		if m.Role == "assistant" {
 			parts := make([]fantasy.MessagePart, 0, len(m.Parts))
 			var cacheFlags []bool
@@ -137,7 +165,8 @@ func toAnthropicFantasyPrompt(req Request, includeThinking bool) fantasy.Prompt 
 					})
 					cacheFlags = append(cacheFlags, p.Cache)
 				case PartReasoning:
-					if !includeThinking || p.Reasoning == nil || (p.Reasoning.Protocol != "" && p.Reasoning.Protocol != ProtocolAnthropic) {
+					allowThinking := includeThinking || (thinkingFromMsgIdx >= 0 && reqMsgIdx >= thinkingFromMsgIdx)
+					if !allowThinking || p.Reasoning == nil || (p.Reasoning.Protocol != "" && p.Reasoning.Protocol != ProtocolAnthropic) {
 						continue
 					}
 					rp, ok := anthropicReasoningPart(p.Reasoning)
@@ -157,10 +186,12 @@ func toAnthropicFantasyPrompt(req Request, includeThinking bool) fantasy.Prompt 
 				Content: parts,
 			})
 			for i, part := range parts {
+				pos := blockPos
+				blockPos++
 				if part.GetType() == fantasy.ContentTypeReasoning {
 					continue
 				}
-				recordCacheable(anthropicPartRef{msgIdx: msgIdx, partIdx: i}, cacheFlags[i])
+				recordCacheable(reqMsgIdx, anthropicPartRef{msgIdx: msgIdx, partIdx: i, blockPos: pos}, cacheFlags[i])
 			}
 			continue
 		}
@@ -180,7 +211,9 @@ func toAnthropicFantasyPrompt(req Request, includeThinking bool) fantasy.Prompt 
 				Content: curParts,
 			})
 			for i := range curParts {
-				recordCacheable(anthropicPartRef{msgIdx: msgIdx, partIdx: i}, curFlags[i])
+				pos := blockPos
+				blockPos++
+				recordCacheable(reqMsgIdx, anthropicPartRef{msgIdx: msgIdx, partIdx: i, blockPos: pos}, curFlags[i])
 			}
 			curRole = ""
 			curParts = nil
@@ -223,15 +256,37 @@ func toAnthropicFantasyPrompt(req Request, includeThinking bool) fantasy.Prompt 
 		flushUserRun()
 	}
 
-	limit := maxAnthropicMessageBreakpoints
+	needLookbackBridge := hasLastCacheable && hasPrevTurnEnd &&
+		!prevTurnEnd.samePart(lastCacheable) &&
+		lastCacheable.blockPos-prevTurnEnd.blockPos > anthropicCacheLookbackBlocks
+
+	reserved := 0
 	if hasLastCacheable {
-		limit--
+		reserved++
 	}
-	if len(explicitCached) > limit {
-		explicitCached = explicitCached[len(explicitCached)-limit:]
+	if needLookbackBridge {
+		reserved++
 	}
+
+	filteredExplicit := make([]anthropicPartRef, 0, len(explicitCached))
 	for _, ref := range explicitCached {
+		if hasLastCacheable && ref.samePart(lastCacheable) {
+			continue
+		}
+		if needLookbackBridge && ref.samePart(prevTurnEnd) {
+			continue
+		}
+		filteredExplicit = append(filteredExplicit, ref)
+	}
+	limit := max(0, maxMsgBreakpoints-reserved)
+	if len(filteredExplicit) > limit {
+		filteredExplicit = filteredExplicit[len(filteredExplicit)-limit:]
+	}
+	for _, ref := range filteredExplicit {
 		setAnthropicPartCache(prompt, ref)
+	}
+	if needLookbackBridge {
+		setAnthropicPartCache(prompt, prevTurnEnd)
 	}
 	if hasLastCacheable {
 		setAnthropicPartCache(prompt, lastCacheable)
@@ -887,15 +942,53 @@ func (d anthropicStripThinkingDoer) Do(req *http.Request) (*http.Response, error
 	return d.next.Do(req)
 }
 
+// activeAnthropicToolExchangeStart returns the first message index belonging to
+// a trailing unfinished tool_use -> tool_result exchange, or -1 if the
+// conversation does not end in a pending tool exchange. Scoping empty-effort
+// thinking preservation to this suffix keeps earlier completed turns (such as
+// inherited Survey history) byte-identical across turns while preserving signed
+// thinking blocks required by Anthropic during active tool loops.
+func activeAnthropicToolExchangeStart(messages []Message) int {
+	hasToolResult := func(m Message) bool {
+		if m.Role == "assistant" {
+			return false
+		}
+		for _, p := range m.Parts {
+			if p.Kind == PartToolResult && p.ToolResult != nil {
+				return true
+			}
+		}
+		return false
+	}
+	hasToolUse := func(m Message) bool {
+		if m.Role != "assistant" {
+			return false
+		}
+		for _, p := range m.Parts {
+			if p.Kind == PartToolUse && p.ToolUse != nil {
+				return true
+			}
+		}
+		return false
+	}
+	start := -1
+	for i := len(messages) - 1; i >= 1; i -= 2 {
+		if !hasToolResult(messages[i]) || !hasToolUse(messages[i-1]) {
+			break
+		}
+		start = i - 1
+	}
+	return start
+}
+
 func (c *Client) streamAnthropic(ctx context.Context, req Request) iter.Seq2[Event, error] {
 	tools, toolErr := toFantasyTools(req.Tools)
 	if toolErr != nil {
 		return errorStreamSeq(&RequestError{Err: toolErr})
 	}
 	thinkingRejected := c.isFieldRejected(ProtocolAnthropic, "thinking", req.Model)
-	includeThinking := !thinkingRejected
 	requestedBudget := 0
-	if includeThinking {
+	if !thinkingRejected {
 		requestedBudget = effortBudget(req.Effort)
 	}
 	ceiling := c.outputLimit(req.Model)
@@ -923,7 +1016,12 @@ func (c *Client) streamAnthropic(ctx context.Context, req Request) iter.Seq2[Eve
 
 		tokens, budget := anthropicOutputTokens(req.MaxTokens, requestedBudget, ceiling)
 		maxTokens := int64(tokens)
-		sendReasoning := includeThinking
+		includeThinking := budget > 0
+		thinkingFromMsgIdx := -1
+		if !includeThinking && !thinkingRejected && !droppedThink {
+			thinkingFromMsgIdx = activeAnthropicToolExchangeStart(req.Messages)
+		}
+		sendReasoning := includeThinking || thinkingFromMsgIdx >= 0
 		anthOpts := &anthropic.ProviderOptions{
 			SendReasoning: &sendReasoning,
 		}
@@ -939,7 +1037,7 @@ func (c *Client) streamAnthropic(ctx context.Context, req Request) iter.Seq2[Eve
 			}
 		}
 		call := fantasy.Call{
-			Prompt:          toAnthropicFantasyPrompt(req, includeThinking),
+			Prompt:          toAnthropicFantasyPrompt(req, includeThinking, thinkingFromMsgIdx),
 			MaxOutputTokens: &maxTokens,
 			Tools:           tools,
 			ToolChoice:      toFantasyToolChoice(req.Tools, req.ToolChoice),
@@ -981,7 +1079,6 @@ func (c *Client) streamAnthropic(ctx context.Context, req Request) iter.Seq2[Eve
 		state.abort()
 		var httpErr *HTTPError
 		if budget > 0 && errors.As(err, &httpErr) && httpErr.anthropicThinkingRejected {
-			includeThinking = false
 			requestedBudget = 0
 			droppedThink = true
 			continue
