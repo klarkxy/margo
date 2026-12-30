@@ -234,7 +234,7 @@ func syncWorktreeSnapshot(parent context.Context, input *ReviewInput, head strin
 			rmCtx, rmCancel := context.WithTimeout(context.Background(), 15*time.Second)
 			rmErr := c.Call(rmCtx, nil, nil, "branch", "remove", c.project, wtBranch)
 			rmCancel()
-			if rmErr == nil || layerfs.IsCode(rmErr, "NotFound") {
+			if rmErr == nil || layerfs.IsCode(rmErr, "NotFound") || layerfs.IsCode(rmErr, "InvalidInput") {
 				delete(c.ephemeral, wtBranch)
 				c.pendingCompact++
 				_ = c.save()
@@ -260,7 +260,7 @@ func syncWorktreeSnapshot(parent context.Context, input *ReviewInput, head strin
 			rmCtx, rmCancel := context.WithTimeout(context.Background(), 15*time.Second)
 			rmErr := c.Call(rmCtx, nil, nil, "branch", "remove", c.project, wtBranch)
 			rmCancel()
-			removed := rmErr == nil || layerfs.IsCode(rmErr, "NotFound")
+			removed := rmErr == nil || layerfs.IsCode(rmErr, "NotFound") || layerfs.IsCode(rmErr, "InvalidInput")
 			_ = readers.Unlock()
 			if c.recordEphemeralRelease(wtBranch, removed) {
 				go c.collect(opts.LayerFS.SyncDuration())
@@ -527,7 +527,7 @@ func (c snapshotCache) collect(timeout time.Duration) {
 		sort.Strings(branches)
 		for _, branch := range branches {
 			err := c.Call(ctx, nil, nil, "branch", "remove", c.project, branch)
-			if err != nil && !layerfs.IsCode(err, "NotFound") {
+			if err != nil && !layerfs.IsCode(err, "NotFound") && !layerfs.IsCode(err, "InvalidInput") {
 				break
 			}
 			delete(c.ephemeral, branch)

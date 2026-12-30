@@ -105,9 +105,11 @@ service accepts a change.
 
 Other rows cover **GitHub connection**, **General**, **File system**,
 **Advanced** and **About**. Expand **File system** to choose between the
-`local`, `git-tree` and `layerfs` review backends (with LayerFS options
-shown when selected), or expand **Advanced** to adjust worker concurrency,
-turn reminders or the background job deadline.
+`local`, `git-tree` and `layerfs` review backends (LayerFS options appear
+when `layerfs` is selected and remain visible while any LayerFS option is
+configured so existing overrides can be reviewed or cleared), or expand
+**Advanced** to adjust worker concurrency, turn reminders or the background
+job deadline.
 
 - Press Enter or leave an ordinary text field to apply it. Switches and
   selections apply immediately.

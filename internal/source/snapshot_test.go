@@ -175,6 +175,27 @@ func TestSnapshotBranchNamesMatchLayerFSContract(t *testing.T) {
 	if err := f.Call(t.Context(), nil, nil, "branch", "fork", "margo/test", "tmp_UPPERCASE", "main"); !layerfs.IsCode(err, "InvalidInput") {
 		t.Fatalf("expected InvalidInput for uppercase branch name, got %v", err)
 	}
+
+	// Legacy uppercase wt_* entries written by older versions must drain cleanly
+	// in collect even if a LayerFS CLI rejects invalid names with InvalidInput.
+	indexPath := filepath.Join(t.TempDir(), "legacy-upper.json")
+	c := snapshotCache{
+		snapshotClient: f,
+		project:        "margo/test",
+		indexPath:      indexPath,
+		entries:        map[string]snapshotEntry{},
+		ephemeral:      map[string]time.Time{"wt_LEGACYUPPERCASE1234567890": time.Now().Add(-time.Hour)},
+	}
+	if err := c.save(); err != nil {
+		t.Fatal(err)
+	}
+	c.collect(time.Second)
+	if err := c.load(); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.ephemeral) != 0 {
+		t.Fatalf("collect did not drain legacy uppercase ephemeral branch: %v", c.ephemeral)
+	}
 }
 
 func TestSnapshotPublishAndReuse(t *testing.T) {
