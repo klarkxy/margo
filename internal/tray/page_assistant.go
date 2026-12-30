@@ -711,6 +711,7 @@ func init() {
 		"asst.prefillRepos":   {"帮我调整监控仓库或审查规则：", "Help me adjust monitored repositories or review rules: ", "監視リポジトリやレビュールールを調整して: "},
 		"asst.prefillRepoOne": {"帮我调整仓库 %s 的监控或审查配置：", "Help me adjust settings for repository %s: ", "リポジトリ %s の監視やレビュー設定を調整して: "},
 
+		"asst.tool.read_guide":             {"查阅 Margo 文档", "Read Margo guide", "Margo ガイドを確認"},
 		"asst.tool.get_status":             {"读取服务状态", "Check status", "状態を確認"},
 		"asst.tool.get_config":             {"读取配置", "Read config", "設定を読み取り"},
 		"asst.tool.update_settings":        {"更新设置", "Update settings", "設定を更新"},

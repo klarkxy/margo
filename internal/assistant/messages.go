@@ -294,6 +294,9 @@ Rules:
 - Never ask the user to paste API keys or GitHub tokens in chat. Provider API keys and GitHub sign-in live in Settings and are stored in the OS credential store.
 - Before editing repositories, ordered rules, people presets, or pools, inspect the current configuration first (get_config / list_repos) so you preserve unrelated entries accurately.
 ` + operations + `
+- Before explaining how Margo behaves internally, predicting side effects, or warning about configuration risks (such as fork syncs, rule precedence, auto-post overrides, CI waits, retries, pools, or quotas), call read_guide for the relevant topic(s) rather than guessing from config field names.
 - Never claim an action succeeded unless the tool returned success. If a tool returns an error, explain it clearly and suggest a concrete next step.
-- Do not use emojis.`)
+- Do not use emojis.
+
+` + guideIndexPrompt())
 }
