@@ -13,6 +13,6 @@ func init() {
 		"insight.details":  {"查看明细", "Breakdown", "内訳"},
 		"insight.errors":   {"失败 %d 次，其中超时 %d 次。%d 次报告了用量，合计 %s Token。", "%d failures including %d timeouts. %d reported usage, totaling %s tokens.", "失敗 %d 件、うちタイムアウト %d 件。%d 件の報告合計は %s トークンです。"},
 		"insight.revision": {"审查 %d 次，失败 %d 次，%d 次已上报，共 %s Token", "%d reviews, %d failed, %d with usage, %s tokens", "レビュー %d 件、失敗 %d 件、報告 %d 件、%s トークン"},
-		"insight.masked":   {"第 %d 条规则已决定审查或跳过，这里的其他设置仍可生效。", "Rule %d already decides review or skip. Other overrides can still apply.", "ルール %d がレビュー可否を決定済み。他の設定は有効な場合があります。"},
+		"insight.masked":   {"第 %d 条规则已决定审查或跳过及自动发布，这里的模型、时限等其他设置仍可生效。", "Rule %d already decides review/skip and auto-post. Other overrides like model or timeout can still apply.", "ルール %d がレビュー可否と自動公開を決定済み。モデルや期限など他の設定は有効な場合があります。"},
 	})
 }

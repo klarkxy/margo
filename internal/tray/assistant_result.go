@@ -52,13 +52,17 @@ func (a *App) assistantResult(tb *assistant.ToolBlock) bool {
 	case "test_rules":
 		var result []store.EffectiveSetting
 		var params struct {
-			Ref string `json:"ref"`
+			Ref    string `json:"ref"`
+			Author string `json:"author"`
 		}
 		if json.Unmarshal([]byte(tb.Output), &result) != nil || len(result) == 0 || json.Unmarshal(tb.Args, &params) != nil || params.Ref == "" {
 			return false
 		}
 		ui.Column().Style(fillW, s.Gap(sp1), s.Padding(sp2, 0)).Children(func() {
 			ui.Text(a.Tf("guide.ruleResult", params.Ref)).Style(fillW, s.FontWeight(s.Semibold)).Selectable()
+			if author := strings.TrimSpace(strings.TrimPrefix(params.Author, "@")); author != "" {
+				muted("@" + author).Style(fillW).Selectable()
+			}
 			a.ruleSummaryLine(api.RuleEffect{Before: result, After: result})
 			if st := settingOf(result, "timeout"); st.Source != "" {
 				muted(a.T("field.timeout") + " · " + a.settingOrigin(st)).Style(fillW)
@@ -118,16 +122,22 @@ func (a *App) changeDisplay(change assistant.FieldChange) []assistant.FieldChang
 	if !repo {
 		return []assistant.FieldChange{change}
 	}
-	lookup := func(raw string) (map[string]json.RawMessage, bool) {
+	lookup := func(raw string) (map[string]json.RawMessage, store.RepoConfig, bool) {
 		if raw == "—" {
-			return nil, true
+			return nil, store.RepoConfig{}, true
 		}
 		var row map[string]json.RawMessage
-		err := json.Unmarshal([]byte(raw), &row)
-		return row, err == nil
+		if json.Unmarshal([]byte(raw), &row) != nil {
+			return nil, store.RepoConfig{}, false
+		}
+		var cfg store.RepoConfig
+		if json.Unmarshal([]byte(raw), &cfg) != nil {
+			return nil, store.RepoConfig{}, false
+		}
+		return row, cfg, true
 	}
-	before, ok := lookup(change.Before)
-	after, ok2 := lookup(change.After)
+	before, beforeCfg, ok := lookup(change.Before)
+	after, afterCfg, ok2 := lookup(change.After)
 	if !ok || !ok2 {
 		return []assistant.FieldChange{change}
 	}
@@ -138,6 +148,20 @@ func (a *App) changeDisplay(change assistant.FieldChange) []assistant.FieldChang
 			left, right = right, left
 		}
 		out = append(out, assistant.FieldChange{Field: name, Before: left, After: right})
+	}
+	beforeMode, afterMode := beforeCfg.EffectiveWatchMode(), afterCfg.EffectiveWatchMode()
+	if beforeMode != afterMode {
+		watchValue := func(mode string) string {
+			if mode == "" {
+				return "follow"
+			}
+			return mode
+		}
+		out = append(out, assistant.FieldChange{
+			Field:  fmt.Sprintf("repo:%s|watch_mode", name),
+			Before: watchValue(beforeMode),
+			After:  watchValue(afterMode),
+		})
 	}
 	var keys []string
 	for k := range before {
@@ -162,10 +186,10 @@ func (a *App) changeDisplay(change assistant.FieldChange) []assistant.FieldChang
 		return string(v)
 	}
 	for _, k := range slices.Compact(keys) {
-		if k == "name" || string(before[k]) == string(after[k]) || k == "watch" && (before == nil || after == nil) && string(before[k]) != "true" && string(after[k]) != "true" {
+		if k == "name" || k == "watch" || k == "watch_mode" || string(before[k]) == string(after[k]) {
 			continue
 		}
-		out = append(out, assistant.FieldChange{Field: fmt.Sprintf("%s · %s", name, a.settingName(k)), Before: show(before[k]), After: show(after[k])})
+		out = append(out, assistant.FieldChange{Field: fmt.Sprintf("repo:%s|%s", name, k), Before: show(before[k]), After: show(after[k])})
 	}
 	return out
 }
