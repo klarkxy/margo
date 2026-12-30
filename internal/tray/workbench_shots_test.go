@@ -139,11 +139,8 @@ func TestWorkbenchShots(t *testing.T) {
 		{"repo-detail", PageRepos, "zh", func(a *App) { a.repos.selected = "Acme/Web-App" }},
 		{"repo-expanded", PageRepos, "en", func(a *App) { a.repos.selected, a.repos.reviewOpen = "Acme/Web-App", true }},
 		{"rules", PageRepos, "zh", func(a *App) { a.repos.tab = 1 }},
-		{"edit-rule", PageRepos, "en", func(a *App) { a.repos.tab = 1; a.editRule(0) }},
-		{"discover", PageRepos, "ja", func(a *App) {
-			a.repos.editorRev, a.repos.discovery = a.cfg.revision, true
-			a.repos.owners = []string{"example"}
-		}},
+		{"edit-rule", PageSettings, "en", func(a *App) { a.settings.jump = "rules"; a.editRule(0) }},
+		{"discover", PageSettings, "ja", func(a *App) { a.settings.jump = "watch" }},
 		{"settings-review", PageSettings, "zh", func(a *App) { a.settings.jump = "review" }},
 		{"settings-reviewer", PageSettings, "zh", func(a *App) { a.settings.search = "方向审查" }},
 		{"settings-limits", PageSettings, "ja", func(a *App) { a.settings.jump = "limits" }},

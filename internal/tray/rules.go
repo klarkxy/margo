@@ -24,6 +24,7 @@ type ruleEditor struct {
 	resultConfig              *store.Config
 	errorText                 string
 	preview                   api.WatchPreview
+	previewSeq                uint64
 }
 type draggedRule int
 
@@ -123,6 +124,10 @@ func (a *App) rulesView() {
 	})
 
 	a.rulePreviewDialog()
+	ui.OnCleanup(func() {
+		e.previewSeq++
+		e.showPreview = false
+	})
 }
 
 func (a *App) orderedRules() {
@@ -147,8 +152,7 @@ func (a *App) orderedRules() {
 					dragOver.Set(over)
 				}).OnDrop(func(source draggedRule, _ ui.Point) {
 					dragOver.Set(false)
-					moveItem(cfg.Routes, int(source), idx)
-					a.applyConfigEdits()
+					a.changeSetting(func() { moveItem(cfg.Routes, int(source), idx) })
 				}).Children(func() {
 					ui.Text(fmt.Sprintf("%02d", idx+1)).
 						Style(s.TextColor(s.Palette.TextMuted), s.Padding(sp2), s.Cursor(s.CursorGrab)).
@@ -306,6 +310,10 @@ func (a *App) ruleDialogs() {
 	})
 
 	a.rulePreviewDialog()
+	ui.OnCleanup(func() {
+		e.previewSeq++
+		e.showPreview = false
+	})
 }
 
 func (a *App) rulePreviewDialog() {
@@ -360,13 +368,20 @@ func (a *App) rulePreviewDialog() {
 }
 
 func (a *App) previewRules() {
+	e := &a.repos.rule
 	cfg, rev := cloneConfig(a.cfg.work), a.cfg.revision
+	e.previewSeq++
+	seq := e.previewSeq
+	originPage, originTab := Page(a.page), a.repos.tab
 	var p api.WatchPreview
 	a.query("rule.preview", func(ctx context.Context) error {
 		var err error
 		p, err = a.client.PreviewWatch(ctx, cfg, rev)
 		return err
 	}, func(err error) {
+		if e.previewSeq != seq || Page(a.page) != originPage || (originPage == PageRepos && a.repos.tab != originTab) {
+			return
+		}
 		if err != nil {
 			a.toast(a.configErrorText(err))
 			return
@@ -375,7 +390,6 @@ func (a *App) previewRules() {
 			a.toast(a.T("rule.changed"))
 			return
 		}
-		e := &a.repos.rule
 		e.showPreview, e.preview, e.rev = true, p, rev
 	})
 }

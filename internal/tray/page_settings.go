@@ -182,7 +182,7 @@ func (a *App) sections() []settingsSection {
 		}},
 		{id: "rules", title: "overview.which", fields: []settingsField{
 			{"repo.rules rule.ordered rule.add rule.preview rule.name rule.repos rule.authors rule.who rule.action routes", a.settingsRules},
-			{"rule.people rule.addPerson rule.author people", a.peopleEditor},
+			{"repo.rules rule.people rule.addPerson rule.author people", a.peopleEditor},
 		}},
 		{id: "models", title: "overview.model", fields: []settingsField{
 			{"set.defaultModel field.model overview.modelOrPool", func() { a.modelField("settings.model", a.T("overview.modelOrPool"), &cfg.Model, "") }},
