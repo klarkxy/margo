@@ -527,6 +527,11 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 					continue
 				}
 			}
+			// Only background attempts wait behind an active half-open probe.
+			// Priority (manual) requests intentionally bypass breaker holds
+			// (matching policy.Decide), while pool selections with a healthy
+			// backup still steer them away from the probed member via
+			// healthyKeyForAttempt.
 			if e.breakerProbeBlocksPR(pr, now) {
 				continue
 			}

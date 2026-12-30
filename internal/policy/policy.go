@@ -1130,9 +1130,16 @@ func (b *Breaker) Record(class ErrorClass, at time.Time) {
 	if class != ErrClassProviderTransient && class != ErrClassProviderStreamBreaker {
 		return
 	}
+	b.recordTransient(at, true)
+}
+
+func (b *Breaker) recordTransient(at time.Time, allowEscalation bool) {
 	b.failures = append(b.failures, at)
 	b.lastFailure = at
 	cutoff := at.Add(-b.Window)
+	if !b.openUntil.IsZero() && !at.Before(b.openUntil) && b.openUntil.After(cutoff) {
+		cutoff = b.openUntil
+	}
 	kept := b.failures[:0]
 	for _, f := range b.failures {
 		if !f.Before(cutoff) {
@@ -1150,13 +1157,16 @@ func (b *Breaker) Record(class ErrorClass, at time.Time) {
 	if b.tripCooldown > 0 && !b.openUntil.IsZero() && at.Sub(b.openUntil) >= breakerEscalationReset {
 		b.tripCooldown = 0
 	}
-	// A failure after a prior transient trip's cooldown expired (without any
-	// intervening recovery) immediately re-opens with doubled cooldown up to
-	// MaxCooldown. Concurrent failures while still open extend without doubling.
-	reopenAfterCooldown := b.tripCooldown > 0 && !b.openUntil.IsZero() && !at.Before(b.openUntil)
-	if reopenAfterCooldown || (b.Threshold > 0 && len(b.failures) >= b.Threshold) {
+	// A transient/stream failure after a prior trip's cooldown expired (without
+	// any intervening recovery) immediately re-opens with doubled cooldown up to
+	// MaxCooldown when allowEscalation is true. Concurrent failures while still
+	// open extend without doubling.
+	pastCooldown := b.tripCooldown > 0 && !b.openUntil.IsZero() && !at.Before(b.openUntil)
+	reopenAfterCooldown := allowEscalation && pastCooldown
+	reachedThreshold := b.Threshold > 0 && len(b.failures) >= b.Threshold
+	if reopenAfterCooldown || reachedThreshold {
 		switch {
-		case reopenAfterCooldown:
+		case reopenAfterCooldown || (pastCooldown && reachedThreshold):
 			b.tripCooldown = min(maxCD, max(base, 2*b.tripCooldown))
 		case b.tripCooldown == 0:
 			b.tripCooldown = base
@@ -1275,19 +1285,23 @@ func endpointLimits(err error, at time.Time, defaultCooldown time.Duration) prov
 
 // RecordRateLimit puts the endpoint into an immediate short cooldown on HTTP 429
 // rather than waiting for 3 consecutive failures, and still counts toward the
-// longer breaker threshold if rate limits persist.
+// longer breaker threshold (and escalation) if rate limits persist. An already-
+// elapsed Retry-After deadline neither re-cools nor escalates the endpoint.
 func (b *Breaker) RecordRateLimit(at time.Time, retryAfter time.Duration) {
 	cooldown := clampRateLimitCooldown(retryAfter, b.RateLimitCooldown)
 	b.recordRateLimitUntil(at, at.Add(cooldown))
 }
 
 func (b *Breaker) recordRateLimitUntil(at, until time.Time) {
-	if until.After(at) && until.After(b.cooldownUntil) {
+	if !until.After(at) {
+		return
+	}
+	if until.After(b.cooldownUntil) {
 		b.cooldownUntil = until
 		b.halfOpen = true
 		b.probeID = ""
 	}
-	b.Record(ErrClassProviderTransient, at)
+	b.recordTransient(at, false)
 }
 
 func (b *Breaker) needsProbe(now time.Time) bool {

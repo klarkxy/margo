@@ -1798,11 +1798,25 @@ func runDirectionReviewersWithCheckpoint(
 				}
 				if trippedErr := opts.passTracker.trippedError(slot.Name); trippedErr != nil {
 					slot.release()
-					errToReport := slot.wrap(trippedErr)
-					if retryErr != nil {
-						errToReport = retryErr
+					if slot.spilled && !opts.passTracker.isTripped(opts.checkpointEndpoint()) {
+						// Only the spilled overflow endpoint tripped while queued;
+						// re-acquire so this worker can run on the healthy home
+						// endpoint instead of failing or blaming home.
+						attempt--
+						continue
 					}
-					fail(fmt.Errorf("direction %d: %w", k, errToReport))
+					if retryErr != nil {
+						reports[i].Model = ""
+						var epErr *EndpointError
+						if errors.As(retryErr, &epErr) {
+							reports[i].Model = epErr.Endpoint
+						}
+						fail(fmt.Errorf("direction %d: %w", k, retryErr))
+						return
+					}
+					reports[i].Model = ""
+					slot.report(&reports[i])
+					fail(fmt.Errorf("direction %d: %w", k, slot.wrap(trippedErr)))
 					return
 				}
 				if retryErr != nil && !workerRetryFits(ctx, 0) {
@@ -1912,13 +1926,10 @@ func runDirectionReviewersWithCheckpoint(
 				delay, retry := shouldRetryWorkerInPass(ctx, opts, slot, attemptErr, res.Stats, attempt+1)
 				retryErr = slot.wrap(attemptErr)
 				if tripped || !retry || timing.stalled(attemptErr, slot.IdleTimeout) {
-					if !tripped && ctx.Err() == nil && !slot.spilled {
-						gateLease.handoff()
-					}
 					fail(fmt.Errorf("direction %d: %w", k, retryErr))
 					return
 				}
-				if !slot.spilled {
+				if !slot.spilled && isTransientEndpointFailure(attemptErr) {
 					gateLease.handoff()
 				} else {
 					gateLease.release()

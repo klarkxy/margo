@@ -1490,3 +1490,47 @@ func TestBreakerSetHalfOpenProbeGate(t *testing.T) {
 		t.Fatal("auth recovery must clear probe gate")
 	}
 }
+
+func TestBreakerRateLimitAfterPriorTripHonorsRetryAfterAndEscalatesAtThreshold(t *testing.T) {
+	set := NewBreakerSet()
+	at := testNow
+	const ep = "p1/flaky"
+
+	// Trip breaker once (5m cooldown).
+	for i := range 3 {
+		set.Record(ep, ErrClassProviderTransient, at.Add(time.Duration(i)*time.Minute))
+	}
+	expired := at.Add(2*time.Minute + 5*time.Minute + time.Second)
+
+	// An already-expired RetryAfterAt must not re-cool or escalate the endpoint.
+	stale429 := &llm.HTTPError{
+		StatusCode:   429,
+		RetryAfter:   30 * time.Second,
+		RetryAfterAt: expired.Add(-time.Minute),
+	}
+	set.RecordError(ep, stale429, ClassifyError(stale429), expired)
+	if !set.IsHealthy(ep, expired) {
+		t.Fatalf("expired RetryAfterAt reopened breaker until %v", set.OpenUntil(ep, expired))
+	}
+
+	// A single live 429 after cooldown honors its 30s Retry-After instead of
+	// jumping straight to an escalated 10m cooldown.
+	rl := &llm.HTTPError{StatusCode: 429, RetryAfter: 30 * time.Second}
+	set.RecordError(ep, rl, ClassifyError(rl), expired)
+	if got := set.OpenUntil(ep, expired); !got.Equal(expired.Add(30 * time.Second)) {
+		t.Fatalf("single post-trip 429 OpenUntil = %v, want %v (30s Retry-After)", got, expired.Add(30*time.Second))
+	}
+
+	// If rate limits persist across 3 failures in the sliding window, the
+	// breaker escalates to 10m (2x prior 5m cooldown).
+	t2 := expired.Add(time.Minute)
+	set.RecordError(ep, rl, ClassifyError(rl), t2)
+	if got := set.OpenUntil(ep, t2); !got.Equal(t2.Add(30 * time.Second)) {
+		t.Fatalf("2nd post-trip 429 OpenUntil = %v, want %v", got, t2.Add(30*time.Second))
+	}
+	t3 := expired.Add(2 * time.Minute)
+	set.RecordError(ep, rl, ClassifyError(rl), t3)
+	if got := set.OpenUntil(ep, t3); !got.Equal(t3.Add(10 * time.Minute)) {
+		t.Fatalf("3rd persistent 429 OpenUntil = %v, want escalated 10m (%v)", got, t3.Add(10*time.Minute))
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -182,6 +183,18 @@ func isHardEndpointFailure(err error) bool {
 				return true
 			}
 			if maxDelay := workerRetryMaxWait(); maxDelay > 0 && remainingRetryAfter(httpErr) > maxDelay {
+				return true
+			}
+		}
+	}
+	var streamErr *llm.StreamError
+	if errors.As(err, &streamErr) {
+		for _, token := range []string{streamErr.Code, streamErr.Type} {
+			switch strings.ToLower(strings.TrimSpace(token)) {
+			case "401", "402", "404",
+				"authentication_error", "invalid_api_key",
+				"not_found_error", "model_not_found",
+				"insufficient_quota", "billing_hard_limit_reached":
 				return true
 			}
 		}

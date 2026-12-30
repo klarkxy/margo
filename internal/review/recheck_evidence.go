@@ -581,12 +581,24 @@ func runRecheckWithCheckpoint(
 		}
 		if trippedErr := opts.passTracker.trippedError(slot.Name); trippedErr != nil {
 			slot.release()
-			errToReport := slot.wrap(trippedErr)
-			if retryErr != nil {
-				errToReport = retryErr
+			if slot.spilled && !opts.passTracker.isTripped(opts.checkpointEndpoint()) {
+				slot = agentSlot{}
+				attempt--
+				continue
 			}
-			slot = agentSlot{}
-			finish(errToReport)
+			if retryErr != nil {
+				report.Model = ""
+				var epErr *EndpointError
+				if errors.As(retryErr, &epErr) {
+					report.Model = epErr.Endpoint
+				}
+				slot = agentSlot{}
+				finish(retryErr)
+				return out
+			}
+			report.Model = ""
+			slot.report(&report)
+			finish(trippedErr)
 			return out
 		}
 
@@ -774,14 +786,11 @@ func runRecheckWithCheckpoint(
 		tripped := opts.passTracker.recordFailure(slot.Name, "recheck", attemptErr)
 		delay, retry := shouldRetryWorkerInPass(ctx, opts, slot, attemptErr, report.Stats, attempt+1)
 		if tripped || !retry || timing.stalled(attemptErr, slot.IdleTimeout) {
-			if !tripped && ctx.Err() == nil && !slot.spilled {
-				gateLease.handoff()
-			}
 			finish(attemptErr)
 			return out
 		}
 		retryErr = slot.wrap(attemptErr)
-		if !slot.spilled {
+		if !slot.spilled && isTransientEndpointFailure(attemptErr) {
 			gateLease.handoff()
 		} else {
 			gateLease.release()

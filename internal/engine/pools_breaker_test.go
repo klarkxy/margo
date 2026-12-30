@@ -1061,3 +1061,49 @@ func TestHalfOpenProbeReleasedOnCancelAllowsNextPR(t *testing.T) {
 	}
 	h.finishAndWait(next.ID, ExecResult{Model: "p1/flaky", Draft: draftFor(next.PR.Owner, next.PR.Repo, next.PR.Number, next.Head)})
 }
+
+func TestHalfOpenProbeExemptsManualRequest(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Concurrency = 2
+	h.cfg.Watch.Debounce = "1ms"
+	h.cfg.Watch.Limits.PerHour = 20
+	h.cfg.Watch.Limits.PerDay = 100
+	h.cfg.Model = "p1/flaky"
+	h.watcher.results = []watch.Result{{
+		Me:      "me",
+		Outcome: &watch.PollOutcome{},
+		Repos: []watch.RepoPulls{
+			{Repo: "o/r1", Owner: "o", RepoName: "r1", Pulls: []gh.Pull{openPull(1, "me", "h1")}},
+			{Repo: "o/r2", Owner: "o", RepoName: "r2", Pulls: []gh.Pull{openPull(2, "me", "h2")}},
+		},
+	}}
+	h.start()
+	defer h.stop()
+	for range 3 {
+		h.engine.RecordEndpointFailure("p1/flaky", &llm.HTTPError{StatusCode: http.StatusServiceUnavailable})
+	}
+	h.barrier()
+	h.advance(5*time.Minute + time.Second)
+	h.releasePoll()
+	h.advance(2 * time.Millisecond)
+
+	// Watch starts only one probe while the second watched PR waits.
+	probe := h.awaitStarted()
+	h.expectNoStart()
+
+	// An explicit manual request bypasses the background half-open probe hold,
+	// matching TestBreakerBlocksWatchNotManual.
+	other := state.NewPRKey("o", "r2", 2)
+	if probe.PR == other {
+		other = state.NewPRKey("o", "r1", 1)
+	}
+	if _, err := h.engine.Request(h.ctx, other, state.ReviewParams{}, "api"); err != nil {
+		t.Fatal(err)
+	}
+	manual := h.awaitStarted()
+	if manual.PR != other || manual.Trigger != policy.TriggerManual {
+		t.Fatalf("expected manual request for %s to start immediately, got %+v", other, manual)
+	}
+	h.finishAndWait(probe.ID, ExecResult{Model: "p1/flaky", Draft: draftFor(probe.PR.Owner, probe.PR.Repo, probe.PR.Number, probe.Head)})
+	h.finishAndWait(manual.ID, ExecResult{Model: "p1/flaky", Draft: draftFor(manual.PR.Owner, manual.PR.Repo, manual.PR.Number, manual.Head)})
+}
