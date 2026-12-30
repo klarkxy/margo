@@ -3,7 +3,6 @@ package tray
 import (
 	"testing"
 
-	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/policy"
 )
@@ -49,21 +48,10 @@ func TestDraftOpensWithFindingsVisible(t *testing.T) {
 		t.Fatal("refresh reopened a folded group")
 	}
 	publish, ok := tt.Find(a.T("pr.publish"))
-	more, okMore := tt.Find(a.T("common.more"))
-	if !ok || !okMore || publish.X >= more.X || tt.HasText(a.T("pr.discard")) {
-		t.Fatalf("discard must be away from publish: %+v %+v", publish, more)
-	}
-	click(t, tt, a.T("common.more"))
-	syncFrame(a, tt)
 	link, okLink := tt.Find(a.T("common.openGH"))
 	discard, okDiscard := tt.Find(a.T("pr.discard"))
-	if !okLink || !okDiscard || discard.Y <= link.Y {
-		t.Fatalf("discard must be last in More: %q", tt.Texts())
-	}
-	tt.Key(0, ui.KeyEscape)
-	tt.Frame()
-	if tt.HasText(a.T("pr.discard")) || a.prs.dialog.open {
-		t.Fatal("dismissing the menu must leave the draft alone")
+	if !ok || !okLink || !okDiscard || publish.X >= link.X || link.X >= discard.X || tt.HasText(a.T("common.more")) || tt.HasText(a.T("repo.askAssistant")) {
+		t.Fatalf("expected a direct GitHub link between publish and discard: %q", tt.Texts())
 	}
 }
 
@@ -81,7 +69,7 @@ func TestModelFailurePutsRetryBeforeModels(t *testing.T) {
 	settleFrames(tt)
 	retry, okRetry := tt.Find(a.T("common.retry"))
 	models, okModels := tt.Find(a.T("failure.models"))
-	link, okLink := tt.Find(a.T("common.more"))
+	link, okLink := tt.Find(a.T("common.openGH"))
 	if !okRetry || !okModels || !okLink || retry.X >= models.X || models.X >= link.X {
 		t.Fatalf("unexpected model failure button order: retry=%+v models=%+v link=%+v", retry, models, link)
 	}

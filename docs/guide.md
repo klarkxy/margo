@@ -42,7 +42,7 @@ For another provider or gateway, such as OpenRouter, use a custom base URL and s
 1. In **Settings**, expand **GitHub connection** and sign in or import an existing `gh` login. Use an account with access to the PR and permission to post if you plan to publish. A dedicated Margo login leaves your default `gh` account unchanged.
 2. In **PR reviews → Review a PR**, paste a GitHub PR URL or `owner/repo#123`, or enter the repository and number separately. Check the target before starting. The repository can be outside your watch scope.
 3. Select a running PR under **Active**. **Live progress** lists current tasks first, followed by queued and completed tasks. Expand a row with an arrow to see the review focus, questions, files and reported usage. When available, choose **View stream** to switch workers, filter steps or copy output. Scroll up to pause following. The service normally retains up to 32 finished workers for 90 seconds. Later, use **Runs** or open a draft to inspect findings, directions and the design assessment. Unverified `investigate` entries stay local. Publishable findings below the inline threshold appear in the summary.
-4. Preview the outgoing review. Omit any finding you do not want to publish, verify the target and account, and confirm posting to GitHub. To keep the draft off GitHub, leave it open or choose **More → Discard draft**. If publication was interrupted and its outcome is unknown, reconcile it instead of publishing again.
+4. Preview the outgoing review. Omit any finding you do not want to publish, verify the target and account, and confirm posting to GitHub. To keep the draft off GitHub, leave it open or choose **Discard draft**. If publication was interrupted and its outcome is unknown, reconcile it instead of publishing again.
 
 ## Set up automatic reviews
 
@@ -52,7 +52,7 @@ Start with one repository. Check that reviews will stay local before enabling mo
 2. Expand **Watch scope** to specify users or organizations for discovery. You can also select or enter `owner/repo` and choose **Follow discovery**, **Always watch** or **Excluded**. Explicit exclusions take precedence over discovery.
 3. Keep the service running. Use **Repositories** to check actual watch status, choose **Scan now** or adjust per-repository review overrides. Check **PR reviews** and **Runs** for results. **Usage → Breakdown** shows repeated reviews, failure streaks and missing reports.
 
-Once Margo knows about a PR, you can also pick it under **Try a PR** in **Settings** and choose **Preview**. On a PR, use **More → Effective settings** to inspect values and their sources. A preview uses local information, leaves settings unchanged and never starts a review or posts to GitHub. The examples cover only the selected PRs.
+Once Margo knows about a PR, you can also pick it under **Try a PR** in **Settings** and choose **Preview**. On a PR, use **Effective settings** to inspect values and their sources. A preview uses local information, leaves settings unchanged and never starts a review or posts to GitHub. The examples cover only the selected PRs.
 
 After a timeout, choose **Try a time limit**. Select a scope, enter a duration such as `15m` and choose **Preview**.
 

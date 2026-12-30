@@ -87,7 +87,6 @@ func TestPRSelectionAndFilters(t *testing.T) {
 	if a.prs.query != "" || a.prs.selected != "acme/web-app#4616" {
 		t.Fatalf("notification not selected: %q", a.prs.selected)
 	}
-	click(t, tt, a.T("common.more"))
 	click(t, tt, a.T("common.openGH"))
 	if !f.called("url https://github.com/acme/web-app/pull/4616") {
 		t.Fatal("wrong external link")
@@ -180,7 +179,6 @@ func TestDiscardNeedsConfirmation(t *testing.T) {
 	a, tt := newWindow(t, f)
 	a.OpenNotification(EventDraftReady{Repo: "example/chat", Number: 7})
 	tt.Frame()
-	click(t, tt, a.T("common.more"))
 	click(t, tt, a.T("pr.discard"))
 	if !a.prs.dialog.open || f.called("discard draft-chat-7") {
 		t.Fatal("missing confirmation")

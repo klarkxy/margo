@@ -74,7 +74,6 @@ func TestGuidedRetryBranches(t *testing.T) {
 	if a.cfg.dirty() || a.cfg.base.Routes[0].Timeout != "15m" || a.cfg.base.Repos[0].Timeout != "20m" || !f.called("save config") {
 		t.Fatal("rule not applied")
 	}
-	click(t, tt, a.T("common.more"))
 	click(t, tt, a.T("trial.effective"))
 	v = waitTrial(t, a, tt)
 	if v.mode != trialInspect || settingOf(v.effects[0].Before, "timeout").Value != "15m0s" {
@@ -124,14 +123,14 @@ func TestGuidedFocusIsExplicitAndPinned(t *testing.T) {
 	f := sampleGuidedClient()
 	a, tt := newWindow(t, f)
 	defer a.stopAssistantStream()
-	click(t, tt, a.T("guide.diagnose"))
+	a.openAssistant(a.T("guide.explain"))
 	framesUntil(t, tt, func() bool { return a.assistant.loaded })
-	if !a.assistant.drawer || a.page != string(PagePRs) || a.assistant.focus.PR != "acme/web-app#4616" || a.assistant.focus.Attempt != "att-fail" || a.assistant.input != a.T("guide.failurePrompt") || len(f.assistant.Messages) != 0 {
+	if !a.assistant.drawer || a.page != string(PagePRs) || a.assistant.focus.PR != "acme/web-app#4616" || a.assistant.focus.Attempt != "att-fail" || a.assistant.input != a.T("guide.explain") || len(f.assistant.Messages) != 0 {
 		t.Fatal("context not pinned or sent without consent")
 	}
 	click(t, tt, a.T("asst.send"))
 	framesUntil(t, tt, func() bool { return !a.isBusy("assistant.send") && len(a.assistant.snap.Messages) == 2 })
-	if !tt.HasText("Received: " + a.T("guide.failurePrompt")) {
+	if !tt.HasText("Received: " + a.T("guide.explain")) {
 		t.Fatalf("response not shown in drawer: %q", tt.Texts())
 	}
 	click(t, tt, a.T("guide.full"))
@@ -271,10 +270,6 @@ func TestWorkbenchShotsGuided(t *testing.T) {
 			settleFrames(tt)
 			framesUntil(t, tt, func() bool { return a.prs.detail != nil && !a.prs.detail.loading })
 			shot("inbox")
-			click(t, tt, a.T("common.more"))
-			shot("more")
-			tt.Key(0, ui.KeyEscape)
-			tt.Frame()
 			click(t, tt, a.T("trial.tune"))
 			waitTrial(t, a, tt)
 			shot("once")
@@ -287,7 +282,7 @@ func TestWorkbenchShotsGuided(t *testing.T) {
 			shot("sources")
 			a.trial.open = false
 			syncFrame(a, tt)
-			click(t, tt, a.T("guide.diagnose"))
+			a.openAssistant(a.T("guide.explain"))
 			framesUntil(t, tt, func() bool { return a.assistant.loaded })
 			shot("drawer")
 			a.stopAssistantStream()

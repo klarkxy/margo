@@ -96,27 +96,6 @@ func (a *App) reviewGuidance(it PRItem, d *prDetails) {
 	}
 }
 
-func (a *App) askAboutReview(it PRItem) {
-	label, prompt := "repo.askAssistant", ""
-	switch {
-	case it.Attention == attnFailed:
-		label, prompt = "guide.diagnose", "guide.failurePrompt"
-	case it.Kind == kindRunning:
-		label, prompt = "guide.status", "guide.progressPrompt"
-	case it.Kind == kindDraft:
-		prompt = "guide.reviewPrompt"
-	case it.Kind == kindCI || it.Kind == kindQueued || it.Kind == kindSkipped:
-		prompt = "guide.explain"
-	}
-	a.askButton(a.T(label), func() {
-		text := ""
-		if prompt != "" {
-			text = a.T(prompt)
-		}
-		a.askAt(reviewFocus(it), text)
-	})
-}
-
 func isTimeout(it PRItem) bool {
 	at := it.failureAttempt()
 	return at != nil && (failureKey(at) == string(policy.ErrClassTimeout) || at.Outcome == state.OutcomeTimedOut)
