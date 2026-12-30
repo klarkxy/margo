@@ -169,6 +169,45 @@ func TestProvidersCLIAddSetKeyListTestAndRemove(t *testing.T) {
 	}
 }
 
+func TestProvidersListSeparatesPreferredProviderAndReviewModel(t *testing.T) {
+	t.Setenv("MARGO_UI_LANG", "en")
+	isolateModelsTest(t)
+	cfg, err := store.LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Pools = map[string]store.PoolConfig{"daily": {Models: []string{"second/m"}}}
+	for _, model := range []string{"second/m", "@daily", "//second/m", ""} {
+		cfg.Model = model
+		if err := store.SaveConfig(cfg); err != nil {
+			t.Fatal(err)
+		}
+		var out, stderr bytes.Buffer
+		if code := runProvidersIO([]string{"list", "--json"}, nil, &out, &stderr); code != 0 {
+			t.Fatalf("providers list --json exit %d: %s", code, stderr.String())
+		}
+		var result struct {
+			Providers []providerListEntry `json:"providers"`
+			Model     string              `json:"default_review_model"`
+		}
+		if err := json.Unmarshal(out.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+		if len(result.Providers) != 2 || result.Providers[0].Name != "first" || !result.Providers[0].Default ||
+			result.Providers[1].Default || result.Model != model {
+			t.Errorf("review model %q: %s", model, out.String())
+		}
+		out.Reset()
+		if code := runProvidersIO([]string{"ls"}, nil, &out, &stderr); code != 0 {
+			t.Fatalf("providers ls exit %d: %s", code, stderr.String())
+		}
+		if !strings.HasPrefix(out.String(), "* first ") || strings.Contains(out.String(), "* second ") ||
+			!strings.Contains(out.String(), "unqualified") || (model != "" && !strings.Contains(out.String(), "default review model: "+model)) {
+			t.Errorf("review model %q: %s", model, out.String())
+		}
+	}
+}
+
 func TestProvidersPresetAdd(t *testing.T) {
 	t.Cleanup(store.SetConfigDirForTest(t.TempDir()))
 	secret.UseMemoryForTest(t)
@@ -183,5 +222,23 @@ func TestProvidersPresetAdd(t *testing.T) {
 	}
 	if len(cfg.Providers) != 1 || cfg.Providers[0].Name != "deepseek" || cfg.Providers[0].Protocol != store.ProtocolOpenAIChat || cfg.Providers[0].APIKeyEnv != "DEEPSEEK_API_KEY" {
 		t.Fatalf("preset provider = %#v", cfg.Providers)
+	}
+}
+
+func TestProvidersListEmptyShowsDefaultReviewModel(t *testing.T) {
+	t.Setenv("MARGO_UI_LANG", "en")
+	t.Cleanup(store.SetConfigDirForTest(t.TempDir()))
+	secret.UseMemoryForTest(t)
+
+	if err := store.SaveConfig(store.Config{Model: "m1"}); err != nil {
+		t.Fatal(err)
+	}
+	var out, stderr bytes.Buffer
+	if code := runProvidersIO([]string{"list"}, nil, &out, &stderr); code != 0 {
+		t.Fatalf("providers list exit %d: %s", code, stderr.String())
+	}
+	got := out.String()
+	if !strings.Contains(got, "no providers configured") || !strings.Contains(got, "default review model: m1") || strings.Contains(got, "unqualified") {
+		t.Fatalf("unexpected empty providers list output:\n%s", got)
 	}
 }

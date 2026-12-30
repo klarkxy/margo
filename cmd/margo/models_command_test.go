@@ -273,14 +273,30 @@ func TestModelsModelFlagUpdatesConcreteSettingsWithoutChangingDefault(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ms, key := store.LookupModelSettings(loaded.Models, "first/m1", "m1"); key == "" || ms.Protocol != store.ProtocolAnthropic || ms.Effort != "medium" || ms.MaxConcurrency != 16 {
-		t.Fatalf("LookupModelSettings after qualified update = (%+v, %q), models=%+v", ms, key, loaded.Models)
+	if loaded.Models["first/m1"] != (store.ModelSettings{MaxConcurrency: 16}) {
+		t.Fatalf("persisted qualified override = %+v, want only MaxConcurrency=16", loaded.Models["first/m1"])
+	}
+	if ms := store.ResolveModelSettings(loaded, "first/m1"); ms.Protocol != store.ProtocolAnthropic || ms.Effort != "medium" || ms.MaxConcurrency != 16 {
+		t.Fatalf("ResolveModelSettings after qualified update = %+v, models=%+v", ms, loaded.Models)
 	}
 	if got := store.ModelConcurrency(loaded, "first/m1"); got != 16 {
 		t.Fatalf("ModelConcurrency = %d, want 16", got)
 	}
+	if loaded.Models["m1"] != cfg.Models["m1"] || store.ModelConcurrency(loaded, "second/m1") != 0 {
+		t.Fatalf("qualified update changed shared settings: %+v", loaded.Models)
+	}
+	_, stderr := captureOutput(t, func() {
+		code = runModels([]string{"--model", "first/m1", "--max-concurrency=0"})
+	})
+	loaded, err = store.LoadConfig()
+	if code != 0 || stderr != "" || err != nil || loaded.Models["m1"] != cfg.Models["m1"] || store.ModelConcurrency(loaded, "first/m1") != 0 {
+		t.Fatalf("clear without inherited limit: exit %d, stderr %q, models %+v, err %v", code, stderr, loaded.Models, err)
+	}
+	if _, ok := loaded.Models["first/m1"]; ok {
+		t.Fatalf("cleared qualified override still persisted: %+v", loaded.Models)
+	}
 
-	// Double-slash selection migrates to bare key so both LookupModelSettings and ModelConcurrency hit it.
+	// Migrating //vendor/x to vendor/x would also limit second/vendor/x.
 	cfg.Models = map[string]store.ModelSettings{
 		"//vendor/x": {Protocol: store.ProtocolAnthropic},
 	}
@@ -294,11 +310,21 @@ func TestModelsModelFlagUpdatesConcreteSettingsWithoutChangingDefault(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ms, key := store.LookupModelSettings(loaded.Models, "//vendor/x", "vendor/x"); key != "vendor/x" || ms.Protocol != store.ProtocolAnthropic || ms.MaxConcurrency != 12 {
+	if ms, key := store.LookupModelSettings(loaded.Models, "//vendor/x", "vendor/x"); key != "//vendor/x" || ms.Protocol != store.ProtocolAnthropic {
 		t.Fatalf("LookupModelSettings after // update = (%+v, %q), models=%+v", ms, key, loaded.Models)
 	}
 	if got := store.ModelConcurrency(loaded, store.CanonicalModelEndpoint(loaded, "//vendor/x")); got != 12 {
 		t.Fatalf("ModelConcurrency(canon) = %d, want 12", got)
+	}
+	if got := store.ModelConcurrency(loaded, "second/vendor/x"); got != 0 {
+		t.Fatalf("unrelated provider inherited %d", got)
+	}
+	// With only one provider, preserve the legacy bare-key migration.
+	cfg.Providers = cfg.Providers[:1]
+	limit := 12
+	applyConcreteModelSettings(&cfg, "//vendor/x", "", nil, &limit)
+	if ms, key := store.LookupModelSettings(cfg.Models, "//vendor/x", "vendor/x"); key != "vendor/x" || ms.Protocol != store.ProtocolAnthropic || ms.MaxConcurrency != 12 {
+		t.Fatalf("single-provider migration = (%+v, %q)", ms, key)
 	}
 
 	// Validation errors return exit code 2 without modifying config.
@@ -312,6 +338,97 @@ func TestModelsModelFlagUpdatesConcreteSettingsWithoutChangingDefault(t *testing
 	} {
 		if code := runModels(args); code != 2 {
 			t.Fatalf("args %v exit %d, want 2", args, code)
+		}
+	}
+}
+
+func TestModelsClearConcurrencyKeepsSharedLimit(t *testing.T) {
+	t.Setenv("MARGO_UI_LANG", "en")
+	for _, tc := range []struct {
+		flag, model, shared string
+		override            int
+	}{
+		{"--model", "first/m", "m", 2},
+		{"--set", "first/m", "m", 0},
+		{"--model", "m", "first/m", 2},
+		{"--model", "//vendor/m", "vendor/m", 2},
+	} {
+		t.Run(tc.flag+" "+tc.model, func(t *testing.T) {
+			isolateModelsTest(t)
+			cfg, err := store.LoadConfig()
+			if err != nil {
+				t.Fatal(err)
+			}
+			shared := store.ModelSettings{MaxConcurrency: 5, Effort: "medium"}
+			cfg.Models = map[string]store.ModelSettings{tc.shared: shared}
+			if tc.override != 0 {
+				cfg.Models[tc.model] = store.ModelSettings{MaxConcurrency: tc.override}
+			}
+			if err := store.SaveConfig(cfg); err != nil {
+				t.Fatal(err)
+			}
+			var code int
+			out, stderr := captureOutput(t, func() {
+				code = runModels([]string{tc.flag, tc.model, "--max-concurrency", "0"})
+			})
+			if code != 0 || !strings.Contains(out, "saved:") || !strings.Contains(stderr, tc.model) ||
+				!strings.Contains(stderr, "inherited") || !strings.Contains(stderr, `5 from models["`+tc.shared+`"]`) {
+				t.Errorf("exit %d, stdout %q, stderr %q", code, out, stderr)
+			}
+			got, err := store.LoadConfig()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got.Models) != 1 || got.Models[tc.shared] != shared ||
+				store.ModelConcurrency(got, store.CanonicalModelEndpoint(got, tc.model)) != 5 {
+				t.Errorf("clearing %q changed shared settings: %+v", tc.model, got.Models)
+			}
+		})
+	}
+}
+
+func TestClearConcurrencyDoesNotClaimAnotherProvidersLimit(t *testing.T) {
+	isolateModelsTest(t)
+	cfg, err := store.LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Models = map[string]store.ModelSettings{"m": {MaxConcurrency: 5}, "second/m": {MaxConcurrency: 2}}
+	if err := store.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	var code int
+	_, stderr := captureOutput(t, func() { code = runModels([]string{"--set", "second/m", "--max-concurrency", "0"}) })
+	got, err := store.LoadConfig()
+	if err != nil || code != 0 || stderr != "" || store.ModelConcurrency(got, "second/m") != 0 || store.ModelConcurrency(got, "first/m") != 5 {
+		t.Fatalf("cross-provider limit on clear: exit=%d err=%v message=%q", code, err, stderr)
+	}
+}
+
+func TestModelsEscapedConcurrencyStaysWithFirstProvider(t *testing.T) {
+	for _, inherited := range []int{0, 5} {
+		cfg := store.Config{Providers: []store.ProviderConfig{{Name: "first"}, {Name: "second"}}}
+		if inherited > 0 {
+			cfg.Models = map[string]store.ModelSettings{"vendor/m": {MaxConcurrency: inherited}}
+		}
+		for _, limit := range []int{2, 0} {
+			applyConcreteModelSettings(&cfg, "//vendor/m", "auto", nil, &limit)
+			want := limit
+			if limit == 0 {
+				want = inherited
+			}
+			if store.ModelConcurrency(cfg, "first/vendor/m") != want || store.ModelConcurrency(cfg, "second/vendor/m") != inherited {
+				t.Fatalf("setting %d with fallback %d: %+v", limit, inherited, cfg.Models)
+			}
+		}
+	}
+}
+
+func TestModelsHelpDescribesConcurrencyInheritance(t *testing.T) {
+	for lang, want := range map[string]string{"en": "inherited", "zh": "继承", "ja": "継承"} {
+		t.Setenv("MARGO_UI_LANG", lang)
+		if got := captureCLIHelp(t, "models", "--help"); !strings.Contains(strings.ToLower(got), want) {
+			t.Errorf("%s help does not explain inherited limits: %s", lang, got)
 		}
 	}
 }
@@ -384,6 +501,86 @@ func TestListToolModelsDoesNotHideSnapshotOnlyToolCallFalse(t *testing.T) {
 	}
 	if models[0].ToolCall == nil || *models[0].ToolCall || models[0].ToolCallSource != llm.MetadataSourceSnapshot {
 		t.Fatalf("expected snapshot metadata preserved on qwen-long: %+v", models[0])
+	}
+}
+
+func TestModelsConcurrencyDoesNotFreezeInheritedAliases(t *testing.T) {
+	isolateModelsTest(t)
+	cfg, err := store.LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Models = map[string]store.ModelSettings{
+		"vendor/m":   {Effort: "low"},
+		"//vendor/m": {Effort: "high"},
+	}
+	if err := store.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if code := runModels([]string{"--model", "first/vendor/m", "--max-concurrency", "2"}); code != 0 {
+		t.Fatalf("set concurrency exit %d", code)
+	}
+	loaded, err := store.LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := loaded.Models["first/vendor/m"]; got != (store.ModelSettings{MaxConcurrency: 2}) {
+		t.Fatalf("persisted first/vendor/m = %+v, want only MaxConcurrency=2", got)
+	}
+	if ms := store.ResolveModelSettings(loaded, "first/vendor/m"); ms.Effort != "high" || ms.MaxConcurrency != 2 {
+		t.Fatalf("resolved = %+v, want Effort=high MaxConcurrency=2", ms)
+	}
+	if code := runModels([]string{"--model", "first/vendor/m", "--max-concurrency", "0"}); code != 0 {
+		t.Fatalf("clear concurrency exit %d", code)
+	}
+	loaded, err = store.LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := loaded.Models["first/vendor/m"]; ok {
+		t.Fatalf("cleared entry lingered: %+v", loaded.Models)
+	}
+	if ms := store.ResolveModelSettings(loaded, "first/vendor/m"); ms.Effort != "high" || ms.MaxConcurrency != 0 {
+		t.Fatalf("resolved after clear = %+v, want Effort=high MaxConcurrency=0", ms)
+	}
+}
+
+func TestModelsSingleProviderDoubleSlashRepeatedConcurrency(t *testing.T) {
+	isolateModelsTest(t)
+	cfg, err := store.LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Providers = cfg.Providers[:1]
+	cfg.Models = nil
+	if err := store.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if code := runModels([]string{"--model", "//vendor/m", "--protocol", store.ProtocolAnthropic, "--max-concurrency", "5"}); code != 0 {
+		t.Fatalf("initial set exit %d", code)
+	}
+	if code := runModels([]string{"--model", "//vendor/m", "--max-concurrency", "2"}); code != 0 {
+		t.Fatalf("update concurrency exit %d", code)
+	}
+	loaded, err := store.LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := store.ModelConcurrency(loaded, "first/vendor/m"); got != 2 {
+		t.Fatalf("ModelConcurrency after update = %d, want 2 (models=%+v)", got, loaded.Models)
+	}
+	if code := runModels([]string{"--model", "//vendor/m", "--max-concurrency", "0"}); code != 0 {
+		t.Fatalf("clear concurrency exit %d", code)
+	}
+	loaded, err = store.LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := store.ModelConcurrency(loaded, "first/vendor/m"); got != 0 {
+		t.Fatalf("ModelConcurrency after clear = %d, want 0 (models=%+v)", got, loaded.Models)
+	}
+	if ms := store.ResolveModelSettings(loaded, "first/vendor/m"); ms.Protocol != store.ProtocolAnthropic {
+		t.Fatalf("Protocol lost after clear: %+v (models=%+v)", ms, loaded.Models)
 	}
 }
 

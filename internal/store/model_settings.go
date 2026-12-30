@@ -8,8 +8,9 @@ import (
 // ResolvedModelSettings retains the winning key for each setting shown by ExplainConfig.
 type ResolvedModelSettings struct {
 	ModelSettings
-	effortKey string
-	idleKey   string
+	ConcurrencyKey string
+	effortKey      string
+	idleKey        string
 }
 
 // ResolveModelSettings reads overrides without changing the selection or the saved map.
@@ -36,6 +37,7 @@ func ResolveModelSettings(cfg Config, selection string) ResolvedModelSettings {
 		}
 		if out.MaxConcurrency == 0 && ms.MaxConcurrency > 0 {
 			out.MaxConcurrency = ms.MaxConcurrency
+			out.ConcurrencyKey = key
 		}
 		if out.ContextWindow == 0 && ms.ContextWindow > 0 {
 			out.ContextWindow = ms.ContextWindow
