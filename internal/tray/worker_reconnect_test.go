@@ -70,7 +70,17 @@ func TestWorkerRecoversFromLostStream(t *testing.T) {
 				return
 			}
 			feed := app.activeWorkerFeed()
-			framesUntil(t, window, func() bool { view := feed.snapshot(); return view.ended || view.err != nil })
+			wantBanner := app.T("pr.changed")
+			switch mode {
+			case "resume":
+				wantBanner = app.T("stream.ended")
+			case "expired":
+				wantBanner = app.T("stream.expired")
+			}
+			framesUntil(t, window, func() bool {
+				view := feed.snapshot()
+				return view.reconnecting == 0 && (view.ended || view.err != nil) && window.HasText(wantBanner)
+			})
 			got := feed.snapshot()
 			if tries.Load() != 2 || got.reconnecting != 0 {
 				t.Fatalf("unexpected retries: %d, %+v", tries.Load(), got)
@@ -90,6 +100,51 @@ func TestWorkerRecoversFromLostStream(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestWorkerPartialReplayDropPreservesPreviousOutput(t *testing.T) {
+	client := sampleClient()
+	var tries atomic.Int32
+	client.streamWorker = func(ctx context.Context, id string, emit func(review.LiveStreamPacket)) error {
+		attempt := tries.Add(1)
+		meta := review.LiveWorker{ID: id, AttemptID: "att-run", PR: sampleStreamPR, State: review.WorkerStreaming, EventCount: 2}
+		switch attempt {
+		case 1:
+			emit(review.LiveStreamPacket{Op: "worker", Worker: &meta})
+			emit(review.LiveStreamPacket{Op: "add", Entry: &review.LiveStreamEntry{Seq: 1, Kind: "status", Turn: 1, Text: "step-one"}})
+			emit(review.LiveStreamPacket{Op: "add", Entry: &review.LiveStreamEntry{Seq: 2, Kind: "status", Turn: 1, Text: "step-two"}})
+			return io.ErrUnexpectedEOF
+		case 2:
+			meta.EventCount = 3
+			emit(review.LiveStreamPacket{Op: "worker", Worker: &meta})
+			emit(review.LiveStreamPacket{Op: "add", Entry: &review.LiveStreamEntry{Seq: 1, Kind: "status", Turn: 1, Text: "partial-only"}})
+			return io.ErrUnexpectedEOF
+		default:
+			return &api.Error{Status: 404}
+		}
+	}
+	app, window := newWindow(t, client)
+	defer app.closeWorkerStream()
+	showSampleDirections(app)
+	app.openWorkerStream(sampleStreamPR, app.snap.Live.Workers[0])
+	syncFrame(app, window)
+	framesUntil(t, window, func() bool {
+		return window.HasText(app.Tf("stream.reconnecting", 1, maxWorkerReconnects))
+	})
+	if !window.HasText("step-one") || !window.HasText("step-two") {
+		t.Fatalf("missing initial entries during first reconnect: %v", window.Texts())
+	}
+	feed := app.activeWorkerFeed()
+	framesUntil(t, window, func() bool {
+		view := feed.snapshot()
+		return view.reconnecting == 0 && view.err != nil && window.HasText(app.T("stream.expired"))
+	})
+	if tries.Load() != 3 {
+		t.Fatalf("unexpected retry count: %d", tries.Load())
+	}
+	if !window.HasText("step-one") || !window.HasText("step-two") || window.HasText("partial-only") {
+		t.Fatalf("partial replay overwrote prior output: %v", window.Texts())
 	}
 }
 

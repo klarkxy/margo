@@ -116,6 +116,8 @@ func (app *App) followWorker(ctx context.Context, feed *workerFeed, worker revie
 			}
 		}
 		expectReplay := reconnect > 0
+		var staging *workerFeed
+		var replayTarget uint64
 		err = app.client.StreamWorker(ctx, worker.ID, func(packet review.LiveStreamPacket) {
 			feed.mu.Lock()
 			defer feed.mu.Unlock()
@@ -126,17 +128,35 @@ func (app *App) followWorker(ctx context.Context, feed *workerFeed, worker revie
 			if expectReplay && (packet.Op != "worker" || meta == nil) ||
 				meta != nil && (meta.ID != worker.ID || meta.AttemptID != worker.AttemptID || meta.PR != "" && !strings.EqualFold(meta.PR, feed.pr)) {
 				feed.err = errStreamChanged
+				feed.reconnecting = 0
 				feed.cancel()
 				return
 			}
 			if expectReplay {
-				feed.entries = nil
-				feed.lastSeq = 0
-				feed.truncated = false
-				feed.reconnecting = 0
 				expectReplay = false
+				staging = &workerFeed{streamSnapshot: streamSnapshot{worker: *meta}}
+				replayTarget = max(meta.EventCount, feed.lastSeq)
 			}
-			feed.apply(packet)
+			if staging != nil {
+				staging.apply(packet)
+				replayDone := staging.lastSeq >= replayTarget ||
+					packet.Op == "eof" || packet.Op == "append" || packet.Op == "truncate_turn" ||
+					(packet.Op == "worker" && staging.revision > 1)
+				if !replayDone {
+					return
+				}
+				feed.worker = staging.worker
+				feed.entries = staging.entries
+				feed.lastSeq = staging.lastSeq
+				feed.truncated = staging.truncated
+				feed.connected = true
+				feed.ended = staging.ended
+				feed.reconnecting = 0
+				feed.revision++
+				staging = nil
+			} else {
+				feed.apply(packet)
+			}
 			if feed.redraw == nil {
 				feed.redraw = time.AfterFunc(90*time.Millisecond, func() {
 					feed.mu.Lock()
