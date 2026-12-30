@@ -486,6 +486,10 @@ func TestConfigExplainShowsRepoSettingsAndTokenBudgets(t *testing.T) {
 func TestConfigValidateReportsInheritMigrationNoticeOnFirstRun(t *testing.T) {
 	isolateConfigTest(t)
 	writeTestConfig(t, `{"watch":{"owners":["acme"]},"repos":[{"name":"other/legacy","watch_mode":"inherit"}]}`)
+	before, err := store.ReadConfigFile()
+	if err != nil {
+		t.Fatal(err)
+	}
 	var code int
 	out := captureStdout(t, func() { code = runConfig([]string{"validate", "--json"}) })
 	if code != 0 {
@@ -500,5 +504,8 @@ func TestConfigValidateReportsInheritMigrationNoticeOnFirstRun(t *testing.T) {
 	}
 	if !got.Valid || len(got.Notices) != 1 || got.Notices[0].Code != store.NoticeLegacyInheritExcluded || got.Notices[0].Value != "other/legacy" {
 		t.Fatalf("first config validate missed migration notice: %+v", got)
+	}
+	if after, err := store.ReadConfigFile(); err != nil || string(after) != string(before) {
+		t.Fatalf("validation rewrote the file: %v", err)
 	}
 }
