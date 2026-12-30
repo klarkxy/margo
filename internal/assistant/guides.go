@@ -93,15 +93,11 @@ func lookupGuide(topic string) (guideEntry, string, bool) {
 func toolReadGuide(raw json.RawMessage) toolOutcome {
 	var in struct {
 		Topics []string `json:"topics"`
-		Topic  string   `json:"topic"`
 	}
 	if err := decodeArgs(raw, &in); err != nil {
 		return errOutcome(fmt.Errorf("invalid arguments: %w", err))
 	}
 	requested := slices.Clone(in.Topics)
-	if len(requested) == 0 && strings.TrimSpace(in.Topic) != "" {
-		requested = []string{in.Topic}
-	}
 	if len(requested) == 0 {
 		return errOutcome(fmt.Errorf("at least one topic is required; available topics: %s", strings.Join(guideTopicIDs(), ", ")))
 	}

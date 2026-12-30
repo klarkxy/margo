@@ -19,4 +19,4 @@
 
 ## Invitations, Blocks, and Holds
 - Pending GitHub invitations appear as `invitation_only` and are not watched until accepted (`accept_repo_invitation` always requires explicit confirmation).
-- Access/read errors can place a repo in `blocked` or `hold` (`pending_reconcile` / verification pending) so Margo waits rather than falsely marking PRs closed or unwatched; previously watched blocked repos stay listed as `retained_blocked`.
+- Access/read errors or unverified discovery can put PRs/repos into `access_blocked`, `held`, `verification_pending`, or `pending_discovery` so Margo waits rather than falsely marking PRs closed or unwatched; previously watched blocked repos stay listed as `retained_blocked`.

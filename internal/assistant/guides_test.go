@@ -2,14 +2,18 @@ package assistant
 
 import (
 	"encoding/json"
+	"fmt"
 	"io/fs"
 	"path"
 	"strings"
 	"testing"
+	"time"
 	"unicode"
 
 	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/store"
+	"github.com/klarkxy/margo/internal/watch"
 )
 
 func TestGuideCatalogIntegrity(t *testing.T) {
@@ -100,16 +104,6 @@ func TestReadGuideToolEdgeCases(t *testing.T) {
 		}
 	})
 
-	t.Run("accepts singular topic fallback", func(t *testing.T) {
-		out := session.executeTool(t.Context(), "m1", "t1", "read_guide", json.RawMessage(`{"topic":"rules_routing"}`))
-		if out.IsError {
-			t.Fatalf("unexpected error: %+v", out)
-		}
-		if out.Summary != "Loaded guide: rules_routing" {
-			t.Fatalf("summary = %q", out.Summary)
-		}
-	})
-
 	t.Run("rejects empty topics", func(t *testing.T) {
 		out := session.executeTool(t.Context(), "m1", "t1", "read_guide", json.RawMessage(`{}`))
 		if !out.IsError || !strings.Contains(out.Output, "watch_scope") {
@@ -123,6 +117,96 @@ func TestReadGuideToolEdgeCases(t *testing.T) {
 			t.Fatalf("expected unknown topic error, got: %+v", out)
 		}
 	})
+}
+
+func TestGuidesMatchRuntimeConstantsAndDefaults(t *testing.T) {
+	load := func(id string) string {
+		t.Helper()
+		_, content, ok := lookupGuide(id)
+		if !ok {
+			t.Fatalf("missing guide %q", id)
+		}
+		return content
+	}
+	assertHas := func(id, content string, tokens ...string) {
+		t.Helper()
+		for _, tok := range tokens {
+			if !strings.Contains(content, tok) {
+				t.Fatalf("guide %q missing expected runtime value %q", id, tok)
+			}
+		}
+	}
+
+	// Verify watch_scope reason codes against watch.ResolveRepoScope and policy constants.
+	watchGuide := load("watch_scope")
+	cfgOwners := store.Config{Watch: store.WatchConfig{Owners: []string{"acme"}}}
+	scopeReasons := []string{
+		watch.ResolveRepoScope(cfgOwners, "acme/app", watch.RepoFacts{Listed: true, Fork: true}).ScopeReason,
+		watch.ResolveRepoScope(store.Config{Repos: []store.RepoConfig{{Name: "acme/app", WatchMode: store.RepoWatchExclude}}}, "acme/app", watch.RepoFacts{}).ScopeReason,
+		watch.ResolveRepoScope(store.Config{Repos: []store.RepoConfig{{Name: "acme/app", WatchMode: store.RepoWatchInclude}}}, "acme/app", watch.RepoFacts{}).ScopeReason,
+		watch.ResolveRepoScope(cfgOwners, "acme/app", watch.RepoFacts{Invitation: true}).ScopeReason,
+		watch.ResolveRepoScope(cfgOwners, "acme/app", watch.RepoFacts{}).ScopeReason,
+		watch.ResolveRepoScope(cfgOwners, "acme/app", watch.RepoFacts{Blocked: true, PreviouslyInScope: true}).ScopeReason,
+		string(policy.ReasonAccessBlocked),
+		string(policy.ReasonHeld),
+		string(policy.ReasonVerificationPending),
+	}
+	for _, r := range scopeReasons {
+		assertHas("watch_scope", watchGuide, "`"+r+"`")
+	}
+
+	// Verify rules_routing reason codes and default authors.
+	rulesGuide := load("rules_routing")
+	assertHas("rules_routing", rulesGuide,
+		"`"+string(policy.ReasonNoRuleMatched)+"`",
+		"`"+string(policy.ReasonIdentityUnknown)+"`",
+		"`"+string(policy.ReasonReviewersUnknown)+"`",
+	)
+	for _, role := range store.DefaultWatchAuthors() {
+		assertHas("rules_routing", rulesGuide, "`"+role+"`")
+	}
+
+	// Verify review_lifecycle and quotas_limits against ResolveWatch and policy constants.
+	ws, err := store.ResolveWatch(store.DefaultConfig())
+	if err != nil {
+		t.Fatalf("ResolveWatch(default): %v", err)
+	}
+	idleDefault, err := store.ResolveIdleTimeout("", "idle_timeout")
+	if err != nil {
+		t.Fatalf("ResolveIdleTimeout(default): %v", err)
+	}
+	formatMins := func(d time.Duration) string {
+		return fmt.Sprintf("`%dm`", int(d/time.Minute))
+	}
+
+	lifecycleGuide := load("review_lifecycle")
+	assertHas("review_lifecycle", lifecycleGuide,
+		"`"+string(policy.ReasonDraftPR)+"`",
+		"`"+string(policy.ReasonLockedNoAccess)+"`",
+		"`"+string(policy.ReasonAlreadyReviewed)+"`",
+		"`"+string(policy.ErrClassTooLarge)+"`",
+		"`"+string(policy.ErrClassRefused)+"`",
+		"`"+string(policy.ErrClassCanceled)+"`",
+		"`"+string(policy.ErrClassTimeout)+"`",
+		formatMins(ws.Debounce),
+		formatMins(ws.Interval),
+		formatMins(ws.JobTimeout),
+		formatMins(policy.ChecksPendingLimit),
+		formatMins(idleDefault),
+		fmt.Sprintf("`%d`", store.DefaultWatchMaxRetries),
+	)
+
+	quotasGuide := load("quotas_limits")
+	assertHas("quotas_limits", quotasGuide,
+		"`"+string(policy.ReasonQuotaHour)+"`",
+		"`"+string(policy.ReasonQuotaDay)+"`",
+		"`"+string(policy.ReasonTokenBudgetGlobal)+"`",
+		"`"+string(policy.ReasonTokenBudgetRepo)+"`",
+		"`"+string(policy.ReasonBreakerOpen)+"`",
+		fmt.Sprintf("`%d`", ws.PerHour),
+		fmt.Sprintf("`%d`", ws.PerDay),
+		fmt.Sprintf("`%d`", ws.MaxJobs),
+	)
 }
 
 func TestPromptsAndToolSchemaExposeProgressiveGuideIndex(t *testing.T) {
