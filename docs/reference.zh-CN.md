@@ -4,6 +4,12 @@
 
 这里介绍审查配置、路由、资源限额、后台行为与文件系统后端。安装、供应商配置和日常审查操作见[使用指南](guide.zh-CN.md)。
 
+## 配置文件与升级
+
+`margo config path` 显示配置文件路径。新文件使用 `"config_version": 1`。手写时显式填写 `routes`，省略规则或写入空数组都不会自动添加审查规则。全新安装的默认规则仅匹配自己的 PR，自动发布默认关闭。旧文件继续按原来的规则读取。
+
+`margo config validate`、`margo config explain` 和 `margo config migrate` 都不会改写文件。迁移预览会显示生效的规则、模型、排除项和备份路径。核对后用 `margo config migrate --apply --revision <预览中的修订号>` 应用。首次从界面或命令行保存旧配置也会先在同目录备份原始文件。回退旧程序前，请恢复对应备份。
+
 ## 供应商与模型覆盖
 
 当前预设及协议见[连接模型](guide.zh-CN.md#connect-a-model)。下列命令用于检索模型、覆盖单个模型的协议，或为仓库、作者指定模型：

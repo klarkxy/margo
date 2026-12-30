@@ -16,7 +16,7 @@ import (
 
 func runConfig(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprint(os.Stderr, "usage: margo config <path|validate|explain|limits>\n")
+		fmt.Fprint(os.Stderr, "usage: margo config <path|validate|explain|migrate|limits>\n")
 		return 2
 	}
 	switch args[0] {
@@ -34,6 +34,8 @@ func runConfig(args []string) int {
 		return 0
 	case "validate":
 		return runConfigValidate(args[1:])
+	case "migrate":
+		return runConfigMigrate(args[1:], os.Stdout, os.Stderr)
 	case "explain":
 		return runConfigExplain(args[1:])
 	case "limits":
