@@ -515,6 +515,77 @@ func TestStopCancelsActiveStream(t *testing.T) {
 	}
 }
 
+type stoppedQueueBackend struct {
+	*fakeBackend
+	applied chan struct{}
+	reply   error
+}
+
+func (b *stoppedQueueBackend) SetPaused(ctx context.Context, paused bool) error {
+	if err := b.fakeBackend.SetPaused(ctx, paused); err != nil {
+		return err
+	}
+	close(b.applied)
+	<-ctx.Done()
+	return b.reply
+}
+
+func (b *stoppedQueueBackend) BatchRetryFailed(ctx context.Context, _ string) (any, error) {
+	close(b.applied)
+	<-ctx.Done()
+	return nil, b.reply
+}
+
+func TestStopDuringQueueWrite(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		args   string
+		reply  error
+		status string
+		result string
+		isErr  bool
+		paused bool
+	}{
+		{"lost reply", `{"action":"pause_watch"}`, context.Canceled, ToolStatusError, "unknown", true, true},
+		{"success", `{"action":"pause_watch"}`, nil, ToolStatusDone, "paused", false, true},
+		{"preview canceled before commit", `{"action":"batch_retry_failed"}`, fmt.Errorf("%w: %w", ErrNotCommitted, context.Canceled), ToolStatusRejected, "canceled_by_user", false, false},
+		{"validation error racing stop", `{"action":"batch_retry_failed"}`, errors.New("invalid repository"), ToolStatusError, "", true, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			b := &stoppedQueueBackend{newFakeBackend(), make(chan struct{}), tt.reply}
+			dir := t.TempDir()
+			s := NewService(Options{Backend: b, StateDir: dir, Stream: scriptedStream(
+				desktopCall("manage_queue", tt.args),
+			)})
+			if _, err := s.SendMessage("queue", ""); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-b.applied:
+			case <-time.After(5 * time.Second):
+				s.Stop()
+				t.Fatal("queue call never started")
+			}
+			s.Stop()
+			waitIdle(t, s)
+			for _, svc := range []*Service{s, NewService(Options{Backend: b, StateDir: dir})} {
+				tb := svc.Snapshot().Messages[1].Blocks[0].Tool
+				var out struct {
+					Status string
+					Error  string
+				}
+				if b.paused != tt.paused || svc.NeedsDecision() || tb.Status != tt.status || tb.IsError != tt.isErr ||
+					json.Unmarshal([]byte(tb.Output), &out) != nil || out.Status != tt.result {
+					t.Fatalf("incorrect queue result after stop: %+v", tb)
+				}
+				if tt.result == "" && !strings.Contains(out.Error, "invalid repository") {
+					t.Fatalf("expected preserved error message, got %+v", tb)
+				}
+			}
+		})
+	}
+}
+
 func TestClearKeepsDrainingRunActiveUntilItExits(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})

@@ -324,13 +324,11 @@ func (s *Service) SetModel(model string) Snapshot {
 // Stop cancels any active streaming assistant turn.
 func (s *Service) Stop() Snapshot {
 	s.mu.Lock()
-	cancel := s.cancelRun
-	s.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Serialize cancellation with the decision to publish a tool result.
+	if s.cancelRun != nil {
+		s.cancelRun()
+	}
 	return s.snapshotLocked()
 }
 
@@ -641,12 +639,12 @@ func (s *Service) nextMessageRoundLocked(msgID string) int {
 }
 
 func (s *Service) runLoop(ctx context.Context, seq uint64, msgID string, plan *draftPlan) {
-	finished := false
+	publishPlan := false
 	defer func() {
 		s.mu.Lock()
 		s.activeRuns--
 		if s.runSeq == seq {
-			if finished && ctx.Err() == nil && plan != nil && plan.changed() {
+			if publishPlan && ctx.Err() == nil && plan != nil && plan.changed() {
 				s.proposal = plan
 			}
 			if s.cancelRun != nil {
@@ -881,7 +879,7 @@ func (s *Service) runLoop(ctx context.Context, seq uint64, msgID string, plan *d
 			}
 		}
 		if len(toolCalls) == 0 {
-			finished = true
+			publishPlan = true
 			return
 		}
 
@@ -936,12 +934,29 @@ func (s *Service) runLoop(ctx context.Context, seq uint64, msgID string, plan *d
 				return
 			}
 			status := ToolStatusDone
-			if outcome.IsError {
+			// Stop can interrupt the wait for an engine reply after a queue
+			// write has started. Keep non-cancellation errors intact and mark
+			// only in-flight interrupted queue writes as uncertain.
+			if outcome.OutcomeUncertain {
 				status = ToolStatusError
+				cause := outcome.Summary
+				outcome.Summary = "Queue operation outcome unknown. Check service status before retrying."
+				outcome.Output = marshalToolJSON(map[string]any{"status": "unknown", "error": outcome.Summary, "cause": cause})
+			} else if outcome.IsError {
+				if ctx.Err() != nil && errors.Is(outcome.Err, ctx.Err()) {
+					status = ToolStatusRejected
+					outcome = toolOutcome{Summary: "Canceled by user", Output: `{"status":"canceled_by_user"}`}
+				} else {
+					status = ToolStatusError
+				}
+			} else if ctx.Err() != nil && !outcome.Mutated {
+				// Never install a confirmation or suggestion prepared after Stop.
+				status = ToolStatusRejected
+				outcome = toolOutcome{Summary: "Canceled by user", Output: `{"status":"canceled_by_user"}`}
 			} else if outcome.Pending != nil {
 				status = ToolStatusPendingConfirm
 				outcome.Pending.Desktop = plan != nil
-				finished = true
+				publishPlan = true
 				s.conv.Pending = outcome.Pending
 				pausedForConfirm = true
 			}
@@ -973,6 +988,12 @@ func (s *Service) runLoop(ctx context.Context, seq uint64, msgID string, plan *d
 		if pausedForConfirm {
 			return
 		}
+	}
+	if ctx.Err() == nil {
+		// Each desktop edit has passed validation. Offer the net diff for
+		// review without treating the model's unfinished turn as a success.
+		publishPlan = true
+		s.failRun(seq, msgID, fmt.Errorf("assistant reached the limit of %d tool rounds. The response is incomplete. Review any proposed changes before accepting them.", maxToolRounds))
 	}
 }
 
