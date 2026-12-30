@@ -7,8 +7,21 @@ import (
 	"testing"
 	"time"
 
+	"github.com/klarkxy/margo/internal/proc"
 	"github.com/klarkxy/margo/internal/store"
 )
+
+func TestCommandSetsWaitDelay(t *testing.T) {
+	cleanup := store.SetCacheDirForTest(t.TempDir())
+	t.Cleanup(cleanup)
+	cmd, err := Command(context.Background(), t.TempDir(), "status")
+	if err != nil {
+		t.Fatalf("Command: %v", err)
+	}
+	if cmd.WaitDelay != proc.DefaultWaitDelay {
+		t.Fatalf("WaitDelay = %v, want %v", cmd.WaitDelay, proc.DefaultWaitDelay)
+	}
+}
 
 func TestCredentialEnvOnlyInsideCachedClones(t *testing.T) {
 	cleanup := store.SetCacheDirForTest(t.TempDir())

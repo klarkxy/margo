@@ -1097,6 +1097,9 @@ func runConservativeFilter(
 		}, &report, retErr
 	}
 
+	if trippedErr := opts.passTracker.trippedError(opts.checkpointEndpoint()); trippedErr != nil {
+		return failOpen(trippedErr)
+	}
 	logger, err := artifacts.Logger("conservative-filter")
 	if err != nil {
 		return failOpen(err)
@@ -1110,6 +1113,9 @@ func runConservativeFilter(
 		return failOpen(timeoutError(ctx, err, opts.Timeout))
 	}
 	defer slot.release()
+	if trippedErr := opts.passTracker.trippedError(slot.Name); trippedErr != nil {
+		return failOpen(slot.wrap(trippedErr))
+	}
 	liveWorker.SlotAcquired(slot.Name, slot.spilled)
 	slot.report(&report)
 	baseEffort := opts.filterEffort(slot)
@@ -1137,9 +1143,17 @@ func runConservativeFilter(
 		ToolOutputCap:   reviewToolOutputCap,
 		TurnOutputCap:   reviewTurnOutputCap,
 		IdleTimeout:     slot.IdleTimeout,
-		Logger:          logger,
-		Observer:        agentObserverInterface(obs),
-		OnLiveEvent:     liveWorker.OnAgentEvent,
+		TurnTimeout:     opts.TurnTimeout,
+		// Omit CanFailover: conservative-filter is fail-open and never triggers
+		// runner failover, so it should keep its single retry on pre-headers idle.
+		Logger:   logger,
+		Observer: agentObserverInterface(obs),
+		OnLiveEvent: func(ev agent.LiveEvent) {
+			if ev.Kind == agent.LiveEventTurnDone {
+				opts.passTracker.recordSuccess(slot.Name)
+			}
+			liveWorker.OnAgentEvent(ev)
+		},
 	}
 	var initial []llm.Part
 	var cov *filterDiffCoverage
@@ -1226,8 +1240,16 @@ func runConservativeFilter(
 	report.Stats = res.Stats
 	addUsage("conservative-filter", res.Usage)
 	if err != nil {
+		// Record hard endpoint failures (auth, not-found, quota, long 429) so
+		// concurrent mandatory workers stop burning calls on a dead endpoint,
+		// without letting optional-filter-local timeouts or transient hiccups
+		// terminate a productive concurrent recheck.
+		if isHardEndpointFailure(err) {
+			opts.passTracker.recordFailure(slot.Name, "conservative-filter", err)
+		}
 		return failOpen(timeoutError(ctx, slot.wrap(err), opts.Timeout))
 	}
+	opts.passTracker.recordSuccess(slot.Name)
 	decision, err := decodeConservativeFilterDecision(res.Raw)
 	if err != nil {
 		return failOpen(fmt.Errorf("conservative filter returned invalid JSON: %w", err))

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,6 +21,10 @@ import (
 )
 
 const maxApplyBytes = 8 << 20
+
+var catFileBatchCommand = func(ctx context.Context, dir string) (*exec.Cmd, error) {
+	return gitx.Command(ctx, dir, "cat-file", "--batch")
+}
 
 type treeChange struct{ path, oid, oldOID string }
 
@@ -125,27 +130,32 @@ func (c *snapshotCache) importTree(ctx context.Context, ancestor, sha, branch st
 			ids.WriteByte('\n')
 		}
 	}
-	cmd, err := gitx.Command(ctx, c.dir, "cat-file", "--batch")
+	cmd, err := catFileBatchCommand(ctx, c.dir)
 	if err != nil {
 		return err
 	}
 	cmd.Stdin = &ids
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return err
-	}
-	done, err := perf.Start(ctx, cmd)
+	mp, stdout, done, err := perf.StartStdoutPipe(ctx, cmd)
 	if err != nil {
 		return err
 	}
 	defer done()
-	err = c.applyChanges(ctx, branch, sha, changes, bufio.NewReader(stdout))
-	if err != nil {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		return err
+	applyErr := c.applyChanges(ctx, branch, sha, changes, bufio.NewReader(stdout))
+	if applyErr != nil {
+		ctxErr := ctx.Err()
+		_ = mp.Terminate()
+		_ = stdout.Close()
+		_ = mp.Wait()
+		if ctxErr != nil {
+			return ctxErr
+		}
+		return applyErr
 	}
-	return cmd.Wait()
+	waitErr := mp.Wait()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	return waitErr
 }
 
 func (c *snapshotCache) applyChanges(ctx context.Context, branch, sha string, changes []treeChange, r *bufio.Reader) error {

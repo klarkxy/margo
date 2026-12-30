@@ -181,3 +181,45 @@ func TestServiceActiveTimeoutUsesRemainingJobBudgetOnlyByDefault(t *testing.T) {
 		}
 	})
 }
+
+func TestServiceTurnTimeoutDefaultAndOverride(t *testing.T) {
+	store.IsolateUserDirsForTest(t)
+	secret.UseMemoryForTest(t)
+	server := httptest.NewServer(http.NotFoundHandler())
+	defer server.Close()
+	if err := secret.Set("home", "test"); err != nil {
+		t.Fatal(err)
+	}
+	cfg := store.DefaultConfig()
+	cfg.Providers = []store.ProviderConfig{{Name: "home", Protocol: store.ProtocolOpenAIChat, BaseURL: server.URL + "/v1"}}
+
+	for _, tc := range []struct {
+		name      string
+		attemptID string
+		turn      time.Duration
+		want      time.Duration
+	}{
+		{"service default", "att-1", 0, review.DefaultServiceTurnTimeout},
+		{"standalone default", "", 0, 0},
+		{"explicit override", "att-2", 5 * time.Minute, 5 * time.Minute},
+		{"explicit disable on service", "att-3", -1, -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got time.Duration
+			_, err := executeReviewPasses(t.Context(), cfg, ReviewOptions{
+				Model:       "home/gpt-4.1",
+				AttemptID:   tc.attemptID,
+				TurnTimeout: tc.turn,
+			}, nil, func(_ context.Context, pass review.Options) (review.Result, error) {
+				got = pass.TurnTimeout
+				return review.Result{}, nil
+			})
+			if err != nil {
+				t.Fatalf("executeReviewPasses failed: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("pass.TurnTimeout = %s, want %s", got, tc.want)
+			}
+		})
+	}
+}

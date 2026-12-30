@@ -15,6 +15,7 @@ import (
 
 	"github.com/klarkxy/margo/internal/gitx"
 	"github.com/klarkxy/margo/internal/pathx"
+	"github.com/klarkxy/margo/internal/proc"
 	"github.com/klarkxy/margo/internal/repopath"
 )
 
@@ -123,45 +124,42 @@ func FromGit(ctx context.Context, dir, ref, cleanRel string) (string, bool) {
 		return "", false
 	}
 	cmd.Stdin = bytes.NewBufferString(ref + ":" + cleanRel + "\n")
-	stdout, err := cmd.StdoutPipe()
+	mp, stdout, err := proc.StartStdoutPipe(callCtx, cmd)
 	if err != nil {
-		return "", false
-	}
-	if err := cmd.Start(); err != nil {
 		return "", false
 	}
 	br := bufio.NewReader(stdout)
 	header, err := br.ReadString('\n')
 	if err != nil {
+		_ = mp.Terminate()
 		_ = stdout.Close()
-		cancel()
-		_ = cmd.Wait()
+		_ = mp.Wait()
 		return "", false
 	}
 	header = strings.TrimRight(header, "\r\n")
 	fields := strings.Fields(header)
 	if len(fields) != 3 || fields[1] != "blob" {
+		_ = mp.Terminate()
 		_ = stdout.Close()
-		cancel()
-		_ = cmd.Wait()
+		_ = mp.Wait()
 		return "", false
 	}
 	size, err := strconv.ParseInt(fields[2], 10, 64)
 	if err != nil || size < 0 {
+		_ = mp.Terminate()
 		_ = stdout.Close()
-		cancel()
-		_ = cmd.Wait()
+		_ = mp.Wait()
 		return "", false
 	}
 	readCap := min(size, int64(ReadLimit))
 	line := FirstNonBlankLineFromReader(io.LimitReader(br, readCap))
-	_ = stdout.Close()
 	if line != "" || size > int64(ReadLimit) {
-		cancel()
-		_ = cmd.Wait()
+		_ = mp.Terminate()
+		_ = stdout.Close()
+		_ = mp.Wait()
 		return line, true
 	}
-	if err := cmd.Wait(); err != nil {
+	if err := mp.Wait(); err != nil {
 		return "", false
 	}
 	return line, true

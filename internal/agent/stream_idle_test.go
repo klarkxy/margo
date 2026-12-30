@@ -256,3 +256,71 @@ func TestIdleRetryUsesTransportProgress(t *testing.T) {
 		})
 	}
 }
+
+func TestBeforeHeadersFastFailoverWhenBackupHealthy(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		beforeHeaders bool
+		canFailover   bool
+		billed        bool
+		partial       bool
+		wantCalls     int
+		wantErr       bool
+	}{
+		{name: "before headers with healthy backup fails over after 1 idle", beforeHeaders: true, canFailover: true, wantCalls: 1, wantErr: true},
+		{name: "before headers without backup still retries once", beforeHeaders: true, canFailover: false, wantCalls: 2, wantErr: false},
+		{name: "after headers with healthy backup still retries once", beforeHeaders: false, canFailover: true, wantCalls: 2, wantErr: false},
+		{name: "before headers with usage still retries once", beforeHeaders: true, canFailover: true, billed: true, wantCalls: 2, wantErr: false},
+		{name: "before headers with partial output still retries once", beforeHeaders: true, canFailover: true, partial: true, wantCalls: 2, wantErr: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const idle = 2 * time.Minute
+				original := retryJitter
+				defer func() { retryJitter = original }()
+				retryJitter = func(time.Duration) time.Duration { return 0 }
+
+				var metrics idleMetrics
+				s := &retrySequenceStreamer{attempts: []func(func(llm.Event, error) bool){
+					func(yield func(llm.Event, error) bool) {
+						if tc.billed {
+							yield(llm.Event{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 5}}, nil)
+						}
+						if tc.partial {
+							yield(llm.Event{Kind: llm.EventTextDelta, Text: "partial"}, nil)
+						}
+						time.Sleep(idle)
+						yield(llm.Event{}, &llm.StreamIdleError{Idle: idle, BeforeHeaders: tc.beforeHeaders})
+					},
+					func(yield func(llm.Event, error) bool) {
+						for _, ev := range textEvents("recovered", "stop") {
+							if !yield(ev, nil) {
+								return
+							}
+						}
+					},
+				}}
+				start := time.Now()
+				reply, _, err := callWithRetries(t.Context(), s, llm.Request{Model: "m", IdleTimeout: idle}, streamOptions{
+					observer:    &metrics,
+					canFailover: func() bool { return tc.canFailover },
+				})
+				elapsed := time.Since(start)
+				if s.calls != tc.wantCalls {
+					t.Fatalf("calls = %d, want %d (elapsed=%s, err=%v)", s.calls, tc.wantCalls, elapsed, err)
+				}
+				if tc.wantErr {
+					var idleErr *llm.StreamIdleError
+					if !errors.As(err, &idleErr) || !idleErr.BeforeHeaders || !llm.IsFailoverEligibleError(err) {
+						t.Fatalf("err = %v, want failover-eligible BeforeHeaders StreamIdleError", err)
+					}
+					if elapsed != idle || metrics.IdleBeforeHeaders.Count != 1 || metrics.RetryWaitMs != 0 {
+						t.Fatalf("fast-failover burned extra time: elapsed=%s metrics=%+v", elapsed, metrics)
+					}
+				} else if err != nil || assistantText(reply.message) != "recovered" {
+					t.Fatalf("expected retry recovery, got text=%q err=%v", assistantText(reply.message), err)
+				}
+			})
+		})
+	}
+}

@@ -28,6 +28,9 @@ func retryDelayFor(err error, retryNum int) (time.Duration, bool) {
 	if !retryable(err) {
 		return 0, false
 	}
+	if errors.As(err, new(*llm.TurnTimeoutError)) {
+		return 0, false
+	}
 	var httpErr *llm.HTTPError
 	if errors.As(err, &httpErr) {
 		if httpErr.RetryAfter > 0 || !httpErr.RetryAfterAt.IsZero() {
@@ -105,6 +108,7 @@ var ErrActiveBudgetExhausted = fmt.Errorf("active time budget exhausted: %w", co
 type streamOptions struct {
 	observer            StreamObserver
 	remainingTime       func() (remaining, total time.Duration, ok bool)
+	turnTimeout         time.Duration
 	keepEffort          bool
 	canFailover         func() bool
 	first               func()
@@ -136,12 +140,53 @@ func (opts streamOptions) retryFitsBudget(ctx context.Context, delay time.Durati
 	return !ok || time.Until(deadline) > delay
 }
 
-// The stream reader enforces output inactivity. Active streams and replays
-// share the caller's budget without a separate per-turn deadline.
+// The stream reader enforces output inactivity. When opts.turnTimeout > 0,
+// one logical-turn deadline spans the initial request plus all retries and
+// backoff within this turn while keeping parent cancellation and review-budget
+// expiration distinct.
 func callWithRetries(ctx context.Context, client Streamer, req llm.Request, opts streamOptions) (streamReply, llm.Usage, error) {
 	maxConsecutiveDrops := opts.maxConsecutiveDrops
 	if maxConsecutiveDrops <= 0 {
 		maxConsecutiveDrops = defaultMaxConsecutiveStreamDrops
+	}
+	turnStart := time.Now()
+	turnCtx := ctx
+	var turnCancel context.CancelFunc
+	var turnCause error
+	var turnDeadline time.Time
+	if opts.turnTimeout > 0 {
+		turnDeadline = turnStart.Add(opts.turnTimeout)
+		turnCause = &llm.TurnTimeoutError{Timeout: opts.turnTimeout}
+		turnCtx, turnCancel = context.WithTimeoutCause(ctx, opts.turnTimeout, turnCause)
+		defer turnCancel()
+	}
+	turnTimedOut := func(retries int) error {
+		if turnCause == nil {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= 0 {
+			return context.DeadlineExceeded
+		}
+		if turnCtx.Err() == nil && time.Until(turnDeadline) > 0 {
+			return nil
+		}
+		if turnCtx.Err() != nil && !errors.Is(context.Cause(turnCtx), turnCause) {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return turnCtx.Err()
+		}
+		if !opts.activeBudgetFits(0) {
+			return ErrActiveBudgetExhausted
+		}
+		return &llm.TurnTimeoutError{
+			Timeout: opts.turnTimeout,
+			Elapsed: time.Since(turnStart),
+			Retries: retries,
+		}
 	}
 	// A successful turn ends this retry loop and resets the consecutive count.
 	drops := 0
@@ -163,13 +208,16 @@ func callWithRetries(ctx context.Context, client Streamer, req llm.Request, opts
 		if err := ctx.Err(); err != nil {
 			return streamReply{}, failedUsage, err
 		}
+		if err := turnTimedOut(attempt); err != nil {
+			return streamReply{}, failedUsage, err
+		}
 		metrics.Retries = attempt
 		info := retryInfo{start: time.Now(), attempt: attempt + 1}
-		reply, err := consumeStream(ctx, client, req, opts.first, info.observe(opts.event))
+		reply, err := consumeStream(turnCtx, client, req, opts.first, info.observe(opts.event))
 		// A terminal frame may arrive concurrently with the deadline.
 		// Account for its usage but never append a late answer to history.
 		if err == nil {
-			err = ctx.Err()
+			err = turnCtx.Err()
 		} else {
 			// A failed-usage observer can cancel the turn and mask a 401.
 			llm.ObserveStreamResult(ctx, err)
@@ -209,6 +257,9 @@ func callWithRetries(ctx context.Context, client Streamer, req llm.Request, opts
 				return streamReply{}, failedUsage, err
 			}
 			return streamReply{}, failedUsage, ctx.Err()
+		}
+		if turnErr := turnTimedOut(attempt); turnErr != nil {
+			return streamReply{}, failedUsage, turnErr
 		}
 		// Exclude backoff from provider time. Give even a slow request one
 		// replay, then stop the turn when the failures consumed an idle window.
@@ -253,7 +304,10 @@ func callWithRetries(ctx context.Context, client Streamer, req llm.Request, opts
 		} else {
 			drops = 0
 		}
-		if attempt == 3 || slow || attempt >= 1 && err == emptyStream && opts.canFailover != nil && opts.canFailover() {
+		// When a healthy backup exists, stop retrying a hung endpoint after
+		// one full pre-headers idle timeout instead of burning a second wait.
+		beforeHeadersFailover := silent && idleErr.BeforeHeaders && opts.canFailover != nil && opts.canFailover()
+		if attempt == 3 || slow || beforeHeadersFailover || attempt >= 1 && err == emptyStream && opts.canFailover != nil && opts.canFailover() {
 			break
 		}
 		delay, ok := retryDelayFor(err, attempt+1)
@@ -262,7 +316,7 @@ func callWithRetries(ctx context.Context, client Streamer, req llm.Request, opts
 		}
 		originalDelay := delay
 		if attempt == 0 && silent && info.elapsed >= idle &&
-			(opts.canFailover == nil || !opts.canFailover()) && opts.retryFitsBudget(ctx, originalDelay) {
+			(opts.canFailover == nil || !opts.canFailover()) && opts.retryFitsBudget(turnCtx, originalDelay) {
 			// Spread simultaneous timeouts over the latter half of the
 			// already sampled delay, without extending the retry window.
 			delay = delay/2 + retryJitter(delay/2)
@@ -279,7 +333,7 @@ func callWithRetries(ctx context.Context, client Streamer, req llm.Request, opts
 		}
 		// Synchronous retry notifications can consume the margin that made
 		// a shorter backoff safe. Keep the original sample, including jitter.
-		if delay < originalDelay && !opts.retryFitsBudget(ctx, originalDelay) {
+		if delay < originalDelay && !opts.retryFitsBudget(turnCtx, originalDelay) {
 			log(opts.logger, "stream_retry_rescheduled", map[string]any{
 				"attempt": info.attempt, "previous_delay_ms": delay.Milliseconds(),
 				"delay_ms": originalDelay.Milliseconds(),
@@ -289,7 +343,7 @@ func callWithRetries(ctx context.Context, client Streamer, req llm.Request, opts
 		start := time.Now()
 		timer := time.NewTimer(delay)
 		select {
-		case <-ctx.Done():
+		case <-turnCtx.Done():
 			timer.Stop()
 		case <-timer.C:
 		}
@@ -297,6 +351,12 @@ func callWithRetries(ctx context.Context, client Streamer, req llm.Request, opts
 		metrics.RetryWaitMs += wait
 		if phase != nil {
 			phase.RetryWaitMs += wait
+		}
+		if err := ctx.Err(); err != nil {
+			return streamReply{}, failedUsage, err
+		}
+		if turnErr := turnTimedOut(attempt); turnErr != nil {
+			return streamReply{}, failedUsage, turnErr
 		}
 		// The budget timer may be due while its cancellation callback is
 		// still pending. Do not issue a replay in that gap.

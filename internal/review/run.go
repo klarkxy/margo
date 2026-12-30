@@ -25,6 +25,10 @@ import (
 	"github.com/klarkxy/margo/internal/tools"
 )
 
+// DefaultServiceTurnTimeout is the default wall-time ceiling for a single
+// logical model turn in service-managed reviews.
+const DefaultServiceTurnTimeout = 10 * time.Minute
+
 type Options struct {
 	RefreshPrior             func(context.Context) ([]source.PriorFinding, error)
 	Discussions              *tools.Discussions
@@ -50,6 +54,7 @@ type Options struct {
 	ContextWindow            int
 	SoftOutputTokenBudget    int
 	IdleTimeout              time.Duration
+	TurnTimeout              time.Duration // 0 defaults to DefaultServiceTurnTimeout for service attempts; negative disables.
 	Timeout                  time.Duration
 	JobWindow                func() time.Duration // Optional service cap after preparation, failover or slot waits.
 	FailoverWait             time.Duration
@@ -468,6 +473,12 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		opts.scaleBudget.SoftOutputTokenLimit = opts.SoftOutputTokenBudget
 		opts.budgetTracker = newSoftBudgetTracker()
 	}
+	if opts.TurnTimeout == 0 && opts.AttemptID != "" {
+		opts.TurnTimeout = DefaultServiceTurnTimeout
+	} else if opts.TurnTimeout < 0 {
+		opts.TurnTimeout = 0
+	}
+	opts.passTracker = newPassEndpointTracker(opts.checkpointEndpoint(), opts.canFailover)
 	if opts.TargetOnly {
 		return runTargetOnlyRecheck(ctx, opts, artifacts, started, budgetFired, snapshotErr, earlyFailResult, progress)
 	}
@@ -564,7 +575,6 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	}
 	result := Result{LogDir: artifacts.Dir, Excluded: initialExcluded}
 
-	opts.passTracker = newPassEndpointTracker(opts.checkpointEndpoint(), opts.canFailover)
 	gate := newLaunchGateForIdle(opts.IdleTimeout)
 	recheckCh := make(chan recheckOutcome, 1)
 	recheckStarted := false
@@ -1488,6 +1498,7 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 		ToolOutputCap:   reviewToolOutputCap,
 		TurnOutputCap:   reviewTurnOutputCap,
 		IdleTimeout:     opts.IdleTimeout,
+		TurnTimeout:     opts.TurnTimeout,
 		CanFailover:     opts.canFailover,
 		Logger:          logger,
 		Observer:        agentObserverInterface(obs),
@@ -1569,6 +1580,7 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 		ToolOutputCap:   reviewToolOutputCap,
 		TurnOutputCap:   reviewTurnOutputCap,
 		IdleTimeout:     opts.IdleTimeout,
+		TurnTimeout:     opts.TurnTimeout,
 		CanFailover:     opts.canFailover,
 		Logger:          logger,
 		Observer:        agentObserverInterface(obs),
@@ -1791,6 +1803,7 @@ func runDirectionReviewersWithCheckpoint(
 			}()
 			var retryErr error
 			streamBreakerRetry := false
+			var retryProgress workerRetryProgress
 
 			for attempt := 0; ; attempt++ {
 				if trippedErr := opts.passTracker.trippedError(opts.checkpointEndpoint()); trippedErr != nil {
@@ -1885,11 +1898,15 @@ func runDirectionReviewersWithCheckpoint(
 						TurnOutputCap:         reviewTurnOutputCap,
 						SearchCheckpointAfter: searchCheckpointAfter,
 						WrapUpSignal:          wrapUp.Signal(liveIdx),
-						OnStart:               func(cp *agent.TurnCheckpoint) { wrapUp.start(liveIdx, cp) },
-						IdleTimeout:           slot.IdleTimeout,
-						CanFailover:           opts.canFailover,
-						Logger:                logger,
-						Observer:              agentObserverInterface(obs),
+						OnStart: func(cp *agent.TurnCheckpoint) {
+							retryProgress.seed(cp)
+							wrapUp.start(liveIdx, cp)
+						},
+						IdleTimeout: slot.IdleTimeout,
+						TurnTimeout: opts.TurnTimeout,
+						CanFailover: opts.canFailover,
+						Logger:      logger,
+						Observer:    agentObserverInterface(obs),
 						OnLiveEvent: timing.observe(func(ev agent.LiveEvent) {
 							if ev.Kind == agent.LiveEventTurnDone {
 								opts.passTracker.recordSuccess(slotName)
@@ -1897,6 +1914,7 @@ func runDirectionReviewersWithCheckpoint(
 							onDirLiveEvent(ev)
 						}),
 						OnToolResults: func([]llm.Message, []*llm.ToolUse, []llm.Part) {
+							timing.markToolRound(&retryProgress)
 							wrapUp.afterTools(liveIdx, timing.slowest)
 						},
 						History:         history,
@@ -1940,8 +1958,12 @@ func runDirectionReviewersWithCheckpoint(
 
 				tripped := opts.passTracker.recordFailure(slot.Name, name, attemptErr)
 				delay, retry := shouldRetryWorkerInPass(ctx, opts, slot, attemptErr, res.Stats, attempt+1)
+				stoppedByProgress := retryProgress.recordAttempt(attemptErr, timing.advanced)
 				retryErr = slot.wrap(attemptErr)
-				if tripped || !retry || timing.stalled(attemptErr, slot.IdleTimeout) {
+				if tripped || !retry || stoppedByProgress || timing.stalled(attemptErr, slot.IdleTimeout) {
+					if !tripped && !slot.spilled && isTransientEndpointFailure(attemptErr) {
+						gateLease.handoff()
+					}
 					fail(fmt.Errorf("direction %d: %w", k, retryErr))
 					return
 				}

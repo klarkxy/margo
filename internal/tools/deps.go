@@ -20,6 +20,7 @@ import (
 	"github.com/klarkxy/margo/internal/gitx"
 	"github.com/klarkxy/margo/internal/pathx"
 	"github.com/klarkxy/margo/internal/perf"
+	"github.com/klarkxy/margo/internal/proc"
 )
 
 const localDependencyNote = "[dependency fallback: local installation]"
@@ -603,6 +604,7 @@ type gitBlobBatch struct {
 	ctx    context.Context
 	env    Env
 	cmd    *exec.Cmd
+	mp     *proc.ManagedProcess
 	stdout io.ReadCloser
 	br     *bufio.Reader
 	stderr limitedBuffer
@@ -638,14 +640,11 @@ func (env Env) openGitBlobBatch(ctx context.Context, dir string, oids []string) 
 		stderr: limitedBuffer{limit: maxGitBatchStderrBytes},
 	}
 	cmd.Stderr = &batch.stderr
-	stdout, err := cmd.StdoutPipe()
+	mp, stdout, done, err := perf.StartStdoutPipe(ctx, cmd)
 	if err != nil {
 		return nil, err
 	}
-	done, err := perf.Start(ctx, cmd)
-	if err != nil {
-		return nil, err
-	}
+	batch.mp = mp
 	batch.stdout = stdout
 	batch.br = bufio.NewReader(stdout)
 	batch.done = done
@@ -726,7 +725,7 @@ func (b *gitBlobBatch) close() error {
 		return nil
 	}
 	b.closed = true
-	err := b.cmd.Wait()
+	err := b.mp.Wait()
 	b.done()
 	if err != nil {
 		return b.gitErr(err, "")
@@ -739,13 +738,15 @@ func (b *gitBlobBatch) abort() {
 		return
 	}
 	b.closed = true
+	if b.mp != nil {
+		_ = b.mp.Terminate()
+	}
 	if b.stdout != nil {
 		_ = b.stdout.Close()
 	}
-	if b.cmd.Process != nil {
-		_ = b.cmd.Process.Kill()
+	if b.mp != nil {
+		_ = b.mp.Wait()
 	}
-	_ = b.cmd.Wait()
 	b.done()
 }
 
@@ -756,13 +757,15 @@ func (b *gitBlobBatch) fail(fallbackErr error) error {
 	var waitErr error
 	if !b.closed {
 		b.closed = true
+		if b.mp != nil {
+			_ = b.mp.Terminate()
+		}
 		if b.stdout != nil {
 			_ = b.stdout.Close()
 		}
-		if b.cmd.Process != nil {
-			_ = b.cmd.Process.Kill()
+		if b.mp != nil {
+			waitErr = b.mp.Wait()
 		}
-		waitErr = b.cmd.Wait()
 		b.done()
 	}
 	if msg := b.stderr.String(); msg != "" {

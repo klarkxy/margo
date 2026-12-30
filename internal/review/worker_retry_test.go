@@ -87,6 +87,7 @@ func TestWorkerRetryPolicyExclusionsAndBackoff(t *testing.T) {
 		{"ctx_canceled", context.Canceled, agent.Stats{}},
 		{"ctx_deadline", context.DeadlineExceeded, agent.Stats{}},
 		{"review_timeout", ErrReviewTimeout, agent.Stats{}},
+		{"turn_timeout", &llm.TurnTimeoutError{Timeout: 10 * time.Minute}, agent.Stats{}},
 		{"missing_key", llm.ErrMissingAPIKey, agent.Stats{}},
 		{"worker_window", errWorkerWindow, agent.Stats{}},
 		{"request_error", &llm.RequestError{Err: errors.New("bad req")}, agent.Stats{}},
@@ -141,13 +142,9 @@ func TestDirectionWorkerRetriesUpToThreeTimesResumesCheckpointAndSucceeds(t *tes
 	var d2Efforts []string
 	client := &scriptedStreamer{fn: func(_ context.Context, req llm.Request) ([]llm.Event, error) {
 		var prompt strings.Builder
-		hasToolResult := false
 		for _, msg := range req.Messages {
 			for _, p := range msg.Parts {
 				prompt.WriteString(p.Text)
-				if p.Kind == llm.PartToolResult {
-					hasToolResult = true
-				}
 			}
 		}
 		switch {
@@ -156,24 +153,44 @@ func TestDirectionWorkerRetriesUpToThreeTimesResumesCheckpointAndSucceeds(t *tes
 		case strings.Contains(prompt.String(), "review direction 1"):
 			return terminalEvents("", `{"findings":[{"kind":"bug","severity":"error","path":"x.go","start_line":1,"end_line":1,"title":"d1 bug","scenario":"broken x","evidence":[]}]}`), nil
 		case strings.Contains(prompt.String(), "review direction 2"):
+			toolResults := 0
+			for _, msg := range req.Messages {
+				for _, p := range msg.Parts {
+					if p.Kind == llm.PartToolResult {
+						toolResults++
+					}
+				}
+			}
 			mu.Lock()
 			d2Calls++
 			call := d2Calls
 			d2Efforts = append(d2Efforts, req.Effort)
-			if !hasToolResult {
+			if call == 1 || call == 3 {
 				d2ToolReads++
 			}
 			mu.Unlock()
-			// First call completes turn 1 via tool call; turn 2 fails 3 times
-			// (StreamBreakerError, StreamBreakerError, StreamBreakerError) and
-			// succeeds on the 3rd retry (4th turn-2 attempt).
-			if !hasToolResult {
+			// Turn 1 completes tool call 1, then turn 2 fails (retry 1; advanced);
+			// retry 1 resumes turn 1, completes tool call 2, then turn 3 fails
+			// (retry 2; advanced); retry 2 resumes turn 2 and fails turn 3 once
+			// (retry 3; streak=1 < 2); retry 3 succeeds.
+			switch call {
+			case 1:
 				return toolCallEvents("call-1", "list_dir", `{"path":"."}`), nil
-			}
-			if call <= 4 {
+			case 2:
 				return nil, &llm.StreamBreakerError{Drops: 3, Cause: &llm.StreamClosedError{Truncated: true}}
+			case 3:
+				if toolResults != 1 {
+					return nil, errors.New("expected 1 resumed tool result")
+				}
+				return toolCallEvents("call-2", "read_file", `{"path":"x.go"}`), nil
+			case 4, 5:
+				return nil, &llm.StreamBreakerError{Drops: 3, Cause: &llm.StreamClosedError{Truncated: true}}
+			default:
+				if toolResults != 2 {
+					return nil, errors.New("expected 2 resumed tool results")
+				}
+				return terminalEvents("", `{"findings":[{"kind":"security","severity":"warning","path":"y.go","start_line":1,"end_line":1,"title":"d2 recovered","scenario":"recovered on retry 3","evidence":[]}]}`), nil
 			}
-			return terminalEvents("", `{"findings":[{"kind":"security","severity":"warning","path":"y.go","start_line":1,"end_line":1,"title":"d2 recovered","scenario":"recovered on retry 3","evidence":[]}]}`), nil
 		default:
 			return terminalEvents("", "survey overview"), nil
 		}
@@ -203,14 +220,14 @@ func TestDirectionWorkerRetriesUpToThreeTimesResumesCheckpointAndSucceeds(t *tes
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if d2ToolReads != 1 {
-		t.Fatalf("d2ToolReads = %d, want 1 (resumed from TurnCheckpoint on retries)", d2ToolReads)
+	if d2ToolReads != 2 {
+		t.Fatalf("d2ToolReads = %d, want 2 (resumed from TurnCheckpoint on retries)", d2ToolReads)
 	}
-	if d2Calls != 5 {
-		t.Fatalf("d2Calls = %d, want 5 (1 tool turn + 3 failed retries + 1 success)", d2Calls)
+	if d2Calls != 6 {
+		t.Fatalf("d2Calls = %d, want 6 (2 tool turns + 3 failed retries + 1 success)", d2Calls)
 	}
 	// After the first StreamBreakerError, effort must step down from "high" to "low".
-	if len(d2Efforts) < 5 || d2Efforts[0] != "high" || d2Efforts[2] != "low" || d2Efforts[4] != "low" {
+	if len(d2Efforts) < 6 || d2Efforts[0] != "high" || d2Efforts[2] != "low" || d2Efforts[5] != "low" {
 		t.Fatalf("d2Efforts = %v, want high -> low after StreamBreakerError", d2Efforts)
 	}
 	// LiveTracker must keep one worker record alive across retries and record retry statuses.
@@ -239,12 +256,17 @@ func TestDirectionWorkerExhaustsThreeRetriesAndReleasesSlot(t *testing.T) {
 
 	pool := NewWorkerPool(2)
 	live := NewLiveTracker()
+	cpStore := NewCheckpointStore(t.TempDir())
 	var d2Attempts atomic.Int32
 	client := &scriptedStreamer{fn: func(_ context.Context, req llm.Request) ([]llm.Event, error) {
 		var prompt strings.Builder
+		toolResults := 0
 		for _, msg := range req.Messages {
 			for _, p := range msg.Parts {
 				prompt.WriteString(p.Text)
+				if p.Kind == llm.PartToolResult {
+					toolResults++
+				}
 			}
 		}
 		switch {
@@ -253,6 +275,11 @@ func TestDirectionWorkerExhaustsThreeRetriesAndReleasesSlot(t *testing.T) {
 		case strings.Contains(prompt.String(), "review direction 1"):
 			return terminalEvents("", `{"findings":[{"kind":"bug","severity":"error","path":"x.go","start_line":1,"end_line":1,"title":"d1 ok","scenario":"ok","evidence":[]}]}`), nil
 		case strings.Contains(prompt.String(), "review direction 2"):
+			// Advance one tool turn on attempts 0..2 so the per-worker
+			// no-progress streak resets and all 3 DefaultWorkerRetries run.
+			if toolResults == int(d2Attempts.Load()) && toolResults < 3 {
+				return toolCallEvents("call-"+string(rune('1'+toolResults)), "list_dir", `{"path":"."}`), nil
+			}
 			d2Attempts.Add(1)
 			return nil, &llm.StreamBreakerError{Drops: 3, Cause: &llm.StreamClosedError{Truncated: true}}
 		default:
@@ -263,11 +290,12 @@ func TestDirectionWorkerExhaustsThreeRetriesAndReleasesSlot(t *testing.T) {
 	res, err := Run(t.Context(), Options{
 		Input:           surveyTestInput(t),
 		Client:          client,
-		Model:           "deepseek-v4.1-flash",
-		EndpointModel:   "gateway/deepseek-v4.1-flash",
+		Model:           "gateway-model",
+		EndpointModel:   "gateway/model",
 		Plan:            "survey",
 		Pool:            pool,
 		Live:            live,
+		Checkpoints:     cpStore,
 		AttemptID:       "att-exhaust",
 		PR:              "o/r#2",
 		RetryIncomplete: true,

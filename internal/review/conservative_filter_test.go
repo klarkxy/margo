@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1577,4 +1578,177 @@ func TestConservativeFilterChatAdaptiveToolChoiceAndHistoryEffortFallback(t *tes
 				tc.name, gotReq.Effort, gotReq.ToolChoice, tc.wantEffort, tc.wantChoice)
 		}
 	}
+}
+
+func TestConservativeFilterPassTrackerFailOpen(t *testing.T) {
+	t.Run("skips LLM call and fails open when passTracker is already tripped", func(t *testing.T) {
+		input := testInput()
+		input.RepoDir = t.TempDir()
+		input.MainDir = input.RepoDir
+		if err := os.WriteFile(filepath.Join(input.RepoDir, "x.go"), []byte("fmt.Println(1)\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var calls atomic.Int32
+		client := &scriptedStreamer{fn: func(_ context.Context, _ llm.Request) ([]llm.Event, error) {
+			calls.Add(1)
+			return terminalEvents("", `{"analysis":[],"comment_ids":[]}`), nil
+		}}
+		tracker := newPassEndpointTracker("gateway/model", nil)
+		tracker.recordFailure("gateway/model", "reviewer-d1", &llm.HTTPError{StatusCode: http.StatusUnauthorized, Body: "bad key"})
+		if !tracker.isTripped("gateway/model") {
+			t.Fatal("expected tracker to be tripped")
+		}
+		artifacts := &Artifacts{Dir: t.TempDir()}
+		defer artifacts.Close()
+		inFindings := []finding.Finding{findingForTest("f1")}
+		opts := Options{
+			Input:         input,
+			Client:        client,
+			Model:         "model",
+			EndpointModel: "gateway/model",
+			Language:      "en",
+			Pool:          NewWorkerPool(2),
+			Experiments:   Experiments{ConservativeFilter: true},
+			passTracker:   tracker,
+		}
+		common := BuildCommonWithBudget(input, "en", 128_000)
+		kept, rep, agentRep, runErr := runConservativeFilter(t.Context(), opts, common, nil, inFindings, nil, nil, stageReviewer, artifacts, func(string, llm.Usage) {})
+		if runErr != nil {
+			t.Fatalf("expected fail-open nil error, got %v", runErr)
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("filter made %d LLM calls despite tripped endpoint, want 0", calls.Load())
+		}
+		if len(kept) != 1 || kept[0].ID != "f1" || rep.KeptCount != 1 || rep.Error == "" || agentRep == nil || !agentRep.Failed {
+			t.Fatalf("unexpected fail-open output: kept=%+v rep=%+v agentRep=%+v", kept, rep, agentRep)
+		}
+	})
+
+	t.Run("hard failure in filter trips passTracker while preserving fail-open findings", func(t *testing.T) {
+		input := testInput()
+		input.RepoDir = t.TempDir()
+		input.MainDir = input.RepoDir
+		if err := os.WriteFile(filepath.Join(input.RepoDir, "x.go"), []byte("fmt.Println(1)\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		client := &scriptedStreamer{fn: func(_ context.Context, _ llm.Request) ([]llm.Event, error) {
+			return nil, &llm.HTTPError{StatusCode: http.StatusUnauthorized, Body: "revoked key"}
+		}}
+		tracker := newPassEndpointTracker("gateway/model", nil)
+		artifacts := &Artifacts{Dir: t.TempDir()}
+		defer artifacts.Close()
+		inFindings := []finding.Finding{findingForTest("f1")}
+		opts := Options{
+			Input:         input,
+			Client:        client,
+			Model:         "model",
+			EndpointModel: "gateway/model",
+			Language:      "en",
+			Pool:          NewWorkerPool(2),
+			Experiments:   Experiments{ConservativeFilter: true},
+			passTracker:   tracker,
+		}
+		common := BuildCommonWithBudget(input, "en", 128_000)
+		kept, rep, agentRep, runErr := runConservativeFilter(t.Context(), opts, common, nil, inFindings, nil, nil, stageReviewer, artifacts, func(string, llm.Usage) {})
+		if runErr != nil {
+			t.Fatalf("expected fail-open nil error on 401, got %v", runErr)
+		}
+		if !tracker.isTripped("gateway/model") {
+			t.Fatal("expected hard 401 in conservative-filter to trip passTracker")
+		}
+		if len(kept) != 1 || rep.KeptCount != 1 || agentRep == nil || agentRep.limit == nil {
+			t.Fatalf("expected preserved findings and recorded endpoint limit: kept=%+v rep=%+v agentRep=%+v", kept, rep, agentRep)
+		}
+	})
+
+	t.Run("filter-local TurnTimeout fails open without poisoning concurrent mandatory recheck", func(t *testing.T) {
+		input := testInput()
+		input.RepoDir = t.TempDir()
+		input.MainDir = input.RepoDir
+		if err := os.WriteFile(filepath.Join(input.RepoDir, "x.go"), []byte("fmt.Println(1)\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		input.Prior = []source.PriorFinding{{Finding: findingForTest("prior-1")}}
+		filterDone := make(chan struct{})
+		var closeFilterDone sync.Once
+		stream := &routeErrStreamer{handler: func(req llm.Request) ([]llm.Event, error) {
+			last := req.Messages[len(req.Messages)-1]
+			task := last.Parts[len(last.Parts)-1].Text
+			switch {
+			case req.ToolChoice == llm.ToolChoiceNone || strings.Contains(task, "conservative filter"):
+				defer closeFilterDone.Do(func() { close(filterDone) })
+				return nil, &llm.TurnTimeoutError{Timeout: 10 * time.Minute, Elapsed: 10 * time.Minute}
+			case strings.Contains(task, "rechecker"):
+				<-filterDone
+				return terminalEvents("", `{"rechecks":[{"id":"prior-1","status":"open","note":"still present"}]}`), nil
+			case strings.Contains(task, "plan the review"):
+				return terminalEvents("", `{"assessment":{"verdict":"changes-requested","summary":"issues","direction":""},"directions":[{"name":"check","focus":"x.go","questions":["ok?"]}]}`), nil
+			case strings.Contains(task, "review direction"):
+				return terminalEvents("", `{"findings":[{"kind":"bug","severity":"error","path":"x.go","start_line":1,"end_line":1,"title":"Real Bug","scenario":"s","evidence":[{"path":"x.go","start_line":1,"end_line":1,"note":"line 1"}]}]}`), nil
+			default:
+				return terminalEvents("", "1. Purpose\nTest.\n2. Facts\nx.go:1.\n3. Open questions\nNone."), nil
+			}
+		}}
+		res, err := Run(t.Context(), Options{
+			Input:              input,
+			Plan:               "survey",
+			Language:           "en",
+			Client:             stream,
+			Model:              "model",
+			EndpointModel:      "gateway/model",
+			Concurrency:        4,
+			FailoverIncomplete: true,
+			FailoverAvailable:  func() bool { return true },
+			Experiments:        Experiments{ConservativeFilter: true},
+		})
+		if err != nil {
+			t.Fatalf("filter-local TurnTimeout poisoned review/recheck: %v", err)
+		}
+		if len(res.Findings) != 1 || len(res.Rechecks) != 1 || res.Rechecks[0].ExecutionFailed || res.FilterReport == nil || res.FilterReport.Error == "" {
+			t.Fatalf("unexpected result: findings=%d rechecks=%+v filter=%+v", len(res.Findings), res.Rechecks, res.FilterReport)
+		}
+	})
+
+	t.Run("keeps pre-headers idle retry even when failover backup exists", func(t *testing.T) {
+		input := testInput()
+		input.RepoDir = t.TempDir()
+		input.MainDir = input.RepoDir
+		if err := os.WriteFile(filepath.Join(input.RepoDir, "x.go"), []byte("fmt.Println(1)\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var calls atomic.Int32
+		client := &scriptedStreamer{fn: func(_ context.Context, _ llm.Request) ([]llm.Event, error) {
+			if calls.Add(1) == 1 {
+				return nil, &llm.StreamIdleError{Idle: time.Millisecond, BeforeHeaders: true}
+			}
+			return terminalEvents("", `{"analysis":[{"id":"f1","protected_category":"none","repo_grounded_contradiction":true,"ground":"keep","reasoning":"valid"}],"comment_ids":[]}`), nil
+		}}
+		artifacts := &Artifacts{Dir: t.TempDir()}
+		defer artifacts.Close()
+		inFindings := []finding.Finding{findingForTest("f1")}
+		opts := Options{
+			Input:              input,
+			Client:             client,
+			Model:              "model",
+			EndpointModel:      "gateway/model",
+			Language:           "en",
+			Pool:               NewWorkerPool(2),
+			IdleTimeout:        time.Millisecond,
+			FailoverIncomplete: true,
+			FailoverAvailable:  func() bool { return true },
+			Experiments:        Experiments{ConservativeFilter: true},
+			passTracker:        newPassEndpointTracker("gateway/model", func() bool { return true }),
+		}
+		common := BuildCommonWithBudget(input, "en", 128_000)
+		kept, rep, agentRep, runErr := runConservativeFilter(t.Context(), opts, common, nil, inFindings, nil, nil, stageReviewer, artifacts, func(string, llm.Usage) {})
+		if runErr != nil {
+			t.Fatalf("unexpected error: %v", runErr)
+		}
+		if calls.Load() != 2 {
+			t.Fatalf("filter calls = %d, want 2 (must retry once on BeforeHeaders idle instead of failing open immediately)", calls.Load())
+		}
+		if len(kept) != 1 || rep.Error != "" || agentRep == nil || agentRep.Failed {
+			t.Fatalf("expected filter recovery on retry: kept=%+v rep=%+v agentRep=%+v", kept, rep, agentRep)
+		}
+	})
 }
