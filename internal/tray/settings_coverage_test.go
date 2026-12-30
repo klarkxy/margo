@@ -61,7 +61,9 @@ func settingsConfigFields(t *testing.T, cfg store.Config) map[string]reflect.Val
 			if elem.Kind() == reflect.Struct {
 				row := reflect.Zero(elem)
 				if v.Kind() == reflect.Map {
-					if v.Len() == 1 {
+					if v.Len() > 1 {
+						t.Errorf("settingsConfigFields: map %q has %d entries; expected at most 1 for deterministic sampling", path, v.Len())
+					} else if v.Len() == 1 {
 						row = v.MapIndex(v.MapKeys()[0])
 					}
 					walk(row, path+"[*]")
@@ -246,12 +248,21 @@ func TestSettingsCoverageSchema(t *testing.T) {
 		}
 		claim(path, "exempt: "+reason)
 	}
-	// The per-model bounds editor has its own reachability and round-trip
-	// checks in TestModelSettingsLimits. Still reserve its exact paths here
-	// so a second owner or another unregistered field fails this audit.
-	claim("models[*].context_window", "models/common.add/model.contextWindow")
-	claim("models[*].max_output", "models/common.add/model.maxOutput")
 	seen := map[string]string{}
+	// Companion PR #519 adds per-model bounds controls; reserve their paths
+	// and control IDs separately so they are checked for duplicates without
+	// being counted as verified editor bindings in this branch.
+	reserved := map[string]string{
+		"models[*].context_window": "models/common.add/model.contextWindow",
+		"models[*].max_output":     "models/common.add/model.maxOutput",
+	}
+	for p, control := range reserved {
+		if prev, ok := seen[control]; ok {
+			t.Errorf("%s and %s reuse the same control %q", prev, p, control)
+		}
+		seen[control] = p
+		claim(p, "reserved: "+control)
+	}
 	for _, editor := range settingsEditorSpecs {
 		for _, field := range editor.fields {
 			if _, ok := catalog[field.label]; !ok {
@@ -270,7 +281,8 @@ func TestSettingsCoverageSchema(t *testing.T) {
 			t.Errorf("uncovered store.Config field %q: add its editor or document an explicit exemption", path)
 		}
 	}
-	t.Logf("%d persisted paths, %d editor bindings, %d compatibility exemptions", len(paths), len(owners)-len(settingsCoverageExceptions), len(settingsCoverageExceptions))
+	verifiedBindings := len(owners) - len(settingsCoverageExceptions) - len(reserved)
+	t.Logf("%d persisted paths, %d verified editor bindings, %d reserved companion bindings, %d compatibility exemptions", len(paths), verifiedBindings, len(reserved), len(settingsCoverageExceptions))
 }
 
 // Ignore static captions, summary rows and shortcuts. Radio groups and token
@@ -335,12 +347,12 @@ func (e settingsEditorSpec) check(t *testing.T, a *App, nodes []ui.AccessInfo, w
 			switch value.Kind() {
 			case reflect.String, reflect.Int, reflect.Int64:
 				if !value.IsZero() && n.Value != fmt.Sprint(value.Interface()) {
-					t.Errorf("%s (%s) does not show its configured value", field.path, field.label)
+					t.Errorf("%s (%s) value = %q, want %v", field.path, field.label, n.Value, value.Interface())
 				}
 			}
 		case ui.RoleSwitch, ui.RoleCheckBox:
 			if value.Kind() == reflect.Bool && n.Checked != value.Bool() {
-				t.Errorf("%s does not match its configured state", field.path)
+				t.Errorf("%s checked = %t, want %t", field.path, n.Checked, value.Bool())
 			}
 		}
 	}
