@@ -406,3 +406,40 @@ func TestModelProviderOrderGuards(t *testing.T) {
 		t.Fatal("unnamed provider could move away from position zero")
 	}
 }
+
+func TestProviderChangeIssueDistinguishesSettingsAliasesAndPoolDuplicates(t *testing.T) {
+	f := modelTestClient()
+	f.config.Config.Providers = []store.ProviderConfig{
+		{Name: "gateway", BaseURL: "https://gw.invalid", Protocol: store.ProtocolOpenAIChat},
+		{Name: "second", BaseURL: "https://second.invalid", Protocol: store.ProtocolOpenAIChat},
+	}
+	f.config.Config.Model = "gateway/alpha"
+	f.config.Config.Pools = nil
+	f.config.Config.Models = map[string]store.ModelSettings{
+		"second/beta": {MaxConcurrency: 2},
+	}
+	a := newTestApp(f)
+	a.drain()
+	if got := a.providerChangeIssue(f.config.Config.Providers[:1]); got != "" {
+		t.Fatalf("unused per-model setting blocked provider removal: %q", got)
+	}
+
+	a.cfg.work.Models = map[string]store.ModelSettings{
+		"alpha":         {MaxOutput: 1000},
+		"//alpha":       {MaxOutput: 2000},
+		"second/alpha":  {MaxOutput: 3000},
+		" second/alpha": {MaxOutput: 4000},
+	}
+	swapped := []store.ProviderConfig{f.config.Config.Providers[1], f.config.Config.Providers[0]}
+	if got := a.providerChangeIssue(swapped); got != "model.providerConflict" {
+		t.Fatalf("collapsing alias groups returned %q, want model.providerConflict", got)
+	}
+
+	a.cfg.work.Models = nil
+	a.cfg.work.Pools = map[string]store.PoolConfig{
+		"legacy": {Models: []string{"missing/id", "alpha", "second/alpha"}},
+	}
+	if got := a.providerChangeIssue(swapped); got != "model.providerConflict" {
+		t.Fatalf("leading invalid pool member masked duplicate: %q", got)
+	}
+}

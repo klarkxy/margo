@@ -167,6 +167,23 @@ func (a *App) editProvider(index int) {
 	a.bump()
 }
 
+func activeModelSelections(cfg store.Config) []string {
+	names := []string{cfg.Model}
+	for _, p := range cfg.Pools {
+		names = append(names, p.Models...)
+	}
+	for _, r := range cfg.Repos {
+		names = append(names, r.Model)
+	}
+	for _, r := range cfg.Routes {
+		names = append(names, r.Model)
+	}
+	for _, p := range cfg.People {
+		names = append(names, p.Model)
+	}
+	return names
+}
+
 // Removing a provider can also change the first provider. In particular,
 // a sole unnamed provider interprets vendor/id as an upstream ID. Never
 // let adding or removing a named provider silently reinterpret that ID.
@@ -178,7 +195,7 @@ func (a *App) providerChangeIssue(providers []store.ProviderConfig) string {
 		return "model.badProvider"
 	}
 	rejected := a.rejectedModels()
-	for _, ref := range configuredModelNames(before) {
+	for _, ref := range activeModelSelections(before) {
 		if ref == "" || store.IsPoolSyntax(ref) || store.ValidateModelSelection(before, ref) != nil {
 			continue
 		}
@@ -195,14 +212,42 @@ func (a *App) providerChangeIssue(providers []store.ProviderConfig) string {
 			}
 		}
 	}
+	// Group per-model settings by their post-change endpoint; block if two
+	// previously distinct endpoints would collapse into one (even if each
+	// already had aliases). Allow removing a provider that is only referenced
+	// by unused per-model settings, unless it would silently reinterpret onto
+	// an unnamed provider.
+	groups := make(map[string]string, len(before.Models))
 	for key := range before.Models {
-		if modelAliasExists(after, key, key) && !modelAliasExists(before, key, key) {
+		if key == "" || store.IsPoolSyntax(key) || store.ValidateModelSelection(before, key) != nil {
+			continue
+		}
+		if len(providers) == 0 || store.ValidateModelSelection(after, key) != nil {
+			continue
+		}
+		beforeEP := store.CanonicalModelEndpoint(before, key)
+		afterEP := store.CanonicalModelEndpoint(after, key)
+		if afterEP != beforeEP {
+			if name, _, _ := store.ParseModelSelection(key); name != "" {
+				return "model.providerInUse"
+			}
+		}
+		if prev, ok := groups[afterEP]; ok && prev != beforeEP {
 			return "model.providerConflict"
 		}
+		groups[afterEP] = beforeEP
 	}
 	for _, pool := range before.Pools {
-		if poolMembersIssue(after, pool.Models, nil) == "model.duplicateMember" {
-			return "model.providerConflict"
+		seen := make(map[string]bool, len(pool.Models))
+		for _, member := range pool.Models {
+			endpoint := store.CanonicalModelEndpoint(after, member)
+			if endpoint == "" {
+				continue
+			}
+			if seen[endpoint] {
+				return "model.providerConflict"
+			}
+			seen[endpoint] = true
 		}
 	}
 	return ""
