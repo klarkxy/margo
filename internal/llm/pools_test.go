@@ -89,6 +89,9 @@ func TestPoolValidateAndCandidateOrdering(t *testing.T) {
 	if !IsFailoverEligibleError(&StreamBreakerError{Drops: 3, Cause: &StreamClosedError{Truncated: true}}) {
 		t.Fatal("stream breaker error should be failover-eligible")
 	}
+	if !IsFailoverEligibleError(&TurnTimeoutError{Timeout: 10 * time.Minute}) {
+		t.Fatal("turn timeout error should be failover-eligible")
+	}
 	if IsFailoverEligibleError(context.Canceled) || IsFailoverEligibleError(context.DeadlineExceeded) {
 		t.Fatal("context cancellation/deadline must not fail over")
 	}
@@ -103,6 +106,7 @@ func TestIsTransientError(t *testing.T) {
 		&TransportError{Err: errors.New("reset")},
 		&StreamClosedError{},
 		&StreamIdleError{Idle: time.Second},
+		&TurnTimeoutError{Timeout: 10 * time.Minute},
 		&StreamError{Code: "408", Summary: "request timeout"},
 		&StreamError{Type: "408", Summary: "request timeout"},
 		&StreamError{Code: "rate_limit_exceeded", Summary: "rate limit"},
@@ -224,5 +228,25 @@ func TestJoinedStreamFailover(t *testing.T) {
 				t.Errorf("failover(%v)=%v, want %v", err, got, tc.want)
 			}
 		}
+	}
+}
+
+func TestTurnTimeoutErrorSemantics(t *testing.T) {
+	err := &TurnTimeoutError{Timeout: 10 * time.Minute, Elapsed: 10 * time.Minute, Retries: 2}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		t.Fatalf("TurnTimeoutError must not unwrap to context errors: %v", err)
+	}
+	if !IsTransientError(err) || !IsFailoverEligibleError(err) {
+		t.Fatalf("TurnTimeoutError must be transient and failover-eligible")
+	}
+	wrapped := fmt.Errorf("direction 1: %w", err)
+	if !IsTransientError(wrapped) || !IsFailoverEligibleError(wrapped) || errors.Is(wrapped, context.DeadlineExceeded) {
+		t.Fatalf("wrapped TurnTimeoutError lost classification: %v", wrapped)
+	}
+	if err.Error() != "model turn timed out after 10m0s" {
+		t.Fatalf("Error() = %q", err.Error())
+	}
+	if (&TurnTimeoutError{}).Error() != "model turn timed out" || (*TurnTimeoutError)(nil).Error() != "model turn timed out" {
+		t.Fatalf("zero/nil Error() mismatch")
 	}
 }

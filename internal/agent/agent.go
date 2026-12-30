@@ -69,7 +69,8 @@ type RunConfig struct {
 	SearchCheckpointText      string
 	WrapUpSignal              <-chan WrapUpHint
 	IdleTimeout               time.Duration
-	CanFailover               func() bool // Recheck availability before cutting short a slow retry.
+	TurnTimeout               time.Duration // Optional wall-time ceiling per logical model turn (0 = unbounded beyond ctx).
+	CanFailover               func() bool   // Recheck availability before cutting short a slow retry.
 	MaxConsecutiveStreamDrops int
 	RemainingTime             func() (remaining time.Duration, total time.Duration, ok bool)
 	History                   []llm.Message
@@ -475,7 +476,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		reqMsgCount := len(req.Messages)
 		streamObserver, _ := cfg.Observer.(StreamObserver)
 		reply, retryUsage, err := callWithRetries(ctx, streamClient, req, streamOptions{
-			observer: streamObserver, remainingTime: cfg.RemainingTime,
+			observer: streamObserver, remainingTime: cfg.RemainingTime, turnTimeout: cfg.TurnTimeout,
 			canFailover: cfg.CanFailover, first: fireFirstResp, event: onStreamEvent, retry: onStreamRetry,
 			failedUsage: onFailedUsage, logger: cfg.Logger, totalDrops: &stats.StreamDrops,
 			maxConsecutiveDrops: cfg.MaxConsecutiveStreamDrops, degradedEffortCap: &degradedEffortCap,

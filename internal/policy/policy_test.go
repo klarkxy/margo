@@ -1342,6 +1342,26 @@ func TestStreamBreakerErrorClassificationNoAutoRetryAndTripsBreaker(t *testing.T
 	}
 }
 
+func TestTurnTimeoutErrorClassification(t *testing.T) {
+	turnErr := &llm.TurnTimeoutError{Timeout: 10 * time.Minute, Elapsed: 10 * time.Minute, Retries: 1}
+	if errors.Is(turnErr, context.DeadlineExceeded) || errors.Is(turnErr, context.Canceled) {
+		t.Fatalf("TurnTimeoutError must not unwrap to context deadline/cancel: %v", turnErr)
+	}
+	if got := ClassifyError(turnErr); got != ErrClassProviderTransient {
+		t.Fatalf("ClassifyError(TurnTimeoutError) = %q, want %q", got, ErrClassProviderTransient)
+	}
+	incTurn := &review.IncompleteRetryableError{
+		FailedAgents: []string{"reviewer-d1"},
+		Cause:        turnErr,
+	}
+	if got := ClassifyError(incTurn); got != ErrClassProviderTransient {
+		t.Fatalf("ClassifyError(IncompleteRetryableError wrapping TurnTimeoutError) = %q, want %q", got, ErrClassProviderTransient)
+	}
+	if !Transient(ErrClassProviderTransient) || !TripsBreaker(ErrClassProviderTransient) {
+		t.Fatal("ErrClassProviderTransient must be transient and trip breaker")
+	}
+}
+
 func TestBreakerExponentialEscalationAndReset(t *testing.T) {
 	b := NewBreaker()
 	at := testNow

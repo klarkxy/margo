@@ -550,6 +550,7 @@ func runRecheckWithCheckpoint(
 	var retryErr error
 	baseToolset := toolset
 	streamBreakerRetry := false
+	var retryProgress workerRetryProgress
 	// Spend the existing format retry allowance before repeating a review.
 	// The final reply still goes through normal partial-result handling.
 	var required []source.PriorFinding
@@ -655,8 +656,12 @@ func runRecheckWithCheckpoint(
 				RetryFinish:     func(raw json.RawMessage) error { return validateRecheckReply(raw, required) },
 				OnReadPage:      fileReader.recordPage,
 				WrapUpSignal:    wrapUp.Signal(0),
-				OnStart:         func(cp *agent.TurnCheckpoint) { wrapUp.start(0, cp) },
+				OnStart: func(cp *agent.TurnCheckpoint) {
+					retryProgress.seed(cp)
+					wrapUp.start(0, cp)
+				},
 				OnToolResults: func(prior []llm.Message, calls []*llm.ToolUse, results []llm.Part) {
+					timing.markToolRound(&retryProgress)
 					fileReader.recordToolResults(prior, calls, results)
 					wrapUp.afterTools(0, timing.slowest)
 				},
@@ -665,6 +670,7 @@ func runRecheckWithCheckpoint(
 				ToolOutputCap: reviewToolOutputCap,
 				TurnOutputCap: reviewTurnOutputCap,
 				IdleTimeout:   slot.IdleTimeout,
+				TurnTimeout:   opts.TurnTimeout,
 				CanFailover:   opts.canFailover,
 				Logger:        logger,
 				Observer:      agentObserverInterface(obs),
@@ -785,7 +791,11 @@ func runRecheckWithCheckpoint(
 
 		tripped := opts.passTracker.recordFailure(slot.Name, "recheck", attemptErr)
 		delay, retry := shouldRetryWorkerInPass(ctx, opts, slot, attemptErr, report.Stats, attempt+1)
-		if tripped || !retry || timing.stalled(attemptErr, slot.IdleTimeout) {
+		stoppedByProgress := retryProgress.recordAttempt(attemptErr, timing.advanced)
+		if tripped || !retry || stoppedByProgress || timing.stalled(attemptErr, slot.IdleTimeout) {
+			if !tripped && !slot.spilled && isTransientEndpointFailure(attemptErr) {
+				gateLease.handoff()
+			}
 			finish(attemptErr)
 			return out
 		}

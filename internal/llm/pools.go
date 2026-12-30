@@ -83,6 +83,10 @@ func IsTransientError(err error) bool {
 	if errors.As(err, &idleErr) {
 		return true
 	}
+	var turnTimeoutErr *TurnTimeoutError
+	if errors.As(err, &turnTimeoutErr) {
+		return true
+	}
 	var streamErr *StreamError
 	if errors.As(err, &streamErr) {
 		return streamErr.Retryable()
@@ -103,7 +107,7 @@ func IsFailoverEligibleError(err error) bool {
 func hasFailoverCause(err error) bool {
 	for ; err != nil; err = errors.Unwrap(err) {
 		switch e := err.(type) {
-		case *StreamBreakerError, *HTTPError, *TransportError, *StreamClosedError, *StreamIdleError, *StreamProtocolError:
+		case *StreamBreakerError, *HTTPError, *TransportError, *StreamClosedError, *StreamIdleError, *StreamProtocolError, *TurnTimeoutError:
 			return true
 		case *StreamError:
 			if e.Retryable() {
