@@ -188,6 +188,7 @@ func (a *App) repoDetailFor(name string) {
 									dangerButton(a.T("common.remove"), func() {
 										if i < len(cfg.Repos) {
 											cfg.Repos = slices.Delete(cfg.Repos, i, i+1)
+											a.applyConfigEdits()
 											a.closeRepo()
 										}
 									})
@@ -267,6 +268,7 @@ func (a *App) repoDetailFor(name string) {
 							ids := store.RepoIndices(*cfg, name)
 							if len(ids) == 1 {
 								cfg.Repos = slices.Delete(cfg.Repos, ids[0], ids[0]+1)
+								a.applyConfigEdits()
 								a.closeRepo()
 							}
 						})

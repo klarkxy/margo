@@ -377,7 +377,7 @@ func (a *App) acceptTrial(t *reviewTrial) {
 		a.cfg.queued = nil
 		a.cfg.saveErr = ""
 		a.repos.rule.showPreview = false
-		a.toast(a.T("guide.added"))
+		a.applyConfigEdits()
 	}
 	t.open = false
 	a.bump()

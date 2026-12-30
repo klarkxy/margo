@@ -78,7 +78,7 @@ func TestProviderCleanupWarningRetryKeepsUnrelatedEdits(t *testing.T) {
 	a.cfg.work.Effort = "high"
 	tt := openTester(t, a.View, 1180, 760, ui.TesterOptions{})
 	settleFrames(tt)
-	if !tt.HasText(a.Tf("cleanup.failed", "staging")) || !tt.HasText(a.T("common.save")) {
+	if !tt.HasText(a.Tf("cleanup.failed", "staging")) || slices.Contains(tt.Texts(), a.T("common.save")) {
 		t.Fatal(tt.Texts())
 	}
 	f.retryErr = errors.New("private credential backend diagnostics")

@@ -75,7 +75,7 @@ func (a *App) formDialog(title string, open *bool, body func(), accept string, v
 				fillW,
 				s.MaxHeight(func() s.Length { return s.Px(min(540, max(200, size.Get().Height-190))) }),
 			)
-			a.dialogButtons(open, accept, valid, false, save)
+			a.dialogButtons(open, accept, valid, false, func() { a.changeSetting(save) })
 		})
 	})
 }

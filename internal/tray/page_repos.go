@@ -587,7 +587,7 @@ func (a *App) repoModals() {
 			cfg.Watch.IncludeForks = p.forks
 			p.discovery = false
 			p.tab = 1
-			a.bump()
+			a.applyConfigEdits()
 		}).Disabled(func() bool {
 			a.watch()
 			return slices.ContainsFunc(p.owners, func(owner string) bool { return !store.ValidOwner(owner) })
