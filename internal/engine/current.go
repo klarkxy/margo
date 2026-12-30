@@ -13,6 +13,8 @@ import (
 // RunStatus describes the current decision independently of paged history.
 // Attempts includes durable preflight failures and a matching live execution.
 type RunStatus struct {
+	Retry         int          `json:"retry,omitempty"`
+	RetryLimit    int          `json:"retry_limit,omitempty"`
 	RetryEligible *bool        `json:"retry_eligible,omitempty"` // Only set for a failed run.
 	State         string       `json:"state"`
 	Attempts      int          `json:"attempts"`
@@ -223,6 +225,9 @@ func (e *Engine) currentRun(pr *prState, v *PRView) *RunStatus {
 		(v.Head == "" || strings.EqualFold(a.Head, v.Head)) &&
 		(v.Request == nil || a.Trigger == requestTrigger(v.Request) && pr.running.attempt.RequestID == v.Request.ID && (v.Request.ID != "" || !a.StartedAt.Before(v.Request.RequestedAt))) {
 		s.State, s.Reason, s.Latest = "running", "", a
+		if a.Retry > 0 {
+			s.Retry, s.RetryLimit = a.Retry, policy.EffectiveMaxRetries(e.settings)
+		}
 		s.Attempts++
 		return s
 	}
@@ -305,6 +310,7 @@ func (e *Engine) currentRun(pr *prState, v *PRView) *RunStatus {
 			break
 		}
 		s.State = "retry"
+		s.Retry, s.RetryLimit = pr.decision.Retry, policy.EffectiveMaxRetries(e.settings)
 	case v.Action == policy.ActionRun || v.Action == policy.ActionWait:
 		s.State = "candidate"
 	}
@@ -334,7 +340,7 @@ func retryFromFailure(history []policy.AttemptSummary, v *PRView, id, explicitID
 	for i := len(history) - 1; i >= 0; i-- {
 		a := history[i]
 		if req := v.Request; req != nil {
-			if a.Trigger != policy.TriggerManual || (req.ID != "" && a.RequestID != req.ID) || (req.ID == "" && a.StartedAt.Before(req.RequestedAt)) {
+			if a.Trigger != requestTrigger(req) || (req.ID != "" && a.RequestID != req.ID) || (req.ID == "" && a.StartedAt.Before(req.RequestedAt)) {
 				continue
 			}
 		} else if a.Trigger != policy.TriggerWatch || !strings.EqualFold(a.Head, v.Head) {
