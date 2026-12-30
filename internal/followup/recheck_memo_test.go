@@ -469,7 +469,7 @@ func TestQueueRechecksBoundedConcurrencyAndEarlyStopOnCoreRateLimit(t *testing.T
 
 	var inFlight, maxInFlight atomic.Int32
 	var getPRCalls atomic.Int32
-	var triggerRateLimit atomic.Bool
+	var rateLimitOnGetPR atomic.Int32
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Date", now.Format(http.TimeFormat))
@@ -497,7 +497,7 @@ func TestQueueRechecksBoundedConcurrencyAndEarlyStopOnCoreRateLimit(t *testing.T
 				prNum*100, prNum*10, prNum*100+1, prNum*100, at, at)
 		case strings.HasPrefix(r.URL.Path, "/repos/o/r/pulls/"):
 			n := getPRCalls.Add(1)
-			if triggerRateLimit.Load() && n == 1 {
+			if target := rateLimitOnGetPR.Load(); target > 0 && n == target {
 				w.Header().Set("X-RateLimit-Remaining", "0")
 				w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(now.Add(10*time.Minute).Unix(), 10))
 				w.WriteHeader(http.StatusForbidden)
@@ -594,7 +594,7 @@ func TestQueueRechecksBoundedConcurrencyAndEarlyStopOnCoreRateLimit(t *testing.T
 	defer closeSched2()
 	var dispatched atomic.Int32
 	getPRCalls.Store(0)
-	triggerRateLimit.Store(true)
+	rateLimitOnGetPR.Store(1)
 	seedPendingInbox(t, st, server.URL, 9, "o/r", enabled, replies)
 
 	const maxConc = 2
@@ -662,6 +662,102 @@ func TestQueueRechecksBoundedConcurrencyAndEarlyStopOnCoreRateLimit(t *testing.T
 	}
 	if got := countJoinedErrors(err); got != 1 {
 		t.Fatalf("serial pass returned error count = %d, want 1 (err=%v)", got, err)
+	}
+
+	// Subtest 2d: Partial success before core rate-limit triggers commits already-fetched PRs
+	// while preserving unfetched/rate-limited PRs in b.Pending (serial and concurrent paths).
+	c4, closeSched4 := newRateLimitedClient(t)
+	defer closeSched4()
+	dispatched.Store(0)
+	getPRCalls.Store(0)
+	rateLimitOnGetPR.Store(3) // PRs 1 and 2 succeed; PR 3 triggers 403 core rate limit.
+	seedPendingInbox(t, st, server.URL, 9, "o/r", enabled, replies)
+	err = QueueRechecksWithOptions(ctx, st, book, c4, "me", "o/r", idx, now, QueueOptions{
+		MaxConcurrency: 1,
+		HeadSeq: func() uint64 {
+			dispatched.Add(1)
+			return 0
+		},
+	})
+	if err == nil {
+		t.Fatal("expected rate limit error in partial-success serial pass")
+	}
+	if got := dispatched.Load(); got != 3 {
+		t.Fatalf("partial-success serial pass dispatched %d/%d PR fetches, want 3", got, numPRs)
+	}
+	if got := getPRCalls.Load(); got != 3 {
+		t.Fatalf("partial-success serial pass HTTP getPRCalls = %d, want 3", got)
+	}
+	if got := countJoinedErrors(err); got != 1 {
+		t.Fatalf("partial-success serial pass error count = %d, want 1 (err=%v)", got, err)
+	}
+	b4, err := LoadInbox(st, server.URL, 9, "o/r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b4.Rechecks) != 2 {
+		t.Fatalf("partial-success serial pass committed %d rechecks, want 2", len(b4.Rechecks))
+	}
+	if len(b4.Pending) != numPRs-2 {
+		t.Fatalf("partial-success serial pass left %d pending replies, want %d", len(b4.Pending), numPRs-2)
+	}
+	for pr := 1; pr <= 2; pr++ {
+		replyID := int64(pr*100 + 1)
+		if _, ok := b4.Request(replyID); !ok {
+			t.Fatalf("PR #%d reply %d should be committed in b.Rechecks", pr, replyID)
+		}
+		if _, stillPending := b4.Pending[replyID]; stillPending {
+			t.Fatalf("PR #%d reply %d should be removed from b.Pending after commit", pr, replyID)
+		}
+	}
+	for pr := 3; pr <= numPRs; pr++ {
+		replyID := int64(pr*100 + 1)
+		if len(b4.Pending[replyID]) != 1 {
+			t.Fatalf("PR #%d reply %d should remain in b.Pending after rate limit", pr, replyID)
+		}
+	}
+
+	c5, closeSched5 := newRateLimitedClient(t)
+	defer closeSched5()
+	dispatched.Store(0)
+	getPRCalls.Store(0)
+	rateLimitOnGetPR.Store(3) // With MaxConcurrency: 2, at least 1 PR completes before GetPR #3 hits 403.
+	seedPendingInbox(t, st, server.URL, 9, "o/r", enabled, replies)
+	err = QueueRechecksWithOptions(ctx, st, book, c5, "me", "o/r", idx, now, QueueOptions{
+		MaxConcurrency: maxConc,
+		HeadSeq: func() uint64 {
+			dispatched.Add(1)
+			return 0
+		},
+	})
+	if err == nil {
+		t.Fatal("expected rate limit error in partial-success concurrent pass")
+	}
+	if got := dispatched.Load(); got < 3 || got > 2+maxConc {
+		t.Fatalf("partial-success concurrent pass dispatched %d/%d PR fetches, want in [3, %d]", got, numPRs, 2+maxConc)
+	}
+	if got := getPRCalls.Load(); got < 3 || got > 2+maxConc {
+		t.Fatalf("partial-success concurrent pass HTTP getPRCalls = %d, want in [3, %d]", got, 2+maxConc)
+	}
+	if got := countJoinedErrors(err); got < 1 || got > maxConc {
+		t.Fatalf("partial-success concurrent pass error count = %d, want in [1, %d] (err=%v)", got, maxConc, err)
+	}
+	b5, err := LoadInbox(st, server.URL, 9, "o/r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b5.Rechecks) < 1 || len(b5.Rechecks) > 2 {
+		t.Fatalf("partial-success concurrent pass committed %d rechecks, want in [1, 2]", len(b5.Rechecks))
+	}
+	if len(b5.Rechecks)+len(b5.Pending) != numPRs {
+		t.Fatalf("partial-success concurrent pass committed(%d)+pending(%d) = %d, want %d", len(b5.Rechecks), len(b5.Pending), len(b5.Rechecks)+len(b5.Pending), numPRs)
+	}
+	for _, q := range b5.Rechecks {
+		for _, tr := range q.Triggers {
+			if _, stillPending := b5.Pending[tr.CommentID]; stillPending {
+				t.Fatalf("committed reply %d should not remain in b.Pending", tr.CommentID)
+			}
+		}
 	}
 }
 
