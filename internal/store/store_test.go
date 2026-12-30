@@ -787,6 +787,52 @@ func TestEmergencyStopRequiresExactRevisionAndUnchangedSettings(t *testing.T) {
 	if _, err := SaveConfigAtRevision(partial, configRevision(broken)); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("stop based on a partial decode = %v", err)
 	}
+
+	// Preserving rules_migrated=true keeps empty watch.authors=[] blocking
+	// default review rules after reload.
+	migrated := `{"rules_migrated":true,"watch":{"authors":[],"owners":["@acme"],"auto_post":true},"repos":[{"name":"acme/app","watch":true}],"routes":[{"name":"default","authors":["MEMBER"],"action":"review"}]}`
+	if err := os.WriteFile(path, []byte(migrated), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, migratedRev, err := LoadConfigRevision()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(EffectiveRoutes(loaded)) != 0 {
+		t.Fatalf("expected empty effective routes before stop, got %+v", EffectiveRoutes(loaded))
+	}
+	stopMigrated := loaded
+	if !stopMigrated.DisableAllAutoPost() {
+		t.Fatal("expected auto_post to be disabled")
+	}
+	if _, err := SaveConfigAtRevision(stopMigrated, migratedRev); err != nil {
+		t.Fatalf("stop migrated config: %v", err)
+	}
+	reloaded, err := LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.AnyAutoPostEnabled() || len(EffectiveRoutes(reloaded)) != 0 {
+		t.Fatalf("reload after stop restored default rule or posting: auto=%v routes=%+v", reloaded.AnyAutoPostEnabled(), EffectiveRoutes(reloaded))
+	}
+
+	// Huge JSON numbers (beyond float64) in unknown fields must still block overwrite.
+	hugeUnknown := `{"rules_migrated":true,"model_selections_migrated":true,"watch":{"owners":["@acme"],"auto_post":true},"future_field":1e400}`
+	if err := os.WriteFile(path, []byte(hugeUnknown), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hugeCfg, hugeRev, err := LoadConfigRevision()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hugeStop := hugeCfg
+	hugeStop.DisableAllAutoPost()
+	if _, err := SaveConfigAtRevision(hugeStop, hugeRev); !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), "future_field") {
+		t.Fatalf("huge unknown number allowed overwrite: %v", err)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != hugeUnknown {
+		t.Fatalf("rejected stop modified huge unknown file: %q, %v", got, err)
+	}
 }
 
 func TestRevisionSaveRequiresLegacyRoleRepair(t *testing.T) {
