@@ -1550,4 +1550,47 @@ func TestConservativeFilterPassTrackerFailOpen(t *testing.T) {
 			t.Fatalf("unexpected result: findings=%d rechecks=%+v filter=%+v", len(res.Findings), res.Rechecks, res.FilterReport)
 		}
 	})
+
+	t.Run("keeps pre-headers idle retry even when failover backup exists", func(t *testing.T) {
+		input := testInput()
+		input.RepoDir = t.TempDir()
+		input.MainDir = input.RepoDir
+		if err := os.WriteFile(filepath.Join(input.RepoDir, "x.go"), []byte("fmt.Println(1)\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var calls atomic.Int32
+		client := &scriptedStreamer{fn: func(_ context.Context, _ llm.Request) ([]llm.Event, error) {
+			if calls.Add(1) == 1 {
+				return nil, &llm.StreamIdleError{Idle: time.Millisecond, BeforeHeaders: true}
+			}
+			return terminalEvents("", `{"analysis":[{"id":"f1","protected_category":"none","repo_grounded_contradiction":true,"ground":"keep","reasoning":"valid"}],"comment_ids":[]}`), nil
+		}}
+		artifacts := &Artifacts{Dir: t.TempDir()}
+		defer artifacts.Close()
+		inFindings := []finding.Finding{findingForTest("f1")}
+		opts := Options{
+			Input:              input,
+			Client:             client,
+			Model:              "model",
+			EndpointModel:      "gateway/model",
+			Language:           "en",
+			Pool:               NewWorkerPool(2),
+			IdleTimeout:        time.Millisecond,
+			FailoverIncomplete: true,
+			FailoverAvailable:  func() bool { return true },
+			Experiments:        Experiments{ConservativeFilter: true},
+			passTracker:        newPassEndpointTracker("gateway/model", func() bool { return true }),
+		}
+		common := BuildCommonWithBudget(input, "en", 128_000)
+		kept, rep, agentRep, runErr := runConservativeFilter(t.Context(), opts, common, nil, inFindings, nil, nil, artifacts, func(string, llm.Usage) {})
+		if runErr != nil {
+			t.Fatalf("unexpected error: %v", runErr)
+		}
+		if calls.Load() != 2 {
+			t.Fatalf("filter calls = %d, want 2 (must retry once on BeforeHeaders idle instead of failing open immediately)", calls.Load())
+		}
+		if len(kept) != 1 || rep.Error != "" || agentRep == nil || agentRep.Failed {
+			t.Fatalf("expected filter recovery on retry: kept=%+v rep=%+v agentRep=%+v", kept, rep, agentRep)
+		}
+	})
 }

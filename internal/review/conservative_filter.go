@@ -1128,9 +1128,10 @@ func runConservativeFilter(
 		TurnOutputCap:   reviewTurnOutputCap,
 		IdleTimeout:     slot.IdleTimeout,
 		TurnTimeout:     opts.TurnTimeout,
-		CanFailover:     opts.canFailover,
-		Logger:          logger,
-		Observer:        agentObserverInterface(obs),
+		// Omit CanFailover: conservative-filter is fail-open and never triggers
+		// runner failover, so it should keep its single retry on pre-headers idle.
+		Logger:   logger,
+		Observer: agentObserverInterface(obs),
 		OnLiveEvent: func(ev agent.LiveEvent) {
 			if ev.Kind == agent.LiveEventTurnDone {
 				opts.passTracker.recordSuccess(slot.Name)
