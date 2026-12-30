@@ -557,8 +557,8 @@ func ClientForModel(ctx context.Context, cfg store.Config, model string) (*Resol
 	if err := validateProviderCredentials(provider); err != nil {
 		return nil, err
 	}
-	modelSettings, _ := store.LookupModelSettings(cfg.Models, model, modelID)
-	explicitContextWindow, explicitMaxOutput := store.LookupModelLimits(cfg, model, modelID)
+	modelSettings := store.ResolveModelSettings(cfg, model)
+	explicitContextWindow, explicitMaxOutput := modelSettings.ContextWindow, modelSettings.MaxOutput
 	protocol := provider.Protocol
 	if modelSettings.Protocol != "" {
 		protocol = modelSettings.Protocol
