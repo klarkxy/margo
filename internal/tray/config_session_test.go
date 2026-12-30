@@ -98,8 +98,20 @@ func TestSwitchHoldsUnappliedEdits(t *testing.T) {
 	if f.called("save config") || a.cfg.work.Timeout != "30m" || !a.cfg.work.Logs.Debug {
 		t.Fatal("submitted old settings for a new account")
 	}
+	// Manually reverting all pending edits back to base must clear reconfirm/manualDraft.
+	a.changeSetting(func() {
+		a.cfg.work.Timeout = a.cfg.base.Timeout
+		a.cfg.work.Logs.Debug = a.cfg.base.Logs.Debug
+	})
+	if a.cfg.reconfirm || a.cfg.manualDraft || a.cfg.dirty() {
+		t.Fatalf("reverting edits back to base left reconfirm=%v manualDraft=%v dirty=%v", a.cfg.reconfirm, a.cfg.manualDraft, a.cfg.dirty())
+	}
+	// Re-dirty and verify discard also releases old settings.
+	a.cfg.work.Timeout = "30m"
+	a.cfg.reconfirm = true
+	a.cfg.manualDraft = true
 	a.cfg.discard()
-	if a.cfg.reconfirm || a.cfg.dirty() {
+	if a.cfg.reconfirm || a.cfg.manualDraft || a.cfg.dirty() {
 		t.Fatal("discard did not release old settings")
 	}
 }
@@ -253,8 +265,9 @@ func TestEmergencyStopClearsOldRollbackAndPinsRuleEditor(t *testing.T) {
 	f := sampleClient()
 	f.config.Config.Watch.AutoPost = true
 	f.config.Config.Watch.IncludeForks = false
-	autoTrue := true
-	f.config.Config.Routes = []store.RouteConfig{{Name: "post-rule", Action: store.RouteActionReview, AutoPost: &autoTrue}}
+	// Keep the saved route without AutoPost so prevBase.Routes == next.Routes
+	// across disablePosting, ensuring the stop-specific rule draft guard is exercised.
+	f.config.Config.Routes = []store.RouteConfig{{Name: "review-rule", Action: store.RouteActionReview}}
 	f.preview = api.WatchPreview{Login: "reviewer", RequiresConfirmation: true, InventoryVersion: "inv-1", UnknownCountsKnown: true}
 	a, tt := newWindow(t, f)
 	c := &orderedConfigClient{fakeClient: f, start: make(chan store.Config, 3), release: make(chan struct{})}
@@ -267,8 +280,10 @@ func TestEmergencyStopClearsOldRollbackAndPinsRuleEditor(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("emergency stop write did not start")
 	}
-	// Open the rule editor for the auto-post rule while stop is in flight.
+	// Open the rule editor and toggle AutoPost=true in its draft while stop is in flight.
 	a.editRule(0)
+	autoTrue := true
+	a.repos.rule.draft.AutoPost = &autoTrue
 	oldRev := a.repos.rule.rev
 	close(c.release)
 	settle(t, a, func() bool { return !a.isBusy("config.save") })

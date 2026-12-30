@@ -192,7 +192,6 @@ func restoreScope(dst *store.Config, src store.Config) {
 	dst.Watch.Who = saved.Watch.Who
 	dst.Repos = saved.Repos
 	dst.Routes = saved.Routes
-	dst.People = saved.People
 }
 
 func (a *App) confirmConfig() {

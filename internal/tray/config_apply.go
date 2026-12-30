@@ -105,14 +105,18 @@ func (a *App) settingInput(input *ui.TextInputElement, change func()) {
 func (a *App) applyConfigEdits() {
 	d := &a.cfg
 	defer a.bump()
-	if !d.loaded || a.exiting || d.manualDraft || d.pendingRevert {
+	if !d.loaded || a.exiting {
 		return
 	}
-	if d.reconfirm {
+	if d.reconfirm || d.manualDraft {
 		if d.dirty() {
 			return
 		}
 		d.reconfirm = false
+		d.manualDraft = false
+	}
+	if d.pendingRevert {
+		return
 	}
 	if a.isBusy("config.save") || a.isBusy("config.preview") {
 		d.queued = a.currentEdit()
