@@ -98,6 +98,7 @@ type ManagedProcess struct {
 	procHandle    windows.Handle
 	jobHandle     windows.Handle
 	terminated    bool
+	completed     bool
 	cleaned       bool
 	parentIOPipes []*os.File
 	stdoutPipe    *onceReadCloser
@@ -455,6 +456,12 @@ func startManaged(ctx context.Context, cmd *exec.Cmd, withStdoutPipe bool) (*Man
 		mp.ctxDone = make(chan struct{})
 		mp.ctxStop = context.AfterFunc(ctx, func() {
 			defer close(mp.ctxDone)
+			mp.mu.Lock()
+			done := mp.completed
+			mp.mu.Unlock()
+			if done {
+				return
+			}
 			mp.ctxCanceled.Store(true)
 			_ = mp.Terminate()
 			if mp.stdoutPipe != nil {
@@ -711,8 +718,21 @@ func (p *ManagedProcess) Wait() error {
 			ioTimedOut = true
 			_ = p.Terminate()
 			p.closeParentIOPipes()
-			ioErr = <-p.ioDone
+			// Give unblocked pipe copy goroutines a short grace period to drain,
+			// without hanging forever on a caller-supplied blocking io.Reader/Writer.
+			drain := time.NewTimer(min(p.waitDelay, 250*time.Millisecond))
+			select {
+			case ioErr = <-p.ioDone:
+				drain.Stop()
+			case <-drain.C:
+			}
 		}
+	}
+
+	if p.ctx == nil || p.ctx.Err() == nil {
+		p.mu.Lock()
+		p.completed = true
+		p.mu.Unlock()
 	}
 
 	if p.ctxStop != nil && !p.ctxStop() {

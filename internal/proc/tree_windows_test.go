@@ -502,6 +502,33 @@ func TestWindowsDegradedFallbackObservableAndBounded(t *testing.T) {
 	})
 }
 
+type neverEndingReader struct {
+	unblock chan struct{}
+}
+
+func (r *neverEndingReader) Read([]byte) (int, error) {
+	<-r.unblock
+	return 0, os.ErrClosed
+}
+
+func TestWindowsWaitDelayBoundsBlockingStdinReader(t *testing.T) {
+	unblock := make(chan struct{})
+	t.Cleanup(func() { close(unblock) })
+
+	cmd := commonHelperCmd(t.Context(), "echo")
+	cmd.Stdin = &neverEndingReader{unblock: unblock}
+	cmd.WaitDelay = 150 * time.Millisecond
+
+	start := time.Now()
+	err := Run(t.Context(), cmd)
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("Run with blocking Stdin reader took %v, expected bounded WaitDelay", elapsed)
+	}
+	if !errors.Is(err, exec.ErrWaitDelay) {
+		t.Fatalf("Run err = %v, want exec.ErrWaitDelay", err)
+	}
+}
+
 func TestWindowsInvalidStdioHandlesDoNotFailLaunch(t *testing.T) {
 	// Detached/GUI Windows processes can have 0 or INVALID_HANDLE_VALUE for stdio.
 	zeroFile := os.NewFile(0, "zero-stdin")

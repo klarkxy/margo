@@ -440,7 +440,11 @@ func (c *snapshotCache) publish(ctx context.Context, ancestor, sha, name string)
 	if err := c.Call(ctx, nil, nil, "branch", "fork", c.project, staging, from); err != nil {
 		return err
 	}
-	defer c.Call(ctx, nil, nil, "branch", "remove", c.project, staging)
+	defer func() {
+		rmCtx, rmCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = c.Call(rmCtx, nil, nil, "branch", "remove", c.project, staging)
+		rmCancel()
+	}()
 	if err := c.importTree(ctx, ancestor, sha, staging); err != nil {
 		return err
 	}

@@ -54,8 +54,9 @@ func Start(ctx context.Context, cmd *exec.Cmd) (*ManagedProcess, error) {
 		mp.ctxDone = make(chan struct{})
 		mp.ctxStop = context.AfterFunc(ctx, func() {
 			defer close(mp.ctxDone)
-			mp.ctxCanceled.Store(true)
-			_ = mp.Terminate()
+			if mp.terminateIfRunning() {
+				mp.ctxCanceled.Store(true)
+			}
 		})
 	}
 	return mp, nil
@@ -92,8 +93,9 @@ func StartStdoutPipe(ctx context.Context, cmd *exec.Cmd) (*ManagedProcess, io.Re
 		mp.ctxDone = make(chan struct{})
 		mp.ctxStop = context.AfterFunc(ctx, func() {
 			defer close(mp.ctxDone)
-			mp.ctxCanceled.Store(true)
-			_ = mp.Terminate()
+			if mp.terminateIfRunning() {
+				mp.ctxCanceled.Store(true)
+			}
 			_ = rc.Close()
 		})
 	}
@@ -119,6 +121,18 @@ func (p *ManagedProcess) Terminate() error {
 	return p.cmd.Process.Kill()
 }
 
+func (p *ManagedProcess) terminateIfRunning() bool {
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.waited || p.cmd == nil || p.cmd.Process == nil {
+		return false
+	}
+	return p.cmd.Process.Kill() == nil
+}
+
 // Wait waits for the subprocess to finish, joins cancellation cleanup, and
 // preserves the original context cancellation cause when applicable.
 func (p *ManagedProcess) Wait() error {
@@ -141,7 +155,7 @@ func (p *ManagedProcess) Wait() error {
 		_ = stdoutPipe.Close()
 	}
 
-	if p.ctx != nil && p.ctx.Err() != nil && (p.ctxCanceled.Load() || err != nil) {
+	if p.ctxCanceled.Load() && p.ctx != nil && p.ctx.Err() != nil {
 		ctxErr := p.ctx.Err()
 		if err != nil && !errors.Is(err, ctxErr) {
 			return fmt.Errorf("%w: %w", ctxErr, err)

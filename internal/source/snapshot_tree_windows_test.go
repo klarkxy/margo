@@ -179,10 +179,10 @@ func TestSyncSnapshotImportTreeCancelKillsOrphanAndReleasesLock(t *testing.T) {
 
 	assertImportChildDead(t, pid, h)
 
-	// Interrupted import must not have published any commit branch.
+	// Interrupted import must not have published any commit branch or leaked its staging branch.
 	for name := range f.trees {
-		if strings.HasPrefix(name, "c_") {
-			t.Fatalf("interrupted import published snapshot branch %q", name)
+		if strings.HasPrefix(name, "c_") || strings.HasPrefix(name, "tmp_") {
+			t.Fatalf("interrupted import left snapshot branch %q behind", name)
 		}
 	}
 
