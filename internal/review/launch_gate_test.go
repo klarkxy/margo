@@ -438,3 +438,66 @@ func TestNewLaunchGateForIdleBoundsHoldTimeout(t *testing.T) {
 		t.Fatalf("idle=5m hold=%v want %v", got, maxLaunchGateHoldTimeout)
 	}
 }
+
+func TestEffectiveLaunchGateHoldCapsAgainstBudgetAndDeadline(t *testing.T) {
+	if got := effectiveLaunchGateHold(context.Background(), 2*time.Minute); got != 2*time.Minute {
+		t.Fatalf("unbounded ctx hold=%v want 2m", got)
+	}
+
+	// Ample review timeBudget preserves the full 120s-180s hold.
+	ampleCtx, ampleCancel := context.WithCancelCause(t.Context())
+	defer ampleCancel(nil)
+	ampleBudget := newTimeBudget(t.Context(), 10*time.Minute, ampleCancel)
+	defer ampleBudget.close()
+	ampleCtx = context.WithValue(ampleCtx, budgetKey{}, ampleBudget)
+	if got := effectiveLaunchGateHold(ampleCtx, 3*time.Minute); got != 3*time.Minute {
+		t.Fatalf("ample budget hold=%v want 3m", got)
+	}
+
+	// Tight review timeBudget (90s) caps a 120s hold to <=45s so siblings retain headroom.
+	tightCtx, tightCancel := context.WithCancelCause(t.Context())
+	defer tightCancel(nil)
+	tightBudget := newTimeBudget(t.Context(), 90*time.Second, tightCancel)
+	defer tightBudget.close()
+	tightCtx = context.WithValue(tightCtx, budgetKey{}, tightBudget)
+	if got := effectiveLaunchGateHold(tightCtx, 2*time.Minute); got <= 40*time.Second || got > 45*time.Second {
+		t.Fatalf("tight budget hold=%v want (40s, 45s]", got)
+	}
+
+	// Tighter ctx.Deadline overrides a looser timeBudget.
+	dlCtx, dlCancel := context.WithTimeout(ampleCtx, 60*time.Second)
+	defer dlCancel()
+	if got := effectiveLaunchGateHold(dlCtx, 2*time.Minute); got <= 25*time.Second || got > 30*time.Second {
+		t.Fatalf("tight deadline hold=%v want (25s, 30s]", got)
+	}
+
+	// Fired/exhausted budget yields 0 so arm() opens immediately.
+	tightBudget.fire()
+	if got := effectiveLaunchGateHold(tightCtx, 2*time.Minute); got != 0 {
+		t.Fatalf("exhausted budget hold=%v want 0", got)
+	}
+}
+
+func TestLaunchGateTightDeadlineReleasesBeforeExhaustion(t *testing.T) {
+	gate := newLaunchGateWithTimeout(time.Minute)
+	leaderCtx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	rel, err := gate.Acquire(leaderCtx)
+	if err != nil {
+		t.Fatalf("leader Acquire failed: %v", err)
+	}
+	defer rel()
+
+	siblingCtx, siblingCancel := context.WithTimeout(context.Background(), time.Second)
+	defer siblingCancel()
+	sibRel, err := gate.Acquire(siblingCtx)
+	if err != nil {
+		t.Fatalf("sibling Acquire failed: %v", err)
+	}
+	sibRel()
+	if elapsed := time.Since(start); elapsed >= 115*time.Millisecond {
+		t.Fatalf("sibling waited %v, expected release before leader's 120ms deadline", elapsed)
+	}
+}
