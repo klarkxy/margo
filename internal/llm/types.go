@@ -174,6 +174,7 @@ type HTTPError struct {
 	RetryAfterAt time.Time
 
 	chatCacheKeyRejected        bool
+	chatCacheKeyUnsupported     bool
 	chatReasoningEffortRejected bool
 	responsesReasoningRejected  bool
 	anthropicThinkingRejected   bool
@@ -280,7 +281,7 @@ func (e *HTTPError) Retryable() bool {
 	if e == nil || e.IsQuotaExhausted() {
 		return false
 	}
-	return e.StatusCode == 429 || e.StatusCode >= 500
+	return e.StatusCode == 408 || e.StatusCode == 429 || e.StatusCode >= 500
 }
 
 // RequestError is a permanent failure to send a model request, such as
@@ -334,8 +335,9 @@ func (e *StreamClosedError) Unwrap() error { return e.Err }
 // endpoint. It is non-transient for same-endpoint retries, but remains
 // failover-eligible so a pool with healthy backup endpoints can switch over.
 type StreamBreakerError struct {
-	Drops int
-	Cause error
+	Drops      int
+	FailedTime time.Duration // Time spent in failed requests this turn, excluding backoff.
+	Cause      error
 }
 
 func (e *StreamBreakerError) Error() string {
@@ -409,7 +411,7 @@ func (e *StreamError) Retryable() bool {
 		case "server_error", "api_error", "overloaded_error", "internal_error",
 			"service_unavailable", "rate_limit_exceeded", "rate_limit_error", "rate_limit",
 			"timeout", "bad_gateway", "gateway_timeout", "stream_error",
-			"500", "502", "503", "504", "429":
+			"500", "502", "503", "504", "429", "408":
 			return true
 		}
 	}

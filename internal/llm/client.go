@@ -305,6 +305,7 @@ func classifyHTTPFieldRejection(e *HTTPError, protocol string, rawBody []byte) {
 	switch protocol {
 	case ProtocolOpenAIChat:
 		e.chatCacheKeyRejected = strings.Contains(lowerBody, "prompt_cache_key") || fieldRejectedError(rawBody, "prompt_cache_key")
+		e.chatCacheKeyUnsupported = isUnsupportedFieldError(rawBody, lowerBody, "prompt_cache_key")
 		e.chatReasoningEffortRejected = isUnsupportedFieldError(rawBody, lowerBody, "reasoning_effort")
 	case ProtocolOpenAIResponses:
 		if !strings.Contains(lowerBody, "encrypted_content") && !strings.Contains(lowerBody, "include") {

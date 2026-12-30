@@ -2,12 +2,15 @@ package tray
 
 import (
 	"context"
+	"errors"
 	"io"
+	"net"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/review"
 )
 
@@ -22,6 +25,7 @@ type streamSnapshot struct {
 	worker                      review.LiveWorker
 	entries                     []streamEntry
 	connected, ended, truncated bool
+	reconnecting                int
 	err                         error
 	revision                    uint64
 }
@@ -73,21 +77,86 @@ func (app *App) openWorkerStream(pr string, worker review.LiveWorker) {
 	app.workerFeed = feed
 	app.mu.Unlock()
 	app.requestRedraw()
-	go func() {
-		defer cancel()
-		err := app.client.StreamWorker(ctx, worker.ID, func(packet review.LiveStreamPacket) {
+	go app.followWorker(ctx, feed, worker)
+}
+
+const maxWorkerReconnects = 3
+
+func retryWorkerRead(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, errStreamChanged) {
+		return false
+	}
+	var response *api.Error
+	if errors.As(err, &response) {
+		return response.Status == 408 || response.Status == 429 || response.Status >= 500 && response.Status <= 599
+	}
+	var network net.Error
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.As(err, &network)
+}
+
+func (app *App) followWorker(ctx context.Context, feed *workerFeed, worker review.LiveWorker) {
+	defer feed.cancel()
+	var err error
+	for reconnect := 0; ; reconnect++ {
+		if reconnect > 0 {
+			feed.mu.Lock()
+			feed.connected = false
+			feed.reconnecting = reconnect
+			feed.mu.Unlock()
+			app.requestRedraw()
+			timer := time.NewTimer((1 << uint(reconnect-1)) * 500 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			if app.activeWorkerFeed() != feed || !app.currentAccount(feed.epoch) {
+				return
+			}
+		}
+		expectReplay := reconnect > 0
+		var staging *workerFeed
+		var replayTarget uint64
+		err = app.client.StreamWorker(ctx, worker.ID, func(packet review.LiveStreamPacket) {
 			feed.mu.Lock()
 			defer feed.mu.Unlock()
 			if ctx.Err() != nil || feed.ended {
 				return
 			}
-			if meta := packet.Worker; meta != nil && (meta.ID != worker.ID || meta.AttemptID != worker.AttemptID ||
-				meta.PR != "" && !strings.EqualFold(meta.PR, pr)) {
+			meta := packet.Worker
+			if expectReplay && (packet.Op != "worker" || meta == nil) ||
+				meta != nil && (meta.ID != worker.ID || meta.AttemptID != worker.AttemptID || meta.PR != "" && !strings.EqualFold(meta.PR, feed.pr)) {
 				feed.err = errStreamChanged
-				cancel()
+				feed.reconnecting = 0
+				feed.cancel()
 				return
 			}
-			feed.apply(packet)
+			if expectReplay {
+				expectReplay = false
+				staging = &workerFeed{streamSnapshot: streamSnapshot{worker: *meta}}
+				replayTarget = max(meta.EventCount, feed.lastSeq)
+			}
+			if staging != nil {
+				staging.apply(packet)
+				replayDone := staging.lastSeq >= replayTarget ||
+					packet.Op == "eof" || packet.Op == "append" || packet.Op == "truncate_turn" ||
+					(packet.Op == "worker" && staging.revision > 1)
+				if !replayDone {
+					return
+				}
+				feed.worker = staging.worker
+				feed.entries = staging.entries
+				feed.lastSeq = staging.lastSeq
+				feed.truncated = staging.truncated
+				feed.connected = true
+				feed.ended = staging.ended
+				feed.reconnecting = 0
+				feed.revision++
+				staging = nil
+			} else {
+				feed.apply(packet)
+			}
 			if feed.redraw == nil {
 				feed.redraw = time.AfterFunc(90*time.Millisecond, func() {
 					feed.mu.Lock()
@@ -104,17 +173,24 @@ func (app *App) openWorkerStream(pr string, worker review.LiveWorker) {
 			feed.redraw.Stop()
 			feed.redraw = nil
 		}
-		if feed.err == nil && !feed.ended {
-			if err == nil {
-				err = io.ErrUnexpectedEOF
-			}
-			feed.err = err
-		}
+		finished := feed.ended || feed.err != nil || ctx.Err() != nil
 		feed.mu.Unlock()
-		if app.activeWorkerFeed() == feed {
-			app.requestRedraw()
+		if err == nil && !finished {
+			err = io.ErrUnexpectedEOF
 		}
-	}()
+		if finished || reconnect >= maxWorkerReconnects || !retryWorkerRead(err) {
+			break
+		}
+	}
+	feed.mu.Lock()
+	feed.reconnecting = 0
+	if feed.err == nil && !feed.ended {
+		feed.err = err
+	}
+	feed.mu.Unlock()
+	if app.activeWorkerFeed() == feed {
+		app.requestRedraw()
+	}
 }
 
 func (feed *workerFeed) snapshot() streamSnapshot {

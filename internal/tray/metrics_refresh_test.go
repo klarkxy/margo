@@ -59,7 +59,7 @@ func TestMetricsRefreshKeepsSuccessfulTimeAndRespectsRange(t *testing.T) {
 	}
 	refresh()
 	first := a.snap.metricsAt
-	if first.IsZero() || !tt.HasText("90.0%") || !tt.HasText("91.2%") {
+	if first.IsZero() || !tt.HasText("90.0%") || !tt.HasText("91.2%") || !tt.HasText(a.T("usage.rate")) || !tt.HasText("4.2%") {
 		t.Fatalf("missing weighted cache percentage or group: %v", tt.Texts())
 	}
 	f.metricsErr = errors.New("metrics unreachable")

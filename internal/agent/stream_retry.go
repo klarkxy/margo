@@ -96,6 +96,7 @@ func isEmptyOrTruncatedStreamDrop(ctx context.Context, err error, attemptUsage l
 }
 
 type streamOptions struct {
+	keepEffort          bool
 	canFailover         func() bool
 	first               func()
 	event               func(llm.Event)
@@ -169,7 +170,10 @@ func callWithRetries(ctx context.Context, client Streamer, req llm.Request, opts
 			if opts.totalDrops != nil {
 				*opts.totalDrops++
 			}
-			nextEffort := stepDownEffort(req.Effort)
+			nextEffort := req.Effort
+			if !opts.keepEffort {
+				nextEffort = stepDownEffort(req.Effort)
+			}
 			log(opts.logger, "stream_drop", map[string]any{
 				"attempt":           attempt + 1,
 				"consecutive_drops": drops,
@@ -181,7 +185,7 @@ func callWithRetries(ctx context.Context, client Streamer, req llm.Request, opts
 			// An early stop after repeated slow drops must also prevent
 			// replaying the entire job on the same endpoint.
 			if drops >= maxConsecutiveDrops || (slow && drops >= 2) {
-				return streamReply{}, failedUsage, &llm.StreamBreakerError{Drops: drops, Cause: last}
+				return streamReply{}, failedUsage, &llm.StreamBreakerError{Drops: drops, FailedTime: failedTime, Cause: last}
 			}
 			if nextEffort != req.Effort {
 				if nextEffort == "low" && capEffortToLow(origEffort) == "low" && strings.ToLower(strings.TrimSpace(origEffort)) != "low" {

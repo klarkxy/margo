@@ -6,26 +6,65 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strconv"
+	"strings"
 )
 
 // ConfigVersion describes the on-disk format, independently of the revision
 // used for optimistic locking and the service API version.
 const ConfigVersion = 1
 
-// ConfigFileVersion returns zero only for an unversioned document. In
-// particular an explicit null or zero must never select legacy defaults.
+// ConfigFileVersion returns zero only for an unversioned document. Explicit
+// null, zero, unsupported values, or duplicate config_version keys are rejected.
 func ConfigFileVersion(data []byte) (int, error) {
-	var h struct {
-		Version json.RawMessage `json:"config_version"`
+	if !json.Valid(data) {
+		var sink any
+		return 0, json.Unmarshal(data, &sink)
 	}
-	if err := json.Unmarshal(data, &h); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	tok, err := dec.Token()
+	if err != nil {
 		return 0, err
 	}
-	if h.Version == nil {
+	if tok == nil {
 		return 0, nil
 	}
-	if string(h.Version) != strconv.Itoa(ConfigVersion) {
+	if tok != json.Delim('{') {
+		var obj map[string]json.RawMessage
+		return 0, json.Unmarshal(data, &obj)
+	}
+	seen := false
+	var versionRaw []byte
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return 0, err
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return 0, fmt.Errorf("%w: invalid config object key", ErrInvalidConfig)
+		}
+		var rawVal json.RawMessage
+		if err := dec.Decode(&rawVal); err != nil {
+			return 0, err
+		}
+		if strings.EqualFold(key, "config_version") {
+			if seen {
+				return 0, fmt.Errorf("%w: duplicate config_version field", ErrInvalidConfig)
+			}
+			seen = true
+			versionRaw = bytes.TrimSpace(rawVal)
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return 0, err
+	}
+	if !seen {
+		return 0, nil
+	}
+	if string(versionRaw) != strconv.Itoa(ConfigVersion) {
 		return 0, fmt.Errorf("%w: unsupported config_version (expected %d)", ErrInvalidConfig, ConfigVersion)
 	}
 	return ConfigVersion, nil
@@ -36,11 +75,6 @@ func ConfigFileVersion(data []byte) (int, error) {
 // max_retries: 0 and durations such as "0s" all carry distinct meanings.
 func encodeConfigFile(cfg Config) ([]byte, error) {
 	if cfg.Watch.Who != "" || cfg.Watch.Authors != nil {
-		// A stop-only write can preserve malformed legacy selectors for
-		// repair. Never turn them into valid rules as a side effect.
-		if len(ConfigIssues(cfg)) != 0 {
-			return encodeConfigData(configOnDisk{Config: &cfg, ModelSelectionsMigrated: true})
-		}
 		cfg.Routes = EffectiveRoutes(cfg)
 		cfg.Watch.Who, cfg.Watch.Authors = "", nil
 	}
@@ -125,7 +159,29 @@ func ConfigBackupPath(path, revision string) string {
 	return path + ".pre-v" + strconv.Itoa(ConfigVersion) + "." + revision + ".bak"
 }
 
-func backupLegacyConfig(path string, raw []byte, revision string) error {
+var testAfterLegacyBackup func()
+
+func sameFilePath(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	ai, aerr := os.Stat(a)
+	bi, berr := os.Stat(b)
+	if aerr == nil && berr == nil && os.SameFile(ai, bi) {
+		return true
+	}
+	absA, errA := filepath.Abs(a)
+	absB, errB := filepath.Abs(b)
+	if errA == nil && errB == nil {
+		if runtime.GOOS == "windows" {
+			return strings.EqualFold(filepath.Clean(absA), filepath.Clean(absB))
+		}
+		return filepath.Clean(absA) == filepath.Clean(absB)
+	}
+	return filepath.Clean(a) == filepath.Clean(b)
+}
+
+func backupLegacyConfig(path, target string, raw []byte, revision string) error {
 	version, err := ConfigFileVersion(raw)
 	if errors.Is(err, ErrInvalidConfig) {
 		return err
@@ -136,10 +192,16 @@ func backupLegacyConfig(path string, raw []byte, revision string) error {
 		return nil
 	}
 	name := ConfigBackupPath(path, revision)
+	if sameFilePath(name, target) {
+		return fmt.Errorf("%w: refusing to overwrite legacy backup %s through %s; copy the backup before saving", ErrInvalidConfig, name, path)
+	}
 	file, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if errors.Is(err, os.ErrExist) {
 		if info, statErr := os.Lstat(name); statErr == nil && info.Mode().IsRegular() {
 			if prev, readErr := os.ReadFile(name); readErr == nil && bytes.Equal(prev, raw) {
+				if testAfterLegacyBackup != nil {
+					testAfterLegacyBackup()
+				}
 				return nil
 			}
 		}
@@ -157,6 +219,9 @@ func backupLegacyConfig(path string, raw []byte, revision string) error {
 	if err != nil {
 		_ = os.Remove(name)
 		return fmt.Errorf("back up configuration: %w", err)
+	}
+	if testAfterLegacyBackup != nil {
+		testAfterLegacyBackup()
 	}
 	return nil
 }
