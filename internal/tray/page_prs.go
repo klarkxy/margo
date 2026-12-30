@@ -61,6 +61,10 @@ type manualForm struct {
 	params                                state.ReviewParams
 }
 
+func (m manualForm) hasAdvancedParams() bool {
+	return m.params.Plan != "" || m.params.Intensity != "" || m.params.FSBackend != ""
+}
+
 type reviewDialog struct {
 	draftHead, findingID                              string
 	detail                                            *prDetails

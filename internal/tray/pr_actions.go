@@ -110,6 +110,7 @@ func (a *App) reviewAgain(it PRItem) {
 			m.params.Fresh = false
 		}
 	}
+	m.advanced = m.hasAdvancedParams()
 	a.prs.manual = m
 	a.bump()
 }
@@ -126,7 +127,12 @@ func (a *App) manualDialog() {
 	m := &a.prs.manual
 	openSig := bindSignal(a, &m.open)
 	ui.Watch(openSig.Get, func(v, prev bool) {
-		if !v && prev && m.open {
+		if v && !prev {
+			if want := m.hasAdvancedParams(); m.advanced != want {
+				m.advanced = want
+				a.bump()
+			}
+		} else if !v && prev && m.open {
 			m.open = false
 			a.bump()
 		}
@@ -159,7 +165,6 @@ func (a *App) manualDialog() {
 
 	size := ui.Current().Size()
 	ui.Dialog(openSig, func(panel ui.Element) {
-		m.advanced = m.params.Plan != "" || m.params.Intensity != "" || m.params.FSBackend != ""
 		panel.Style(
 			s.MaxWidth(func() s.Length { return s.Px(min(max(320, size.Get().Width-48), 560)) }),
 			s.MaxHeight(func() s.Length { return s.Px(max(280, size.Get().Height-48)) }),
@@ -222,7 +227,7 @@ func (a *App) manualDialog() {
 					effortField(a, &m.params.Effort, a.cfg.base.Effort)
 					optText(a, "manual.timeout", a.T("field.timeout"), a.T("pr.timeoutHint"), &m.params.Timeout, "")
 					ui.Show(func() bool { a.watch(); return !validManualTimeout(m.params.Timeout) }, func() {
-						ui.Text(a.T("pr.timeoutHint")).Style(fillW, s.TextColor(colDangerInk))
+						ui.Text(a.T("pr.timeoutInvalid")).Style(fillW, s.TextColor(colDangerInk))
 					})
 					cuiChoice.Check(a.T("pr.full"), fullSig).OnChange(func() {
 						m.params.Full = fullSig.Peek()
@@ -233,8 +238,8 @@ func (a *App) manualDialog() {
 						a.bump()
 					})
 					a.collapsible("manual-options", a.T("set.advanced"), &m.advanced, func() {
-						intensityField(a, &m.params.Intensity, a.cfg.base.Intensity)
-						planField(a, &m.params.Plan, a.cfg.base.Plan)
+						intensityField(a, &m.params.Intensity, "")
+						planField(a, &m.params.Plan, "")
 						optChoice(a, a.T("set.backend"), "", &m.params.FSBackend, a.choices("local", "git-tree", "layerfs"), fallback(a.cfg.base.FS.Backend, "local"))
 					})
 				})
@@ -269,11 +274,21 @@ func (a *App) manualDialog() {
 }
 
 func validManualTimeout(s string) bool {
-	if strings.TrimSpace(s) == "" {
+	raw := strings.TrimSpace(s)
+	if raw == "" {
 		return true
 	}
-	d, err := time.ParseDuration(strings.TrimSpace(s))
+	d, err := time.ParseDuration(raw)
 	return err == nil && d >= 0
+}
+
+func validPositiveTimeout(s string) bool {
+	raw := strings.TrimSpace(s)
+	if raw == "" {
+		return true
+	}
+	d, err := time.ParseDuration(raw)
+	return err == nil && d > 0
 }
 
 func (a *App) askReview(it PRItem, action string) {
@@ -625,9 +640,10 @@ func init() {
 
 func init() {
 	register(map[string]msg{
-		"pr.timeoutHint":  {"留空沿用配置，15m 表示 15 分钟，0s 取消本次审查时限。后台任务总时限仍生效。", "Leave blank to inherit, use 15m for 15 minutes or 0s for no active review limit. The job deadline still applies.", "空欄は既定値、15m は15分、0s は今回のレビュー時間制限を解除します。ジョブの期限は有効です。"},
-		"pr.retryLocal":   {"这次重试会生成本地草稿，发布需另行确认。", "This retry creates a local draft. Publishing requires confirmation.", "再試行の結果は下書きに保存され、公開には確認が必要です。"},
-		"pr.batchWarning": {"批量重试遵循监控规则，符合自动发布条件的结果会直接发到 GitHub。", "Batch retries follow watch rules. Eligible reviews will be published to GitHub automatically.", "一括再試行では監視ルールに従い、対象のレビューは GitHub に自動公開されます。"},
+		"pr.timeoutHint":    {"留空沿用配置，15m 表示 15 分钟，0s 取消本次审查时限。后台任务总时限仍生效。", "Leave blank to inherit, use 15m for 15 minutes or 0s for no active review limit. The job deadline still applies.", "空欄は既定値、15m は15分、0s は今回のレビュー時間制限を解除します。ジョブの期限は有効です。"},
+		"pr.timeoutInvalid": {"请输入有效时长（例如 15m），或输入 0s 取消本次审查时限。", "Enter a valid duration such as 15m, or 0s for no active review limit.", "15m などの有効な時間、または制限解除の 0s を入力してください。"},
+		"pr.retryLocal":     {"这次重试会生成本地草稿，发布需另行确认。", "This retry creates a local draft. Publishing requires confirmation.", "再試行の結果は下書きに保存され、公開には確認が必要です。"},
+		"pr.batchWarning":   {"批量重试遵循监控规则，符合自动发布条件的结果会直接发到 GitHub。", "Batch retries follow watch rules. Eligible reviews will be published to GitHub automatically.", "一括再試行では監視ルールに従い、対象のレビューは GitHub に自動公開されます。"},
 	})
 }
 

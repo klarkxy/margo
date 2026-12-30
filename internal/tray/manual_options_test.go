@@ -52,24 +52,66 @@ func TestManualReviewOptions(t *testing.T) {
 	clickField(ui.RolePopUpButton, "field.plan")
 	click(t, tt, a.T("opt.survey"))
 	clickField(ui.RolePopUpButton, "set.backend")
-	click(t, tt, "git-tree")
+	click(t, tt, a.T("opt.git-tree"))
 	submit()
 	want := state.ReviewParams{Intensity: "heavy", Plan: "survey", FSBackend: "git-tree", Timeout: "0s"}
 	if len(f.requests) != 1 || f.requests[0] != want || a.cfg.dirty() {
 		t.Fatalf("unexpected manual review: %+v", f.requests)
 	}
 
-	// Suggestions can prefill options without going through a retry.
+	// Expanding advanced options with no prefilled params persists across refreshes,
+	// and default intensity/plan show generic "follow config" rather than global values.
+	a.prs.manual = manualForm{open: true}
+	syncFrame(a, tt)
+	settleFrames(tt)
+	click(t, tt, a.T("set.advanced"))
+	a.bump()
+	syncFrame(a, tt)
+	if !a.prs.manual.advanced || !tt.HasText(a.T("set.backend")) {
+		t.Fatal("manually expanded advanced options collapsed on refresh")
+	}
+	a.prs.manual.open = false
+	syncFrame(a, tt)
+
+	// Suggestions can prefill options without going through a retry, and
+	// manually collapsing advanced options stays collapsed across refreshes.
 	a.prs.manual = manualForm{open: true, repo: "example/cli", number: "12",
 		params: state.ReviewParams{Intensity: "heavy", FollowAutoPost: true}}
 	syncFrame(a, tt)
 	settleFrames(tt)
-	if !tt.HasText(a.T("opt.heavy")) {
+	if !a.prs.manual.advanced || !tt.HasText(a.T("opt.heavy")) {
 		t.Fatal("prefilled review intensity hidden")
+	}
+	click(t, tt, a.T("set.advanced"))
+	a.bump()
+	syncFrame(a, tt)
+	if a.prs.manual.advanced {
+		t.Fatal("manually collapsed advanced options re-expanded on refresh")
 	}
 	submit()
 	if len(f.requests) != 2 || f.requests[1] != (state.ReviewParams{Intensity: "heavy"}) {
 		t.Fatalf("expected inherited timeout and manual publication: %+v", f.requests)
+	}
+
+	// Plan and FSBackend prefill also auto-expand advanced options.
+	for _, params := range []state.ReviewParams{{Plan: "groups"}, {FSBackend: "layerfs"}} {
+		a.prs.manual = manualForm{open: true, repo: "example/cli", number: "12", params: params}
+		syncFrame(a, tt)
+		settleFrames(tt)
+		if !a.prs.manual.advanced || !tt.HasText(a.T("set.backend")) {
+			t.Fatalf("advanced options did not expand for %+v", params)
+		}
+		a.prs.manual.open = false
+		syncFrame(a, tt)
+	}
+}
+
+func TestManualReviewBackendOptionsRegisteredInAllLanguages(t *testing.T) {
+	for _, key := range []string{"opt.local", "opt.git-tree", "opt.layerfs", "pr.timeoutInvalid"} {
+		m, ok := catalog[key]
+		if !ok || m.zh == "" || m.en == "" || m.ja == "" {
+			t.Fatalf("missing three-language catalog entry for %q: %+v", key, m)
+		}
 	}
 }
 
