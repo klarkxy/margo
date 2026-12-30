@@ -124,8 +124,7 @@ func (opts Options) surveyCache(warm bool, stats agent.Stats, usage llm.Usage) p
 	if warm && stats.Turns >= 1 && stats.StreamDrops == 0 && !stats.Failed &&
 		stats.StopReason != agent.StopReasonContextWindow &&
 		usage.CacheRead > 0 && usage.CacheHitRate() >= handoffMinPlannerHitRate {
-		prompt := usage.CacheRead + usage.UncachedInput + usage.CacheWrite
-		p.verifiedInput = (prompt + stats.Turns - 1) / stats.Turns
+		p.verifiedInput = usage.CacheRead + usage.UncachedInput + usage.CacheWrite
 	}
 	return p
 }
