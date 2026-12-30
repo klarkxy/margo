@@ -38,6 +38,10 @@ func toolDefs() []llm.ToolDef {
 		return llm.ToolDef{Name: name, Description: desc, Schema: json.RawMessage(schema)}
 	}
 	return []llm.ToolDef{
+		def("read_guide",
+			"Read built-in Margo behavior guides for one or more topics before explaining internal behavior, predicting side effects, or warning about configuration risks.",
+			readGuideSchema()),
+
 		def("get_status",
 			"Read Margo service status, readiness, pause state, concurrency, active alerts, watch quotas, GitHub account status, and configured providers/models (no secrets).",
 			`{"type":"object","properties":{}}`),
@@ -267,6 +271,9 @@ func errOutcome(err error) toolOutcome {
 }
 
 func (s *toolSession) executeTool(ctx context.Context, msgID, toolID, name string, rawArgs json.RawMessage) toolOutcome {
+	if name == "read_guide" {
+		return toolReadGuide(rawArgs)
+	}
 	if s.backend == nil {
 		return errOutcome(fmt.Errorf("assistant backend is unavailable"))
 	}
