@@ -16,10 +16,15 @@ import (
 func (a *App) dialogButtons(open *bool, label string, enabled func() bool, danger bool, onConfirm func()) {
 	ui.Row().Style(fillW, s.Justify(s.End), s.Align(s.Center), s.Gap(sp2), s.Margin(sp2, 0, 0, 0)).Children(func() {
 		ghostButton(a.T("common.cancel"), func() {
+			a.models.pickerCommit = nil
+			a.models.pickerBlocked = false
 			*open = false
 			a.bump()
 		})
 		doConfirm := func() {
+			if !a.commitActiveModelPicker() {
+				return
+			}
 			*open = false
 			if onConfirm != nil {
 				onConfirm()

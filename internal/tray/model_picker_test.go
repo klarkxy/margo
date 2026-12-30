@@ -4,6 +4,7 @@ import (
 	"reflect"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/llm"
@@ -274,5 +275,77 @@ func TestModelPoolRejectsAliasesAndInvalidMembers(t *testing.T) {
 	click(t, tt, a.T("common.done"))
 	if !a.models.individualOpen || !tt.HasText(a.T("model.duplicateSetting")) || a.cfg.dirty() || f.called("save config") {
 		t.Fatal("canonical duplicate overwrote an existing model")
+	}
+}
+
+func TestModelOptionsPreserveEscapedAtPrefixedConcreteModel(t *testing.T) {
+	f := modelTestClient()
+	f.config.Config.Providers = []store.ProviderConfig{{Name: "", BaseURL: "https://unnamed.invalid", Protocol: store.ProtocolOpenAIChat}}
+	f.config.Config.Model = "//@daily"
+	f.config.Config.Pools = map[string]store.PoolConfig{"daily": {Models: []string{"//@daily"}}}
+	a := newTestApp(f)
+	a.drain()
+	opts := a.modelOptions(false)
+	if !slices.Contains(opts, "//@daily") || slices.Contains(opts, "@daily") {
+		t.Fatalf("unnamed concrete @-model became pool syntax: %v", opts)
+	}
+	allOpts := a.modelOptions(true)
+	if !slices.Contains(allOpts, "//@daily") || !slices.Contains(allOpts, "@daily") {
+		t.Fatalf("missing distinct concrete and pool options: %v", allOpts)
+	}
+}
+
+func TestModelPickerPreservesTypingAcrossUnrelatedSave(t *testing.T) {
+	f := modelTestClient()
+	a, tt := modelWindow(t, f)
+	c := &orderedConfigClient{fakeClient: f, start: make(chan store.Config, 2), release: make(chan struct{})}
+	a.client = c
+	a.changeSetting(func() { a.cfg.work.Timeout = "14m" })
+	select {
+	case <-c.start:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timeout save did not start")
+	}
+	click(t, tt, a.T("field.model"))
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Type("gateway/custom-id")
+	tt.Frame()
+	close(c.release)
+	settle(t, a, func() bool { return !a.isBusy("config.save") })
+	syncFrame(a, tt)
+	tt.Key(0, ui.KeyTab)
+	tt.Frame()
+	waitForApplied(t, a, tt)
+	if a.cfg.base.Model != "gateway/custom-id" {
+		t.Fatalf("unrelated save wiped typed model: base.Model=%q work.Model=%q", a.cfg.base.Model, a.cfg.work.Model)
+	}
+}
+
+func TestModelPickerManualReviewBlocksInvalidAndCommitsBeforeConfirm(t *testing.T) {
+	f := modelTestClient()
+	a, tt := newWindow(t, f)
+	click(t, tt, a.T("pr.manual"))
+	settleFrames(tt)
+	a.prs.manual.repo = "acme/web-app"
+	a.prs.manual.number = "12"
+	syncFrame(a, tt)
+	click(t, tt, a.T("field.model"))
+	tt.Type("missing/alpha")
+	tt.Frame()
+	// Clicking Start after typing an invalid model must keep dialog open and not submit.
+	click(t, tt, a.T("pr.start"))
+	if !a.prs.manual.open || f.called("review") {
+		t.Fatalf("invalid model still submitted manual review: open=%v", a.prs.manual.open)
+	}
+	// Typing a valid model and confirming directly without blur (touch order) commits it.
+	click(t, tt, a.T("field.model"))
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Type("gateway/custom-touch")
+	tt.Frame()
+	if !a.commitActiveModelPicker() {
+		t.Fatal("commitActiveModelPicker rejected valid typed model")
+	}
+	if a.prs.manual.params.Model != "gateway/custom-touch" {
+		t.Fatalf("manual model = %q, want gateway/custom-touch", a.prs.manual.params.Model)
 	}
 }
