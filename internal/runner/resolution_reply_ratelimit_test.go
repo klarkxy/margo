@@ -25,6 +25,8 @@ func TestFinishResolutionRepliesBreaksOnRateLimit(t *testing.T) {
 	var replyCalls []string
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/user":
+			fmt.Fprint(w, `{"login":"reviewer"}`)
 		case r.Method == http.MethodPost && r.URL.Path == "/graphql":
 			w.WriteHeader(http.StatusForbidden)
 			fmt.Fprint(w, `{"message":"Resource not accessible by integration"}`)
@@ -46,7 +48,9 @@ func TestFinishResolutionRepliesBreaksOnRateLimit(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	client := &gh.Client{BaseURL: ts.URL, Token: "tok", HTTP: ts.Client()}
+	sched := gh.NewReadScheduler()
+	defer sched.Close()
+	client := &gh.Client{BaseURL: ts.URL, Token: "tok", User: "reviewer", HTTP: ts.Client(), Scheduler: sched}
 	draft := store.Draft{
 		Owner: "acme", Repo: "app", Number: 12, HeadSHA: strings.Repeat("a", 40), Language: "en",
 		Rechecks: []finding.Recheck{
@@ -80,6 +84,29 @@ func TestFinishResolutionRepliesBreaksOnRateLimit(t *testing.T) {
 	}
 	if len(pending) != 3 || pending["f2"] != 102 || pending["f3"] != 103 || pending["f4"] != 104 {
 		t.Fatalf("expected remaining 3 replies preserved in pending, got %v", pending)
+	}
+	// Verify the write secondary rate limit did NOT lock out GET reads on the shared ReadScheduler.
+	if login, err := client.VerifyIdentity(t.Context()); err != nil || login != "reviewer" {
+		t.Fatalf("write secondary rate limit unexpectedly froze GET read: login=%q err=%v", login, err)
+	}
+}
+
+func TestResolutionEffectsGraceScalesWithPendingReplies(t *testing.T) {
+	oldDelay := resolutionReplyDelay
+	resolutionReplyDelay = time.Second
+	t.Cleanup(func() { resolutionReplyDelay = oldDelay })
+
+	if got := resolutionEffectsGrace(0); got != 15*time.Second {
+		t.Fatalf("grace(0) = %v, want 15s", got)
+	}
+	if got := resolutionEffectsGrace(1); got != 15*time.Second {
+		t.Fatalf("grace(1) = %v, want 15s", got)
+	}
+	if got := resolutionEffectsGrace(20); got != 34*time.Second {
+		t.Fatalf("grace(20) = %v, want 34s", got)
+	}
+	if got := resolutionEffectsGrace(500); got != 2*time.Minute {
+		t.Fatalf("grace(500) = %v, want capped 2m", got)
 	}
 }
 

@@ -1964,8 +1964,9 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 		}
 		effectsCtx := ctx
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			grace := resolutionEffectsGrace(len(resolutionCommentIDs))
 			var cancel context.CancelFunc
-			effectsCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			effectsCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), grace)
 			defer cancel()
 		}
 		saveEffects := func(complete bool) error {
@@ -1997,6 +1998,14 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 	}
 	result.Reconciled = draft.PublishIntent != nil
 	return result, nil
+}
+
+func resolutionEffectsGrace(pendingReplies int) time.Duration {
+	grace := 15 * time.Second
+	if pendingReplies > 1 && resolutionReplyDelay > 0 {
+		grace += time.Duration(pendingReplies-1) * resolutionReplyDelay
+	}
+	return min(grace, 2*time.Minute)
 }
 
 func finishResolutionReplies(ctx context.Context, client *gh.Client, draft store.Draft, publishID string, publisher int64, pending map[string]int64, replies map[int64]int64, save func() error, permanentWriteError func(error) bool, warn func(string, ...any)) error {
