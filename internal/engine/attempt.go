@@ -154,6 +154,7 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 	pr.running = ra
 	pr.ready = false
 	pr.dirty = true
+	e.breakers.ClaimProbes(e.breakerKeysForSelection(ra.selection), attempt.ID, now)
 	client, token := e.liveClient()
 	view := &AttemptView{
 		login: ev.Login, client: client, token: token,
@@ -466,7 +467,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	}
 
 	prevBreaker := e.breakers.OpenUntil(endpoint, now)
-	breakerChanged := false
+	breakerChanged := e.breakers.ReleaseProbe(id)
 	if len(failures) == 0 && (outcome == state.OutcomeFailed || outcome == state.OutcomeTimedOut) {
 		e.breakers.RecordError(endpoint, result.Err, errClass, now)
 	}

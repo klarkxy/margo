@@ -396,7 +396,7 @@ func (e *Engine) admissionEndpointsForPR(pr *prState) []string {
 	}
 	healthy := make([]string, 0, len(members))
 	for _, member := range members {
-		if e.breakers.IsHealthy(breakerKeyFor(e.cfg, member), e.clock.Now()) {
+		if e.breakers.IsAvailableFor(breakerKeyFor(e.cfg, member), "", e.clock.Now()) {
 			healthy = append(healthy, store.CanonicalModelEndpoint(e.cfg, member))
 		}
 	}
@@ -526,6 +526,14 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 				if !e.batchSlotAvailable() || !preparedBatch && now.Before(e.lastBatchStart.Add(batchStartInterval)) {
 					continue
 				}
+			}
+			// Only background attempts wait behind an active half-open probe.
+			// Priority (manual) requests intentionally bypass breaker holds
+			// (matching policy.Decide), while pool selections with a healthy
+			// backup still steer them away from the probed member via
+			// healthyKeyForAttempt.
+			if e.breakerProbeBlocksPR(pr, now) {
+				continue
 			}
 			if !e.pool.CanPrepare(false, e.admissionEndpointsForPR(pr)...) {
 				continue
@@ -775,17 +783,25 @@ func (e *Engine) targetSelectionForPR(pr *prState) string {
 	return e.cfg.Model
 }
 
-func (e *Engine) breakerOpenUntilForSelection(selection string, now time.Time) time.Time {
+func (e *Engine) breakerKeysForSelection(selection string) []string {
 	selection = strings.TrimSpace(selection)
 	if selection == "" {
-		return e.breakers.OpenUntil("", now)
+		return []string{""}
 	}
 	candidates, _, _, err := store.ExpandModelCandidates(e.cfg, selection)
 	if err != nil {
-		return e.breakers.OpenUntil(breakerKeyFor(e.cfg, selection), now)
+		return []string{breakerKeyFor(e.cfg, selection)}
 	}
 	for i, name := range candidates {
 		candidates[i] = breakerKeyFor(e.cfg, name)
 	}
-	return e.breakers.OpenUntilForCandidates(candidates, now)
+	return candidates
+}
+
+func (e *Engine) breakerOpenUntilForSelection(selection string, now time.Time) time.Time {
+	return e.breakers.OpenUntilForCandidates(e.breakerKeysForSelection(selection), now)
+}
+
+func (e *Engine) breakerProbeBlocksPR(pr *prState, now time.Time) bool {
+	return e.breakers.ProbeBlockedForCandidates(e.breakerKeysForSelection(e.targetSelectionForPR(pr)), now)
 }

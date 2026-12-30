@@ -155,12 +155,13 @@ func (s *BreakerSet) RecordAuth(endpoint string, success bool, at time.Time) boo
 		s.breakers[key] = b
 	}
 	before := b.OpenUntil(at)
+	wasProbing := b.probeID != ""
 	if success {
 		b.recordAuthSuccess(at)
 	} else {
 		b.recordAuthFailure(at)
 	}
-	return !before.Equal(b.OpenUntil(at))
+	return !before.Equal(b.OpenUntil(at)) || (wasProbing && b.probeID == "")
 }
 
 func (b *Breaker) recordAuthSuccess(at time.Time) {
@@ -170,6 +171,10 @@ func (b *Breaker) recordAuthSuccess(at time.Time) {
 	b.lastAuth = at
 	b.authCooldown = 0
 	b.authUntil = time.Time{}
+	b.authHalfOpen = false
+	if !b.halfOpen {
+		b.probeID = ""
+	}
 }
 
 func (b *Breaker) recordAuthFailure(at time.Time) {
@@ -186,4 +191,6 @@ func (b *Breaker) recordAuthFailure(at time.Time) {
 	}
 	b.authCooldown = min(16*time.Minute, max(DefaultAuthCooldown, 2*b.authCooldown))
 	b.authUntil = at.Add(b.authCooldown)
+	b.authHalfOpen = true
+	b.probeID = ""
 }

@@ -83,7 +83,8 @@ func (g *launchGate) Acquire(ctx context.Context) (func(), error) {
 
 // AcquireDeferred claims barrier leadership without starting holdTimeout.
 // The leader MUST call lease.arm() once it acquires its home WorkerPool slot,
-// lease.handoff() if it spills to an overflow endpoint without warming home,
+// lease.handoff() if it spills to an overflow endpoint without warming home or
+// backs off after a single transient home failure so one sibling probes next,
 // and defer lease.release() so any exit opens the barrier if not handed off.
 func (g *launchGate) AcquireDeferred(ctx context.Context) (launchGateLease, error) {
 	if g == nil {

@@ -133,7 +133,9 @@ func TestBudgetTimeoutWithOnlyTruncatedAndBlockedDirections(t *testing.T) {
 type mixedTimeoutStreamer struct{ blockBothDirectionsStreamer }
 
 func (s *mixedTimeoutStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
-	if strings.Contains(lastText(req), "review direction 1") {
+	// Direction 1 starts first (leader), opens launchGate, and blocks until the
+	// review budget expires; direction 2 then hits a concurrent 401 rejection.
+	if strings.Contains(lastText(req), "review direction 2") {
 		return func(yield func(llm.Event, error) bool) {
 			yield(llm.Event{}, &llm.HTTPError{StatusCode: 401})
 		}

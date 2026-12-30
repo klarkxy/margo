@@ -286,9 +286,12 @@ func acquireAgentSlot(ctx context.Context, opts Options, cp *checkpointCoordinat
 	if spill && len(opts.Overflow) > 0 {
 		names := []string{home.Name}
 		for _, ep := range opts.Overflow {
+			if opts.passTracker.isTripped(ep.Name) {
+				continue
+			}
 			names = append(names, ep.Name)
 		}
-		if pinned := cp.inProgressEndpoint(agentName); pinned != "" && slices.Contains(names, pinned) {
+		if pinned := cp.inProgressEndpoint(agentName); pinned != "" && slices.Contains(names, pinned) && !opts.passTracker.isTripped(pinned) {
 			req.home = pinned
 		}
 		for _, name := range names {

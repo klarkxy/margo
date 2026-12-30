@@ -890,3 +890,220 @@ func TestFinishAttemptDoesNotMisattributeOverflow429ToPrimary(t *testing.T) {
 		t.Fatal("p1/primary should enter immediate 429 cooldown when one direction returned 503 and another returned 429")
 	}
 }
+
+func TestHalfOpenBreakerProbesOnePRAtATimeAndEscalatesOnFailure(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Concurrency = 3
+	h.cfg.Watch.Debounce = "1ms"
+	h.cfg.Watch.Limits.PerHour = 20
+	h.cfg.Watch.Limits.PerDay = 100
+	h.cfg.Model = "p1/flaky"
+	h.watcher.results = []watch.Result{{
+		Me:      "me",
+		Outcome: &watch.PollOutcome{},
+		Repos: []watch.RepoPulls{
+			{Repo: "o/r1", Owner: "o", RepoName: "r1", Pulls: []gh.Pull{openPull(1, "me", "h1")}},
+			{Repo: "o/r2", Owner: "o", RepoName: "r2", Pulls: []gh.Pull{openPull(2, "me", "h2")}},
+			{Repo: "o/r3", Owner: "o", RepoName: "r3", Pulls: []gh.Pull{openPull(3, "me", "h3")}},
+			{Repo: "o/r4", Owner: "o", RepoName: "r4", Pulls: []gh.Pull{openPull(4, "me", "h4")}},
+		},
+	}}
+	h.start()
+	defer h.stop()
+	h.releasePoll()
+	h.advance(2 * time.Millisecond)
+
+	// Start 3 concurrent PRs; as the 1st fails, the 4th takes the freed slot.
+	// Failing all 4 trips p1/flaky (5m cooldown) and leaves all 4 PRs waiting.
+	a1 := h.awaitStarted()
+	a2 := h.awaitStarted()
+	a3 := h.awaitStarted()
+	h.finishAndWait(a1.ID, ExecResult{
+		Model: "p1/flaky",
+		Err:   &llm.HTTPError{StatusCode: http.StatusServiceUnavailable, Body: "overloaded"},
+	})
+	a4 := h.awaitStarted()
+	for _, att := range []Attempt{a2, a3, a4} {
+		h.finishAndWait(att.ID, ExecResult{
+			Model: "p1/flaky",
+			Err:   &llm.HTTPError{StatusCode: http.StatusServiceUnavailable, Body: "overloaded"},
+		})
+	}
+	if h.engine.IsEndpointHealthy("p1/flaky") {
+		t.Fatal("p1/flaky should be open after 3 failures")
+	}
+	h.expectNoStart()
+
+	// After 5m cooldown expires, ONLY ONE PR may run as the half-open probe.
+	h.advance(5*time.Minute + time.Second)
+	probe1 := h.awaitStarted()
+	h.expectNoStart()
+
+	// Probe fails -> cooldown escalates to 10m; no sibling PR starts during 10m.
+	h.finishAndWait(probe1.ID, ExecResult{
+		Model: "p1/flaky",
+		Err:   &llm.HTTPError{StatusCode: http.StatusServiceUnavailable, Body: "still overloaded"},
+	})
+	h.advance(6 * time.Minute)
+	if h.engine.IsEndpointHealthy("p1/flaky") {
+		t.Fatal("p1/flaky should still be in escalated 10m cooldown after 6m")
+	}
+	h.expectNoStart()
+
+	// After full 10m expires, again ONLY ONE PR starts as the probe.
+	h.advance(4*time.Minute + time.Second)
+	probe2 := h.awaitStarted()
+	h.expectNoStart()
+
+	// Probe succeeds -> remaining waiting PRs immediately fan out concurrently.
+	h.finishAndWait(probe2.ID, ExecResult{
+		Model: "p1/flaky",
+		Draft: draftFor(probe2.PR.Owner, probe2.PR.Repo, probe2.PR.Number, probe2.Head),
+	})
+	rest := []Attempt{h.awaitStarted(), h.awaitStarted(), h.awaitStarted()}
+	for _, att := range rest {
+		h.finishAndWait(att.ID, ExecResult{
+			Model: "p1/flaky",
+			Draft: draftFor(att.PR.Owner, att.PR.Repo, att.PR.Number, att.Head),
+		})
+	}
+}
+
+func TestHalfOpenProbeInPoolRoutesOtherPRsToHealthyBackup(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Concurrency = 2
+	h.cfg.Watch.Debounce = "1ms"
+	h.cfg.Watch.Limits.PerHour = 20
+	h.cfg.Watch.Limits.PerDay = 100
+	h.cfg.Pools = map[string]store.PoolConfig{
+		"daily": {
+			Strategy: store.PoolStrategyFailover,
+			Models:   []string{"p1/flaky", "p2/good"},
+		},
+	}
+	h.cfg.Model = "@daily"
+	h.watcher.results = []watch.Result{{
+		Me:      "me",
+		Outcome: &watch.PollOutcome{},
+		Repos: []watch.RepoPulls{
+			{Repo: "o/r1", Owner: "o", RepoName: "r1", Pulls: []gh.Pull{openPull(1, "me", "h1")}},
+			{Repo: "o/r2", Owner: "o", RepoName: "r2", Pulls: []gh.Pull{openPull(2, "me", "h2")}},
+		},
+	}}
+	h.start()
+	defer h.stop()
+
+	// Pre-trip p1/flaky before PRs arrive so cooldown expires right after poll.
+	for range 3 {
+		h.engine.RecordEndpointFailure("p1/flaky", &llm.HTTPError{StatusCode: http.StatusServiceUnavailable})
+	}
+	h.barrier()
+	h.advance(5*time.Minute + time.Second)
+	h.releasePoll()
+	h.advance(2 * time.Millisecond)
+
+	// Both PRs dispatch concurrently: first claims p1/flaky probe, second routes to p2/good.
+	att1 := h.awaitStarted()
+	att2 := h.awaitStarted()
+
+	keyFlaky := h.engine.breakerKey("p1/flaky")
+	keyGood := h.engine.breakerKey("p2/good")
+	if !h.engine.healthyKeyForAttempt(keyFlaky, att1.ID) {
+		t.Fatal("probe owner att1 should see p1/flaky as available")
+	}
+	if h.engine.healthyKeyForAttempt(keyFlaky, att2.ID) {
+		t.Fatal("non-owner att2 must not concurrently probe p1/flaky")
+	}
+	if !h.engine.healthyKeyForAttempt(keyGood, att2.ID) {
+		t.Fatal("healthy backup p2/good must remain available for att2")
+	}
+	h.finishAndWait(att1.ID, ExecResult{Model: "p1/flaky", Draft: draftFor(att1.PR.Owner, att1.PR.Repo, att1.PR.Number, att1.Head)})
+	h.finishAndWait(att2.ID, ExecResult{Model: "p2/good", Draft: draftFor(att2.PR.Owner, att2.PR.Repo, att2.PR.Number, att2.Head)})
+}
+
+func TestHalfOpenProbeReleasedOnCancelAllowsNextPR(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Concurrency = 2
+	h.cfg.Watch.Debounce = "1ms"
+	h.cfg.Watch.Limits.PerHour = 20
+	h.cfg.Watch.Limits.PerDay = 100
+	h.cfg.Model = "p1/flaky"
+	h.watcher.results = []watch.Result{{
+		Me:      "me",
+		Outcome: &watch.PollOutcome{},
+		Repos: []watch.RepoPulls{
+			{Repo: "o/r1", Owner: "o", RepoName: "r1", Pulls: []gh.Pull{openPull(1, "me", "h1")}},
+			{Repo: "o/r2", Owner: "o", RepoName: "r2", Pulls: []gh.Pull{openPull(2, "me", "h2")}},
+		},
+	}}
+	h.start()
+	defer h.stop()
+	for range 3 {
+		h.engine.RecordEndpointFailure("p1/flaky", &llm.HTTPError{StatusCode: http.StatusServiceUnavailable})
+	}
+	h.barrier()
+	h.advance(5*time.Minute + time.Second)
+	h.releasePoll()
+	h.advance(2 * time.Millisecond)
+
+	probe := h.awaitStarted()
+	h.expectNoStart()
+	if err := h.engine.Cancel(h.ctx, probe.PR); err != nil {
+		t.Fatal(err)
+	}
+	h.exec.waitCanceled(t, probe.ID)
+	h.finishAndWait(probe.ID, ExecResult{Model: "p1/flaky", Err: context.Canceled})
+
+	// Releasing the canceled probe must immediately dispatch the waiting PR as next probe.
+	next := h.awaitStarted()
+	if next.PR == probe.PR {
+		t.Fatalf("expected waiting PR to probe after cancel, got same PR %s", next.PR)
+	}
+	h.finishAndWait(next.ID, ExecResult{Model: "p1/flaky", Draft: draftFor(next.PR.Owner, next.PR.Repo, next.PR.Number, next.Head)})
+}
+
+func TestHalfOpenProbeExemptsManualRequest(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Concurrency = 2
+	h.cfg.Watch.Debounce = "1ms"
+	h.cfg.Watch.Limits.PerHour = 20
+	h.cfg.Watch.Limits.PerDay = 100
+	h.cfg.Model = "p1/flaky"
+	h.watcher.results = []watch.Result{{
+		Me:      "me",
+		Outcome: &watch.PollOutcome{},
+		Repos: []watch.RepoPulls{
+			{Repo: "o/r1", Owner: "o", RepoName: "r1", Pulls: []gh.Pull{openPull(1, "me", "h1")}},
+			{Repo: "o/r2", Owner: "o", RepoName: "r2", Pulls: []gh.Pull{openPull(2, "me", "h2")}},
+		},
+	}}
+	h.start()
+	defer h.stop()
+	for range 3 {
+		h.engine.RecordEndpointFailure("p1/flaky", &llm.HTTPError{StatusCode: http.StatusServiceUnavailable})
+	}
+	h.barrier()
+	h.advance(5*time.Minute + time.Second)
+	h.releasePoll()
+	h.advance(2 * time.Millisecond)
+
+	// Watch starts only one probe while the second watched PR waits.
+	probe := h.awaitStarted()
+	h.expectNoStart()
+
+	// An explicit manual request bypasses the background half-open probe hold,
+	// matching TestBreakerBlocksWatchNotManual.
+	other := state.NewPRKey("o", "r2", 2)
+	if probe.PR == other {
+		other = state.NewPRKey("o", "r1", 1)
+	}
+	if _, err := h.engine.Request(h.ctx, other, state.ReviewParams{}, "api"); err != nil {
+		t.Fatal(err)
+	}
+	manual := h.awaitStarted()
+	if manual.PR != other || manual.Trigger != policy.TriggerManual {
+		t.Fatalf("expected manual request for %s to start immediately, got %+v", other, manual)
+	}
+	h.finishAndWait(probe.ID, ExecResult{Model: "p1/flaky", Draft: draftFor(probe.PR.Owner, probe.PR.Repo, probe.PR.Number, probe.Head)})
+	h.finishAndWait(manual.ID, ExecResult{Model: "p1/flaky", Draft: draftFor(manual.PR.Owner, manual.PR.Repo, manual.PR.Number, manual.Head)})
+}

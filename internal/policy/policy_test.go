@@ -1341,3 +1341,196 @@ func TestStreamBreakerErrorClassificationNoAutoRetryAndTripsBreaker(t *testing.T
 		t.Fatal("expected endpoint breaker to open after threshold StreamBreakerError failures")
 	}
 }
+
+func TestBreakerExponentialEscalationAndReset(t *testing.T) {
+	b := NewBreaker()
+	at := testNow
+
+	// 1st trip after 3 transient failures: 5m cooldown.
+	b.Record(ErrClassProviderTransient, at)
+	b.Record(ErrClassProviderTransient, at.Add(time.Minute))
+	b.Record(ErrClassProviderTransient, at.Add(2*time.Minute))
+	until1 := at.Add(2*time.Minute + 5*time.Minute)
+	if got := b.OpenUntil(at.Add(2 * time.Minute)); !got.Equal(until1) {
+		t.Fatalf("1st trip OpenUntil = %v, want %v", got, until1)
+	}
+
+	// Concurrent failure while already open extends by 5m without doubling.
+	b.Record(ErrClassProviderTransient, at.Add(3*time.Minute))
+	until1Ext := at.Add(3*time.Minute + 5*time.Minute)
+	if got := b.OpenUntil(at.Add(3 * time.Minute)); !got.Equal(until1Ext) {
+		t.Fatalf("concurrent open failure OpenUntil = %v, want %v", got, until1Ext)
+	}
+
+	// Probe failure right after cooldown expires doubles cooldown to 10m.
+	probe1 := until1Ext.Add(time.Second)
+	b.Record(ErrClassProviderTransient, probe1)
+	until2 := probe1.Add(10 * time.Minute)
+	if got := b.OpenUntil(probe1); !got.Equal(until2) {
+		t.Fatalf("2nd consecutive trip OpenUntil = %v, want %v (10m)", got, until2)
+	}
+
+	// Probe failure after 10m expires (even though older failures fell outside
+	// the 10m sliding window) immediately re-opens and doubles to 20m.
+	probe2 := until2.Add(time.Minute)
+	b.Record(ErrClassProviderStreamBreaker, probe2)
+	until3 := probe2.Add(20 * time.Minute)
+	if got := b.OpenUntil(probe2); !got.Equal(until3) {
+		t.Fatalf("3rd consecutive trip OpenUntil = %v, want %v (20m)", got, until3)
+	}
+
+	// Next probe failure caps at MaxBreakerCooldown (30m) and stays capped.
+	probe3 := until3.Add(time.Minute)
+	b.Record(ErrClassProviderTransient, probe3)
+	until4 := probe3.Add(MaxBreakerCooldown)
+	if got := b.OpenUntil(probe3); !got.Equal(until4) {
+		t.Fatalf("4th consecutive trip OpenUntil = %v, want %v (%v)", got, until4, MaxBreakerCooldown)
+	}
+	probe4 := until4.Add(time.Minute)
+	b.Record(ErrClassProviderTransient, probe4)
+	if got := b.OpenUntil(probe4); !got.Equal(probe4.Add(MaxBreakerCooldown)) {
+		t.Fatalf("5th consecutive trip OpenUntil = %v, want cap %v", got, probe4.Add(MaxBreakerCooldown))
+	}
+
+	// Recovery resets the escalation streak so the next outage starts at Threshold=3 / 5m.
+	recoverAt := probe4.Add(MaxBreakerCooldown)
+	b.Record("", recoverAt)
+	if !b.OpenUntil(recoverAt).IsZero() {
+		t.Fatal("success did not clear escalated breaker")
+	}
+	b.Record(ErrClassProviderTransient, recoverAt.Add(time.Minute))
+	b.Record(ErrClassProviderTransient, recoverAt.Add(2*time.Minute))
+	if !b.OpenUntil(recoverAt.Add(2 * time.Minute)).IsZero() {
+		t.Fatal("breaker reopened before threshold after recovery")
+	}
+	b.Record(ErrClassProviderTransient, recoverAt.Add(3*time.Minute))
+	if got := b.OpenUntil(recoverAt.Add(3 * time.Minute)); !got.Equal(recoverAt.Add(3*time.Minute + 5*time.Minute)) {
+		t.Fatalf("post-recovery trip OpenUntil = %v, want 5m", got)
+	}
+}
+
+func TestBreakerSetHalfOpenProbeGate(t *testing.T) {
+	set := NewBreakerSet()
+	at := testNow
+	const ep = "p1/flaky"
+	const backup = "p2/good"
+
+	for i := range 3 {
+		set.Record(ep, ErrClassProviderTransient, at.Add(time.Duration(i)*time.Minute))
+	}
+	openAt := at.Add(2 * time.Minute)
+	if set.IsAvailableFor(ep, "", openAt) {
+		t.Fatal("open endpoint must not be available")
+	}
+	if set.ProbeBlockedForCandidates([]string{ep}, openAt) {
+		t.Fatal("open endpoint is in cooldown, not probe-blocked")
+	}
+	if set.ClaimProbes([]string{ep}, "att-1", openAt) {
+		t.Fatal("cannot claim probe while cooldown is still active")
+	}
+
+	// Once cooldown expires, endpoint enters half-open and allows a single probe.
+	readyAt := openAt.Add(5 * time.Minute)
+	if !set.IsAvailableFor(ep, "", readyAt) || set.ProbeBlockedForCandidates([]string{ep}, readyAt) {
+		t.Fatal("expired breaker should allow initial probe")
+	}
+	if !set.ClaimProbes([]string{ep, backup}, "att-1", readyAt) {
+		t.Fatal("expected ClaimProbes to reserve half-open endpoint")
+	}
+	if !set.IsAvailableFor(ep, "att-1", readyAt) {
+		t.Fatal("probe owner must still see endpoint as available")
+	}
+	if set.IsAvailableFor(ep, "att-2", readyAt) || set.IsAvailableFor(ep, "", readyAt) {
+		t.Fatal("other attempts must not use endpoint while half-open probe is in flight")
+	}
+	if !set.ProbeBlockedForCandidates([]string{ep}, readyAt) {
+		t.Fatal("single-endpoint selection should be probe-blocked while probe is in flight")
+	}
+	if set.ProbeBlockedForCandidates([]string{ep, backup}, readyAt) {
+		t.Fatal("pool with healthy backup must not be probe-blocked")
+	}
+	if set.ClaimProbes([]string{ep}, "att-2", readyAt) {
+		t.Fatal("second attempt must not steal active probe slot")
+	}
+
+	// Releasing without success keeps half-open active so the next attempt can probe.
+	if !set.ReleaseProbe("att-1") {
+		t.Fatal("expected ReleaseProbe to report released reservation")
+	}
+	if set.ReleaseProbe("att-1") {
+		t.Fatal("second ReleaseProbe must be a no-op")
+	}
+	if set.ProbeBlockedForCandidates([]string{ep}, readyAt) || !set.IsAvailableFor(ep, "att-2", readyAt) {
+		t.Fatal("endpoint should accept next probe after release")
+	}
+	if !set.ClaimProbes([]string{ep}, "att-2", readyAt) {
+		t.Fatal("expected second attempt to claim probe after release")
+	}
+
+	// Recovery clears half-open so concurrent work is no longer gated.
+	set.RecordReviewSuccess(ep)
+	if set.ProbeBlockedForCandidates([]string{ep}, readyAt) || set.ClaimProbes([]string{ep}, "att-3", readyAt) {
+		t.Fatal("recovered endpoint must not stay half-open")
+	}
+
+	// Auth cooldown also uses half-open probing and clears on auth success.
+	authAt := readyAt.Add(time.Minute)
+	set.RecordAuth(ep, false, authAt)
+	afterAuth := authAt.Add(DefaultAuthCooldown)
+	if !set.ClaimProbes([]string{ep}, "att-auth", afterAuth) {
+		t.Fatal("expected auth cooldown expiry to require half-open probe")
+	}
+	if !set.ProbeBlockedForCandidates([]string{ep}, afterAuth) {
+		t.Fatal("expected auth probe to block concurrent waiters")
+	}
+	if !set.RecordAuth(ep, true, afterAuth.Add(time.Second)) {
+		t.Fatal("auth recovery clearing active probe must notify scheduler")
+	}
+	if set.ProbeBlockedForCandidates([]string{ep}, afterAuth.Add(time.Second)) {
+		t.Fatal("auth recovery must clear probe gate")
+	}
+}
+
+func TestBreakerRateLimitAfterPriorTripHonorsRetryAfterAndEscalatesAtThreshold(t *testing.T) {
+	set := NewBreakerSet()
+	at := testNow
+	const ep = "p1/flaky"
+
+	// Trip breaker once (5m cooldown).
+	for i := range 3 {
+		set.Record(ep, ErrClassProviderTransient, at.Add(time.Duration(i)*time.Minute))
+	}
+	expired := at.Add(2*time.Minute + 5*time.Minute + time.Second)
+
+	// An already-expired RetryAfterAt must not re-cool or escalate the endpoint.
+	stale429 := &llm.HTTPError{
+		StatusCode:   429,
+		RetryAfter:   30 * time.Second,
+		RetryAfterAt: expired.Add(-time.Minute),
+	}
+	set.RecordError(ep, stale429, ClassifyError(stale429), expired)
+	if !set.IsHealthy(ep, expired) {
+		t.Fatalf("expired RetryAfterAt reopened breaker until %v", set.OpenUntil(ep, expired))
+	}
+
+	// A single live 429 after cooldown honors its 30s Retry-After instead of
+	// jumping straight to an escalated 10m cooldown.
+	rl := &llm.HTTPError{StatusCode: 429, RetryAfter: 30 * time.Second}
+	set.RecordError(ep, rl, ClassifyError(rl), expired)
+	if got := set.OpenUntil(ep, expired); !got.Equal(expired.Add(30 * time.Second)) {
+		t.Fatalf("single post-trip 429 OpenUntil = %v, want %v (30s Retry-After)", got, expired.Add(30*time.Second))
+	}
+
+	// If rate limits persist across 3 failures in the sliding window, the
+	// breaker escalates to 10m (2x prior 5m cooldown).
+	t2 := expired.Add(time.Minute)
+	set.RecordError(ep, rl, ClassifyError(rl), t2)
+	if got := set.OpenUntil(ep, t2); !got.Equal(t2.Add(30 * time.Second)) {
+		t.Fatalf("2nd post-trip 429 OpenUntil = %v, want %v", got, t2.Add(30*time.Second))
+	}
+	t3 := expired.Add(2 * time.Minute)
+	set.RecordError(ep, rl, ClassifyError(rl), t3)
+	if got := set.OpenUntil(ep, t3); !got.Equal(t3.Add(10 * time.Minute)) {
+		t.Fatalf("3rd persistent 429 OpenUntil = %v, want escalated 10m (%v)", got, t3.Add(10*time.Minute))
+	}
+}
