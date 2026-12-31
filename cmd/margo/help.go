@@ -365,7 +365,7 @@ var helpFlagText = map[string]helpText{
 	"repos set/tokens-per-day": {"", "每日 token 预算（如 500k、2M、0、unlimited、default）。", "一日のトークン予算（例: 500k、2M、0、unlimited、default）。"},
 	"auto-post":                {"", "自动发布策略：true/on、false/off 或 default/inherit。", "自動公開の方針: true/on、false/off、default/inherit。"},
 	"max-lines":                {"", "自动审查行数上限；用 unlimited 或 default 清除覆盖，沿用全局限制。", "自動レビューの対象行数の上限。unlimited または default で上書きを解除し、全体の上限に従います。"},
-	"inline-min-severity":      {"", "生成行内评论的最低级别：critical、error、warning、info；用 default 清除覆盖。", "行内コメントを付ける最低重大度: critical、error、warning、info。default で上書きを解除します。"},
+	"inline-min-severity":      {"", "生成行内评论的最低级别：critical、error、warning、info，none 仅发布总结。用 default 清除覆盖。", "行内コメントを付ける最低重大度: critical、error、warning、info。none で要約のみ投稿。default で上書きを解除します。"},
 	"repo":                     {"", "仓库名称，格式为 owner/repo。", "owner/repo 形式のリポジトリ名。"},
 	"path":                     {"", "本地仓库目录。", "ローカルリポジトリのディレクトリ。"},
 	"author":                   {"", "PR 作者的 GitHub 登录名。", "PR 作成者の GitHub ログイン名。"},

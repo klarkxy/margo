@@ -8,6 +8,38 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
+func TestSummaryOnlyPublication(t *testing.T) {
+	for lang, title := range map[string]string{"en": "5 review findings", "zh": "5 条审查意见", "ja": "5 件のレビュー指摘"} {
+		d := foldedDraft(lang)
+		d.Findings[0].Severity = finding.SeverityCritical
+		d.Findings[1].Severity = ""
+		verdict := Verdict(d, nil)
+		d.InlineMinSeverity = store.InlineMinSeverityNone
+		rec := &localizedReviewRecorder{}
+		if _, err := PublishGitHubReview(t.Context(), rec, PublishOptions{Draft: d, BatchSize: 1}); err != nil {
+			t.Fatal(err)
+		}
+		if len(rec.requests) != 1 || len(rec.requests[0].Comments) != 0 {
+			t.Fatalf("wanted one body-only review: %+v", rec.requests)
+		}
+		body := rec.requests[0].Body
+		if !strings.Contains(body, "<summary>"+title+"</summary>") || !strings.Contains(body, "Review: "+verdict) ||
+			!strings.Contains(body, "x.go#L10") || !strings.Contains(DraftPreview(d, nil, nil), body) {
+			t.Fatalf("unexpected summary or preview for %s: %s", lang, body)
+		}
+		for _, f := range d.Findings {
+			if InlineFinding(d, f) || strings.Count(body, `"id":"`+f.ID+`"`) != 1 {
+				t.Fatalf("expected %s once in summary: %s", f.ID, body)
+			}
+		}
+		d.Posted = &store.PostRecord{InlineMinSeverity: d.InlineMinSeverity}
+		d.InlineMinSeverity = store.InlineMinSeverityInfo
+		if InlineFinding(d, d.Findings[0]) {
+			t.Fatal("published summary lost its snapshot")
+		}
+	}
+}
+
 func TestGitHubReviewInlineMinSeverityErrorFoldsWarningAndInfo(t *testing.T) {
 	d := foldedDraft("en")
 	d.InlineMinSeverity = store.InlineMinSeverityError

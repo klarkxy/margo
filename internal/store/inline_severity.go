@@ -7,6 +7,7 @@ import (
 )
 
 const (
+	InlineMinSeverityNone     = "none"
 	InlineMinSeverityCritical = string(finding.SeverityCritical)
 	InlineMinSeverityError    = string(finding.SeverityError)
 	InlineMinSeverityWarning  = string(finding.SeverityWarning)
@@ -14,9 +15,9 @@ const (
 	DefaultInlineMinSeverity  = InlineMinSeverityWarning
 )
 
-// ValidInlineMinSeverity reports whether value names a canonical severity level.
+// ValidInlineMinSeverity reports whether value selects summary-only publishing or a canonical severity level.
 func ValidInlineMinSeverity(value string) bool {
-	return finding.Severity(value).Valid()
+	return value == InlineMinSeverityNone || finding.Severity(value).Valid()
 }
 
 func normalizeLegacyInlineMinSeverity(value string) string {
@@ -128,7 +129,7 @@ func snapshotSeverityValue(value string) string {
 
 func validateInlineMinSeverity(value, field string) error {
 	if value != "" && !ValidInlineMinSeverity(value) {
-		return fmt.Errorf("%s: invalid inline_min_severity %q (must be %s, %s, %s, or %s)", field, value, InlineMinSeverityCritical, InlineMinSeverityError, InlineMinSeverityWarning, InlineMinSeverityInfo)
+		return fmt.Errorf("%s: invalid inline_min_severity %q (must be %s, %s, %s, %s, or %s)", field, value, InlineMinSeverityNone, InlineMinSeverityCritical, InlineMinSeverityError, InlineMinSeverityWarning, InlineMinSeverityInfo)
 	}
 	return nil
 }
