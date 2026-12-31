@@ -185,6 +185,7 @@ type prHeaderKey struct {
 	runningID        string
 	runningTokens    int64
 	lastID           string
+	retryText        string
 	failureID        string
 	statusLabel      string
 	statusTone       tone
@@ -336,6 +337,7 @@ func (a *App) headerKey(st prDetailState) prHeaderKey {
 			k.statusTone = toneWarning
 		}
 	}
+	k.retryText = a.retrySummary(it)
 	k.statusText = a.reason(it)
 	pub := draftPublication(it, d)
 	k.pubStatus = pub.Status
@@ -680,6 +682,9 @@ func (a *App) prDetail(key string) {
 					chip(label, statusTone).Style(s.NoShrink(true))
 					a.reviewStatusText(it, d, label)
 				})
+				if k.retryText != "" {
+					muted(k.retryText).Style(fillW).Selectable()
+				}
 				a.publicationStatus(it, d)
 				a.reviewGuidance(it, d)
 				a.prActions(it, d)
@@ -788,6 +793,7 @@ func (a *App) liveReview(it PRItem, d *prDetails) {
 			muted(a.Tf("pr.liveTokens", fmtTokens(tokens))).Tooltip(a.T("pr.liveUsage"))
 		}
 	})
+	a.directionProgress(at.Stage)
 	if a.snap.LiveErr != nil {
 		muted(a.T("pr.liveUnavailable")).Style(fillW, s.TextColor(s.Palette.Warning))
 		return
@@ -989,6 +995,9 @@ func (a *App) timeline(d *prDetails, it PRItem) {
 
 func (a *App) attemptRow(d *prDetails, at *engine.AttemptView) {
 	outcome := at.Outcome
+	if at.Canceled() {
+		outcome = "canceled"
+	}
 	if outcome == "" {
 		outcome = "running"
 	}
@@ -1043,7 +1052,7 @@ func (a *App) attemptRow(d *prDetails, at *engine.AttemptView) {
 					muted(reason).Style(fillW)
 				}
 				if attempt.Error != "" {
-					ui.Text(attempt.Error).Style(fillW, s.TextColor(colDangerInk)).Selectable()
+					a.attemptDiagnostic(attempt)
 				}
 				if attempt.Stage != "" {
 					muted(a.stage(attempt.Stage))

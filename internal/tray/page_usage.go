@@ -236,6 +236,24 @@ func (a *App) usageView() {
 				})
 			})
 
+			ui.DynamicOn(func() [3]int {
+				a.watch()
+				m := a.snap.Metrics
+				return [3]int{m.RetryJobs, m.RetrySucceeded, m.CanceledJobs}
+			}, func(counts [3]int) {
+				if counts[0] == 0 && counts[2] == 0 {
+					return
+				}
+				ui.Row().Style(fillW, s.Gap(sp2), s.Wrap(true), s.Align(s.Center)).Children(func() {
+					if counts[0] > 0 {
+						muted(a.Tf("usage.retries", counts[0], counts[1]))
+					}
+					if counts[2] > 0 {
+						muted(a.Tf("usage.stopped", counts[2]))
+					}
+					actionButton(a.T("retry.settings"), func() { a.jumpSettings("advanced") }).Disabled(func() bool { a.watch(); return !a.cfg.loaded })
+				})
+			})
 			a.usageObservations()
 			trendMemo := ui.NewMemoFunc(func() []api.MetricBucket {
 				a.watch()

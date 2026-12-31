@@ -51,6 +51,22 @@ func TestWorkbenchShots(t *testing.T) {
 		{"draft", PagePRs, "en", func(a *App) { a.openPR("example/chat", 7) }},
 		{"history-small", PageHistory, "zh", showSampleHistory},
 		{"manual", PagePRs, "ja", func(a *App) { a.prs.manual.open = true }},
+		{"retry-pending", PagePRs, "zh", func(a *App) {
+			for i := range a.snap.Items {
+				it := &a.snap.Items[i]
+				if it.Key != "acme/web-app#4616" {
+					continue
+				}
+				it.Kind = kindQueued
+				it.Attention = attnNone
+				it.Reason = string(policy.ReasonRetryBackoff)
+				it.View.MatchedRuleName = "review-default"
+				it.View.Reason = policy.ReasonRetryBackoff
+				it.View.Action = policy.ActionWait
+				it.View.Current = &engine.RunStatus{State: "retry", Retry: 2, RetryLimit: 3, NextAt: time.Now().Add(5 * time.Minute), LastFailure: it.View.Last}
+			}
+			a.openPR("acme/web-app", 4616)
+		}},
 		{"reviewing", PagePRs, "zh", func(a *App) { a.openPR("example/core", 414) }},
 		{"directions-small", PagePRs, "zh", showSampleDirections},
 		{"directions-retrying", PagePRs, "zh", showSampleRetryingWorkers},

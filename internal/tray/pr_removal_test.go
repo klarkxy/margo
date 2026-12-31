@@ -670,3 +670,50 @@ func TestRemoveCancelPersistsAcrossTransientAccountEpochChange(t *testing.T) {
 		t.Fatalf("canceled PR was not saved to Trash after transient accountEpoch bump: %+v", prefs.Removed)
 	}
 }
+
+type statusTimeoutClient struct {
+	*fakeClient
+	responses []error
+	callsMade int
+}
+
+func (client *statusTimeoutClient) Status(ctx context.Context) (api.Status, error) {
+	client.callsMade++
+	if len(client.responses) > 0 {
+		err := client.responses[0]
+		client.responses = client.responses[1:]
+		return api.Status{}, err
+	}
+	return client.fakeClient.Status(ctx)
+}
+
+func TestStatusTimeoutRecoveryPreservesSession(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		responses []error
+		calls     int
+		online    bool
+	}{
+		{"single", []error{fmt.Errorf("status: %w", context.DeadlineExceeded)}, 2, true},
+		{"repeated", []error{context.DeadlineExceeded, context.DeadlineExceeded}, 2, false},
+		{"unauthorized", []error{&api.Error{Status: 401}}, 1, false},
+		{"canceled", []error{context.Canceled}, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := sampleClient()
+			app := newTestApp(client)
+			app.drain()
+			prev := app.snap
+			status := &statusTimeoutClient{fakeClient: client, responses: tc.responses}
+			app.client = status
+			_, err := app.Refresh(t.Context())
+			app.drain()
+			if status.callsMade != tc.calls || app.snap.Online != tc.online || (err == nil) != tc.online {
+				t.Fatalf("calls=%d online=%t err=%v", status.callsMade, app.snap.Online, err)
+			}
+			if tc.online && (prev.accountEpoch != app.snap.accountEpoch || len(app.snap.Items) != len(prev.Items)) || !tc.online && len(app.snap.Items) != 0 {
+				t.Fatal("incorrect account data after status timeout")
+			}
+		})
+	}
+}

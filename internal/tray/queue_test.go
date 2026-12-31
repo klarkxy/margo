@@ -694,7 +694,7 @@ func TestWaitBucketClassificationAndSumInvariant(t *testing.T) {
 			name: "retry_backoff",
 			view: engine.PRView{Key: mustKey("o/r#14"), Action: policy.ActionWait, Reason: policy.ReasonRetryBackoff,
 				Current: &engine.RunStatus{State: "retry", Reason: string(policy.ReasonRetryBackoff), NextAt: now.Add(time.Minute)}},
-			want: waitOther, wantChip: "queue.retry",
+			want: waitRetry, wantChip: "queue.retry",
 		},
 		{
 			name: "paused",
@@ -801,7 +801,7 @@ func TestWaitBucketClassificationAndSumInvariant(t *testing.T) {
 		waitCIPending: 2,
 		waitCIFailed:  1,
 		waitVerify:    6,
-		waitOther:     12,
+		waitRetry:     1, waitOther: 11,
 	}
 	for b, want := range wantCounts {
 		if got := stats.waitingCounts[b]; got != want {
@@ -826,7 +826,7 @@ func TestWaitBreakdownFilteringAndClearing(t *testing.T) {
 		{waitCIPending, 2},
 		{waitCIFailed, 1},
 		{waitVerify, 2},
-		{waitOther, 3},
+		{waitRetry, 1}, {waitOther, 2},
 	}
 	gotBuckets := a.waitBucketCounts()
 	if len(gotBuckets) != len(wantBuckets) {

@@ -2,6 +2,7 @@ package tray
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -157,6 +158,10 @@ func (a *App) Refresh(ctx context.Context) ([]Event, error) {
 
 	statusCtx, cancelStatus := context.WithTimeout(ctx, refreshTimeout)
 	status, err := a.client.Status(statusCtx)
+	// Retry a transient transport timeout once inside the original refresh budget.
+	if prev.Online && errors.Is(err, context.DeadlineExceeded) && statusCtx.Err() == nil {
+		status, err = a.client.Status(statusCtx)
+	}
 	cancelStatus()
 	if err != nil || status.Draining() {
 		next.Online = err == nil
