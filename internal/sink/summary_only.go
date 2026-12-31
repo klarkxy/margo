@@ -100,10 +100,14 @@ func decisionLead(direction string) (string, string) {
 			continue
 		}
 		lower := strings.ToLower(s)
-		if strings.Contains(lower, "conflict") || strings.Contains(lower, "violates ") || strings.Contains(lower, "contradicts ") || strings.Contains(s, "冲突") || strings.Contains(s, "违反") || strings.Contains(s, "矛盾") || strings.Contains(s, "違反") {
-			conflict = i
+		// Legacy drafts may describe the conflict instead of asking a question.
+		for _, term := range []string{"conflict", "violat", "contradict", "inconsistent with", "冲突", "违反", "矛盾", "違反", "不一致", "不符合", "反する", "反しています"} {
+			if strings.Contains(lower, term) {
+				conflict = i
+				break
+			}
 		}
-		if strings.HasSuffix(s, "か。") || strings.HasSuffix(s, "?") || strings.HasSuffix(s, "？") || strings.HasPrefix(strings.ToLower(s), "confirm ") || strings.HasPrefix(s, "请确认") || strings.HasSuffix(s, "確認してください。") {
+		if strings.HasSuffix(s, "か。") || strings.HasSuffix(s, "?") || strings.HasSuffix(s, "？") || strings.HasPrefix(lower, "confirm ") || strings.HasPrefix(s, "请确认") || strings.HasSuffix(s, "確認してください。") {
 			return s, strings.TrimSpace(strings.Join(append(lines[:i], lines[i+1:]...), "\n"))
 		}
 	}

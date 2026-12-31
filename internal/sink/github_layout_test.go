@@ -208,7 +208,7 @@ func TestSummaryOnlyRechecksWithoutFindings(t *testing.T) {
 	}
 }
 func TestDecisionLeadLocales(t *testing.T) {
-	for _, s := range []string{"既存の処理を維持しますか。", "当前行为与仓库规则冲突。", "This conflicts with the repository requirement."} {
+	for _, s := range []string{"既存の処理を維持しますか。", "当前行为与仓库规则冲突。", "This conflicts with the repository requirement.", "The change would violate the stated policy.", "The defaults contradict the repository guidance.", "当前策略不符合仓库要求。", "この変更は要件に反する。"} {
 		if lead, rest := decisionLead("Background.\n" + s); lead != s || rest != "Background." {
 			t.Fatalf("lead %q rest %q", lead, rest)
 		}
