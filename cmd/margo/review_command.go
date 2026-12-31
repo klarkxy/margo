@@ -139,11 +139,10 @@ var (
 )
 
 func resolveReviewFSBackend(flagBackend, configBackend, base, head string) string {
-	defaultBackend := "local"
-	if strings.TrimSpace(base) != "" && strings.TrimSpace(head) != "" {
-		defaultBackend = "git-tree"
+	if strings.TrimSpace(head) == "" {
+		return cmp.Or(flagBackend, "local")
 	}
-	return cmp.Or(flagBackend, configBackend, defaultBackend)
+	return cmp.Or(flagBackend, configBackend, store.DefaultFSBackend)
 }
 
 func hasPartialErrorWarning(warnings []string, errText string) bool {

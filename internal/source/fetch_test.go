@@ -255,7 +255,7 @@ func TestGitFetchAbortsAStalledTransfer(t *testing.T) {
 	}
 }
 
-func TestCleanupSkipsWhenRepositoryLockIsBusy(t *testing.T) {
+func TestPoolReleaseDoesNotWaitForBusyRepository(t *testing.T) {
 	store.IsolateUserDirsForTest(t)
 	dir := initRepo(t)
 	writeFile(t, dir, "a.txt", "one\n")
@@ -265,11 +265,10 @@ func TestCleanupSkipsWhenRepositoryLockIsBusy(t *testing.T) {
 	writeFile(t, dir, "a.txt", "one\ntwo\n")
 	runGit(t, dir, "commit", "-am", "head")
 
-	input, cleanup, err := Prepare(context.Background(), Options{RepoDir: dir, Base: base, Head: "HEAD"})
+	worktree, cleanup, _, err := leaseWorktree(context.Background(), dir, base, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	worktree := input.RepoDir
 
 	unlock, err := lockRepo(context.Background(), dir)
 	if err != nil {
@@ -287,10 +286,10 @@ func TestCleanupSkipsWhenRepositoryLockIsBusy(t *testing.T) {
 	if elapsed := time.Since(started); elapsed > 10*time.Second {
 		t.Fatalf("cleanup blocked on the repository lock for %s", elapsed)
 	}
-	if lines := logs(); len(lines) != 1 || !strings.Contains(lines[0], "repository lock is busy") {
-		t.Fatalf("cleanup must log why it skipped, got %v", lines)
+	if lines := logs(); len(lines) != 0 {
+		t.Fatalf("unexpected cleanup warning: %v", lines)
 	}
 	if _, err := os.Stat(worktree); err != nil {
-		t.Fatalf("a skipped cleanup must leave the worktree for cleanStaleWorktrees: %v", err)
+		t.Fatalf("release must retain the idle worktree: %v", err)
 	}
 }

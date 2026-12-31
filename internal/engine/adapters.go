@@ -193,6 +193,7 @@ func (x RunnerExecutor) prepare(ctx context.Context, cfg store.Config, a Attempt
 	}
 	summary := pj.Summary()
 	out.Perf = &state.Perf{
+		FS:           pj.FS.Snapshot(),
 		Subprocs:     summary.Subprocs,
 		SubprocCPUMs: summary.SubprocCPU.Milliseconds(),
 		PeakSubprocs: summary.PeakSubprocs,

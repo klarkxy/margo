@@ -267,9 +267,11 @@ Key invariants:
 
 Git remains the only required external runtime. Configure the filesystem backend under the top-level `fs` block in `config.json`:
 
-- `local` (default and final fallback): skips LayerFS detection. Local working tree reviews read disk directly, while committed ranges, PRs, and service reviews use a detached Git worktree.
-- `git-tree`: zero-disk Git object backend that reads committed trees directly from Git object storage without checking out a detached worktree on disk (for committed ranges, PRs, and service reviews).
-- `layerfs`: uses LayerFS v2 snapshots for committed ranges, PRs, service reviews, and optional local working tree snapshot projection so uncommitted edits do not drift mid-review. On probe or sync failures, Margo warns and falls back to `local` (a detached Git worktree for committed reviews, or the live directory for working tree reviews). On runtime read failures after snapshot setup, committed LayerFS reviews fall back to `git-tree` on the same pinned commit, while working-tree LayerFS reviews fall back to `local` disk.
+PR and committed range reviews default to `git-tree`. Git reads pinned objects directly. If preparation fails, Margo uses `local`. Local changes always use the current directory unless you explicitly request a snapshot with `margo review --fs layerfs`.
+
+For committed reviews, `local` leases a private detached worktree. Clean checkouts can be reused across reviews. Concurrent reviews use separate directories. Idle checkouts retain source files in the private cache until eviction (one per repository, up to 16 or 5 GiB total, 24 hours idle, checked on release or pruning). These are eviction targets. Busy or unverified slots are skipped. Failed eviction attempts are logged and retried on subsequent sweeps. If all slots are unsafe, a separate temporary worktree is used.
+
+With `layerfs`, preparation tries LayerFS, then Git objects, then a managed checkout. Regular imports with 128 or more changed asset paths use Git directly. A failed import can suppress further attempts for up to 30 minutes. Strict requests bypass this policy.
 
 ```json
 {

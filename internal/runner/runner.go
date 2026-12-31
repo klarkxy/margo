@@ -554,7 +554,7 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	opts := source.PROptions{
 		OriginalHead:   originalHead,
 		TargetOnly:     req.Target != nil,
-		FSBackend:      cmp.Or(req.FSBackend, d.Config.FS.Backend, "local"),
+		FSBackend:      cmp.Or(req.FSBackend, d.Config.FS.Backend, store.DefaultFSBackend),
 		LayerFS:        d.Config.FS.LayerFS,
 		RepoDir:        repoDir,
 		Remote:         remote,
