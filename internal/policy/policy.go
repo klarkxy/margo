@@ -1069,12 +1069,13 @@ const (
 )
 
 type Breaker struct {
-	Threshold         int
-	Window            time.Duration
-	Cooldown          time.Duration
-	MaxCooldown       time.Duration
-	QuotaCooldown     time.Duration
-	RateLimitCooldown time.Duration
+	openCause, cooldownCause, authoritativeCause, authCause BreakerCause
+	Threshold                                               int
+	Window                                                  time.Duration
+	Cooldown                                                time.Duration
+	MaxCooldown                                             time.Duration
+	QuotaCooldown                                           time.Duration
+	RateLimitCooldown                                       time.Duration
 
 	failures           []time.Time
 	generation         uint64
@@ -1112,6 +1113,7 @@ func (b *Breaker) resetFailures(now time.Time) {
 	b.tripCooldown = 0
 	if !b.authoritativeUntil.IsZero() && (now.IsZero() || now.Before(b.authoritativeUntil)) {
 		b.cooldownUntil = b.authoritativeUntil
+		b.cooldownCause = b.authoritativeCause
 		b.halfOpen = true
 		b.probeID = ""
 		b.probeGen = 0
@@ -1223,6 +1225,7 @@ func clampRateLimitCooldown(retryAfter, fallback time.Duration) time.Duration {
 // Inspect all failures for one endpoint. A joined error's first status can
 // hide another worker's authentication failure, quota or rate limit.
 type providerLimits struct {
+	quotaStatus                       int
 	auth, undatedQuota, rateLimited   bool
 	reportedQuota, reportedRateLimit  bool
 	expiredDatedQuota                 bool
@@ -1268,6 +1271,7 @@ func endpointLimits(err error, at time.Time, defaultCooldown time.Duration, skip
 				return
 			}
 			if httpErr.IsQuotaExhausted() {
+				limits.quotaStatus = httpErr.StatusCode
 				until := httpErr.QuotaResetAt(at)
 				if until.IsZero() {
 					limits.undatedQuota = true
@@ -1576,6 +1580,10 @@ func (s *BreakerSet) RecordRateLimit(endpoint string, at time.Time, retryAfter t
 // RecordLimit records a live rate-limit or quota observation immediately and
 // reports whether endpoint availability changed.
 func (s *BreakerSet) RecordLimit(endpoint string, err error, at time.Time) bool {
+	return s.RecordLimitForPR(endpoint, err, at, "")
+}
+
+func (s *BreakerSet) RecordLimitForPR(endpoint string, err error, at time.Time, pr string) bool {
 	if s == nil || err == nil {
 		return false
 	}
@@ -1583,16 +1591,16 @@ func (s *BreakerSet) RecordLimit(endpoint string, err error, at time.Time) bool 
 	if !TripsBreaker(class) {
 		return false
 	}
-	return s.recordError(endpoint, err, class, at)
+	return s.RecordErrorForPR(endpoint, err, class, at, pr)
 }
 
 // RecordError cools down a rejected login without scheduling a retry of the
 // rejected request. Rate limits keep their response-time anchor when known.
 func (s *BreakerSet) RecordError(endpoint string, err error, class ErrorClass, at time.Time) {
-	s.recordError(endpoint, err, class, at)
+	s.RecordErrorForPR(endpoint, err, class, at, "")
 }
 
-func (s *BreakerSet) recordError(endpoint string, err error, class ErrorClass, at time.Time) bool {
+func (s *BreakerSet) RecordErrorForPR(endpoint string, err error, class ErrorClass, at time.Time, pr string) bool {
 	if s == nil {
 		return false
 	}
@@ -1608,6 +1616,18 @@ func (s *BreakerSet) recordError(endpoint string, err error, class ErrorClass, a
 	wasHalfOpen := b.halfOpen
 	wasProbe := b.probeID != ""
 	limits := endpointLimits(err, at, b.RateLimitCooldown, true)
+	open, cooldown, authoritative := b.openUntil, b.cooldownUntil, b.authoritativeUntil
+	defer func() {
+		if b.openUntil.After(open) {
+			b.openCause = failureCause(err, class, limits, at, pr)
+		}
+		if b.cooldownUntil.After(cooldown) {
+			b.cooldownCause = limits.cause(b.cooldownUntil, at, pr)
+		}
+		if b.authoritativeUntil.After(authoritative) {
+			b.authoritativeCause = limits.cause(b.authoritativeUntil, at, pr)
+		}
+	}()
 	changed := func() bool {
 		return !before.Equal(b.OpenUntil(at)) || wasHalfOpen != b.halfOpen || (wasProbe && b.probeID == "")
 	}
@@ -1630,7 +1650,7 @@ func (s *BreakerSet) recordError(endpoint string, err error, class ErrorClass, a
 		return changed()
 	}
 	if limits.auth {
-		b.recordAuthFailure(at)
+		b.recordAuthFailure(at, pr)
 	}
 	if limits.rateLimited {
 		b.recordRateLimitUntil(at, limits.rateUntil, limits.authoritativeUntil)
