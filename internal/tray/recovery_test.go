@@ -36,6 +36,11 @@ func TestRecoveryDetailAndProgress(t *testing.T) {
 	if text := a.retrySummary(it); !strings.Contains(text, a.Tf("retry.ordinal", 2, 3)) || !strings.Contains(text, "connection closed") {
 		t.Fatal(text)
 	}
+	it.View.MatchedRuleName = "review-default"
+	it.View.Reason = policy.ReasonRetryBackoff
+	if status, more := a.rowStatus(it); status != a.T("queue.retry") || more != it.View.MatchedRuleName {
+		t.Fatal(status, more)
+	}
 	it.View.Head = "new"
 	if strings.Contains(a.retrySummary(it), "connection closed") {
 		t.Fatal("stale failure leaked")

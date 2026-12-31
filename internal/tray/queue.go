@@ -524,6 +524,9 @@ func (a *App) rowStatus(it PRItem) (string, string) {
 		return status, a.Tf("queue.findings", findingTotal(it.Draft))
 	}
 	reason := a.prReason(it, false)
+	if waitBucketFor(it) == waitRetry && itemReasonCode(it) == string(policy.ReasonRetryBackoff) {
+		return status, it.View.MatchedRuleName
+	}
 	if reason == status || it.Kind == kindDone || it.Kind == kindClosed {
 		return status, ""
 	}
