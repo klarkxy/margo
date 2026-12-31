@@ -26,15 +26,17 @@ func validDecisionBasis(raw json.RawMessage, reviewed []*diff.File) bool {
 	}
 	hasHunks := false
 	for _, file := range reviewed {
-		if len(file.Hunks) == 0 {
+		// Match diff.AppendNumberedFile: whole-file deletions show only a notice.
+		if file.Status == diff.StatusDeleted {
 			continue
 		}
-		hasHunks = true
-		if file.Path == reply.Basis.Path && reply.Basis.Start != nil {
-			for _, h := range file.Hunks {
-				if h.HeadStart == *reply.Basis.Start {
-					return true
-				}
+		for _, h := range file.Hunks {
+			if h == nil {
+				continue
+			}
+			hasHunks = true
+			if file.Path == reply.Basis.Path && reply.Basis.Start != nil && h.HeadStart == *reply.Basis.Start {
+				return true
 			}
 		}
 	}

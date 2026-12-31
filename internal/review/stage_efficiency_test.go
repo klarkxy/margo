@@ -113,6 +113,20 @@ func TestPlannerDecisionCannotFallBackAfterInvalidCitations(t *testing.T) {
 	}
 }
 
+func TestPlannerCannotDropDecisionOnRepair(t *testing.T) {
+	const dirs = `{"directions":[{"name":"logic","focus":"correctness","questions":[]}]`
+	stream := &sequenceStreamer{responses: [][]llm.Event{
+		terminalEvents("", "Survey facts."),
+		terminalEvents("", dirs+`,"assessment":{"verdict":"needs-decision","summary":"Missing patch."}}`),
+		terminalEvents("", dirs+`}`), terminalEvents("", `{}`),
+	}}
+	_, err := Run(t.Context(), Options{Client: stream, Input: surveyTestInput(t), Model: "gateway/model", Plan: "survey", Artifacts: &Artifacts{Dir: t.TempDir()}})
+	var failure *IncompleteRetryableError
+	if !errors.As(err, &failure) || len(stream.requests) != 4 {
+		t.Fatalf("unresolved decision lost after unrelated format error: %v", err)
+	}
+}
+
 func TestPlannerCorrectionsThroughRun(t *testing.T) {
 	const plan = `{"decision_basis":{"path":"x.go","head_start":1},"directions":[{"name":"race","focus":"lock","questions":["Who writes?"]}],"assessment":{"verdict":"needs-decision","summary":["- First","- Second"]}}`
 	for _, tc := range []struct {

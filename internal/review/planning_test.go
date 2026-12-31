@@ -137,6 +137,20 @@ func TestXlargeReplansWithoutReusingOldDirectionWork(t *testing.T) {
 	}
 }
 
+func TestDecisionBasisMatchesVisibleHunks(t *testing.T) {
+	deleted := &diff.File{Path: "old.go", Status: diff.StatusDeleted, Hunks: []*diff.Hunk{{HeadStart: 0}}}
+	trimmed := &diff.File{Path: "keep.go", Status: diff.StatusModified, Hunks: []*diff.Hunk{{HeadStart: 0}}}
+	if !validDecisionBasis([]byte(`{}`), []*diff.File{deleted}) {
+		t.Fatal("whole-file deletion has no visible hunk header")
+	}
+	mixed := []*diff.File{deleted, trimmed}
+	if validDecisionBasis([]byte(`{"decision_basis":{"path":"old.go","head_start":0}}`), mixed) ||
+		validDecisionBasis([]byte(`{"decision_basis":{"path":"keep.go"}}`), mixed) ||
+		!validDecisionBasis([]byte(`{"decision_basis":{"path":"keep.go","head_start":0}}`), mixed) {
+		t.Fatal("only the visible deletion hunk at zero is valid")
+	}
+}
+
 func TestLegacyDecisionRequiresNewPlan(t *testing.T) {
 	opts, key := planningCheckpoint(t, 20)
 	cp := newCheckpointCoordinator(opts.Checkpoints, key, opts.Model, false)
