@@ -31,6 +31,23 @@ func TestWorkbenchShots(t *testing.T) {
 		lang    string
 		prepare func(*App)
 	}{
+		{"breaker", PagePRs, "zh", func(a *App) {
+			now := time.Now()
+			until := now.Add(5 * time.Minute)
+			a.snap.Status.Alerts = []api.Alert{{Code: "breaker_open", Until: &until}}
+			a.snap.Status.BreakerDetails = []policy.BreakerDetail{
+				{Model: "gateway/model-a", Until: until, BreakerCause: policy.BreakerCause{At: now, Reason: "provider_stream_breaker", Drops: 2, Idle: 2 * time.Minute, PR: "example/core#414"}},
+				{Model: "gateway/model-b", Until: now.Add(time.Hour), BreakerCause: policy.BreakerCause{At: now, Reason: "provider_quota", HTTPStatus: 403, PR: "example/chat#7"}},
+			}
+			for _, al := range a.collectAlerts() {
+				if al.action == a.T("breaker.view") {
+					al.run()
+				}
+			}
+			if !a.breakerView.open || len(a.breakerView.details) != 2 {
+				t.Fatal("missing breaker details")
+			}
+		}},
 		{"draft", PagePRs, "en", func(a *App) { a.openPR("example/chat", 7) }},
 		{"history-small", PageHistory, "zh", showSampleHistory},
 		{"manual", PagePRs, "ja", func(a *App) { a.prs.manual.open = true }},
@@ -235,6 +252,13 @@ func TestWorkbenchShots(t *testing.T) {
 						name += "-dark"
 					}
 					writePNG(t, filepath.Join(dir, name+".png"), tt)
+				}
+				if tc.name == "breaker" {
+					_ = tt.Click(a.Tf("breaker.pr", "example/core#414"))
+					settleFrames(tt)
+					if a.breakerView.open || a.prs.selected != prKey("example/core", 414) {
+						t.Error("failed to open triggering PR")
+					}
 				}
 				done()
 			}

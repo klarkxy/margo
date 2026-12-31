@@ -97,6 +97,7 @@ func (a *App) shell() {
 	})
 	a.workerStreamDialog()
 	a.trialDialog()
+	a.breakerDialog()
 }
 
 func (a *App) brand() {
@@ -499,7 +500,10 @@ func (a *App) collectAlerts() []alert {
 				continue
 			}
 			al.text = a.Tf("alert.breaker", fmtClock(*issue.Until))
-			al.run = func() { a.jumpSettings("models") }
+			al.action = a.T("breaker.view")
+			al.run = func() {
+				a.breakerView = breakerView{open: true, details: a.snap.Status.BreakerDetails}
+			}
 		case "tokens", "dayQuota", "hourQuota":
 			al.text, al.action, al.run = a.T("alert."+issue.Code), a.T("alert.adjust"), a.jumpLimits
 		default:
@@ -616,7 +620,7 @@ func init() {
 		"alert.rateLimitedUntil": {"GitHub API 已限流，%s 恢复。", "GitHub API is rate limited until %s.", "GitHub API のレート制限中です（%s に解除）。"},
 		"alert.scanFailed":       {"%d 个账号或仓库读取失败。", "%d owners or repositories failed to load.", "%d 件のアカウントまたはリポジトリを読み込めませんでした。"},
 		"alert.github":           {"GitHub 凭据不可用：%s", "GitHub credentials unavailable: %s", "GitHub の認証情報を使えません: %s"},
-		"alert.breaker":          {"模型连续失败，自动审查暂停到 %s。", "Repeated model failures; automatic reviews pause until %s.", "モデルの失敗が続いたため、%s まで自動レビューを停止します。"},
+		"alert.breaker":          {"默认模型暂不可用，相关自动审查暂停到 %s。", "Default model unavailable. Affected reviews paused until %s.", "既定モデルを利用できないため、関連する自動レビューを %s まで停止します。"},
 		"alert.tokens":           {"今日 Token 预算已用完，新的自动审查已暂停。", "Today's token budget is used up; new automatic reviews are paused.", "本日のトークン予算を使い切ったため、新しい自動レビューを停止しています。"},
 		"alert.dayQuota":         {"近 24 小时自动审查次数已达上限。", "The 24-hour automatic review limit is reached.", "24 時間の自動レビュー上限に達しました。"},
 		"alert.hourQuota":        {"近 1 小时自动审查次数已达上限。", "The hourly automatic review limit is reached.", "1 時間の自動レビュー上限に達しました。"},

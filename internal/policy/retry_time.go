@@ -143,6 +143,10 @@ func retryTimeLimit(seq []AttemptSummary, job time.Duration) (time.Duration, boo
 // It never clears ordinary failures, quota or rate limits. The return value
 // indicates a change in availability that may require a scheduling update.
 func (s *BreakerSet) RecordAuth(endpoint string, success bool, at time.Time) bool {
+	return s.RecordAuthForPR(endpoint, success, at, "")
+}
+
+func (s *BreakerSet) RecordAuthForPR(endpoint string, success bool, at time.Time, pr string) bool {
 	if s == nil {
 		return false
 	}
@@ -159,7 +163,7 @@ func (s *BreakerSet) RecordAuth(endpoint string, success bool, at time.Time) boo
 	if success {
 		b.recordAuthSuccess(at)
 	} else {
-		b.recordAuthFailure(at)
+		b.recordAuthFailure(at, pr)
 	}
 	return !before.Equal(b.OpenUntil(at)) || (wasProbing && b.probeID == "")
 }
@@ -178,7 +182,7 @@ func (b *Breaker) recordAuthSuccess(at time.Time) {
 	}
 }
 
-func (b *Breaker) recordAuthFailure(at time.Time) {
+func (b *Breaker) recordAuthFailure(at time.Time, pr string) {
 	if at.Before(b.lastAuth) {
 		return
 	}
@@ -192,6 +196,7 @@ func (b *Breaker) recordAuthFailure(at time.Time) {
 	}
 	b.authCooldown = min(16*time.Minute, max(DefaultAuthCooldown, 2*b.authCooldown))
 	b.authUntil = at.Add(b.authCooldown)
+	b.authCause = BreakerCause{At: at, Reason: "auth", HTTPStatus: 401, PR: pr}
 	b.authHalfOpen = true
 	b.generation++
 	b.probeID = ""

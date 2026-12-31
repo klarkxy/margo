@@ -229,6 +229,7 @@ type Snapshot struct {
 	Concurrency      int
 	Running          int
 	BreakerOpenUntil time.Time
+	BreakerDetails   []policy.BreakerDetail
 	PRs              []*PRView
 }
 

@@ -62,14 +62,28 @@ func (e *Engine) publishSnapshot(readiness string) {
 	concurrency := e.concurrency()
 	snap := &Snapshot{
 		Watch: e.inventorySnapshot(views), config: e.cfg, openPRs: openPRs,
-		Version:          prevVersion + 1,
-		Readiness:        readiness,
-		Paused:           e.paused,
-		Me:               e.me,
-		Concurrency:      concurrency,
-		Running:          e.runningCount(),
-		BreakerOpenUntil: e.breakerOpenUntilForSelection(e.cfg.Model, e.clock.Now()),
-		PRs:              views,
+		Version:     prevVersion + 1,
+		Readiness:   readiness,
+		Paused:      e.paused,
+		Me:          e.me,
+		Concurrency: concurrency,
+		Running:     e.runningCount(),
+		PRs:         views,
+	}
+	models, _, _, err := store.ExpandModelCandidates(e.cfg, e.cfg.Model)
+	if err != nil || len(models) == 0 {
+		models = []string{e.cfg.Model}
+	}
+	keysForModel := make([]string, len(models))
+	for i, model := range models {
+		keysForModel[i] = breakerKeyFor(e.cfg, model)
+	}
+	snap.BreakerDetails = e.breakers.CandidateDetails(keysForModel, e.clock.Now())
+	for i, d := range snap.BreakerDetails {
+		snap.BreakerDetails[i].Model = models[i]
+		if snap.BreakerOpenUntil.IsZero() || d.Until.Before(snap.BreakerOpenUntil) {
+			snap.BreakerOpenUntil = d.Until
+		}
 	}
 	if len(e.deferred) > 0 && (previous == nil || previous.Me != snap.Me || prevReadiness != readiness) {
 		e.draftMetaRev.Add(1)

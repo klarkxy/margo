@@ -39,6 +39,9 @@ func TestAllowanceStopsWatchAndManualRetriesButAllowsNewRequests(t *testing.T) {
 		}
 		h.barrier()
 		snap := h.engine.Snapshot()
+		if len(snap.BreakerDetails) != 1 || snap.BreakerDetails[0].Model != model || snap.BreakerDetails[0].PR != a.PR.String() || snap.BreakerDetails[0].HTTPStatus != 429 || snap.BreakerDetails[0].Reason != "provider_quota" {
+			t.Fatalf("wrong breaker details: %+v", snap.BreakerDetails)
+		}
 		if !snap.BreakerOpenUntil.Equal(reset) || len(snap.PRs) != 2 || !h.engine.IsEndpointHealthy("up/other") {
 			t.Fatalf("wrong endpoint cooldown: %+v", snap)
 		}
