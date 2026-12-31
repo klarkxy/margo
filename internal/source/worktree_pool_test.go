@@ -253,7 +253,22 @@ func TestQuarantinedPoolFallsBackWithoutDeletingUnknownFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	original := gitRun
+	defer func() { gitRun = original }()
+	attempts := 0
+	gitRun = func(ctx context.Context, dir string, args ...string) (string, error) {
+		if len(args) > 3 && args[2] == "worktree" && args[3] == "remove" {
+			attempts++
+			if attempts == 1 {
+				return "", os.ErrPermission
+			}
+		}
+		return original(ctx, dir, args...)
+	}
 	release()
+	if attempts != 2 {
+		t.Fatalf("remove attempts = %d", attempts)
+	}
 	if _, err := os.Stat(path); reused || !os.IsNotExist(err) {
 		t.Fatal("temporary worktree leaked")
 	}

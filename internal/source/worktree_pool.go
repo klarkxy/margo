@@ -433,9 +433,17 @@ func overflowCheckout(ctx context.Context, repo, sha string) (string, func(), bo
 	cleanup := sync.OnceFunc(func() {
 		clean, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		if registeredSlot(clean, repo, path) {
+		// A scanner can hold a file briefly on Windows. Recheck ownership
+		// on every attempt, and never remove a nonempty unverified directory.
+		for attempt := 0; attempt < 3 && registeredSlot(clean, repo, path); attempt++ {
 			if _, e := gitRun(clean, repo, "-c", "core.longpaths=true", "worktree", "remove", "--force", path); e == nil {
 				return
+			}
+			if attempt < 2 {
+				select {
+				case <-clean.Done():
+				case <-time.After(time.Duration(attempt+1) * 150 * time.Millisecond):
+				}
 			}
 		}
 		if e := os.Remove(path); e != nil && !os.IsNotExist(e) {
