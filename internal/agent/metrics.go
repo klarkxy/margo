@@ -29,6 +29,7 @@ type ReadRecord struct {
 	IsError      bool
 	RangeSwapped bool
 	DedupHit     bool
+	WholeReceipt bool
 	ResultBytes  int
 }
 
@@ -39,7 +40,8 @@ type ToolCallRecord struct {
 	Args         json.RawMessage
 	IsError      bool
 	Duration     time.Duration
-	DedupHit     bool // true when result starts with "[Unchanged in context:"
+	DedupHit     bool // Whole-result or inline read receipt.
+	WholeReceipt bool
 	ResultBytes  int
 	ZeroMatch    bool   // grep content/files/count with 0 hits
 	ReadPath     string // extracted from read_file/read_base_file/read_files args
@@ -65,6 +67,7 @@ type TurnEvent struct {
 	EstimatedPromptTokens int // fallback when PromptTokens == 0
 	ToolCalls             []ToolCallRecord
 	StopReason            StopReason
+	FinalIssue            string // A final reply rejected before the task's validator could run.
 	InjectedCause         string // e.g. limit_reminder, format_retry, search_checkpoint, peer_sibling, soft_turn, safety_fuse
 	WireFingerprint       *llm.WireFingerprint
 	Timestamp             time.Time
@@ -134,6 +137,20 @@ type metricsBatchReadArgs struct {
 // IsDedupReceipt reports whether content is an unchanged-in-context dedup stub.
 func IsDedupReceipt(content string) bool {
 	return strings.HasPrefix(strings.TrimSpace(content), dedupReceiptPrefix)
+}
+
+func containsReadReceipt(s string) bool {
+	if IsDedupReceipt(s) {
+		return true
+	}
+	for line := range strings.Lines(s) {
+		if strings.HasPrefix(line, dedupReceiptPrefix) {
+			if _, _, ok := parseDedupReceiptSpan(line); ok {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // IsZeroMatchGrepResult reports whether a non-error grep tool output represents
@@ -249,8 +266,9 @@ func populateSingleReadRecord(rec *ToolCallRecord, rawArgs json.RawMessage, cont
 		rec.RangeSwapped = isRangeSwapped(a.StartLine, a.EndLine)
 		applyReadSpan(&rec.ReadStart, &rec.ReadEnd, &rec.ReadFullFile, a.StartLine, a.EndLine, content, isError)
 	}
-	if !isError && IsDedupReceipt(content) {
+	if !isError && containsReadReceipt(content) {
 		rec.DedupHit = true
+		rec.WholeReceipt = IsDedupReceipt(content)
 	}
 	if rec.ReadPath == "" && !isError {
 		if prefix, _, _, _, ok := parseMetricsReadHeader(content); ok {
@@ -279,7 +297,7 @@ func populateBatchReadRecord(rec *ToolCallRecord, rawArgs json.RawMessage, conte
 		}
 		swapped := isRangeSwapped(item.StartLine, item.EndLine)
 		itemErr := isError || (sec != "" && isBatchSectionError(sec))
-		dedup := !itemErr && sec != "" && IsDedupReceipt(sec)
+		dedup := !itemErr && sec != "" && containsReadReceipt(sec)
 		rr := ReadRecord{
 			Path:         normalizeMetricsPath(item.Path),
 			Base:         item.Base,
@@ -287,6 +305,7 @@ func populateBatchReadRecord(rec *ToolCallRecord, rawArgs json.RawMessage, conte
 			IsError:      itemErr,
 			RangeSwapped: swapped,
 			DedupHit:     dedup,
+			WholeReceipt: dedup && IsDedupReceipt(sec),
 			ResultBytes:  len(sec),
 		}
 		applyReadSpan(&rr.Start, &rr.End, &rr.FullFile, item.StartLine, item.EndLine, sec, itemErr)

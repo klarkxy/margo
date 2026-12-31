@@ -158,6 +158,8 @@ For large reviews, Margo checks whether a single planner turn reused at least 80
 
 For each agent, `metrics.json` records `prompt_reuse` for completed model turns with reported input usage. Each bucket contains `input` (including cache writes) and `cache_read`. `first` is the first turn. For adjacent measured turns, `prior_sized` covers the smaller of their two input sizes and `growth` covers any increase. Cache reads count toward the earlier portion first. The size comparison cannot prove identical content. `unpaired` covers a resumed turn or a gap in usage data. Use `usage.json` for billed totals including failed requests.
 
+For planners, `agents[].planner_outputs` records each tool-free reply in order. It shows acceptance, local normalization, the failing schema field or other rejection category without storing response text. Tool calls do not count as rejected plans.
+
 Planner and direction tasks can refer to change hints and matching checklists already present in the inherited survey. Different or missing instructions are included in full.
 
 ## Review scope and planning
@@ -166,7 +168,7 @@ Margo counts added and deleted lines together. It excludes files over 3,000 chan
 
 After a rebase, a new or changed size exclusion prevents Margo from skipping the review as unchanged. An identical excluded patch alone does not trigger a review. On either a regular push or a rebase, Margo runs a full review if a file that the last published review excluded for size now fits. An incremental review can cover a small edit while the full PR patch still exceeds the limit. Margo tracks the pending patch across published drafts, Git renames and temporary exclusions such as a generated-file label. The next eligible review includes the entire patch. If an older draft lacks reliable coverage information, Margo reviews the full PR to establish coverage. Incremental reviews resume after that review is published.
 
-The survey asks for a handoff after turn 10 and a tool-free summary after turn 15. Its 20-turn limit includes the answer and any correction. These settings apply across all change sizes and intensities. In the tray, expand **Advanced** in **Settings** to adjust these values. You can also set `"survey_turns": {"first_reminder": 10, "second_reminder": 15, "max": 20}` at the top level of the config file. Omitted or zero fields use defaults. Setting only the maximum schedules reminders near half and three quarters of the limit. The first reminder must precede the second, and the second must come at least three turns before the limit. The minimum limit is five. The final two turns are reserved for tool-free responses. Time or context limits can end the survey earlier.
+With all survey turn settings blank or zero, Margo asks for a handoff and then a tool-free summary after turns 2 and 5 for small changes, 4 and 8 for medium, 6 and 11 for large, and 10 and 15 for xlarge. The 20-turn ceiling includes the answer and corrections. Setting any positive survey turn value selects a fixed schedule for all change sizes. In the tray, expand **Advanced** in **Settings** to adjust these values. You can also set `"survey_turns": {"first_reminder": 10, "second_reminder": 15, "max": 20}` at the top level of the config file. Omitted or zero fields use defaults. Setting only the maximum schedules reminders near half and three quarters of the limit. The first reminder must precede the second, and the second must come at least three turns before the limit. The minimum limit is five. The final two turns are reserved for tool-free responses. Time or context limits can end the survey earlier.
 
 Each reviewer gets a progress reminder after turn 10 and every 5 turns thereafter. These reminders leave tools available. There is no reviewer turn limit. Set the first turn and interval under **Advanced** in **Settings** or in the top-level `"reviewer_turns": {"first_reminder": 10, "interval": 5}` configuration. Omit a field or use zero for its default. Each direction resumes its own turn count from checkpoints. Time, context and cancellation safeguards still apply.
 
@@ -252,9 +254,11 @@ Key invariants:
 
 Git remains the only required external runtime. Configure the filesystem backend under the top-level `fs` block in `config.json`:
 
-- `local` (default and final fallback): skips LayerFS detection. Local working tree reviews read disk directly, while committed ranges, PRs, and service reviews use a detached Git worktree.
-- `git-tree`: zero-disk Git object backend that reads committed trees directly from Git object storage without checking out a detached worktree on disk (for committed ranges, PRs, and service reviews).
-- `layerfs`: uses LayerFS v2 snapshots for committed ranges, PRs, service reviews, and optional local working tree snapshot projection so uncommitted edits do not drift mid-review. On probe or sync failures, Margo warns and falls back to `local` (a detached Git worktree for committed reviews, or the live directory for working tree reviews). On runtime read failures after snapshot setup, committed LayerFS reviews fall back to `git-tree` on the same pinned commit, while working-tree LayerFS reviews fall back to `local` disk.
+PR and committed range reviews default to `git-tree`. Git reads pinned objects directly. If preparation fails, Margo uses `local`. Local changes always use the current directory unless you explicitly request a snapshot with `margo review --fs layerfs`.
+
+For committed reviews, `local` leases a private detached worktree. Clean checkouts can be reused across reviews. Concurrent reviews use separate directories. Idle checkouts retain source files in the private cache until eviction (one per repository, up to 16 or 5 GiB total, 24 hours idle, checked on release or pruning). These are eviction targets. Busy or unverified slots are skipped. Failed eviction attempts are logged and retried on subsequent sweeps. If all slots are unsafe, a separate temporary worktree is used.
+
+With `layerfs`, preparation tries LayerFS, then Git objects, then a managed checkout. Regular imports with 128 or more changed asset paths use Git directly. A failed import can suppress further attempts for up to 30 minutes. Strict requests bypass this policy.
 
 ```json
 {

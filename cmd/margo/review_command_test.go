@@ -192,7 +192,7 @@ func TestResolveReviewFSBackend(t *testing.T) {
 		{name: "committed range respects config layerfs", configBackend: "layerfs", base: "main", head: "HEAD", want: "layerfs"},
 		{name: "flag overrides config in range", flagBackend: "layerfs", configBackend: "local", base: "main", head: "HEAD", want: "layerfs"},
 		{name: "worktree respects flag layerfs", flagBackend: "layerfs", want: "layerfs"},
-		{name: "worktree respects config git-tree", configBackend: "git-tree", want: "git-tree"},
+		{name: "worktree ignores snapshot config", configBackend: "layerfs", want: "local"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

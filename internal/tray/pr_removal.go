@@ -221,9 +221,17 @@ func (a *App) clearReplacedRemovals() {
 	if len(snap.removed) == 0 || !snap.workbenchCurrent() || !a.currentAccount(snap.accountEpoch) {
 		return
 	}
+	// A refresh begun before the removal cannot supersede it, even when
+	// the Windows clock returns the same timestamp for both operations.
+	a.mu.Lock()
+	seq := a.removalSeq
+	a.mu.Unlock()
+	if snap.removalSeq != seq {
+		return
+	}
 	var replaced []PRItem
 	for _, item := range snap.Items {
-		if mark, exists := snap.removed[item.Key]; exists && snap.FetchedAt.After(mark.At) && !snap.isRemoved(item) {
+		if mark, exists := snap.removed[item.Key]; exists && !snap.FetchedAt.Before(mark.At) && !snap.isRemoved(item) {
 			replaced = append(replaced, item)
 		}
 	}
@@ -372,6 +380,7 @@ func (a *App) saveRemovalState(account string, items []PRItem, restore, seedNoti
 		return nil, false, err
 	}
 	a.mu.Lock()
+	a.removalSeq++
 	a.removed = maps.Clone(a.removed)
 	if a.removed == nil {
 		a.removed = map[string]map[string]removedPR{}

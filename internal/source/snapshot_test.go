@@ -286,7 +286,7 @@ func TestSnapshotFallback(t *testing.T) {
 		wantBackend string
 		wantSameDir bool
 	}{
-		{"", nil, false, "local", false},
+		{"", nil, false, "git-tree", true},
 		{"local", nil, false, "local", false},
 		{"layerfs", os.ErrNotExist, false, "git-tree", true},
 		{"layerfs", errors.New("unsupported 1.x"), false, "git-tree", true},

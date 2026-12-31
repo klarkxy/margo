@@ -47,56 +47,6 @@ func hasWorktreeSubcommandWithLongpaths(calls [][]string, subcmd string) bool {
 	return false
 }
 
-func TestAddWorktreePassesLongpathsAndUsesCompactDirName(t *testing.T) {
-	store.IsolateUserDirsForTest(t)
-	dir := initRepo(t)
-	writeFile(t, dir, "a.txt", "one\n")
-	runGit(t, dir, "add", ".")
-	runGit(t, dir, "commit", "-m", "initial")
-	headSHA := gitOutput(t, dir, "rev-parse", "HEAD")
-
-	recorded := recordGitRuns(t)
-	wt1, cleanup1, err := addWorktree(context.Background(), dir, headSHA)
-	if err != nil {
-		t.Fatalf("addWorktree 1: %v", err)
-	}
-	wt2, cleanup2, err := addWorktree(context.Background(), dir, headSHA)
-	if err != nil {
-		cleanup1()
-		t.Fatalf("addWorktree 2: %v", err)
-	}
-	t.Cleanup(cleanup2)
-	t.Cleanup(cleanup1)
-
-	if wt1 == wt2 {
-		t.Fatalf("consecutive worktrees collided: %q", wt1)
-	}
-	for _, wt := range []string{wt1, wt2} {
-		base := filepath.Base(wt)
-		if len(base) > 20 {
-			t.Errorf("worktree dir name %q too long (%d chars, want <= 20)", base, len(base))
-		}
-		if strings.HasPrefix(base, headSHA[:12]+"-") {
-			t.Errorf("worktree dir name %q should not use legacy long head-unixnano prefix", base)
-		}
-		pid, ok := parseWorktreePID(base)
-		if !ok || pid != os.Getpid() {
-			t.Errorf("parseWorktreePID(%q) = (%d, %v), want (%d, true)", base, pid, ok, os.Getpid())
-		}
-	}
-
-	cleanup1()
-	cleanup2()
-
-	calls := recorded()
-	if !hasWorktreeSubcommandWithLongpaths(calls, "add") {
-		t.Fatalf("expected git -c core.longpaths=true worktree add, got calls: %v", calls)
-	}
-	if !hasWorktreeSubcommandWithLongpaths(calls, "remove") {
-		t.Fatalf("expected git -c core.longpaths=true worktree remove, got calls: %v", calls)
-	}
-}
-
 func TestGeneratedAttrsViaWorktreePassesLongpathsAndCompactDirName(t *testing.T) {
 	store.IsolateUserDirsForTest(t)
 	dir := initRepo(t)
@@ -129,8 +79,8 @@ func TestGeneratedAttrsViaWorktreePassesLongpathsAndCompactDirName(t *testing.T)
 			if len(base) > 20 {
 				t.Fatalf("generatedAttrsViaWorktree dir name %q too long (%d chars)", base, len(base))
 			}
-			if pid, ok := parseWorktreePID(base); !ok || pid != os.Getpid() {
-				t.Fatalf("parseWorktreePID(%q) = (%d, %v), want (%d, true)", base, pid, ok, os.Getpid())
+			if !strings.HasSuffix(base, "-00") {
+				t.Fatalf("unexpected pool slot %q", base)
 			}
 		}
 	}
