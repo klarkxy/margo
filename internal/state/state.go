@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/klarkxy/margo/internal/perf"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -178,15 +179,16 @@ func (u Usage) Total() int64 {
 }
 
 type Perf struct {
-	Subprocs     int64   `json:"subprocs"`
-	SubprocCPUMs int64   `json:"subproc_cpu_ms"`
-	PeakSubprocs int64   `json:"peak_subprocs"`
-	ToolCalls    int64   `json:"tool_calls"`
-	ToolMs       int64   `json:"tool_ms"`
-	Samples      int     `json:"samples"`
-	SysCPUSum    float64 `json:"sys_cpu_sum"`
-	SysCPUPeak   float64 `json:"sys_cpu_peak"`
-	MargoCPUPeak float64 `json:"margo_cpu_peak"`
+	FS           *perf.Filesystem `json:"fs,omitempty"`
+	Subprocs     int64            `json:"subprocs"`
+	SubprocCPUMs int64            `json:"subproc_cpu_ms"`
+	PeakSubprocs int64            `json:"peak_subprocs"`
+	ToolCalls    int64            `json:"tool_calls"`
+	ToolMs       int64            `json:"tool_ms"`
+	Samples      int              `json:"samples"`
+	SysCPUSum    float64          `json:"sys_cpu_sum"`
+	SysCPUPeak   float64          `json:"sys_cpu_peak"`
+	MargoCPUPeak float64          `json:"margo_cpu_peak"`
 }
 
 type Legacy struct {

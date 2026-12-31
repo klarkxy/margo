@@ -4,8 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -16,7 +14,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/klarkxy/margo/internal/codefs"
@@ -95,6 +92,8 @@ type PriorFinding struct {
 }
 
 type ReviewInput struct {
+	WorktreeReused    bool
+	FSStats           *perf.FSStats
 	FS                codefs.Backend
 	Mode              Mode
 	RepoDir           string
@@ -228,7 +227,6 @@ var (
 	fetchLowSpeedLimit = 1000
 	fetchLowSpeedTime  = 60
 	cleanupLockTimeout = 2 * time.Minute
-	cleanupSlowAfter   = time.Minute
 	gitWaitDelay       = 5 * time.Second
 )
 
@@ -310,7 +308,10 @@ func Prepare(ctx context.Context, opts Options) (*ReviewInput, func(), error) {
 	return prepareWorktree(ctx, abs, opts)
 }
 
-func prepareWorktree(ctx context.Context, dir string, opts Options) (*ReviewInput, func(), error) {
+func prepareWorktree(ctx context.Context, dir string, opts Options) (prepared *ReviewInput, _ func(), _ error) {
+	started := time.Now()
+	var fallbackErr error
+	defer func() { recordFS(ctx, prepared, opts.FSBackend, fallbackErr, started) }()
 	head, hasHead := headCommit(ctx, dir)
 	base := emptyTree
 	if hasHead {
@@ -371,13 +372,12 @@ func prepareWorktree(ctx context.Context, dir string, opts Options) (*ReviewInpu
 		if opts.FSBackend == "layerfs-strict" {
 			return nil, nil, fmt.Errorf("prepare LayerFS worktree snapshot: %w", err)
 		}
+		fallbackErr = err
 		logf("warning: LayerFS worktree snapshot unavailable, using local filesystem: %v", err)
 	}
 	input.FS = tools.NewLocalBackend(dir, dir, base, true, input.SensitivePaths())
 	return input, func() {}, nil
 }
-
-var worktreeSeq atomic.Uint64
 
 func PreparePR(ctx context.Context, opts PROptions) (*ReviewInput, func(), error) {
 	if opts.PR == nil || opts.PR.Number <= 0 {
@@ -689,15 +689,26 @@ func PruneWorktrees(ctx context.Context, repoDir string) {
 	_, _ = gitRun(ctx, repoDir, "worktree", "prune")
 	unlock()
 	cleanStaleWorktrees(filepath.Join(cache, "worktrees"), 24*time.Hour)
+	trimWorktrees(filepath.Join(cache, "checkout-pool"))
 }
 
-func prepareCommittedRange(ctx context.Context, dir string, opts PROptions) (*ReviewInput, func(), error) {
+func prepareCommittedRange(ctx context.Context, dir string, opts PROptions) (prepared *ReviewInput, _ func(), _ error) {
+	started := time.Now()
+	var fallbackErr error
+	defer func() { recordFS(ctx, prepared, opts.FSBackend, fallbackErr, started) }()
 	baseSHA, headSHA := opts.BaseSHA, opts.HeadSHA
 	mergeBase, err := gitRun(ctx, dir, "merge-base", baseSHA, headSHA)
 	if err != nil {
 		return nil, nil, err
 	}
 	mergeBase = strings.TrimSpace(mergeBase)
+	if opts.FSBackend == "" {
+		opts.FSBackend = store.DefaultFSBackend
+	}
+	lazy := &reviewCheckout{dir: dir, sha: headSHA}
+	if opts.PR != nil {
+		lazy.pr = opts.PR.Number
+	}
 	switch opts.FSBackend {
 	case "git-tree":
 		err := verifyGitTree(ctx, dir, mergeBase, headSHA)
@@ -706,12 +717,13 @@ func prepareCommittedRange(ctx context.Context, dir string, opts PROptions) (*Re
 			input, err = committedInput(ctx, dir, dir, mergeBase, opts)
 		}
 		if err == nil {
-			input.FS = tools.NewGitTreeBackend(dir, input.Base, headSHA, input.SensitivePaths())
-			return input, func() {}, nil
+			input.FS = tools.WithCheckoutFallback(tools.NewGitTreeBackend(dir, input.Base, headSHA, input.SensitivePaths()), lazy.get)
+			return input, lazy.close, nil
 		}
 		if ctx.Err() != nil {
 			return nil, nil, ctx.Err()
 		}
+		fallbackErr = err
 		logf("warning: git-tree unavailable, using local worktree: %v", err)
 	case "layerfs", "layerfs-strict":
 		input, err := committedInput(ctx, dir, dir, mergeBase, opts)
@@ -722,10 +734,10 @@ func prepareCommittedRange(ctx context.Context, dir string, opts PROptions) (*Re
 			if err == nil {
 				var fallback codefs.Backend
 				if opts.FSBackend == "layerfs" {
-					fallback = tools.NewGitTreeBackend(dir, input.Base, headSHA, input.SensitivePaths())
+					fallback = tools.WithCheckoutFallback(tools.NewGitTreeBackend(dir, input.Base, headSHA, input.SensitivePaths()), lazy.get)
 				}
 				input.FS = tools.NewLayerFSBackend(snap, fallback, dir, input.SensitivePaths())
-				return input, release, nil
+				return input, func() { lazy.close(); release() }, nil
 			}
 		}
 		if ctx.Err() != nil {
@@ -734,11 +746,12 @@ func prepareCommittedRange(ctx context.Context, dir string, opts PROptions) (*Re
 		if opts.FSBackend == "layerfs-strict" {
 			return nil, nil, fmt.Errorf("prepare LayerFS snapshot: %w", err)
 		}
+		fallbackErr = err
 		if input != nil {
 			if gtErr := verifyGitTree(ctx, dir, input.Base, headSHA); gtErr == nil {
 				logf("warning: LayerFS unavailable, using git-tree: %v", err)
-				input.FS = tools.NewGitTreeBackend(dir, input.Base, headSHA, input.SensitivePaths())
-				return input, func() {}, nil
+				input.FS = tools.WithCheckoutFallback(tools.NewGitTreeBackend(dir, input.Base, headSHA, input.SensitivePaths()), lazy.get)
+				return input, lazy.close, nil
 			} else if ctx.Err() != nil {
 				return nil, nil, ctx.Err()
 			} else {
@@ -748,7 +761,11 @@ func prepareCommittedRange(ctx context.Context, dir string, opts PROptions) (*Re
 			logf("warning: LayerFS unavailable, using local worktree: %v", err)
 		}
 	}
-	path, cleanup, err := addWorktree(ctx, dir, headSHA)
+	pr := 0
+	if opts.PR != nil {
+		pr = opts.PR.Number
+	}
+	path, cleanup, reused, err := leaseWorktree(ctx, dir, headSHA, pr)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -757,57 +774,13 @@ func prepareCommittedRange(ctx context.Context, dir string, opts PROptions) (*Re
 		cleanup()
 		return nil, nil, err
 	}
+	input.WorktreeReused = reused
 	input.FS = tools.NewLocalBackend(path, dir, input.Base, false, input.SensitivePaths())
 	return input, cleanup, nil
 }
 
-func newWorktreeDirName(rev string) string {
-	return formatWorktreeDirName(os.Getpid(), worktreeSeq.Add(1), randomWorktreeTag(rev))
-}
-
 func formatWorktreeDirName(pid int, seq uint64, tag string) string {
 	return fmt.Sprintf("w%s-%s-%s", strconv.FormatInt(int64(pid), 36), strconv.FormatUint(seq, 36), tag)
-}
-
-func randomWorktreeTag(rev string) string {
-	var buf [3]byte
-	if _, err := rand.Read(buf[:]); err == nil {
-		return hex.EncodeToString(buf[:])
-	}
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%s:%d:%d", rev, time.Now().UnixNano(), os.Getpid())))
-	return hex.EncodeToString(sum[:3])
-}
-
-func addWorktree(ctx context.Context, dir, headSHA string) (string, func(), error) {
-	cache, err := store.CacheDir()
-	if err != nil {
-		return "", nil, err
-	}
-	worktrees := filepath.Join(cache, "worktrees")
-	if err := ensurePrivateDir(worktrees); err != nil {
-		return "", nil, err
-	}
-	path := filepath.Join(worktrees, newWorktreeDirName(headSHA))
-	unlock, err := lockRepo(ctx, dir)
-	if err != nil {
-		return "", nil, err
-	}
-	_, _ = gitRun(ctx, dir, "worktree", "prune")
-	_, wtErr := gitRun(ctx, dir, "-c", "core.longpaths=true", "worktree", "add", "--detach", path, headSHA)
-	if wtErr != nil {
-		_ = os.RemoveAll(path)
-		pruneCtx, cancelPrune := context.WithTimeout(context.Background(), 30*time.Second)
-		_, _ = gitRun(pruneCtx, dir, "worktree", "prune")
-		cancelPrune()
-	}
-	unlock()
-	cleanStaleWorktrees(worktrees, 24*time.Hour)
-	if wtErr != nil {
-		return "", nil, wtErr
-	}
-	_ = os.Chmod(path, 0o700)
-	cleanup := func() { removeWorktree(dir, path) }
-	return path, cleanup, nil
 }
 
 func committedInput(ctx context.Context, dir, path, mergeBase string, opts PROptions) (*ReviewInput, error) {
@@ -876,31 +849,6 @@ func committedExclusions(ctx context.Context, input *ReviewInput, set *diff.Set,
 		return applyExclusions(ctx, input.RepoDir, set, globs)
 	}
 	return applyExclusionsAt(ctx, input.MainDir, input.Head, set, globs)
-}
-
-// removeWorktree drops a temporary worktree. The repository lock is waited for
-// only briefly: a finished review must not sit behind a long fetch, and
-// cleanStaleWorktrees removes whatever this leaves behind.
-func removeWorktree(dir, path string) {
-	started := time.Now()
-	lockCtx, cancelLock := context.WithTimeout(context.Background(), cleanupLockTimeout)
-	unlock, err := lockRepo(lockCtx, dir)
-	cancelLock()
-	if err != nil {
-		logf("cleanup of %s skipped: repository lock is busy (%v); cleanStaleWorktrees will remove it", path, err)
-		return
-	}
-	defer unlock()
-	removeCtx, cancelRemove := context.WithTimeout(context.Background(), 30*time.Second)
-	_, _ = gitRun(removeCtx, dir, "-c", "core.longpaths=true", "worktree", "remove", "--force", path)
-	cancelRemove()
-	_ = os.RemoveAll(path)
-	pruneCtx, cancelPrune := context.WithTimeout(context.Background(), 30*time.Second)
-	_, _ = gitRun(pruneCtx, dir, "worktree", "prune")
-	cancelPrune()
-	if elapsed := time.Since(started); elapsed > cleanupSlowAfter {
-		logf("cleanup of %s took %s", path, elapsed)
-	}
 }
 
 const deadWorktreeMinAge = 5 * time.Minute
@@ -1314,7 +1262,7 @@ func unsupportedCheckAttrSource(err error) bool {
 }
 
 func generatedAttrsViaWorktree(ctx context.Context, dir, sourceRev string, files []*diff.File) (map[string]bool, map[string]bool, error) {
-	path, cleanup, err := addWorktree(ctx, dir, sourceRev)
+	path, cleanup, _, err := leaseWorktree(ctx, dir, sourceRev, 0)
 	if err != nil {
 		return nil, nil, err
 	}

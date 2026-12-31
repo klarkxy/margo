@@ -11,6 +11,7 @@ import (
 	"github.com/klarkxy/margo/internal/agent"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/perf"
 )
 
 const (
@@ -25,6 +26,7 @@ const (
 // RunMetricsInit supplies immutable run-level context when creating a
 // MetricsCollector.
 type RunMetricsInit struct {
+	FS            *perf.FSStats
 	Mode          string
 	DiffBytes     int
 	ReviewedLines int
@@ -116,6 +118,7 @@ type DirectionMetrics struct {
 
 // RunMetrics is the compact telemetry artifact written to metrics.json.
 type RunMetrics struct {
+	FS                    *perf.Filesystem   `json:"fs,omitempty"`
 	SchemaVersion         string             `json:"schema_version"`
 	Mode                  string             `json:"mode"`
 	DiffBytes             int                `json:"diff_bytes"`
@@ -274,6 +277,7 @@ func (c *MetricsCollector) Finalize(totalWall time.Duration) RunMetrics {
 	}
 
 	out := RunMetrics{
+		FS:                   c.init.FS.Snapshot(),
 		SchemaVersion:        MetricsSchemaVersion,
 		Mode:                 c.init.Mode,
 		DiffBytes:            c.init.DiffBytes,

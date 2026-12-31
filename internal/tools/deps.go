@@ -76,7 +76,7 @@ func (env Env) listTreeBlobs(ctx context.Context, rev string, recursive bool, pa
 		args = append(args, "-r")
 	}
 	args = append(args, rev, "--")
-	out, err := env.git(ctx, env.RepoDir, append(args, paths...)...)
+	out, err := env.cachedGit(ctx, sharedTrees, rev, append(args, paths...)...)
 	if err != nil {
 		return treeListing{}, err
 	}

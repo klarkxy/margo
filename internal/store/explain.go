@@ -322,7 +322,7 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 			add(key, value, "config", value)
 		}
 	}
-	addFS("fs.backend", cfg.FS.Backend, "local")
+	addFS("fs.backend", cfg.FS.Backend, DefaultFSBackend)
 	addFS("fs.layerfs.command", cfg.FS.LayerFS.Command, "layerfs")
 	if len(cfg.FS.LayerFS.Args) == 0 {
 		add("fs.layerfs.args", "(none)", "default", "")

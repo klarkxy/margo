@@ -18,6 +18,7 @@ import (
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/perf"
 	"github.com/klarkxy/margo/internal/source"
 	"github.com/klarkxy/margo/internal/store"
 	"github.com/klarkxy/margo/internal/tools"
@@ -421,7 +422,12 @@ func runTargetOnlyRecheck(
 		SensitivePaths: opts.Input.SensitivePaths(),
 	}.WithReadCache()
 	progress("recheck")
+	var closeReaders func()
+	ctx, closeReaders = tools.WithBlobReaders(ctx)
+	defer closeReaders()
+	ctx = perf.WithFS(ctx, opts.Input.FSStats)
 	metrics := NewMetricsCollector(RunMetricsInit{
+		FS:            opts.Input.FSStats,
 		Mode:          "recheck",
 		ContextWindow: opts.ContextWindow,
 	})

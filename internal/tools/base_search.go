@@ -165,7 +165,7 @@ func grepGitTree(ctx context.Context, env Env, rev string, o GrepRequest) ([]Gre
 	for _, path := range baseEnv.SensitivePaths {
 		args = append(args, ":(exclude,literal,icase)"+path)
 	}
-	out, err := baseEnv.git(ctx, baseEnv.RepoDir, args...)
+	out, err := baseEnv.cachedGit(ctx, sharedSearch, rev, args...)
 	if err != nil {
 		var ge *gitError
 		if !errors.As(err, &ge) || ge.ExitCode != 1 {

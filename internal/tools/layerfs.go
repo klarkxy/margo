@@ -14,6 +14,7 @@ import (
 	"github.com/klarkxy/margo/internal/codefs"
 	"github.com/klarkxy/margo/internal/filepeek"
 	"github.com/klarkxy/margo/internal/layerfs"
+	"github.com/klarkxy/margo/internal/perf"
 )
 
 type layerfsBackend struct {
@@ -202,6 +203,9 @@ func (b *layerfsBackend) shouldFallback(ctx context.Context, err error, base boo
 		}
 		return false
 	}
+	if layerfs.IsCode(err, "InvalidInput") || layerfs.IsCode(err, "PermissionDenied") || layerfs.IsCode(err, "AccessDenied") || layerfs.IsCode(err, "Forbidden") || errors.Is(err, os.ErrPermission) {
+		return false
+	}
 	latchedNow := false
 	if b.canFallback(base) && isDependencyTimeout(ctx, err) {
 		latchedNow = b.recordTimeout(ctx, err)
@@ -209,7 +213,13 @@ func (b *layerfsBackend) shouldFallback(ctx context.Context, err error, base boo
 	if !latchedNow && !layerfs.IsCode(err, "NotFound") {
 		slog.WarnContext(ctx, "LayerFS tool unavailable, using fallback backend", "error", err)
 	}
-	return b.canFallback(base)
+	if b.canFallback(base) {
+		if stats := perf.FSFrom(ctx); stats != nil {
+			stats.GitFallbacks.Add(1)
+		}
+		return true
+	}
+	return false
 }
 
 func (b *layerfsBackend) readHeadFallback(ctx context.Context, rel string) (FileBlob, error) {
@@ -292,6 +302,9 @@ func (b *layerfsBackend) read(ctx context.Context, rel string, base bool) (FileB
 }
 
 func (b *layerfsBackend) ReadHead(ctx context.Context, rel string) (FileBlob, error) {
+	if stats := perf.FSFrom(ctx); stats != nil {
+		stats.Reads.Add(1)
+	}
 	clean, err := b.env.cleanRel(rel)
 	if err != nil {
 		return FileBlob{}, err
@@ -351,6 +364,9 @@ func (b *layerfsBackend) ReadHead(ctx context.Context, rel string) (FileBlob, er
 }
 
 func (b *layerfsBackend) ReadBase(ctx context.Context, rel string) (FileBlob, error) {
+	if stats := perf.FSFrom(ctx); stats != nil {
+		stats.Reads.Add(1)
+	}
 	if b.snap == nil || b.snap.BaseSHA == "" {
 		return FileBlob{}, os.ErrNotExist
 	}
@@ -512,6 +528,9 @@ func (b *layerfsBackend) grepFallback(ctx context.Context, base bool, o GrepRequ
 }
 
 func (b *layerfsBackend) Grep(ctx context.Context, o GrepRequest) ([]GrepMatch, error) {
+	if stats := perf.FSFrom(ctx); stats != nil {
+		stats.Searches.Add(1)
+	}
 	if b.useLatchedFallback(false) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -665,6 +684,9 @@ func (b *layerfsBackend) FindBaseFiles(ctx context.Context, glob string) ([]stri
 }
 
 func (b *layerfsBackend) GrepBase(ctx context.Context, o GrepRequest) ([]GrepMatch, error) {
+	if stats := perf.FSFrom(ctx); stats != nil {
+		stats.Searches.Add(1)
+	}
 	if b.snap == nil || b.snap.BaseSHA == "" {
 		return nil, fmt.Errorf("no base version is available")
 	}

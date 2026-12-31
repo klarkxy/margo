@@ -47,11 +47,11 @@ func layerFSDoctorMode(cfg layerfs.Config, goos string) string {
 
 func doctorFS(ctx context.Context, w io.Writer, cfg store.Config) {
 	switch cfg.FS.Backend {
-	case "", "local":
-		fmt.Fprintln(w, "fs: local (default, system filesystem)")
+	case "local":
+		fmt.Fprintln(w, "fs: local (system filesystem)")
 		return
-	case "git-tree":
-		fmt.Fprintln(w, "fs: git-tree (zero-disk git object tree, fallback to local)")
+	case "", "git-tree":
+		fmt.Fprintln(w, "fs: git-tree (Git object tree, fallback to local)")
 		return
 	case "layerfs":
 	default:
@@ -65,7 +65,7 @@ func doctorFS(ctx context.Context, w io.Writer, cfg store.Config) {
 		err = client.ProbeStrict(ctx)
 	}
 	if err != nil {
-		fmt.Fprintf(w, "fs: layerfs unavailable (falling back to local). Check fs.layerfs.command, args/WSL2 and the v2 store. %s\n", strings.Join(strings.Fields(err.Error()), " "))
+		fmt.Fprintf(w, "fs: layerfs unavailable (falling back to git-tree or local). Check fs.layerfs.command, args/WSL2 and the v2 store. %s\n", strings.Join(strings.Fields(err.Error()), " "))
 		return
 	}
 	fmt.Fprintf(w, "fs: layerfs available (v2.x, %s)\n", layerFSDoctorMode(cfg.FS.LayerFS, runtime.GOOS))
