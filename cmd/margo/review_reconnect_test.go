@@ -316,6 +316,40 @@ func TestReceiptInterruptAfterReconnect(t *testing.T) {
 	}
 }
 
+func TestReceiptReconnectAcceptsRetryOnlyWhenUntargetedIdentityMatches(t *testing.T) {
+	for _, mode := range []string{"matching", "wrong-request", "wrong-account"} {
+		t.Run(mode, func(t *testing.T) {
+			s := receiptSetup(t)
+			var calls atomic.Int32
+			s.server(t, false, func(w http.ResponseWriter, r *http.Request) {
+				p := transferProgress("retry")
+				p.Target = nil
+				if mode == "wrong-request" {
+					p.RequestID = "0000000000002bbbbbbbbbbbbbbbb"
+				}
+				if mode == "wrong-account" {
+					p.Account = "other"
+				}
+				calls.Add(1)
+				_ = json.NewEncoder(w).Encode(p)
+			})
+			w := reviewWait{receipt: engine.ReviewReceipt{PR: state.NewPRKey("o", "r", 7), RequestID: receiptID, Account: "me"}}
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			_, err := w.reconnect(ctx)
+			if mode == "matching" {
+				if err != nil || w.client == nil || calls.Load() != 1 {
+					t.Fatalf("valid retry was not adopted: %v", err)
+				}
+				return
+			}
+			if !errors.Is(err, engine.ErrRequestGone) || w.client != nil || calls.Load() != 1 {
+				t.Fatalf("mismatched receipt not rejected immediately: %v calls=%d", err, calls.Load())
+			}
+		})
+	}
+}
+
 func TestReceiptReconnectServeFileGap(t *testing.T) {
 	s := receiptSetup(t)
 	var n atomic.Int32

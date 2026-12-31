@@ -55,7 +55,11 @@ func (a *App) reviewStatusText(it PRItem, d *prDetails, label string) {
 		ui.Text(a.Tf(key, repeat)).Style(grow1, s.FontWeight(s.Semibold)).Selectable()
 		return
 	}
-	if reason := a.reason(it); reason != "" && reason != label {
+	reason := a.reason(it)
+	if waitBucketFor(it) == waitRetry {
+		reason = strings.TrimSpace(strings.TrimPrefix(reason, a.T("why.retry_backoff")))
+	}
+	if reason != "" && reason != label {
 		ui.Text(reason).Tooltip(reason).Style(grow1, s.MaxLines(3)).Selectable()
 	}
 }

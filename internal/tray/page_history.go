@@ -35,11 +35,18 @@ func attemptFilter(outcome string) int {
 	return historyAll
 }
 
+func attemptCategory(at *engine.AttemptView) int {
+	if at.Canceled() {
+		return historyStopped
+	}
+	return attemptFilter(at.Outcome)
+}
+
 func (h *historyPage) matches() []*engine.AttemptView {
 	q := strings.ToLower(strings.TrimSpace(h.query))
 	var out []*engine.AttemptView
 	for _, at := range h.attempts {
-		if h.filter != historyAll && h.filter != attemptFilter(at.Outcome) {
+		if h.filter != historyAll && h.filter != attemptCategory(at) {
 			continue
 		}
 		if q != "" && !strings.Contains(strings.ToLower(at.PR+" "+at.Model+" "+at.ID+" "+at.Head+" "+string(at.ErrorClass)), q) {
@@ -237,7 +244,7 @@ func (a *App) historyView() {
 }
 
 func historyTone(at *engine.AttemptView) tone {
-	switch attemptFilter(at.Outcome) {
+	switch attemptCategory(at) {
 	case historyFailures:
 		return toneDanger
 	case historySucceeded:
@@ -249,6 +256,9 @@ func historyTone(at *engine.AttemptView) tone {
 }
 
 func (a *App) outcomeLabel(at *engine.AttemptView) string {
+	if at.Canceled() {
+		return a.T("stage.canceled")
+	}
 	if at.Outcome == "" {
 		return a.T("stage.running")
 	}
@@ -296,7 +306,7 @@ func (a *App) historyDetail(at *engine.AttemptView) {
 					ui.Text(msg).Style(fillW).Selectable()
 				}
 				if attempt.Error != "" {
-					ui.Text(attempt.Error).Style(s.TextColor(colDangerInk), fillW).Selectable()
+					a.attemptDiagnostic(attempt)
 				}
 			}
 			if pub := attempt.Publish; pub != nil {

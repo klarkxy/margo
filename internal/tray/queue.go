@@ -38,16 +38,17 @@ const (
 	waitCIPending waitBucket = "queue.wait.ci"
 	waitCIFailed  waitBucket = "queue.wait.ciFailed"
 	waitVerify    waitBucket = "queue.wait.verify"
+	waitRetry     waitBucket = "queue.retry"
 	waitOther     waitBucket = "queue.wait.other"
 )
 
-var waitBuckets = [...]waitBucket{waitReady, waitCIPending, waitCIFailed, waitVerify, waitOther}
+var waitBuckets = [...]waitBucket{waitReady, waitCIPending, waitCIFailed, waitVerify, waitRetry, waitOther}
 
 func waitBucketTone(b waitBucket) tone {
 	switch b {
 	case waitReady:
 		return toneSuccess
-	case waitCIPending:
+	case waitCIPending, waitRetry:
 		return toneWarning
 	case waitCIFailed:
 		return toneDanger
@@ -68,7 +69,7 @@ func itemReasonCode(it PRItem) string {
 	return string(it.View.Reason)
 }
 
-// waitBucketFor classifies every queueWaiting pull request into one of the five
+// waitBucketFor classifies every queueWaiting pull request into one of the
 // mutually exclusive waiting sub-buckets. Non-waiting pull requests return "".
 func waitBucketFor(it PRItem) waitBucket {
 	if queueFor(it) != queueWaiting {
@@ -76,6 +77,8 @@ func waitBucketFor(it PRItem) waitBucket {
 	}
 	reason := itemReasonCode(it)
 	switch policy.Reason(reason) {
+	case policy.ReasonRetryBackoff:
+		return waitRetry
 	case policy.ReasonChecksFailed:
 		return waitCIFailed
 	case policy.ReasonChecksPending, policy.ReasonChecksUnknown:
@@ -481,7 +484,7 @@ func (a *App) itemStatusChip(it PRItem) (string, tone) {
 	}
 	if queueFor(it) == queueWaiting {
 		switch b := waitBucketFor(it); b {
-		case waitReady, waitCIPending, waitCIFailed, waitVerify:
+		case waitReady, waitCIPending, waitCIFailed, waitVerify, waitRetry:
 			return a.T(string(b)), waitBucketTone(b)
 		case waitOther:
 			if cur := it.View.Current; cur != nil && cur.State == "retry" {
@@ -551,10 +554,10 @@ func init() {
 		"queue.wait.heading":  {"等待构成", "Waiting breakdown", "待機の内訳"},
 		"queue.filter":        {"状态", "Status", "状態"},
 		"queue.wait.ready":    {"就绪", "Ready", "準備完了"},
-		"queue.wait.ci":       {"等待 CI", "Waiting for CI", "CI 待ち"},
+		"queue.wait.ci":       {"等待 CI", "CI pending", "CI 待ち"},
 		"queue.wait.ciFailed": {"CI 失败", "CI failed", "CI 失敗"},
 		"queue.wait.verify":   {"等待验证", "Verifying", "検証待ち"},
-		"queue.wait.other":    {"其他等待", "Other waiting", "その他待機"},
+		"queue.wait.other":    {"其他等待", "Other", "その他待機"},
 		"queue.wait.sidebar":  {"等待 %d · 就绪 %d", "Wait %d · Ready %d", "待機 %d · 準備 %d"},
 		"queue.wait.detail":   {"%d（%s）", "%d (%s)", "%d（%s）"},
 	})
