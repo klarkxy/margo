@@ -175,7 +175,7 @@ func TestWorkbenchShots(t *testing.T) {
 			}
 		}},
 		{"edit-rule", PageRules, "en", func(a *App) { a.editRule(0) }},
-		{"discover", PageSettings, "ja", func(a *App) { a.settings.jump = "watch" }},
+		{"discover", PageRepos, "ja", func(a *App) { a.jumpWatchSettings("Acme") }},
 		{"settings-review", PageSettings, "zh", func(a *App) { a.settings.jump = "review" }},
 		{"settings-reviewer", PageSettings, "zh", func(a *App) { a.settings.search = "方向审查" }},
 		{"settings-limits", PageSettings, "ja", func(a *App) { a.settings.jump = "limits" }},

@@ -2,7 +2,7 @@ package tray
 
 func init() {
 	register(map[string]msg{
-		"repo.globalSource":  {"默认值来自全局设置。", "Defaults come from global settings.", "既定値は全体設定から継承します。"},
+		"repo.globalSource":  {"审查默认值来自全局设置。", "Review defaults come from global settings.", "レビューの既定値は全体設定から継承します。"},
 		"repo.toggle":        {"展开或收起 %s", "Expand or collapse %s", "%s を展開・折りたたむ"},
 		"repo.manual":        {"单独监控", "Individual", "個別監視"},
 		"repo.autoReview":    {"自动审查", "Auto-review", "自動レビュー"},

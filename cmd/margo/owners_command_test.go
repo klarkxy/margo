@@ -120,3 +120,17 @@ func TestOwnersCLIInvalidEdits(t *testing.T) {
 		t.Fatalf("invalid edit persisted: %s", got)
 	}
 }
+
+func TestOwnersCLIEmptyInheritance(t *testing.T) {
+	isolateModelsTest(t)
+	for _, mode := range []string{"inherit", "off", "default"} {
+		scopedCLI(t, "owners", "set", "acme", "--include-forks", mode, "--auto-review", "inherit")
+		cfg, err := store.LoadConfig()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if (store.FindOwner(cfg, "acme") != nil) != (mode == "off") {
+			t.Fatalf("mode %s, owners %+v", mode, cfg.Owners)
+		}
+	}
+}

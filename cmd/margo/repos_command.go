@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -188,6 +189,7 @@ func runScopedSet(command string, args []string, stdout, stderr io.Writer) int {
 	defer cancel()
 	var entry *store.RepoConfig
 	var owner *store.OwnerConfig
+	var newOwner bool
 	var label string
 	if command == "owners" {
 		name := strings.TrimSpace(fs.Arg(0))
@@ -197,6 +199,7 @@ func runScopedSet(command string, args []string, stdout, stderr io.Writer) int {
 		}
 		owner = store.FindOwner(cfg, name)
 		if owner == nil {
+			newOwner = true
 			cfg.Owners = append(cfg.Owners, store.OwnerConfig{Name: name})
 			owner = &cfg.Owners[len(cfg.Owners)-1]
 		}
@@ -346,6 +349,18 @@ func runScopedSet(command string, args []string, stdout, stderr io.Writer) int {
 	}
 	if owner != nil {
 		setOwnerFields(owner, *entry)
+		if !owner.HasReviewOverrides() && owner.IncludeForks == nil {
+			if newOwner {
+				fmt.Fprintf(stdout, "No settings to override for %s\n", label)
+				return 0
+			}
+			for i := range cfg.Owners {
+				if &cfg.Owners[i] == owner {
+					cfg.Owners = slices.Delete(cfg.Owners, i, i+1)
+					break
+				}
+			}
+		}
 	}
 	if strings.TrimSpace(entry.Name) == "" && (entry.TokensPerDay > 0 || entry.AutoPost != nil || entry.AutoReview != nil) {
 		fmt.Fprintln(stderr, "tokens_per_day, auto_review and auto_post require a GitHub owner/repo name")

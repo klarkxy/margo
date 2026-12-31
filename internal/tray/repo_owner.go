@@ -160,8 +160,7 @@ func (a *App) reviewDefaults(name string) reviewDefaults {
 	} else if cfg.MaxLines > 0 {
 		d.lines = fmt.Sprint(cfg.MaxLines)
 	}
-	parent.TokensPerDay = 0
-	parent.GeneratedGlobs = nil
+	// Shared budgets and generated globs contribute to the effective review.
 	if fields := a.overrideLabels(parent); fields != "" {
 		d.source = a.Tf("repo.parent", parent.Name, fields)
 	}

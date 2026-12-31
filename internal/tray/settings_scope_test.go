@@ -71,3 +71,14 @@ func TestLegacyBareRepoDoesNotEditOwner(t *testing.T) {
 		t.Fatal("edited unrelated owner")
 	}
 }
+
+func TestReviewDefaultsShowSharedFields(t *testing.T) {
+	a := newTestApp(sampleClient())
+	a.drain()
+	for _, o := range []store.OwnerConfig{{Name: "acme", TokensPerDay: 100}, {Name: "acme", GeneratedGlobs: []string{"generated/**"}}} {
+		a.cfg.work.Owners = []store.OwnerConfig{o}
+		if a.reviewDefaults("acme/app").source == "" {
+			t.Fatalf("missing owner source for %+v", o)
+		}
+	}
+}
