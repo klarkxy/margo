@@ -133,13 +133,17 @@ A `too_large` attempt ID stays ineligible for `margo jobs retry` after a new com
 
 `--max-lines unlimited`, `--max-lines default` and `--max-lines 0` all clear the repository override so the repository follows the global `max_lines`; none of them exempts the repository from a global limit. With a global limit of 100 and a repository override of 5000, clearing the override brings that repository back to 100, and `margo config explain --repo` reports `source=config`.
 
-`inline_min_severity` sets the lowest severity that still gets an inline review comment: `critical`, `error`, `warning` or `info`. The default is `warning`, so `info` findings go into a collapsible `<details>` block in the review summary instead of inline comments and notifications; `info` restores the previous behavior where every finding is an inline comment. Set it globally in `config.json` or per repository in `repos[]`; the repository value overrides the global one, and `margo config explain --repo` reports the value and its source. The verdict still counts every finding, while local drafts, the tray detail view and `margo drafts preview` mark findings that will be folded. A published review keeps the threshold that was active when it was posted, so changing the setting later leaves existing history and reconciliation previews unchanged.
+Set `inline_min_severity` to `none` to put all publishable findings, including critical ones, in a single review body per run. No inline threads are created for `/margo recheck`.
+
+`inline_min_severity` sets the lowest severity that still gets an inline review comment: `critical`, `error`, `warning`, `info` or `none`. The default is `warning`, so `info` findings go into a collapsible `<details>` block in the review summary instead of inline comments and notifications; `info` restores the previous behavior where every finding is an inline comment. Set it globally in `config.json` or per repository in `repos[]`; the repository value overrides the global one, and `margo config explain --repo` reports the value and its source. The verdict still counts every finding, while local drafts, the tray detail view and `margo drafts preview` mark findings that will be folded. A published review keeps the threshold that was active when it was posted, so changing the setting later leaves existing history and reconciliation previews unchanged.
 
 In **Settings**, expand **Publishing** to set **Minimum inline severity**. To override it for one repository, select the repository in **Repositories** and expand **Model and review options**. Selecting a threshold applies it automatically.
 
 ```sh
 # Fold warning and info findings for one noisy repository
 margo repos set my-org/service --inline-min-severity error
+
+margo repos set my-org/service --inline-min-severity none
 
 # Clear the repository override so it follows the global value again
 margo repos set my-org/service --inline-min-severity default

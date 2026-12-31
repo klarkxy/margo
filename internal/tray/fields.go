@@ -140,6 +140,7 @@ func severityField(a *App, v *string, inherit string) {
 	for _, k := range []string{"critical", "error", "warning", "info"} {
 		options = append(options, choice{k, a.T("severity." + k)})
 	}
+	options = append(options, choice{"none", a.T("field.summaryOnly")})
 	optChoice(a, a.T("field.threshold"), "", v, options, inherit)
 }
 
@@ -210,14 +211,15 @@ func textField(a *App, key, label string, value *string, placeholder string) {
 
 func init() {
 	register(map[string]msg{
-		"field.effort":    {"思考深度", "Reasoning effort", "推論の深さ"},
-		"field.intensity": {"审查强度", "Review intensity", "レビュー強度"},
-		"field.plan":      {"规划方式", "Planning", "計画方法"},
-		"field.lang":      {"语言", "Language", "言語"},
-		"field.threshold": {"行内评论最低级别", "Minimum inline severity", "行内コメントの下限"},
-		"field.tokens":    {"每日 Token 预算", "Daily token budget", "一日のトークン予算"},
-		"field.enter":     {"输入一项后按回车确认", "Press Enter to add each item", "入力後 Enter で追加"},
-		"field.timeout":   {"审查时限", "Review time limit", "レビュー制限時間"},
+		"field.effort":      {"思考深度", "Reasoning effort", "推論の深さ"},
+		"field.intensity":   {"审查强度", "Review intensity", "レビュー強度"},
+		"field.plan":        {"规划方式", "Planning", "計画方法"},
+		"field.lang":        {"语言", "Language", "言語"},
+		"field.summaryOnly": {"仅发布审查总结", "Summary only", "要約のみ投稿"},
+		"field.threshold":   {"行内评论最低级别", "Minimum inline severity", "行内コメントの下限"},
+		"field.tokens":      {"每日 Token 预算", "Daily token budget", "一日のトークン予算"},
+		"field.enter":       {"输入一项后按回车确认", "Press Enter to add each item", "入力後 Enter で追加"},
+		"field.timeout":     {"审查时限", "Review time limit", "レビュー制限時間"},
 
 		"field.autoTime":      {"自动分配", "Automatic", "自動配分"},
 		"field.noReviewLimit": {"无单独审查时限", "No separate review limit", "レビュー単独の制限なし"},

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -219,6 +220,66 @@ func TestFoldedFindingsRecheckAndResolution(t *testing.T) {
 			rows, err = db.PRFindings("o/r", 7)
 			if err != nil || len(rows) != 1 || rows[0].Status != finding.RecheckResolved || rows[0].CommentID != 0 {
 				t.Fatalf("resolved ledger rows: %#v, %v", rows, err)
+			}
+		})
+	}
+}
+
+func TestSummaryOnlyPreservesPriorRoot(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			db := lf.open(t)
+			ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
+			deps := postDeps(db, ts)
+			var original string
+			for _, setting := range []string{"warning", "none"} {
+				deps.Config.InlineMinSeverity = setting
+				d := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
+				if _, err := Post(t.Context(), deps, d.ID, nil, confirmYes); err != nil {
+					t.Fatal(err)
+				}
+				rows, err := db.PRFindings("o/r", 7)
+				if err != nil || len(rows) != 1 || rows[0].CommentID == 0 {
+					t.Fatalf("%s ledger %+v %v", setting, rows, err)
+				}
+				if setting == "warning" {
+					original = d.ID
+				}
+				if rows[0].PostedDraftID != original {
+					t.Fatalf("root transferred to %s", rows[0].PostedDraftID)
+				}
+				if setting == "none" {
+					body, comments := reviewPayload(t, ts)
+					if len(comments) != 0 || !strings.Contains(body, "bug title") {
+						t.Fatal(body)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestSummaryOverflowReleasesIntent(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			db := lf.open(t)
+			ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
+			deps := postDeps(db, ts)
+			deps.Config.InlineMinSeverity = "none"
+			var findings []finding.Finding
+			for i := range 500 {
+				f := postTestFinding()
+				f.ID = fmt.Sprintf("f%d", i)
+				f.Title = strings.Repeat("a", 180)
+				findings = append(findings, f)
+			}
+			d := savePostTestDraft(t, db, findings)
+			if _, err := Post(t.Context(), deps, d.ID, nil, confirmYes); err == nil || !strings.Contains(err.Error(), "summary exceeds") {
+				t.Fatalf("expected preflight failure, got %v", err)
+			}
+			got, err := db.LoadDraft(d.ID)
+			if err != nil || got.PublishIntent != nil || got.Posted != nil || len(ts.requestPayload()) != 0 {
+				t.Fatalf("preflight left a pending or published draft: %v", err)
 			}
 		})
 	}
