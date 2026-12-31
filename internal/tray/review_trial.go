@@ -62,7 +62,8 @@ type reviewTrial struct {
 	effects                                []api.RuleEffect
 	rule                                   int
 	serial                                 int
-	expanded, changesOpen                  bool
+	expanded                               []bool
+	changesOpen                            bool
 	durations                              map[string]string
 	onceBase, repoBase, ruleBase, jobLimit string
 }
@@ -126,7 +127,7 @@ func (a *App) openTrial(it PRItem, tune bool) {
 		return
 	}
 	repo := it.Repo
-	if repo == "" && Page(a.page) == PageRepos {
+	if repo == "" && Page(a.page) == PageRepos && store.ValidRepoName(a.repos.selected) {
 		repo = a.repos.selected
 	}
 	if repo == "" && Page(a.page) == PageAssistant {
@@ -137,6 +138,7 @@ func (a *App) openTrial(it PRItem, tune bool) {
 	if target, ok := a.retryTarget(it); ok && Page(a.page) == PagePRs {
 		t.target = target
 	}
+	t.expanded = make([]bool, len(t.examples))
 	a.trial = t
 	t.inventory = a.snap.Status.InventoryVersion
 	a.runTrial(t)
@@ -284,15 +286,15 @@ func (a *App) runTrial(t *reviewTrial) {
 			}
 			t.repoBase = t.original.Timeout
 			if key, err := state.ParsePRKey(t.key); err == nil {
-				if ids := store.RepoIndices(t.original, key.FullName()); len(ids) == 1 && t.original.Repos[ids[0]].Timeout != "" {
-					t.repoBase = t.original.Repos[ids[0]].Timeout
+				if repo := store.EffectiveRepo(t.original, key.FullName()); repo != nil && repo.Timeout != "" {
+					t.repoBase = repo.Timeout
 				}
 			}
 			t.ruleBase = settingOf(rows[0].After, "timeout").Value
 			t.jobLimit = settingOf(rows[0].Before, "watch.job_timeout").Value
 			if t.tune && (t.onceBase == "" || t.onceBase == "no limit") && t.rule < 0 && t.repoBase == "" {
 				t.tune = false
-				t.expanded = true
+				t.expanded[0] = true
 			}
 			if t.tune {
 				t.tune = false

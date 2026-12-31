@@ -8,6 +8,21 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
+func TestRuleComparisonShowsOwnerDefaults(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Model = "gateway/model"
+	cfg.Owners = []store.OwnerConfig{{Name: "acme", IncludeForks: new(false), AutoReview: new(true), TokensPerDay: 4200}}
+	rows, err := ruleEffect(cfg, RuleExample{Ref: "acme/app#1", Author: "contributor"}, &engine.Snapshot{Me: "reviewer"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for key, value := range map[string]string{"owner.tokens_per_day": "4200", "owner.include_forks": "false", "repo.auto_review": "true", "review.decision": "review"} {
+		if !slices.ContainsFunc(rows, func(r store.EffectiveSetting) bool { return r.Key == key && r.Value == value }) {
+			t.Errorf("missing %s=%s in %+v", key, value, rows)
+		}
+	}
+}
+
 func TestCompareRuleExamplesMarksUnknownOverrideWhenReviewersMissing(t *testing.T) {
 	cfg := store.DefaultConfig()
 	cfg.Model = "gateway/model"

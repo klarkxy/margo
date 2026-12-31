@@ -74,6 +74,7 @@ const (
 )
 
 type RepoConfig struct {
+	ownerMerged       bool     // EffectiveRepo already combined owner and repository globs.
 	Name              string   `json:"name"`
 	Watch             bool     `json:"watch"`
 	WatchMode         string   `json:"watch_mode,omitempty"`
@@ -87,6 +88,7 @@ type RepoConfig struct {
 	InlineMinSeverity string   `json:"inline_min_severity,omitempty"`
 	Language          string   `json:"language,omitempty"`
 	TokensPerDay      int64    `json:"tokens_per_day,omitempty"`
+	AutoReview        *bool    `json:"auto_review,omitempty"`
 	AutoPost          *bool    `json:"auto_post,omitempty"`
 	GeneratedGlobs    []string `json:"generated_globs,omitempty"`
 }
@@ -102,11 +104,13 @@ func (r RepoConfig) HasReviewOverrides() bool {
 		r.InlineMinSeverity != "" ||
 		r.Language != "" ||
 		r.TokensPerDay > 0 ||
+		r.AutoReview != nil ||
 		r.AutoPost != nil ||
 		len(r.GeneratedGlobs) > 0
 }
 
 func CloneRepoConfig(r RepoConfig) RepoConfig {
+	r.AutoReview = cloneScopeBool(r.AutoReview)
 	if r.AutoPost != nil {
 		v := *r.AutoPost
 		r.AutoPost = &v
@@ -149,6 +153,7 @@ func EqualRepoConfig(a, b RepoConfig) bool {
 		a.InlineMinSeverity == b.InlineMinSeverity &&
 		a.Language == b.Language &&
 		a.TokensPerDay == b.TokensPerDay &&
+		equalBoolPtr(a.AutoReview, b.AutoReview) &&
 		equalBoolPtr(a.AutoPost, b.AutoPost) &&
 		slices.Equal(a.GeneratedGlobs, b.GeneratedGlobs)
 }
@@ -398,6 +403,7 @@ type Config struct {
 	Pools              map[string]PoolConfig    `json:"pools,omitempty"`
 	Providers          []ProviderConfig         `json:"providers,omitempty"`
 	Routes             []RouteConfig            `json:"routes,omitempty"`
+	Owners             []OwnerConfig            `json:"owners,omitempty"`
 	Repos              []RepoConfig             `json:"repos,omitempty"`
 	People             []PersonConfig           `json:"people,omitempty"`
 	Watch              WatchConfig              `json:"watch,omitempty"`
@@ -424,6 +430,13 @@ func GeneratedGlobsFor(cfg Config, repo *RepoConfig) []string {
 		}
 	}
 	if repo != nil {
+		if o, _ := ownerForRepo(cfg, repo.Name); o != nil && !repo.ownerMerged {
+			for _, g := range o.GeneratedGlobs {
+				if trimmed := strings.TrimSpace(g); trimmed != "" {
+					out = append(out, trimmed)
+				}
+			}
+		}
 		for _, g := range repo.GeneratedGlobs {
 			if trimmed := strings.TrimSpace(g); trimmed != "" {
 				out = append(out, trimmed)
@@ -434,18 +447,16 @@ func GeneratedGlobsFor(cfg Config, repo *RepoConfig) []string {
 }
 
 func (c Config) EffectiveAutoPost(repoName string) bool {
-	if r := FindRepo(c, repoName); r != nil && r.AutoPost != nil {
-		return *r.AutoPost
-	}
-	return c.Watch.AutoPost
+	enabled, _ := c.repoAutoPost(repoName)
+	return enabled
 }
 
 // EffectiveAutoPostFor resolves auto-post with precedence:
-// rule auto_post > repo auto_post > global watch.auto_post.
+// rule auto_post > repo auto_post > owner auto_post > global watch.auto_post.
 // Only rules up to and including the deciding action rule apply so a lower-priority
 // fallback rule never leaks auto_post into PRs matched by an earlier rule.
 func (c Config) EffectiveAutoPostFor(ctx RouteContext) (bool, string) {
-	routes := EffectiveRoutes(c)
+	routes := EffectiveRoutesFor(c, ctx.RepoName)
 	decision := EvaluateReviewRules(routes, ctx)
 	limit := len(routes)
 	if decision.State == RuleEvalMatched && decision.Index >= 0 {
@@ -462,12 +473,15 @@ func (c Config) EffectiveAutoPostFor(ctx RouteContext) (bool, string) {
 			return *r.AutoPost, RouteExplainLabel(i, r) + ".auto_post"
 		}
 	}
-	if r := FindRepo(c, ctx.RepoName); r != nil && r.AutoPost != nil {
-		src := "repo " + r.Name + ".auto_post"
-		if ids := RepoIndices(c, ctx.RepoName); len(ids) == 1 {
-			src = fmt.Sprintf("repos[%d].auto_post", ids[0])
-		}
-		return *r.AutoPost, src
+	return c.repoAutoPost(ctx.RepoName)
+}
+
+func (c Config) repoAutoPost(name string) (bool, string) {
+	if ids := RepoIndices(c, name); len(ids) == 1 && ValidRepoName(name) && c.Repos[ids[0]].AutoPost != nil {
+		return *c.Repos[ids[0]].AutoPost, fmt.Sprintf("repos[%d].auto_post", ids[0])
+	}
+	if o, i := ownerForRepo(c, name); o != nil && o.AutoPost != nil {
+		return *o.AutoPost, fmt.Sprintf("owners[%d].auto_post", i)
 	}
 	if c.Watch.AutoPost {
 		return true, "watch.auto_post"
@@ -485,6 +499,11 @@ func (c Config) HasAnyRouteAutoPostEnabled() bool {
 }
 
 func (c Config) AnyAutoPostEnabled() bool {
+	for _, o := range c.Owners {
+		if o.AutoPost != nil && *o.AutoPost && ValidOwner(o.Name) {
+			return true
+		}
+	}
 	if c.Watch.AutoPost {
 		return true
 	}
@@ -504,6 +523,17 @@ func (c *Config) DisableAllAutoPost() bool {
 	if c.Watch.AutoPost {
 		c.Watch.AutoPost = false
 		changed = true
+	}
+	clonedOwners := false
+	for i, o := range c.Owners {
+		if o.AutoPost != nil && *o.AutoPost {
+			if !clonedOwners {
+				c.Owners = CloneOwners(c.Owners)
+				clonedOwners = true
+			}
+			c.Owners[i].AutoPost = nil
+			changed = true
+		}
 	}
 	clonedRepos := false
 	for i := range c.Repos {
@@ -917,6 +947,20 @@ func migrateLegacyModelSelectionsWithPrevious(data []byte, providers []ProviderC
 	for _, key := range keys {
 		value := file[key]
 		switch strings.ToLower(key) {
+		case "owners":
+			entries, _ := value.([]any)
+			for i, entry := range entries {
+				object, _ := entry.(map[string]any)
+				before := ""
+				if previous != nil {
+					if o := FindOwner(*previous, lookupString(object, "name")); o != nil {
+						before = o.Model
+					}
+				}
+				if err := migrate(object, fmt.Sprintf("owners[%d].model", i), before); err != nil {
+					return nil, err
+				}
+			}
 		case "repos":
 			entries, _ := value.([]any)
 			for i, entry := range entries {
@@ -1376,6 +1420,20 @@ func validateConfig(cfg Config) error {
 	if !ValidIntensity(cfg.Intensity) {
 		return fmt.Errorf("invalid intensity %q (must be light, medium, or heavy)", cfg.Intensity)
 	}
+	seenOwners := make(map[string]bool)
+	for i, o := range cfg.Owners {
+		if !ValidOwner(o.Name) {
+			return fmt.Errorf("owners[%d].name: invalid GitHub owner %q", i, o.Name)
+		}
+		key := RepoKey(o.Name)
+		if seenOwners[key] {
+			return fmt.Errorf("owners[%d].name: duplicate owner %q", i, o.Name)
+		}
+		seenOwners[key] = true
+		if err := validateReviewFields(o.review(), fmt.Sprintf("owners[%d]", i)); err != nil {
+			return err
+		}
+	}
 	for i, repo := range cfg.Repos {
 		name := strings.TrimSpace(repo.Name)
 		rawMode := strings.ToLower(strings.TrimSpace(repo.WatchMode))
@@ -1391,41 +1449,14 @@ func validateConfig(cfg Config) error {
 				return fmt.Errorf("watched repo %q must use owner/repo format", repo.Name)
 			}
 		}
-		if strings.TrimSpace(repo.Model) != repo.Model {
-			return fmt.Errorf("repos[%d].model: must not have surrounding whitespace", i)
-		}
-		if repo.Effort != "" && repo.Effort != "low" && repo.Effort != "medium" && repo.Effort != "high" {
-			return fmt.Errorf("repos[%d]: invalid effort %q (must be low, medium, or high)", i, repo.Effort)
-		}
-		if !ValidIntensity(repo.Intensity) {
-			return fmt.Errorf("repos[%d]: invalid intensity %q (must be light, medium, or heavy)", i, repo.Intensity)
-		}
-		if repo.Plan != "" && repo.Plan != "survey" && repo.Plan != "groups" {
-			return fmt.Errorf("repos[%d]: invalid plan %q (must be survey or groups)", i, repo.Plan)
-		}
-		if _, err := parseRunDuration(repo.Timeout, fmt.Sprintf("repos[%d].timeout", i)); err != nil {
+		if err := validateReviewFields(repo, fmt.Sprintf("repos[%d]", i)); err != nil {
 			return err
-		}
-		if _, err := parseRunDuration(repo.IdleTimeout, fmt.Sprintf("repos[%d].idle_timeout", i)); err != nil {
-			return err
-		}
-		if repo.MaxLines < 0 {
-			return fmt.Errorf("repos[%d]: invalid max_lines %d", i, repo.MaxLines)
-		}
-		if err := validateInlineMinSeverity(repo.InlineMinSeverity, fmt.Sprintf("repos[%d]", i)); err != nil {
-			return err
-		}
-		if repo.Language != "" && repo.Language != "zh" && repo.Language != "en" && repo.Language != "ja" {
-			return fmt.Errorf("repos[%d]: invalid language %q (must be zh, ja, or en)", i, repo.Language)
-		}
-		if repo.TokensPerDay < 0 {
-			return fmt.Errorf("repos[%d]: invalid tokens_per_day %d", i, repo.TokensPerDay)
 		}
 		if name == "" && (repo.TokensPerDay > 0 || repo.AutoPost != nil) {
 			return fmt.Errorf("repos[%d]: tokens_per_day and auto_post require a GitHub owner/repo name", i)
 		}
-		if err := validateGeneratedGlobs(repo.GeneratedGlobs, fmt.Sprintf("repos[%d].generated_globs", i)); err != nil {
-			return err
+		if repo.AutoReview != nil && !ValidRepoName(name) {
+			return fmt.Errorf("repos[%d].auto_review requires a GitHub owner/repo name", i)
 		}
 	}
 	if err := validateGeneratedGlobs(cfg.GeneratedGlobs, "generated_globs"); err != nil {

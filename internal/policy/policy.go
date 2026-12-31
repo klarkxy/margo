@@ -70,6 +70,7 @@ const (
 	ReasonQuotaHour           Reason = "quota_hour"
 	ReasonQuotaDay            Reason = "quota_day"
 	ReasonTokenBudgetGlobal   Reason = "token_budget_global"
+	ReasonTokenBudgetOwner    Reason = "token_budget_owner"
 	ReasonTokenBudgetRepo     Reason = "token_budget_repo"
 	ReasonReady               Reason = "ready"
 	ReasonManualRequest       Reason = "manual_request"
@@ -156,6 +157,8 @@ type AttemptSummary struct {
 
 type TokenBudget struct {
 	GlobalUsed int64
+	OwnerUsed  int64
+	OwnerLimit int64
 	RepoUsed   int64
 	RepoLimit  int64
 }
@@ -737,6 +740,9 @@ func watchLimits(in Input, waitUntil func(time.Time, Reason)) {
 	_, nextDay := DayWindow(in.Now)
 	if in.Settings.TokensPerDay > 0 && in.TokenBudget.GlobalUsed >= in.Settings.TokensPerDay {
 		waitUntil(nextDay, ReasonTokenBudgetGlobal)
+	}
+	if in.TokenBudget.OwnerLimit > 0 && in.TokenBudget.OwnerUsed >= in.TokenBudget.OwnerLimit {
+		waitUntil(nextDay, ReasonTokenBudgetOwner)
 	}
 	if in.TokenBudget.RepoLimit > 0 && in.TokenBudget.RepoUsed >= in.TokenBudget.RepoLimit {
 		waitUntil(nextDay, ReasonTokenBudgetRepo)

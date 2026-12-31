@@ -146,8 +146,8 @@ func TestPushRecheckExecutionFailure(t *testing.T) {
 				if len(r.pendingRechecks(k)) != 0 || len(r.watchStarts) != 2 {
 					t.Error("retry not consumed exactly once")
 				}
-				if g, p := r.dailyTokenUsage(h.clock.Now(), k.FullName()); g != 28 || p != 28 {
-					t.Error(g, p)
+				if b := r.dailyTokenBudget(h.clock.Now(), k.FullName()); b.GlobalUsed != 28 || b.OwnerUsed != 28 || b.RepoUsed != 28 {
+					t.Errorf("expected push and recheck charged once at every scope: %+v", b)
 				}
 				return nil
 			}); err != nil {

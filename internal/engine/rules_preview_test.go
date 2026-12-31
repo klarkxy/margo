@@ -11,6 +11,33 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
+func TestScopedWatchPreview(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Watch.Owners = []string{"acme"}
+	cfg.Watch.AutoPost = true
+	cfg.Watch.IncludeForks = false
+	cfg.Repos = []store.RepoConfig{{Name: "acme/private", WatchMode: store.RepoWatchExclude}}
+	cfg.Routes = []store.RouteConfig{{Name: "skip bots", Authors: []string{"@*bot"}, Action: store.RouteActionSkip}}
+	s := Snapshot{config: cfg, Watch: WatchInventory{ConfigRevision: "v", Repos: []WatchRepo{
+		{Name: "acme/app"}, {Name: "acme/private"},
+	}}, openPRs: []previewPR{{Repo: "acme/app", Author: "contributor"}, {Repo: "acme/app", Author: "testbot"}}}
+	for i := range s.Watch.Repos {
+		s.Watch.Repos[i].facts.Listed = true
+		s.Watch.Repos[i].facts.Fork = true
+	}
+	next := cfg
+	next.Owners = []store.OwnerConfig{{Name: "ACME", IncludeForks: new(true), AutoReview: new(true)}}
+	if !watchScopeChanged(cfg, next) {
+		t.Fatal("owner fork policy did not trigger rediscovery")
+	}
+	p, err := s.PreviewWatch(next, "v")
+	if err != nil || !p.RequiresConfirmation || len(p.Added) != 1 || p.Added[0] != "acme/app" ||
+		len(p.RepoHits) != 1 || p.RepoHits[0].ReviewPRs != 1 || p.RepoHits[0].SkipPRs != 1 ||
+		len(p.RuleHits) != 1 || p.RuleHits[0].Skip != 1 || p.RuleHits[0].Review != 0 {
+		t.Fatalf("unexpected scope preview %+v, %v", p, err)
+	}
+}
+
 func TestPreviewWatchRuleHitsAndRepoHits(t *testing.T) {
 	cfg := store.DefaultConfig()
 	cfg.Repos = []store.RepoConfig{

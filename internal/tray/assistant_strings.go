@@ -2,16 +2,12 @@ package tray
 
 func init() {
 	register(map[string]msg{
-		"guide.otherContext":    {"来自另一处的待确认操作，请在完整对话中核对。", "A decision from another context is waiting. Check it in Full chat.", "別の対象で確認待ちの操作があります。会話全体で確認してください。"},
 		"guide.ruleResult":      {"%s 的规则试算", "Rule preview for %s", "%s のルール試算"},
 		"guide.totals":          {"审查 %d 次，已报告 %s Token", "%d reviews, %s reported tokens", "レビュー %d 件、報告済み %s トークン"},
 		"guide.override":        {"单仓设置", "Repository override", "個別設定"},
 		"guide.options":         {"核对 %s 的审查参数", "Review options for %s", "%s の設定を確認"},
 		"guide.setupTitle":      {"先选仓库，再决定怎么审查和发布", "Choose repositories, review style and posting", "対象を選び、レビュー方法と公開を決める"},
-		"guide.pendingHere":     {"查看待确认的操作", "Review pending action", "確認待ちの操作を表示"},
 		"guide.finding":         {"审查意见", "Finding", "指摘"},
-		"guide.question":        {"帮我看看这里。", "Help me understand this.", "この内容を説明して。"},
-		"guide.full":            {"完整对话", "Full chat", "会話全体"},
 		"guide.clearFocus":      {"移除关联内容", "Remove context", "対象を外す"},
 		"guide.ask":             {"想了解什么？", "What would you like to know?", "何を確認しますか？"},
 		"guide.cost":            {"哪些审查消耗最多？", "Which reviews used the most tokens?", "消費の多いレビューは？"},
@@ -33,9 +29,5 @@ func init() {
 		"guide.openPR":          {"查看 %s", "Open %s", "%s を開く"},
 		"guide.currentDraft":    {"基于未保存的设置", "Using unsaved settings", "未保存の設定を使用"},
 		"guide.upgrade":         {"更新并重启服务后，即可用助手生成设置草稿。", "Update and restart the service to use assistant drafts.", "設定案を作成するにはサービスを更新して再起動してください。"},
-		"guide.askFinding":      {"解释这条意见", "Explain finding", "指摘の説明"},
-		"guide.findingPrompt":   {"这条意见的依据是什么？是否值得发布？", "What supports this finding? Is it worth posting?", "この指摘の根拠と公開する価値を教えて。"},
-		"guide.inspectUsage":    {"分析用量", "Analyze usage", "使用量を分析"},
-		"guide.usagePrompt":     {"分析所选时段的用量。哪些仓库、模型和重复审查贡献最多？标明缺失数据。", "Analyze usage for this window. Identify the largest contributors by repository, model and repeated reviews. Note missing data.", "この期間の使用量をリポジトリ、モデル、再試行別に分析し、不足データを明記して。"},
 	})
 }

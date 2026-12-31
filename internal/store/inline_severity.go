@@ -47,6 +47,11 @@ func inlineMinSeverityLayers(cfg Config, repo *RepoConfig, repoExplainLabel stri
 	if repo != nil && repo.InlineMinSeverity != "" {
 		layers = append(layers, inlineMinSeverityLayer{repo.InlineMinSeverity, repoExplainLabel, repo.InlineMinSeverity})
 	}
+	if repo != nil {
+		if o, i := ownerForRepo(cfg, repo.Name); o != nil && o.InlineMinSeverity != "" {
+			layers = append(layers, inlineMinSeverityLayer{o.InlineMinSeverity, ownerSource(o, i), o.InlineMinSeverity})
+		}
+	}
 	if cfg.InlineMinSeverity != "" {
 		layers = append(layers, inlineMinSeverityLayer{cfg.InlineMinSeverity, "config", cfg.InlineMinSeverity})
 	}
@@ -84,7 +89,7 @@ func DraftInlineMinSeverity(d Draft, cfg Config) string {
 	if value := normalizeLegacyInlineMinSeverity(d.InlineMinSeverity); ValidInlineMinSeverity(value) {
 		return value
 	}
-	return InlineMinSeverityFor(cfg, FindRepo(cfg, d.Owner+"/"+d.Repo))
+	return InlineMinSeverityFor(cfg, EffectiveRepo(cfg, d.Owner+"/"+d.Repo))
 }
 
 // RenderedInlineMinSeverity is the threshold sink rendering uses for d. Open

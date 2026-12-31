@@ -3,9 +3,9 @@
 ## Automatic Watch Quotas (Wait, Not Drop)
 - `watch.limits.per_hour`: max auto-watch starts per rolling hour (default `3`; `0` restores `3`).
 - `watch.limits.per_day`: max auto-watch starts per rolling 24 hours (default `20`; `0` restores `20`).
-- `watch.limits.tokens_per_day` and per-repo `repos[].tokens_per_day`: daily auto-watch token budgets over the local calendar day (`0` = unlimited).
+- `watch.limits.tokens_per_day`, `owners[].tokens_per_day` and `repos[].tokens_per_day` apply independently over the local calendar day (`0` = unlimited at that scope). Each owner shares one budget across all its repositories. Finished attempts including manual reviews count toward usage.
 - Both automatic PR reviews and `/margo recheck` share these limits.
-- Hitting a quota puts PRs into `wait` (`quota_hour`, `quota_day`, `token_budget_global`, `token_budget_repo`) until reset; it does **not** discard the PR, and **manual reviews still run**.
+- Hitting a quota puts PRs into `wait` (`quota_hour`, `quota_day`, `token_budget_global`, `token_budget_owner`, `token_budget_repo`) until reset. Manual reviews still run.
 
 ## Concurrency and Manual Express Priority
 - `concurrency` (default `2`): max simultaneous PR reviews.

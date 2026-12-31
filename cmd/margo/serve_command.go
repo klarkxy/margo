@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/signal"
 	"slices"
@@ -168,6 +169,11 @@ func runServeStatus(ctx context.Context, stdout, stderr io.Writer) int {
 		for _, repo := range repos {
 			fmt.Fprintf(stdout, "  %s: %s\n", repo, store.FormatTokenCount(status.Watch.RepoDayTokens[repo]))
 		}
+	}
+	for _, owner := range slices.Sorted(maps.Keys(status.Watch.OwnerDayTokenLimits)) {
+		fmt.Fprintf(stdout, "Owner budget (today) %s: %s / %s\n", owner,
+			store.FormatTokenCount(status.Watch.OwnerDayTokens[owner]),
+			store.FormatTokenCount(status.Watch.OwnerDayTokenLimits[owner]))
 	}
 	if health := status.Health; health != nil {
 		printDaemonHealth(stdout, health)

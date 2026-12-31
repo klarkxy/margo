@@ -496,7 +496,7 @@ func (e *Engine) autoPostGate(pr *prState, key state.PRKey, version pullVersion,
 		// A new configuration may narrow permission before the next poll.
 		// Keep the actor's veto above and resolve the same PR against both.
 		in.Repo = e.watcher.Scope(current, in.RepoName)
-		in.Routes = store.EffectiveRoutes(current)
+		in.Routes = store.EffectiveRoutesFor(current, in.RepoName)
 		ctx := e.routeContextForPR(pr)
 		// Poll observations can retain a previous reviewer list on the same
 		// head. Only the live response may confirm a new rule's conditions.

@@ -179,27 +179,21 @@ func runConfigExplain(args []string) int {
 			return 2
 		}
 		scope.RepoName = owner + "/" + repo
-		if matches := store.RepoIndices(cfg, scope.RepoName); len(matches) == 1 {
-			scope.RepoIndex = matches[0]
-			scope.Repo = &cfg.Repos[matches[0]]
-		}
 	}
 	if *pathDir != "" {
-		matched, resolvedName, topDir, err := runner.ResolveLocalRepoIdentity(context.Background(), cfg, *pathDir)
+		_, resolvedName, topDir, err := runner.ResolveLocalRepoIdentity(context.Background(), cfg, *pathDir)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
 		}
 		scope.RepoName = resolvedName
 		scope.RepoPath = topDir
-		if matched != nil {
-			for i := range cfg.Repos {
-				if &cfg.Repos[i] == matched {
-					scope.Repo = matched
-					scope.RepoIndex = i
-				}
-			}
-		}
+	}
+	// ExplainConfig resolves owner defaults by name. Keep the raw repository
+	// entry separate so inherited values retain their original source.
+	if matches := store.RepoIndices(cfg, scope.RepoName); len(matches) == 1 {
+		scope.RepoIndex = matches[0]
+		scope.Repo = &cfg.Repos[matches[0]]
 	}
 	if *author != "" {
 		cleanAuthor := strings.TrimPrefix(strings.TrimSpace(*author), "@")

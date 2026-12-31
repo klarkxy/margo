@@ -16,7 +16,6 @@ import (
 )
 
 type assistantPage struct {
-	drawer                 bool
 	focus, suggestionFocus assistant.Focus
 	snap                   assistant.Snapshot
 	loaded                 bool
@@ -58,7 +57,7 @@ func (a *App) stopAssistantStream() {
 
 func (a *App) ensureAssistantStream() {
 	as := &a.assistant
-	want := !a.exiting && a.snap.Online && a.snap.Status.Assistant && (Page(a.page) == PageAssistant || as.drawer || as.snap.Running || as.snap.Proposal != nil || a.assistantHasPendingConfirm() || a.snap.Status.AssistantRunning || a.snap.Status.AssistantPending)
+	want := !a.exiting && a.snap.Online && a.snap.Status.Assistant && (Page(a.page) == PageAssistant || as.snap.Running || as.snap.Proposal != nil || a.assistantHasPendingConfirm() || a.snap.Status.AssistantRunning || a.snap.Status.AssistantPending)
 	if !want {
 		if as.streamActive {
 			a.stopAssistantStream()
@@ -335,35 +334,28 @@ func (a *App) assistantReadyView() {
 		}
 	})
 
-	// The drawer supplies its own compact header.
-	if !as.drawer {
-		ui.Row().Style(fillW, s.Gap(sp2), s.Padding(sp3+2, sp5, sp3, sp5), s.Align(s.Center),
-			s.BorderWidth(0, 0, 1, 0), s.BorderColor(colDivider)).Children(func() {
-			ui.Text(a.T("nav.assistant")).Style(s.FontSize(fsTitle), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text))
-			ui.Show(func() bool {
+	ui.Row().Style(fillW, s.Gap(sp2), s.Padding(sp3+2, sp5, sp3, sp5), s.Align(s.Center),
+		s.BorderWidth(0, 0, 1, 0), s.BorderColor(colDivider)).Children(func() {
+		ui.Text(a.T("nav.assistant")).Style(s.FontSize(fsTitle), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text))
+		ui.Show(func() bool {
+			a.watch()
+			return as.snap.Running
+		}, func() {
+			feedback.Spin(a.T("asst.thinking"), feedback.SpinOptions{Size: feedback.SpinSmall})
+			muted(func() string {
 				a.watch()
-				return as.snap.Running
-			}, func() {
-				feedback.Spin(a.T("asst.thinking"), feedback.SpinOptions{Size: feedback.SpinSmall})
-				muted(func() string {
-					a.watch()
-					return a.assistantStatusLabel(as.snap.StatusText)
-				})
-			})
-			ui.Spacer()
-			a.assistantModelPicker()
-			actionButton(a.T("asst.clear"), func() {
-				as.clearConfirm = true
-				a.bump()
-			}).Disabled(func() bool {
-				a.watch()
-				return len(as.snap.Messages) == 0 || a.isBusy("assistant.clear")
+				return a.assistantStatusLabel(as.snap.StatusText)
 			})
 		})
-	}
-	a.focusBar()
-	ui.Show(func() bool { a.watch(); return as.otherDecision() }, func() {
-		banner(toneWarning, a.T("guide.otherContext"), "", nil)
+		ui.Spacer()
+		a.assistantModelPicker()
+		actionButton(a.T("asst.clear"), func() {
+			as.clearConfirm = true
+			a.bump()
+		}).Disabled(func() bool {
+			a.watch()
+			return len(as.snap.Messages) == 0 || a.isBusy("assistant.clear")
+		})
 	})
 	ui.DynamicOn(func() string {
 		a.watch()
@@ -387,7 +379,11 @@ func (a *App) assistantReadyView() {
 	// Scrollable message area.
 	msgIDs := ui.NewMemoFunc(func() []string {
 		a.watch()
-		return a.assistantMessageIDs()
+		ids := make([]string, len(as.snap.Messages))
+		for i, msg := range as.snap.Messages {
+			ids[i] = msg.ID
+		}
+		return ids
 	}, slices.Equal)
 
 	ui.ScrollView().Key("assistant-scroll").TrackScroll(as.scroll).Style(growV, fillW).Children(func() {
@@ -396,11 +392,7 @@ func (a *App) assistantReadyView() {
 				ui.Show(func() bool {
 					return len(msgIDs.Get()) == 0
 				}, func() {
-					if as.drawer || as.focus.Area == "setup" {
-						a.focusWelcome()
-					} else {
-						a.assistantEmptyState()
-					}
+					ui.Show(func() bool { a.watch(); return as.focus.Area != "" }, a.focusWelcome, a.assistantEmptyState)
 				}, func() {
 					ui.For(msgIDs, func(id string) string { return id }, func(msgID string) {
 						a.renderChatMessage(msgID)
@@ -575,6 +567,7 @@ func (a *App) assistantComposer() {
 		ui.Column().Style(
 			fillW, s.Gap(sp2), s.MaxWidth(760),
 		).Children(func() {
+			a.focusBar()
 			ui.TextArea(inputSig).
 				Placeholder(a.T("asst.placeholder")).
 				OnTextKey(func(k ui.TextKey) bool {
@@ -593,7 +586,7 @@ func (a *App) assistantComposer() {
 					a.bump()
 				}).
 				Key("assistant-input").
-				Label(a.T("nav.assistant")).
+				Label(a.T("asst.placeholder")).
 				Disabled(func() bool {
 					a.watch()
 					return !a.snap.Online || !a.snap.Status.Assistant
@@ -605,13 +598,7 @@ func (a *App) assistantComposer() {
 					a.watch()
 					return a.assistantHasPendingConfirm() || as.snap.Proposal != nil
 				}, func() {
-					muted(func() string {
-						a.watch()
-						if as.otherDecision() {
-							return a.T("guide.pendingHere")
-						}
-						return a.T("asst.resolveFirst")
-					}).Style(s.TextColor(s.Palette.Warning), grow1)
+					muted(a.T("asst.resolveFirst")).Style(s.TextColor(s.Palette.Warning), grow1)
 				}, func() {
 					muted(func() string {
 						a.watch()
@@ -707,9 +694,6 @@ func init() {
 		"asst.prompt2":        {"查看监控中的仓库和异常情况", "Check monitored repositories and issues", "監視中のリポジトリと異常を確認"},
 		"asst.prompt3":        {"检查待处理和失败的 PR", "Inspect pending and failed PRs", "要対応や失敗した PR を確認"},
 		"asst.prompt4":        {"把审查强度改成标准并开启跟进审查", "Set review intensity to medium and enable follow-up reviews", "レビュー強度を標準にし、フォローアップを有効にする"},
-		"asst.prefillLimits":  {"帮我查看并调整当前的审查额度设置", "Help me inspect and adjust the current review quota limits", "現在のレビュー上限設定を確認して調整して"},
-		"asst.prefillRepos":   {"帮我调整监控仓库或审查规则：", "Help me adjust monitored repositories or review rules: ", "監視リポジトリやレビュールールを調整して: "},
-		"asst.prefillRepoOne": {"帮我调整仓库 %s 的监控或审查配置：", "Help me adjust settings for repository %s: ", "リポジトリ %s の監視やレビュー設定を調整して: "},
 
 		"asst.tool.read_guide":             {"查阅 Margo 文档", "Read Margo guide", "Margo ガイドを確認"},
 		"asst.tool.get_status":             {"读取服务状态", "Check status", "状態を確認"},
