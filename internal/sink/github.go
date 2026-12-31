@@ -1540,7 +1540,11 @@ func buildGitHubReview(d store.Draft, drop map[string]bool, commentIDs map[strin
 	context := reviewContext(language, labels, summary, history)
 	body = strings.Join(append(sections, context), "\n\n") + "\n"
 	if threshold == store.InlineMinSeverityNone && utf8.RuneCountInString(body) > summaryOnlyBudget {
-		body = compactSummary(header, summary, folded, labels, language, blobBase, sections[1:beforeFindings], history[:recheckSections], history[recheckSections:])
+		actions := sections[1:beforeFindings]
+		if blockers != "" {
+			actions = actions[:len(actions)-1]
+		}
+		body = compactSummary(header, summary, folded, labels, language, blobBase, actions, history[recheckSections:], d, commentIDs, resolvedCount)
 	}
 	return body, items, posted, skipped
 }
@@ -1897,6 +1901,9 @@ func PublishGitHubReview(ctx context.Context, client GitHubReviewCreator, opts P
 
 	initialBody, items, posted, skipped := buildGitHubReview(opts.Draft, opts.Drop, opts.CommentIDs)
 	if inlineThreshold(opts.Draft) == store.InlineMinSeverityNone && ReviewBody(initialBody, opts.BodySuffix) != strings.TrimSpace(initialBody) {
+		if len(posted) == 0 {
+			return PublishResult{}, &gh.ReviewNotSentError{Err: fmt.Errorf("summary exceeds the GitHub review limit even after compaction; shorten the recheck history or review context")}
+		}
 		return PublishResult{}, &gh.ReviewNotSentError{Err: fmt.Errorf("summary exceeds the GitHub review limit even after compaction; reduce the selected findings")}
 	}
 	result := PublishResult{

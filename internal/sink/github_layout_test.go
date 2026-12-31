@@ -179,10 +179,10 @@ func TestLargeReviewRetainsPendingAndResolvedRows(t *testing.T) {
 		if i >= 80 {
 			status = finding.RecheckResolved
 		}
-		d.Rechecks = append(d.Rechecks, finding.Recheck{ID: fmt.Sprintf("r%d", i), Title: fmt.Sprintf("row-%03d", i), Severity: finding.SeverityError, Status: status, Note: strings.Repeat("文", 500)})
+		d.Rechecks = append(d.Rechecks, finding.Recheck{ID: fmt.Sprintf("r%d", i), Title: fmt.Sprintf("row-%03d — keep this title", i), Severity: finding.SeverityError, Status: status, Note: strings.Repeat("文", 500)})
 	}
 	body, _, _, _ := GitHubReview(d, nil, nil)
-	if len([]rune(body)) > summaryOnlyBudget || len(ParseBodyFindingIDs(body)) != 150 || strings.Count(body, "row-") != 160 || strings.Count(body, "<details>") != strings.Count(body, "</details>") {
+	if len([]rune(body)) > summaryOnlyBudget || len(ParseBodyFindingIDs(body)) != 150 || strings.Count(body, "keep this title") != 160 || strings.Count(body, "row-") != 160 || strings.Count(body, "<details>") != strings.Count(body, "</details>") {
 		t.Fatalf("size %d, IDs %d, rechecks %d", len([]rune(body)), len(ParseBodyFindingIDs(body)), strings.Count(body, "row-"))
 	}
 	if got, ok := ParseReviewVerdict(body, d.HeadSHA); !ok || got != VerdictChangesRequested {
@@ -205,5 +205,12 @@ func TestSummaryOnlyRechecksWithoutFindings(t *testing.T) {
 	body, _, _, _ := GitHubReview(d, nil, nil)
 	if len([]rune(body)) > summaryOnlyBudget || strings.Count(body, "pending-") != 100 || strings.Contains(body, "0 review findings") {
 		t.Fatal("lost pending rows or emitted an empty disclosure")
+	}
+}
+func TestDecisionLeadLocales(t *testing.T) {
+	for _, s := range []string{"既存の処理を維持しますか。", "当前行为与仓库规则冲突。", "This conflicts with the repository requirement."} {
+		if lead, rest := decisionLead("Background.\n" + s); lead != s || rest != "Background." {
+			t.Fatalf("lead %q rest %q", lead, rest)
+		}
 	}
 }
