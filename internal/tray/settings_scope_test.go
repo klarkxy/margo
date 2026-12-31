@@ -58,3 +58,16 @@ func TestReviewDefaultPickerPreservesExplicitRules(t *testing.T) {
 		}
 	}
 }
+
+func TestLegacyBareRepoDoesNotEditOwner(t *testing.T) {
+	a := &App{}
+	a.cfg.work.Owners = []store.OwnerConfig{{Name: "acme", Model: "owner"}}
+	a.cfg.work.Repos = []store.RepoConfig{{Name: "acme", Model: "invalid"}}
+	if a.isOwnerTarget("acme") || a.currentReview("acme").Model != "invalid" {
+		t.Fatal("legacy repository opened as owner")
+	}
+	a.storeReview(store.RepoConfig{Name: "acme", Model: "changed"})
+	if a.cfg.work.Owners[0].Model != "owner" {
+		t.Fatal("edited unrelated owner")
+	}
+}

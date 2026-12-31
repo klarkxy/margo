@@ -193,3 +193,11 @@ func TestOwnerAutoPostSafety(t *testing.T) {
 		}
 	}
 }
+
+func TestConflictingReposKeepOwnerDefaults(t *testing.T) {
+	cfg := Config{Owners: []OwnerConfig{{Name: "acme", MaxLines: 120, InlineMinSeverity: "error"}}, Repos: []RepoConfig{{Name: "acme/app", MaxLines: 1}, {Name: "ACME/App", MaxLines: 2}}}
+	got := EffectiveRepo(cfg, "acme/app")
+	if got == nil || got.MaxLines != 120 || got.InlineMinSeverity != "error" || FindRepo(cfg, "acme/app") != nil {
+		t.Fatalf("effective repo: %+v", got)
+	}
+}

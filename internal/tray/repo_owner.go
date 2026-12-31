@@ -22,8 +22,13 @@ func ownerReview(o store.OwnerConfig) store.RepoConfig {
 	})
 }
 
+// Legacy invalid repository entries must stay editable as conflicts.
+func (a *App) isOwnerTarget(name string) bool {
+	return store.ValidOwner(name) && len(store.RepoIndices(a.cfg.work, name)) == 0
+}
+
 func (a *App) currentReview(name string) store.RepoConfig {
-	if !store.ValidOwner(name) {
+	if !a.isOwnerTarget(name) {
 		return a.currentRepoConfig(name)
 	}
 	if o := store.FindOwner(a.cfg.work, name); o != nil {
@@ -64,7 +69,7 @@ func (a *App) updateOwner(name string, update func(*store.OwnerConfig)) {
 }
 
 func (a *App) storeReview(r store.RepoConfig) {
-	if !store.ValidOwner(r.Name) {
+	if !a.isOwnerTarget(r.Name) {
 		a.storeRepo(r)
 		return
 	}

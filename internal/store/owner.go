@@ -115,9 +115,7 @@ func EffectiveRepo(cfg Config, name string) *RepoConfig {
 		out = *r
 	}
 	if o != nil {
-		if r == nil && len(RepoIndices(cfg, name)) > 1 {
-			return nil
-		}
+		// Conflicting repository entries cannot override a unique owner.
 		if out.Model == "" {
 			out.Model = o.Model
 		}

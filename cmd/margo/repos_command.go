@@ -142,7 +142,7 @@ func runScopedSet(command string, args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	var watchFlag, includeForks *string
 	if command == "owners" {
-		includeForks = fs.String("include-forks", "", "discover forks for this owner: on, off, or inherit")
+		includeForks = fs.String("include-forks", "", "discover forks for this owner: true/on, false/off, or default/inherit")
 	} else {
 		watchFlag = fs.String("watch", "", "watch mode: include or exclude")
 	}

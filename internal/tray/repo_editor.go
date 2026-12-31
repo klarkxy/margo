@@ -53,7 +53,7 @@ func (a *App) repoDetailFor(name string) {
 	size := ui.Current().Size()
 	narrow := func() bool { return size.Get().Width < 1010 }
 
-	owner := store.ValidOwner(name)
+	owner := a.isOwnerTarget(name)
 	draft := a.currentReview(name)
 	last := store.CloneRepoConfig(draft)
 
