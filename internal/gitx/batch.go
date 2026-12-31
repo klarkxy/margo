@@ -109,6 +109,17 @@ type BatchReader struct {
 
 // OpenBatch launches git cat-file --batch for specs in dir and returns a streaming BatchReader.
 func OpenBatch(ctx context.Context, dir string, specs []string, opts BatchOptions) (*BatchReader, error) {
+	reader, _, err := openBatch(ctx, dir, specs, false, opts)
+	return reader, err
+}
+
+// OpenBatchInteractive launches git cat-file --batch in dir with a writable stdin pipe,
+// allowing callers to stream object specs incrementally and reuse the subprocess across reads.
+func OpenBatchInteractive(ctx context.Context, dir string, opts BatchOptions) (*BatchReader, io.WriteCloser, error) {
+	return openBatch(ctx, dir, nil, true, opts)
+}
+
+func openBatch(ctx context.Context, dir string, specs []string, interactive bool, opts BatchOptions) (*BatchReader, io.WriteCloser, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -120,7 +131,7 @@ func OpenBatch(ctx context.Context, dir string, specs []string, opts BatchOption
 		cmd, err = Command(ctx, dir, "cat-file", "--batch")
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if opts.WaitDelay > 0 {
 		cmd.WaitDelay = opts.WaitDelay
@@ -132,12 +143,20 @@ func OpenBatch(ctx context.Context, dir string, specs []string, opts BatchOption
 	}
 	cmd.Env = append(cmd.Env, "LC_ALL=C")
 
-	var stdinBuf strings.Builder
-	for _, spec := range specs {
-		stdinBuf.WriteString(spec)
-		stdinBuf.WriteByte('\n')
+	var stdin io.WriteCloser
+	if interactive {
+		stdin, err = cmd.StdinPipe()
+		if err != nil {
+			return nil, nil, err
+		}
+	} else {
+		var stdinBuf strings.Builder
+		for _, spec := range specs {
+			stdinBuf.WriteString(spec)
+			stdinBuf.WriteByte('\n')
+		}
+		cmd.Stdin = strings.NewReader(stdinBuf.String())
 	}
-	cmd.Stdin = strings.NewReader(stdinBuf.String())
 
 	stderrLimit := opts.StderrLimit
 	if stderrLimit <= 0 {
@@ -151,13 +170,16 @@ func OpenBatch(ctx context.Context, dir string, specs []string, opts BatchOption
 
 	mp, stdout, done, err := perf.StartStdoutPipe(ctx, cmd)
 	if err != nil {
-		return nil, err
+		if stdin != nil {
+			_ = stdin.Close()
+		}
+		return nil, nil, err
 	}
 	reader.mp = mp
 	reader.stdout = stdout
 	reader.br = bufio.NewReader(stdout)
 	reader.done = done
-	return reader, nil
+	return reader, stdin, nil
 }
 
 // NewBatchStream wraps an existing io.Reader carrying git cat-file --batch framing.

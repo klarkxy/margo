@@ -310,4 +310,47 @@ func TestOpenBatchLifecycle(t *testing.T) {
 			t.Fatalf("expected truncated stderr with 24-byte limit, got %q", stderr)
 		}
 	})
+
+	t.Run("interactive stdin pipe", func(t *testing.T) {
+		batch, stdin, err := OpenBatchInteractive(t.Context(), dir, BatchOptions{})
+		if err != nil {
+			t.Fatalf("OpenBatchInteractive: %v", err)
+		}
+		defer batch.Abort()
+
+		for _, tc := range []struct {
+			spec string
+			want string
+		}{
+			{spec: "HEAD:a.txt", want: "hello world\n"},
+			{spec: "HEAD:a.txt", want: "hello world\n"},
+		} {
+			if _, err := io.WriteString(stdin, tc.spec+"\n"); err != nil {
+				t.Fatalf("write spec %s: %v", tc.spec, err)
+			}
+			e, err := batch.Next()
+			if err != nil {
+				t.Fatalf("Next(%s): %v", tc.spec, err)
+			}
+			if e.Status != BatchFound || e.Type != "blob" {
+				t.Fatalf("entry(%s) = %+v, want found blob", tc.spec, e)
+			}
+			got, err := io.ReadAll(e.Body)
+			if err != nil {
+				t.Fatalf("ReadAll(%s): %v", tc.spec, err)
+			}
+			if string(got) != tc.want {
+				t.Fatalf("body(%s) = %q, want %q", tc.spec, string(got), tc.want)
+			}
+			if err := batch.FinishEntry(); err != nil {
+				t.Fatalf("FinishEntry(%s): %v", tc.spec, err)
+			}
+		}
+		if err := stdin.Close(); err != nil {
+			t.Fatalf("stdin.Close: %v", err)
+		}
+		if err := batch.Close(); err != nil {
+			t.Fatalf("batch.Close: %v", err)
+		}
+	})
 }

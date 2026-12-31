@@ -18,6 +18,7 @@ import (
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/perf"
 	"github.com/klarkxy/margo/internal/sink"
 	"github.com/klarkxy/margo/internal/source"
 	"github.com/klarkxy/margo/internal/store"
@@ -382,6 +383,12 @@ func strictController(input *source.ReviewInput) codefs.StrictController {
 }
 
 func Run(ctx context.Context, opts Options) (Result, error) {
+	if opts.Input != nil {
+		var closeReaders func()
+		ctx, closeReaders = tools.WithBlobReaders(ctx)
+		defer closeReaders()
+		ctx = perf.WithFS(ctx, opts.Input.FSStats)
+	}
 	result, err := runReview(ctx, opts)
 	if err == nil && opts.Discussions.Incomplete() {
 		result.Warnings = append(result.Warnings, "Some requirement discussions could not be read; acceptance criteria may be incomplete.")
@@ -624,6 +631,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		reviewedLines += f.Added + f.Deleted
 	}
 	metrics := NewMetricsCollector(RunMetricsInit{
+		FS:            opts.Input.FSStats,
 		Mode:          initialMode,
 		DiffBytes:     common.DiffBytes,
 		ReviewedLines: reviewedLines,
