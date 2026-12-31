@@ -154,17 +154,29 @@ func (a *App) sections() []settingsSection {
 		key, _, _ := strings.Cut(keys, " ")
 		return settingsField{keys, func() { optInt(a, key, a.T(key), "", "", v, def) }}
 	}
+	surveyDefault := func(n int) string {
+		if n == 0 {
+			return a.T("set.surveyAuto")
+		}
+		return strconv.Itoa(n)
+	}
 	surveyFirst := settingsField{"set.surveyFirst survey_turns.first_reminder", func() {
 		ui.DynamicOn(func() int {
 			a.watch()
+			if cfg.SurveyTurns == (store.TurnLimits{}) {
+				return 0
+			}
 			return (store.TurnLimits{Max: cfg.SurveyTurns.Max, SecondReminder: cfg.SurveyTurns.SecondReminder}).Resolved().FirstReminder
-		}, func(n int) { number("set.surveyFirst", &cfg.SurveyTurns.FirstReminder, strconv.Itoa(n)).view() })
+		}, func(n int) { number("set.surveyFirst", &cfg.SurveyTurns.FirstReminder, surveyDefault(n)).view() })
 	}}
 	surveySecond := settingsField{"set.surveySecond survey_turns.second_reminder", func() {
 		ui.DynamicOn(func() int {
 			a.watch()
+			if cfg.SurveyTurns == (store.TurnLimits{}) {
+				return 0
+			}
 			return (store.TurnLimits{Max: cfg.SurveyTurns.Max}).Resolved().SecondReminder
-		}, func(n int) { number("set.surveySecond", &cfg.SurveyTurns.SecondReminder, strconv.Itoa(n)).view() })
+		}, func(n int) { number("set.surveySecond", &cfg.SurveyTurns.SecondReminder, surveyDefault(n)).view() })
 	}}
 	return []settingsSection{
 		{id: "overview"}, // Root for setup and assistant deep links.
@@ -427,6 +439,7 @@ func (a *App) about() {
 func init() {
 	register(map[string]msg{
 		"set.searchHint":       {"试试模型、并发或语言，也可以清空搜索。", "Try model, concurrency or language, or clear the search.", "モデル、同時実行、言語を検索するか、検索を解除してください。"},
+		"set.surveyAuto":       {"按规模", "By size", "規模別"},
 		"set.surveyFirst":      {"调查首次提醒轮次", "First survey reminder (turn)", "調査の初回通知ターン"},
 		"set.surveySecond":     {"调查二次提醒轮次", "Second survey reminder (turn)", "調査の再通知ターン"},
 		"set.surveyMax":        {"调查轮数上限", "Maximum survey turns", "調査の最大ターン数"},
@@ -435,7 +448,7 @@ func init() {
 		"set.reviewerInterval": {"方向审查提醒间隔（轮）", "Reviewer interval (turns)", "方向別の通知間隔（ターン）"},
 		"set.reviewerInvalid":  {"首次提醒轮次和提醒间隔不能为负数。", "The first turn and interval must be nonnegative.", "初回通知と間隔には0以上の値を指定してください。"},
 
-		"set.turnsHint": {"调查受轮数上限约束；各审查方向独立计数，提醒后仍可使用工具且轮数不限。留空使用默认值。", "Survey stops at its turn limit; each reviewer gets recurring reminders with no turn limit. Leave fields blank for defaults.", "調査は最大ターン数で終了します。方向別レビューは定期的に通知し、ターン数を制限しません。空欄では既定値を使います。"},
+		"set.turnsHint": {"调查三项留空时按变更规模提醒，默认上限 20 轮。填写任一项即固定节奏。各审查方向独立提醒，不限轮次。", "Leave all three survey fields blank for reminders by change size and a 20-turn limit. Any positive value sets a fixed schedule. Reviewers have recurring reminders and no turn limit.", "調査の3項目を空欄にすると変更規模別に通知し、上限は20ターンです。正の値を指定すると通知のタイミングが固定されます。方向別レビューは定期通知のみで上限はありません。"},
 
 		"set.limitsDesc": {"进度条显示服务当前用量和生效中的上限。", "Bars show current usage and active limits.", "バーは現在の使用量と適用中の上限を示します。"},
 

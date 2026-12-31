@@ -127,6 +127,7 @@ type App struct {
 	redrawQueued    bool
 	workerFeed      *workerFeed
 	removed         map[string]map[string]removedPR
+	removalSeq      uint64 // guarded by mu
 	lang            string
 	uiLang          string
 	notifyOn        bool

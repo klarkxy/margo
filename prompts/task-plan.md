@@ -1,6 +1,6 @@
 # Next task: plan the review
 
-Plan independent review directions from the survey before writing the architectural assessment.
+Plan independent review directions from the survey before writing the architectural assessment. Assign each failure path to one reviewer. For shared code, name the boundary in each focus and distinguish the triggers or outcomes. Use a short name that tells the other reviewers what this direction owns. Refer to the survey's locations for shared facts. Leave only missing checks in the questions.
 
 Change scale: {{CHANGE_SCALE}} ({{CHANGE_TIER}}).
 
@@ -17,16 +17,18 @@ Keep internal review coordination strictly inside `directions`. `assessment.summ
 {{ASSESSMENT_INSTRUCTIONS}}
 
 Reply without calling a tool, with JSON in this format and nothing else:
+Choose exactly one verdict. Both summary and direction must be JSON strings. Use escaped \n between bullets. Omit optional files when unscoped. The example illustrates the shape only. Choose the actual risks, direction count and verdict from the evidence.
 
 ```json
 {
   "directions": [
-    { "name": "short name", "focus": "what this reviewer looks at, and why", "questions": ["a question this reviewer must answer"] }
+    { "name": "input validation", "focus": "Malformed input may reach storage before validation.", "questions": ["Can an invalid request write a record?"] },
+    { "name": "cleanup", "focus": "Cancellation after allocation may leak the resource.", "questions": ["Who releases the handle when the request is canceled?"] }
   ],
   "assessment": {
-    "verdict": "approved | needs-decision | changes-requested",
-    "summary": "...",
-    "direction": "..."
+    "verdict": "needs-decision",
+    "summary": "- Adds request validation.\n- The cancellation contract is unresolved.",
+    "direction": "Confirm which layer owns cleanup before merging."
   }
 }
 ```
