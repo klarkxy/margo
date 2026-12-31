@@ -10,7 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -202,15 +202,20 @@ func leaseWorktree(ctx context.Context, dir, sha string, pr int) (string, func()
 			}
 			candidates = append(candidates, s)
 		}
-		sort.SliceStable(candidates, func(i, j int) bool {
-			a, b := candidates[i], candidates[j]
+		slices.SortStableFunc(candidates, func(a, b poolSlot) int {
 			if (a.SHA == sha) != (b.SHA == sha) {
-				return a.SHA == sha
+				if a.SHA == sha {
+					return -1
+				}
+				return 1
 			}
 			if pr > 0 && (a.PR == pr) != (b.PR == pr) {
-				return a.PR == pr
+				if a.PR == pr {
+					return -1
+				}
+				return 1
 			}
-			return a.Used.After(b.Used)
+			return b.Used.Compare(a.Used)
 		})
 		busy := false
 		for _, s := range candidates {
@@ -342,7 +347,7 @@ func trimWorktrees(root string) {
 			slots = append(slots, s)
 		}
 	}
-	sort.Slice(slots, func(i, j int) bool { return slots[i].Used.After(slots[j].Used) })
+	slices.SortFunc(slots, func(a, b poolSlot) int { return b.Used.Compare(a.Used) })
 	kept := map[string]bool{}
 	var size int64
 	ctx, cancel := context.WithTimeout(context.Background(), cleanupLockTimeout)
