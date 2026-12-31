@@ -4,18 +4,15 @@ package filepeek
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"io"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/klarkxy/margo/internal/gitx"
 	"github.com/klarkxy/margo/internal/pathx"
-	"github.com/klarkxy/margo/internal/proc"
 	"github.com/klarkxy/margo/internal/repopath"
 )
 
@@ -119,47 +116,25 @@ func FromGit(ctx context.Context, dir, ref, cleanRel string) (string, bool) {
 	callCtx, cancel := context.WithTimeout(ctx, GitTimeout)
 	defer cancel()
 
-	cmd, err := gitx.Command(callCtx, dir, "cat-file", "--batch")
+	batch, err := gitx.OpenBatch(callCtx, dir, []string{ref + ":" + cleanRel}, gitx.BatchOptions{})
 	if err != nil {
 		return "", false
 	}
-	cmd.Stdin = bytes.NewBufferString(ref + ":" + cleanRel + "\n")
-	mp, stdout, err := proc.StartStdoutPipe(callCtx, cmd)
-	if err != nil {
+	defer batch.Abort()
+
+	entry, err := batch.Next()
+	if err != nil || entry.Status != gitx.BatchFound || entry.Type != "blob" {
 		return "", false
 	}
-	br := bufio.NewReader(stdout)
-	header, err := br.ReadString('\n')
-	if err != nil {
-		_ = mp.Terminate()
-		_ = stdout.Close()
-		_ = mp.Wait()
-		return "", false
-	}
-	header = strings.TrimRight(header, "\r\n")
-	fields := strings.Fields(header)
-	if len(fields) != 3 || fields[1] != "blob" {
-		_ = mp.Terminate()
-		_ = stdout.Close()
-		_ = mp.Wait()
-		return "", false
-	}
-	size, err := strconv.ParseInt(fields[2], 10, 64)
-	if err != nil || size < 0 {
-		_ = mp.Terminate()
-		_ = stdout.Close()
-		_ = mp.Wait()
-		return "", false
-	}
-	readCap := min(size, int64(ReadLimit))
-	line := FirstNonBlankLineFromReader(io.LimitReader(br, readCap))
-	if line != "" || size > int64(ReadLimit) {
-		_ = mp.Terminate()
-		_ = stdout.Close()
-		_ = mp.Wait()
+	readCap := min(entry.Size, int64(ReadLimit))
+	line := FirstNonBlankLineFromReader(io.LimitReader(entry.Body, readCap))
+	if line != "" || entry.Size > int64(ReadLimit) {
 		return line, true
 	}
-	if err := mp.Wait(); err != nil {
+	if err := batch.FinishEntry(); err != nil {
+		return "", false
+	}
+	if err := batch.Close(); err != nil {
 		return "", false
 	}
 	return line, true
