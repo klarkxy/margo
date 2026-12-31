@@ -15,11 +15,14 @@ const summaryOnlyBudget = maxGitHubReviewBodyRunes - 256
 
 func compactSummary(header, summary string, findings []finding.Finding, labels reportLabels, l ReportLanguage, base string, sections []string) string {
 	notice := l.Text("Some details were shortened to fit the review limit.", "部分详情因审查正文长度限制已精简。", "文字数制限のため一部の詳細を省略しました。")
+	title := l.Text("%d review findings", "%d 条审查意见", "%d 件のレビュー指摘")
+	opening := fmt.Sprintf("<details><summary>"+title+"</summary>", len(findings))
+	const closing = "</details>"
 	parts := []string{header, summary, notice}
-	left := summaryOnlyBudget - utf8.RuneCountInString(strings.Join(parts, "\n\n")) - 1
+	left := summaryOnlyBudget - utf8.RuneCountInString(strings.Join(parts, "\n\n")) - 1 - utf8.RuneCountInString(opening+closing) - 4
 	short := make([]string, len(findings))
 	for i, f := range findings {
-		short[i] = fmt.Sprintf("<!-- margo %s -->\n- [%s] %s %s", findingMetadata(f), f.Severity.Canonical(), githubLocation(f.Path, f.StartLine, f.EndLine), truncateRunesWithNotice(f.Title, 160, "…"))
+		short[i] = fmt.Sprintf("<!-- margo %s -->\n- [%s] %s %s", findingMetadata(f), f.Severity.Canonical(), githubLocationLink(base, f.Path, f.StartLine, f.EndLine), truncateRunesWithNotice(f.Title, 160, "…"))
 		left -= utf8.RuneCountInString(short[i]) + 2
 	}
 	for _, s := range sections {
@@ -38,5 +41,7 @@ func compactSummary(header, summary string, findings []finding.Finding, labels r
 			left -= extra
 		}
 	}
-	return strings.Join(append(parts, short...), "\n\n") + "\n"
+	parts = append(parts, opening)
+	parts = append(parts, short...)
+	return strings.Join(append(parts, closing), "\n\n") + "\n"
 }

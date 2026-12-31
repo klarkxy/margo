@@ -1092,15 +1092,14 @@ func InlineFinding(d store.Draft, f finding.Finding) bool {
 	return inlineComment(f, inlineThreshold(d))
 }
 
-// foldedBefore reports a finding an earlier review already posted inline and
-// that this review would only fold. Announcing it again would duplicate the
-// earlier comment and overwrite the comment ID the ledger tracks it by.
+// Summary-only reviews include prior roots in the body. Other thresholds
+// suppress duplicate announcements of previously posted inline comments.
 func foldedBefore(f finding.Finding, commentIDs map[string]int64, threshold finding.Severity) bool {
 	return threshold != store.InlineMinSeverityNone && commentIDs[f.ID] != 0 && belowInlineThreshold(f, threshold)
 }
 
 // PreviouslyPosted returns the IDs that would be folded into this review
-// but already have a root comment, independently of the user's selection.
+// but already have a root comment. Summary-only reviews return no exclusions.
 func PreviouslyPosted(d store.Draft, commentIDs map[string]int64) []string {
 	threshold := inlineThreshold(d)
 	var ids []string
@@ -1768,7 +1767,7 @@ func PublishGitHubReview(ctx context.Context, client GitHubReviewCreator, opts P
 
 	initialBody, items, posted, skipped := buildGitHubReview(opts.Draft, opts.Drop, opts.CommentIDs)
 	if inlineThreshold(opts.Draft) == store.InlineMinSeverityNone && len(posted) > 0 && ReviewBody(initialBody, opts.BodySuffix) != strings.TrimSpace(initialBody) {
-		return PublishResult{}, fmt.Errorf("summary exceeds the GitHub review limit even after compaction; reduce the selected findings")
+		return PublishResult{}, &gh.ReviewNotSentError{Err: fmt.Errorf("summary exceeds the GitHub review limit even after compaction; reduce the selected findings")}
 	}
 	result := PublishResult{
 		Skipped: skipped,
