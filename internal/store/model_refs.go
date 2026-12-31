@@ -83,6 +83,15 @@ func ValidateModelTransition(previous, next Config) error {
 	if err := validate("model", previous.Model, next.Model); err != nil {
 		return err
 	}
+	for i, o := range next.Owners {
+		before := ""
+		if old := FindOwner(previous, o.Name); old != nil {
+			before = old.Model
+		}
+		if err := validate(fmt.Sprintf("owners[%d].model", i), before, o.Model); err != nil {
+			return err
+		}
+	}
 	for i := range next.Repos {
 		before := ""
 		if i < len(previous.Repos) {

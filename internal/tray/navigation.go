@@ -7,6 +7,7 @@ var (
 	assistantIcon = icon.Must("message-square")
 	pullIcon      = icon.Must("git-pull-request")
 	repoIcon      = icon.Must("book-marked")
+	rulesIcon     = icon.Must("list-checks")
 	usageIcon     = icon.Must("bar-chart-2")
 	settingsIcon  = icon.Must("sliders-horizontal")
 )

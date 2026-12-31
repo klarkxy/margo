@@ -90,7 +90,6 @@ func (a *App) inboxBrief() {
 			}
 			ui.Row().Style(fillW, s.Gap(sp2), s.Wrap(true)).Children(func() {
 				ghostButton(a.T("brief.history"), func() { a.navigate(PageHistory) })
-				a.askButton(a.T("brief.ask"), func() { a.openAssistant(a.T("brief.prompt")) })
 			})
 		})
 	})
@@ -101,7 +100,5 @@ func init() {
 		"brief.cleared": {"审查动态", "Review activity", "レビュー状況"},
 		"brief.latest":  {"最近完成", "Recently completed", "最近完了したレビュー"},
 		"brief.history": {"全部执行记录", "All runs", "全実行履歴"},
-		"brief.ask":     {"请助手总结", "Ask for a summary", "要約を依頼"},
-		"brief.prompt":  {"请总结今天的审查情况和需要我处理的异常。", "Summarize today’s reviews and any problems I need to handle.", "本日のレビュー状況と対応が必要な問題をまとめて。"},
 	})
 }

@@ -129,12 +129,14 @@ func (b *apiAssistantBackend) Status(ctx context.Context) (any, error) {
 		"github_user":   b.h.activeGitHubUser(),
 		"default_model": cfg.Model,
 		"watch": map[string]any{
-			"hour":            summary.WatchHour,
-			"hour_limit":      settings.PerHour,
-			"day":             summary.WatchDay,
-			"day_limit":       settings.PerDay,
-			"day_tokens":      summary.DayTokens,
-			"day_token_limit": settings.TokensPerDay,
+			"hour":                   summary.WatchHour,
+			"hour_limit":             settings.PerHour,
+			"day":                    summary.WatchDay,
+			"day_limit":              settings.PerDay,
+			"day_tokens":             summary.DayTokens,
+			"day_token_limit":        settings.TokensPerDay,
+			"owner_day_tokens":       summary.OwnerDayTokens,
+			"owner_day_token_limits": summary.OwnerDayTokenLimits,
 		},
 		"attempts": summary.Attempts,
 	}
@@ -253,6 +255,7 @@ func (b *apiAssistantBackend) ListRepos(_ context.Context, filter, query string)
 		"total":         len(rows),
 		"repos":         rows,
 		"repo_configs":  cfg.Repos,
+		"owner_configs": cfg.Owners,
 		"routes":        cfg.Routes,
 		"people":        cfg.People,
 	}, nil

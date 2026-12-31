@@ -139,7 +139,7 @@ func TestNotificationsSkipFirstObservation(t *testing.T) {
 func TestShellRendersEveryPage(t *testing.T) {
 	a := newTestApp(sampleClient())
 	tt := openTester(t, a.View, 1180, 760, ui.TesterOptions{})
-	for _, p := range []Page{PagePRs, PageAssistant, PageHistory, PageRepos, PageUsage, PageSettings} {
+	for _, p := range []Page{PagePRs, PageAssistant, PageHistory, PageRepos, PageRules, PageUsage, PageSettings} {
 		a.post(func() { a.navigate(p) })
 		tt.Frame()
 		if !tt.HasText(a.T("nav.prs")) {
@@ -172,7 +172,7 @@ func TestShots(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, dark := range []bool{false, true} {
-		for _, p := range []Page{PagePRs, PageAssistant, PageRepos, PageUsage, PageSettings} {
+		for _, p := range []Page{PagePRs, PageAssistant, PageRepos, PageRules, PageUsage, PageSettings} {
 			a := newTestApp(sampleClient())
 			a.page = string(p)
 			a.OpenURL = func(string) error { return nil }

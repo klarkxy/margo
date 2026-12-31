@@ -461,6 +461,8 @@ func NewServer(b Backend) *Handler {
 			watchDay = summary.WatchDay
 			dayTokens = summary.DayTokens
 			repoDayTokens = summary.RepoDayTokens
+			status.Watch.OwnerDayTokens = summary.OwnerDayTokens
+			status.Watch.OwnerDayTokenLimits = summary.OwnerDayTokenLimits
 		}
 		ready := 0
 		for _, pv := range snap.PRs {

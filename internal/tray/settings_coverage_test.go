@@ -100,11 +100,24 @@ type settingsControlSpec struct {
 // Use sequences, not a path-keyed map: two owners for one path must be visible.
 // Labels are accessibility keys, not search terms or explanatory captions.
 var settingsEditorSpecs = []settingsEditorSpec{
-	{"watch", "", []settingsControlSpec{
-		{"watch.owners", "repo.owners"},
-		{"watch.include_forks", "repo.forks"},
-		{"repos[].name", "overview.repoName"},
-		{"repos[].watch_mode", "repo.mode"},
+	{"schedule", "", []settingsControlSpec{{"watch.include_forks", "repo.forks"}}},
+	{"addTarget", "repo.add", []settingsControlSpec{{"repos[].name", "repo.target"}}},
+	{"owner", "", []settingsControlSpec{
+		{"watch.owners", "repo.discoverOwner"},
+		{"owners[].include_forks", "repo.forks"},
+		{"owners[].auto_review", "repo.autoReview"},
+		{"owners[].model", "field.model"},
+		{"owners[].effort", "field.effort"},
+		{"owners[].intensity", "field.intensity"},
+		{"owners[].plan", "field.plan"},
+		{"owners[].timeout", "field.timeout"},
+		{"owners[].idle_timeout", "field.idle"},
+		{"owners[].max_lines", "field.lines"},
+		{"owners[].inline_min_severity", "field.threshold"},
+		{"owners[].language", "field.lang"},
+		{"owners[].tokens_per_day", "field.tokens"},
+		{"owners[].auto_post", "field.auto"},
+		{"owners[].generated_globs", "field.globs"},
 	}},
 	{"rules", "rule.add", []settingsControlSpec{
 		{"routes[].name", "rule.name"},
@@ -119,12 +132,12 @@ var settingsEditorSpecs = []settingsEditorSpec{
 		{"routes[].plan", "field.plan"},
 		{"routes[].timeout", "field.timeout"},
 	}},
-	{"rules", "rule.addPerson", []settingsControlSpec{
+	{"authors", "rule.addPerson", []settingsControlSpec{
 		{"people[].login", "rule.author"},
 		{"people[].model", "field.model"},
 		{"people[].effort", "field.effort"},
 	}},
-	{"models", "", []settingsControlSpec{
+	{"defaultModel", "", []settingsControlSpec{
 		{"model", "field.model"},
 	}},
 	{"models", "model.new", []settingsControlSpec{
@@ -209,6 +222,8 @@ var settingsEditorSpecs = []settingsEditorSpec{
 		{"logs.max_debug_runs", "set.debugRuns"},
 	}},
 	{"repository", "", []settingsControlSpec{
+		{"repos[].watch_mode", "repo.mode"},
+		{"repos[].auto_review", "repo.autoReview"},
 		{"repos[].model", "field.model"},
 		{"repos[].effort", "field.effort"},
 		{"repos[].intensity", "field.intensity"},
@@ -225,6 +240,7 @@ var settingsEditorSpecs = []settingsEditorSpec{
 }
 
 var settingsCoverageExceptions = map[string]string{
+	"owners[].name":  "The add-target dialog accepts both owner and repository names. The selected owner is immutable.",
 	"repos[].watch":  "RepoConfig.SetWatchMode maintains the legacy flag together with watch_mode",
 	"watch.who":      "LegacyWatchRule migrates the selector to routes[].who",
 	"watch.authors":  "LegacyWatchRule migrates roles to routes[].authors, invalid roles require repair",
@@ -372,6 +388,7 @@ func checkSettingsEditors(t *testing.T, lang string) {
 	t.Helper()
 	app := newTestApp(sampleClient())
 	app.drain()
+	local := map[string]bool{"repository": true, "owner": true, "addTarget": true, "rules": true, "authors": true}
 	sections := map[string]bool{}
 	for _, group := range app.sections() {
 		if sections[group.id] {
@@ -389,7 +406,7 @@ func checkSettingsEditors(t *testing.T, lang string) {
 			nodes := tt.AccessAll()
 			values := settingsConfigFields(t, a.cfg.base)
 			for _, e := range settingsEditorSpecs {
-				if e.section == "repository" {
+				if local[e.section] {
 					continue
 				}
 				if e.button != "" {
@@ -409,35 +426,26 @@ func checkSettingsEditors(t *testing.T, lang string) {
 		})
 	}
 	for _, e := range settingsEditorSpecs {
-		if e.section != "repository" && !sections[e.section] {
-			t.Errorf("missing settings section %q", e.section)
-		}
-	}
-	t.Run("repository", func(t *testing.T) {
-		a, tt := settingsCoverageWindow(t, lang, "repository")
-		nodes := tt.AccessAll()
-		for _, e := range settingsEditorSpecs {
-			switch e.section {
-			case "repository":
-				e.check(t, a, nodes, 1, settingsConfigFields(t, a.cfg.base))
-			case "watch":
-				// The repository screen links to watch settings. It must
-				// not own another editable watch mode, owner list or fork flag.
-				e.check(t, a, nodes, 0, nil)
+		if !local[e.section] {
+			if !sections[e.section] {
+				t.Errorf("missing settings section %q", e.section)
 			}
+			continue
 		}
-		// The repository rule tester has its own author input. Only the
-		// settings page should offer the persistent rule and person editors.
-		if _, ok := tt.AccessByRole(ui.RoleTab, a.T("rule.test")); ok {
-			click(t, tt, a.T("rule.test"))
-			settleFrames(tt)
-			for _, e := range settingsEditorSpecs {
-				if e.section == "rules" && e.button != "" {
-					e.checkNoDialog(t, a, tt)
+		t.Run(e.section, func(t *testing.T) {
+			a, tt := settingsCoverageWindow(t, lang, e.section)
+			for _, other := range settingsEditorSpecs {
+				if other.button != "" && other.section != e.section && (other.section == "rules" || other.section == "authors") {
+					other.checkNoDialog(t, a, tt)
 				}
 			}
-		}
-	})
+			if e.button != "" {
+				e.checkDialog(t, a, tt)
+			} else {
+				e.check(t, a, tt.AccessAll(), 1, settingsConfigFields(t, a.cfg.base))
+			}
+		})
+	}
 }
 
 func (e settingsEditorSpec) checkNoDialog(t *testing.T, a *App, tt *ui.Tester) {
@@ -506,6 +514,8 @@ func settingsCoverageWindow(t *testing.T, lang, section string) (*App, *ui.Teste
 	c.Labels = store.LabelsConfig{Approved: "approved", ChangesRequested: "changes", NeedsDecision: "decision", ReReview: "again", Reviewer: "reviewer"}
 	c.Watch.IncludeForks, c.Watch.MaxRetries, c.Watch.Limits.TokensPerDay = true, new(6), 210000
 	repo := &c.Repos[0]
+	owner, _, _ := strings.Cut(repo.Name, "/")
+	c.Owners = []store.OwnerConfig{{Name: owner, Model: "owner-model", Timeout: "17m", IdleTimeout: "34s", TokensPerDay: 88000}}
 	repo.Model, repo.Timeout, repo.IdleTimeout, repo.TokensPerDay = "example-model", "12m", "47s", 31000
 	c.Providers[0].APIKeyEnv = "EXAMPLE_MODEL_KEY"
 	c.Models = map[string]store.ModelSettings{repo.Model: {ContextWindow: 64000, MaxOutput: 8192, MaxConcurrency: 3, IdleTimeout: "54s"}}
@@ -522,17 +532,21 @@ func settingsCoverageWindow(t *testing.T, lang, section string) (*App, *ui.Teste
 	a.lang = lang
 	a.mu.Unlock()
 	switch section {
-	case "repository":
+	case "repository", "addTarget":
 		a.jumpRepos(repoFilterAll)
-	case "watch":
-		a.jumpWatchSettings(repo.Name)
+	case "owner":
+		a.jumpWatchSettings(owner)
+	case "authors":
+		a.jumpRules(rulesAuthors)
 	default:
 		a.jumpSettings(section)
 	}
 	tt := openTester(t, a.View, 1280, 2200, ui.TesterOptions{})
 	settleFrames(tt)
-	if section == "repository" {
-		click(t, tt, repo.Name)
+	if section == "repository" || section == "owner" {
+		if section == "repository" {
+			click(t, tt, repo.Name)
+		}
 		for _, k := range []string{"repo.parameters", "repo.resources"} {
 			if row, ok := tt.AccessByRole(ui.RoleDisclosure, a.T(k)); ok && !row.Expanded {
 				click(t, tt, a.T(k))

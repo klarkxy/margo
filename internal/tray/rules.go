@@ -82,7 +82,9 @@ func (a *App) rulesView() {
 	authorSig := bindSignal(a, &e.author)
 
 	scrollPage(func() {
-		sectionTitle(a.T("rule.test"), func() { infoTip(a.T("rule.testHint")) })
+		a.examplePicker()
+		sectionTitle(a.T("rule.manual"), nil)
+		muted(a.T("rule.testHint")).Style(fillW)
 		ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Center)).Children(func() {
 			ui.TextInput(refSig).Placeholder(a.T("rule.ref")).Label(a.T("rule.ref")).Style(grow1).OnChange(func() {
 				e.ref = refSig.Peek()
@@ -117,16 +119,10 @@ func (a *App) rulesView() {
 				if !reflect.DeepEqual(*e.resultConfig, cloneConfig(*cfg)) {
 					muted(a.T("rule.changed"))
 				} else {
-					a.ruleResults(e.result)
+					a.ruleResults(e.result, e.ref, nil)
 				}
 			})
 		})
-	})
-
-	a.rulePreviewDialog()
-	ui.OnCleanup(func() {
-		e.previewSeq++
-		e.showPreview = false
 	})
 }
 
@@ -209,7 +205,12 @@ func (a *App) peopleEditor() {
 				person := p
 				ui.Row().Key("person"+person.Login).Style(fillW, s.Gap(sp3), s.Align(s.Center)).Children(func() {
 					ui.Text("@" + person.Login).Style(grow1)
-					muted(person.Model + "  " + person.Effort)
+					effort := a.settingValue(store.EffectiveSetting{Key: "effort", Value: person.Effort})
+					if person.Effort == "" {
+						effort = a.T("rule.inherit")
+					}
+					muted(a.T("field.model")+" · "+fallback(person.Model, a.T("rule.inherit"))).Style(s.MaxWidth(200), s.SingleLine(true)).Tooltip(person.Model)
+					muted(a.T("field.effort") + " · " + effort)
 					actionButton(a.T("common.edit"), func() {
 						a.editPerson(idx)
 					})
@@ -225,6 +226,13 @@ func (a *App) peopleEditor() {
 		})
 	})
 
+}
+
+func (a *App) ruleChoice(key string, value *string, values ...string) {
+	fieldRow(a.T(key), "", func() {
+		options := append([]choice{{"", a.T("rule.inherit")}}, a.choices(values...)...)
+		selectChoice(a, a.T(key), value, options)
+	})
 }
 
 func (a *App) ruleDialogs() {
@@ -260,10 +268,10 @@ func (a *App) ruleDialogs() {
 			}, func() { muted(a.T("rule.matchesRest")) })
 		})
 		optBoolLabel(a, a.T("field.auto"), a.T("rule.postHint"), &r.AutoPost, a.T("rule.inherit"))
-		a.modelField("rule.model", a.T("field.model"), &r.Model, cfg.Model)
-		effortField(a, &r.Effort, cfg.Effort)
-		intensityField(a, &r.Intensity, cfg.Intensity)
-		planField(a, &r.Plan, cfg.Plan)
+		a.modelField("rule.model", a.T("field.model"), &r.Model, "")
+		a.ruleChoice("field.effort", &r.Effort, "low", "medium", "high")
+		a.ruleChoice("field.intensity", &r.Intensity, "light", "medium", "heavy")
+		a.ruleChoice("field.plan", &r.Plan, "survey", "groups")
 		optText(a, "rule.timeout", a.T("field.timeout"), a.T("field.timeoutHelp"), &r.Timeout, "")
 		ruleErr := ui.NewMemo(func() string {
 			a.watch()
@@ -278,7 +286,11 @@ func (a *App) ruleDialogs() {
 	}, a.T("common.done"), func() bool { return store.ValidateRoutes([]store.RouteConfig{*r}, cfg.Pools) == nil }, func() {
 		rule := store.CloneRouteConfig(*r)
 		if e.index < 0 {
-			cfg.Routes = append(cfg.Routes, rule)
+			pos := len(cfg.Routes)
+			if pos > 0 && (store.IsReviewDefault(cfg.Routes[pos-1]) || store.IsMigratedLegacyFallbackRule(cfg.Routes[pos-1])) {
+				pos--
+			}
+			cfg.Routes = slices.Insert(cfg.Routes, pos, rule)
 		} else if e.index < len(cfg.Routes) {
 			cfg.Routes[e.index] = rule
 		}
@@ -297,8 +309,8 @@ func (a *App) ruleDialogs() {
 	}
 	a.formDialog(a.T("rule.people"), &e.person, func() {
 		textField(a, "person.login", a.T("rule.author"), &e.user.Login, "GitHub")
-		a.modelField("person.model", a.T("field.model"), &e.user.Model, cfg.Model)
-		effortField(a, &e.user.Effort, cfg.Effort)
+		a.modelField("person.model", a.T("field.model"), &e.user.Model, "")
+		a.ruleChoice("field.effort", &e.user.Effort, "low", "medium", "high")
 		ui.Show(func() bool {
 			a.watch()
 			return !okPerson() && e.user.Login != ""
@@ -376,14 +388,14 @@ func (a *App) previewRules() {
 	cfg, rev := cloneConfig(a.cfg.work), a.cfg.revision
 	e.previewSeq++
 	seq := e.previewSeq
-	originPage, originTab := Page(a.page), a.repos.tab
+	originPage, originTab := Page(a.page), a.rulesTab
 	var p api.WatchPreview
 	a.query("rule.preview", func(ctx context.Context) error {
 		var err error
 		p, err = a.client.PreviewWatch(ctx, cfg, rev)
 		return err
 	}, func(err error) {
-		if e.previewSeq != seq || Page(a.page) != originPage || (originPage == PageRepos && a.repos.tab != originTab) {
+		if e.previewSeq != seq || Page(a.page) != originPage || a.rulesTab != originTab {
 			return
 		}
 		if err != nil {
@@ -420,9 +432,9 @@ func (a *App) testRule() {
 	})
 }
 
-func (a *App) ruleResults(settings []store.EffectiveSetting) {
+func (a *App) ruleResults(settings []store.EffectiveSetting, ref string, t *reviewTrial) {
 	ui.Column().Style(fillW).Children(func() {
-		for _, key := range []string{"review.rule", "review.decision", "review.auto_post", "model", "timeout", "watch.job_timeout", "effort", "intensity", "plan", "idle_timeout", "max_lines", "language", "inline_min_severity", "repo.watch_mode", "repo.tokens_per_day"} {
+		for _, key := range []string{"review.rule", "review.decision", "review.auto_post", "model", "timeout", "watch.job_timeout", "effort", "intensity", "plan", "idle_timeout", "max_lines", "language", "inline_min_severity", "repo.auto_review", "repo.watch_mode", "owner.include_forks", "repo.tokens_per_day", "owner.tokens_per_day"} {
 			for _, st := range settings {
 				if key != st.Key {
 					continue
@@ -431,7 +443,7 @@ func (a *App) ruleResults(settings []store.EffectiveSetting) {
 				ui.Row().Key(cur.Key).Style(fillW, s.Gap(sp2), s.Padding(sp1, 0), s.Align(s.Center)).Children(func() {
 					ui.Text(a.settingName(cur.Key)).Style(s.Width(150), s.NoShrink(true)).Tooltip(cur.Key)
 					ui.Text(a.settingValue(cur)).Style(grow1).Selectable()
-					muted(a.settingOrigin(cur)).Style(s.MaxWidth(185)).Tooltip(cur.Source).Selectable()
+					a.sourceLink(cur, ref, t)
 					if cur.Note != "" {
 						infoTip(cur.Note)
 					}
@@ -448,17 +460,17 @@ func init() {
 		"rule.any":       {"任意 PR", "Any PR", "すべての PR"},
 
 		"rule.matchesRest": {"未设置匹配条件（匹配任意 PR）", "No match conditions (matches any PR)", "一致条件なし（すべての PR に一致）"},
-		"rule.inherit":     {"继承", "Inherit", "継承"},
-		"rule.postHint":    {"优先使用匹配规则中最先指定的值，再看单仓设置和全局设置。可用 PR 试算查看结果。", "The first matching rule that sets this value takes precedence, followed by the repository and global settings. Check a PR to see the result.", "一致したルールで最初に指定された値、リポジトリ設定、全体設定の順で決まります。PR で結果を確認できます。"},
+		"rule.inherit":     {"不覆盖", "No override", "上書きしない"},
+		"rule.postHint":    {"优先使用匹配规则中最先指定的值，再看仓库、所属用户或组织及全局设置。可用 PR 试算查看结果。", "The first matching rule that sets this value takes precedence, followed by repository, owner and global settings. Check a PR to see the result.", "一致したルールで最初に指定された値、リポジトリ設定、所有者設定、全体設定の順で決まります。PR で結果を確認できます。"},
 
 		"rule.move":      {"拖动调整顺序", "Drag to reorder", "ドラッグして並べ替え"},
 		"rule.up":        {"上移", "Move up", "上へ"},
 		"rule.down":      {"下移", "Move down", "下へ"},
 		"rule.unnamed":   {"未命名规则", "Unnamed rule", "無名のルール"},
 		"rule.noRules":   {"没有审查规则", "No review rules", "ルールなし"},
-		"rule.people":    {"人员", "People", "ユーザー"},
-		"rule.addPerson": {"添加人员", "Add person", "ユーザー追加"},
-		"rule.noPeople":  {"暂无个人覆盖配置", "No individual overrides", "ユーザー設定なし"},
+		"rule.people":    {"PR 作者", "PR authors", "PR 作成者"},
+		"rule.addPerson": {"添加作者", "Add author", "作成者を追加"},
+		"rule.noPeople":  {"尚未为 PR 作者单独设置模型或推理强度", "No author-specific model or reasoning effort yet", "PR 作成者別のモデルや推論強度は未設定です"},
 		"rule.author":    {"作者账号", "Author login", "作成者"},
 		"rule.test":      {"规则试算", "Test rules", "ルールの試算"},
 		"rule.testHint":  {"使用当前草稿试算，不会触发审查。仅能从已发现的 PR 读取作者。", "Tests this draft without starting a review. Only known PRs supply an author.", "下書きのルールを確認します。既知の PR では作成者を自動取得します。"},

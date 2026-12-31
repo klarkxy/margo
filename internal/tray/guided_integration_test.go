@@ -82,13 +82,13 @@ func TestGuidedDesktopRoundTrip(t *testing.T) {
 	tt := openTester(t, a.View, 1180, 760, ui.TesterOptions{})
 	defer a.stopAssistantStream()
 	settleFrames(tt)
-	click(t, tt, a.T("overview.input"))
+	click(t, tt, a.T("nav.assistant"))
+	framesUntil(t, tt, func() bool { return a.assistant.loaded })
+	click(t, tt, a.T("asst.placeholder"))
 	tt.Type("Limit reviews to three at a time and use a 25m timeout.")
 	tt.Frame()
-	click(t, tt, a.T("overview.ask"))
-	framesUntil(t, tt, func() bool { return a.assistant.loaded })
 	if round.Load() != 0 || a.assistant.input == "" || a.assistant.focus.Section != "overview" {
-		t.Fatal("opening the drawer discarded or sent the question")
+		t.Fatal("opening the assistant discarded or sent the question")
 	}
 	click(t, tt, a.T("asst.send"))
 	framesUntil(t, tt, func() bool { return a.assistant.snap.Proposal != nil || a.assistant.streamErr != "" })
@@ -101,10 +101,11 @@ func TestGuidedDesktopRoundTrip(t *testing.T) {
 	click(t, tt, a.T("guide.take"))
 	framesUntil(t, tt, func() bool { return !a.isBusy("assistant.proposal") })
 	waitForApplied(t, a, tt)
-	if a.cfg.base.Language != "ja" || a.cfg.base.Concurrency != 3 || a.cfg.base.Timeout != "25m" || writes.Load() != 1 || a.assistant.drawer {
+	if a.cfg.base.Language != "ja" || a.cfg.base.Concurrency != 3 || a.cfg.base.Timeout != "25m" || writes.Load() != 1 {
 		t.Fatalf("proposal not applied: %s %d %s %q", a.cfg.work.Language, a.cfg.work.Concurrency, a.cfg.work.Timeout, a.cfg.saveErr)
 	}
 	a.settings.example = "acme/web-app#4616"
+	a.jumpRules(rulesTrial)
 	syncFrame(a, tt)
 	click(t, tt, a.T("trial.calculate"))
 	trial := waitTrial(t, a, tt)
@@ -116,6 +117,7 @@ func TestGuidedDesktopRoundTrip(t *testing.T) {
 	if a.trial != nil && a.trial.open {
 		t.Fatal("trial did not close")
 	}
+	a.navigate(PageSettings)
 	a.settings.search = a.T("set.concurrent")
 	syncFrame(a, tt)
 	focusSetting(t, tt, a.T("set.concurrent"))
@@ -130,19 +132,15 @@ func TestGuidedDesktopRoundTrip(t *testing.T) {
 	}
 }
 
-func TestGuidedDrawerDoesNotRetargetPendingAction(t *testing.T) {
+func TestGuidedSidebarKeepsPendingActionContext(t *testing.T) {
 	f := sampleClient()
 	populateGuidedProposal(f)
 	a, tt := newWindow(t, f)
 	defer a.stopAssistantStream()
-	a.openAssistant(a.T("guide.explain"))
+	click(t, tt, a.T("nav.assistant"))
 	framesUntil(t, tt, func() bool { return a.assistant.loaded })
-	if !a.assistant.otherDecision() || tt.HasText(a.T("guide.take")) || !tt.HasText(a.T("guide.otherContext")) {
-		t.Fatalf("leaked a different settings proposal: %q", tt.Texts())
-	}
-	click(t, tt, a.T("guide.full"))
-	if !tt.HasText(a.T("guide.take")) {
-		t.Fatal("lost pending proposal")
+	if !tt.HasText(a.T("guide.take")) || !tt.HasText(a.focusLabel(*f.assistant.Messages[0].Context)) || a.assistantReady() {
+		t.Fatalf("missing pending action, its original context or send guard: %q", tt.Texts())
 	}
 }
 
@@ -164,7 +162,7 @@ func TestGuidedInventoryAndAccountRefresh(t *testing.T) {
 	framesUntil(t, tt, func() bool { return a.assistant.loaded })
 	a.resetAccountUI("other")
 	syncFrame(a, tt)
-	if a.assistant.drawer || a.assistant.focus.Area != "" || a.trial != nil {
+	if a.assistant.focus.Area != "" || a.trial != nil {
 		t.Fatal("old focus retained after switch")
 	}
 }

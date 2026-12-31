@@ -13,51 +13,31 @@ func TestInlineScopeNewRepositoryAndOwners(t *testing.T) {
 	f := sampleClient()
 	f.config.Config.Watch.AutoPost = false
 	a, tt := newWindow(t, f)
-	a.jumpSettings("watch")
+	a.jumpWatchSettings("")
 	syncFrame(a, tt)
-	settleFrames(tt)
-	click(t, tt, a.T("overview.repoName"))
-	for _, part := range []string{"org", "/", "unlisted"} {
-		tt.Type(part)
-		syncFrame(a, tt)
-		if !tt.Focused(a.T("overview.repoName")) || a.cfg.dirty() || f.called("save config") {
-			t.Fatal("typing a repository name moved focus or changed the scope")
+	for _, name := range []string{"org/unlisted", "https://github.com/new-owner/"} {
+		click(t, tt, a.T("repo.add"))
+		input, ok := tt.AccessByRole(ui.RoleTextField, a.T("repo.target"))
+		if !ok {
+			t.Fatal(tt.Texts())
+		}
+		tt.ClickAt(input.Bounds.Center())
+		tt.Type(name)
+		settleFrames(tt)
+		if a.cfg.dirty() {
+			t.Fatal("typing changed scope")
+		}
+		click(t, tt, a.T("common.confirm"))
+		waitForApplied(t, a, tt)
+		if a.repos.selected != watchTarget(name) {
+			t.Fatalf("selection=%q name=%q text=%q", a.repos.selected, a.repos.name, tt.Texts())
 		}
 	}
-	tt.Key(0, ui.KeyTab)
-	tt.Frame()
-	if a.repos.name != "org/unlisted" {
-		t.Fatalf("discarded manual target %q", a.repos.name)
+	if added := store.FindRepo(a.cfg.base, "org/unlisted"); added == nil || added.EffectiveWatchMode() != store.RepoWatchInclude {
+		t.Fatalf("include failed: %+v", added)
 	}
-	click(t, tt, a.T("repo.follow"))
-	click(t, tt, a.T("repo.always"))
-	waitForApplied(t, a, tt)
-	added := store.FindRepo(a.cfg.base, "org/unlisted")
-	if added == nil || added.EffectiveWatchMode() != store.RepoWatchInclude || !strings.Contains(a.settingsSummary("watch"), a.Tf("overview.included", 1)) {
-		t.Fatalf("manual include did not apply: %+v %s", added, a.cfg.saveErr)
-	}
-	click(t, tt, a.T("repo.forks"))
-	waitForApplied(t, a, tt)
-	if !a.cfg.base.Watch.IncludeForks || !strings.Contains(settingsDisclosure(t, tt, a.T("overview.watch")).Description, a.T("overview.forks")) {
-		t.Fatal("fork setting did not update the shared scope")
-	}
-	// The token field follows its label. Use the end of the field after its existing tokens.
-	row, ok := tt.Find(a.T("repo.owners"))
-	if !ok {
-		t.Fatal("missing owner editor")
-	}
-	p := row.Center()
-	p.X += 475
-	tt.ClickAt(p)
-	tt.Type("new-owner")
-	tt.Key(0, ui.KeyEnter)
-	tt.Frame()
-	waitForApplied(t, a, tt)
-	if !slices.Contains(a.cfg.base.Watch.Owners, "new-owner") || !strings.Contains(a.settingsSummary("watch"), "new-owner") {
-		t.Fatalf("owner not applied: %v %s %q", a.cfg.work.Watch.Owners, a.cfg.saveErr, tt.Texts())
-	}
-	if a.page != string(PageSettings) || a.repos.selected != "" || f.called("refresh watch") {
-		t.Fatal("scope edit navigated or rescanned")
+	if !slices.Contains(a.cfg.base.Watch.Owners, "new-owner") || a.page != string(PageRepos) || f.called("refresh watch") {
+		t.Fatal("owner monitoring was not applied in place")
 	}
 }
 
@@ -93,11 +73,6 @@ func TestInlineRepoModeLinkAndResetKeepSeparateSettings(t *testing.T) {
 		t.Fatal("reset still offered with no review overrides")
 	}
 	click(t, tt, a.T("repo.always"))
-	settleFrames(tt)
-	if a.page != string(PageSettings) || a.repos.name != name || !settingsDisclosure(t, tt, a.T("overview.watch")).Expanded {
-		t.Fatal("repository mode did not open its preselected scope editor")
-	}
-	click(t, tt, a.T("repo.always"))
 	click(t, tt, a.T("repo.excluded"))
 	waitForApplied(t, a, tt)
 	saved = store.FindRepo(a.cfg.base, name)
@@ -123,13 +98,16 @@ func TestInlineWatchModePreservesOverridesAndCancelsInvalidTargets(t *testing.T)
 		t.Fatalf("scope change altered overrides: %+v %s", got, a.cfg.saveErr)
 	}
 	rev := a.cfg.revision
-	click(t, tt, a.T("overview.repoName"))
-	tt.Key(ui.Ctrl, ui.KeyA)
+	click(t, tt, a.T("repo.add"))
+	input, ok := tt.AccessByRole(ui.RoleTextField, a.T("repo.target"))
+	if !ok {
+		t.Fatal(tt.Texts())
+	}
+	tt.ClickAt(input.Bounds.Center())
 	tt.Type("invalid/name/extra")
-	tt.Key(0, ui.KeyTab)
 	syncFrame(a, tt)
 	if !tt.HasExactText(a.T("repo.invalid")) || a.cfg.revision != rev || a.cfg.dirty() {
-		t.Fatal("invalid repository was accepted")
+		t.Fatalf("invalid repository name=%q text=%q", a.repos.name, tt.Texts())
 	}
 }
 
@@ -207,7 +185,7 @@ func TestInlineRuleOrderPeopleAndCancel(t *testing.T) {
 	f.config.Config.Watch.AutoPost = false
 	f.config.Config.Routes = append(f.config.Config.Routes, store.DefaultRoutes()...)
 	a, tt := newWindow(t, f)
-	a.jumpSettings("rules")
+	a.jumpRules(rulesList)
 	syncFrame(a, tt)
 	settleFrames(tt)
 	click(t, tt, a.T("rule.down"))
@@ -223,13 +201,14 @@ func TestInlineRuleOrderPeopleAndCancel(t *testing.T) {
 	if a.cfg.dirty() || a.cfg.base.Routes[0].Name == "discarded rule" {
 		t.Fatal("cancel leaked a dialog edit")
 	}
+	click(t, tt, a.T("rule.people"))
 	click(t, tt, a.T("rule.addPerson"))
 	focusSetting(t, tt, a.T("rule.author"))
 	tt.Type("new-reviewer")
 	click(t, tt, a.T("common.done"))
 	waitForApplied(t, a, tt)
-	if len(a.cfg.base.People) != 1 || a.cfg.base.People[0].Login != "new-reviewer" || a.page != string(PageSettings) || a.settingsSummary("rules") != a.Tf("overview.ruleCount", 2, 1) {
-		t.Fatalf("person edit did not update summary: %s %q", a.cfg.saveErr, tt.Texts())
+	if len(a.cfg.base.People) != 1 || a.cfg.base.People[0].Login != "new-reviewer" || a.page != string(PageRules) || a.rulesTab != rulesAuthors || !tt.HasExactText("@new-reviewer") {
+		t.Fatalf("author edit did not update the author list: %s %q", a.cfg.saveErr, tt.Texts())
 	}
 }
 
@@ -238,16 +217,13 @@ func TestInlineKnownRepositorySelection(t *testing.T) {
 	f.config.Config.Watch.AutoPost = false
 	a := newTestApp(f)
 	a.drain()
-	a.jumpSettings("watch")
+	a.jumpWatchSettings("")
 	tt := openTester(t, a.View, 800, 560, ui.TesterOptions{})
 	settleFrames(tt)
-	click(t, tt, a.T("overview.repoName"))
-	tt.Type("arch")
-	tt.Key(0, ui.KeyDown)
-	tt.Key(0, ui.KeyEnter)
+	click(t, tt, "example/archive")
 	settleFrames(tt)
-	if a.repos.name != "example/archive" || a.cfg.dirty() || f.called("save config") {
-		t.Fatalf("selection=%q, expected the known repository without writing", a.repos.name)
+	if a.repos.selected != "example/archive" || a.cfg.dirty() || f.called("save config") {
+		t.Fatalf("selection=%q, expected the known repository without writing", a.repos.selected)
 	}
 	mode, ok := tt.AccessByRole(ui.RolePopUpButton, a.T("repo.mode"))
 	if !ok || mode.Disabled || mode.Offscreen {

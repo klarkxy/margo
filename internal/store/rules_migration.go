@@ -209,7 +209,10 @@ func AutoPostMayExpand(base, next Config) bool {
 			return true
 		}
 	}
-	if next.Watch.AutoPost {
+	if scopedPostingMayExpand(base, next) {
+		return true
+	}
+	if anyRepoOrGlobalAutoPostTrue(next) {
 		for _, r := range base.Repos {
 			if r.AutoPost != nil && !*r.AutoPost && next.EffectiveAutoPost(r.Name) {
 				return true
@@ -256,7 +259,8 @@ func AutoPostMayExpand(base, next Config) bool {
 	// New watch owner can bring in newly discovered repos.
 	for _, owner := range next.Watch.Owners {
 		if !base.Watch.HasOwner(owner) {
-			if next.Watch.AutoPost || hasRouteAutoPostTrue {
+			o := FindOwner(next, owner)
+			if next.Watch.AutoPost || hasRouteAutoPostTrue || o != nil && o.AutoPost != nil && *o.AutoPost {
 				return true
 			}
 			for _, r := range next.Repos {
@@ -287,6 +291,14 @@ func AutoPostMayExpand(base, next Config) bool {
 	}
 
 	// Compare ordered review/auto_post rule semantics.
+	// A scoped review fallback can expose publication after deleting a
+	// draft-only rule, even if no global action rule follows it.
+	if slices.ContainsFunc(next.Owners, func(o OwnerConfig) bool { return o.AutoReview != nil && *o.AutoReview }) ||
+		slices.ContainsFunc(next.Repos, func(r RepoConfig) bool { return r.AutoReview != nil && *r.AutoReview }) {
+		if rulesAutoPostMayExpand(withReviewDefault(EffectiveRoutes(base), true, ""), withReviewDefault(EffectiveRoutes(next), true, ""), next) {
+			return true
+		}
+	}
 	return rulesAutoPostMayExpand(EffectiveRoutes(base), nextRoutes, next)
 }
 
@@ -369,6 +381,11 @@ func reviewRuleConditionsNarrowedOrEqual(old, next ruleDecisionSig) bool {
 }
 
 func anyRepoOrGlobalAutoPostTrue(cfg Config) bool {
+	for _, o := range cfg.Owners {
+		if o.AutoPost != nil && *o.AutoPost {
+			return true
+		}
+	}
 	if cfg.Watch.AutoPost {
 		return true
 	}
@@ -378,6 +395,48 @@ func anyRepoOrGlobalAutoPostTrue(cfg Config) bool {
 		}
 	}
 	return false
+}
+
+// Compare both sides to catch removed denials and newly enabled scopes.
+func scopedPostingMayExpand(base, next Config) bool {
+	for _, cfg := range []Config{base, next} {
+		for _, owner := range cfg.Owners {
+			before, after := FindOwner(base, owner.Name), FindOwner(next, owner.Name)
+			if before == nil {
+				before = &OwnerConfig{}
+			}
+			if after == nil {
+				after = &OwnerConfig{}
+			}
+			if scopeEnabled(after.AutoPost, next.Watch.AutoPost) && !scopeEnabled(before.AutoPost, base.Watch.AutoPost) ||
+				scopeEnabled(after.IncludeForks, next.Watch.IncludeForks) && !scopeEnabled(before.IncludeForks, base.Watch.IncludeForks) ||
+				reviewMayExpand(before.AutoReview, after.AutoReview) {
+				return true
+			}
+		}
+		for _, repo := range cfg.Repos {
+			before, _ := scopedAutoReview(base, repo.Name)
+			after, _ := scopedAutoReview(next, repo.Name)
+			if reviewMayExpand(before, after) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func scopeEnabled(v *bool, fallback bool) bool {
+	if v != nil {
+		return *v
+	}
+	return fallback
+}
+
+func reviewMayExpand(before, after *bool) bool {
+	if after == nil {
+		return before != nil && !*before
+	}
+	return *after && (before == nil || !*before)
 }
 
 func canFallthroughSafely(oldRule ruleDecisionSig, nextRules []ruleDecisionSig, fallthroughStart int, nextCfg Config) bool {

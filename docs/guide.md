@@ -12,17 +12,19 @@
 
 Install `margo` and `margo-tray` together. Run `margo gui` to open the window. The tray connects to a running service or starts one. Closing the window hides it. The first quit option stops a service started by this tray and leaves an independently started service running. Choose the other option to override this behavior. `margo serve stop` preserves queued requests and compatible checkpoints. An unfinished model call may repeat on the next start.
 
-The setup wizard uses the same GitHub and model editors as **Settings**. In **Settings**, you can open several rows at once. Search and shortcuts open the matching fields in place. Each summary updates as you edit.
+Local API 4 requires upgrading the `margo serve` daemon and `margo-tray` together using the same build. When upgrading from an earlier API, let active reviews finish, quit the tray, stop the service with `margo serve stop` and back up the state directory. Replace both executables, run `margo gui` and verify the running build with `margo serve status`. Older clients can lose owner and auto-review settings when saving.
 
-The seven main rows are **Watch scope**, **Which PRs**, **Default model**, **Default review**, **When to start**, **Publishing** and **Review limits**. Below them are **GitHub connection**, **General**, **Advanced** and **About**.
+Select **Settings** in the sidebar to open **Global settings**. Search for a field or expand several rows to compare their values.
 
-1. Expand **Default model** and select **Add provider**. Enter the provider details, including the variable name if you use an environment variable for the key. Choose **Done**.
-2. To store a key in the OS credential store, wait for the provider settings to take effect, then select **API key** on its row and confirm separately. Choose **More → Test provider**, then select a default model with tool support.
+Manage providers and pools under **Global settings → Models and providers**. To change one model’s concurrency, context window or output limit, open **Global settings → Models and providers → Per-model settings**. Choose the model or pool used by default under **Default model**.
+
+1. Expand **Global settings → Models and providers** and select **Add provider**. Enter the provider details, including the variable name if you use an environment variable for the key. Choose **Done**.
+2. To store a key in the OS credential store, wait for the provider settings to take effect, then select **API key** on its row and confirm separately. Choose **More → Test provider**, then select a tool-capable model under **Default model**.
 3. Choose the display language in **General** and the review language in **Default review**.
 
 Press Enter or leave an ordinary text field to apply it. Switches and selections apply immediately. For providers, pools and rules, confirm the dialog with **Done** or **Add**. Credentials require separate confirmation in their own forms.
 
-To ask for help, describe your goal in **Settings** and select **Ask Assistant**. Check the message before choosing **Send**. The assistant previews changes based on your current edits. Choose **Dismiss proposal** to leave settings alone or **Apply changes** to run the same checks and automatic updates as a direct edit. The selected model can receive the conversation and tool results, including pending settings. Keep credentials out of chat.
+Open **Assistant** from the sidebar. It has its own page, and the former drawer and in-page shortcuts have been removed. Check the context, describe your goal and choose **Send**. The assistant previews changes based on your current edits. Choose **Dismiss proposal** to leave settings alone or **Apply changes** to run the same checks and automatic updates as a direct edit. The selected model can receive the conversation and tool results, including pending settings. Keep credentials out of chat.
 
 | Built-in preset | Base URL | Protocol |
 | --- | --- | --- |
@@ -48,11 +50,13 @@ For another provider or gateway, such as OpenRouter, use a custom base URL and s
 
 Start with one repository. Check that reviews will stay local before enabling monitoring.
 
-1. In **Settings**, expand **Which PRs** to edit ordered rules and author settings. On a fresh configuration, the default rule selects PRs authored by your connected account. Check **Publishing** and any applicable repository and rule overrides. To check the result before enabling monitoring, open **Repositories → Test rules**, enter a PR URL or a repository and author, then select **Test**.
-2. Expand **Watch scope** to specify users or organizations for discovery. You can also select or enter `owner/repo` and choose **Follow discovery**, **Always watch** or **Excluded**. Explicit exclusions take precedence over discovery.
+1. In **Review rules → Rules**, check **Default review scope** and the ordered rules. New configurations select PRs by the connected account. Use **Review rules → PR authors** for an author’s model and reasoning effort across repositories. Check **Global settings → Publishing** and any exceptions. In **Review rules → Test rules**, enter a PR URL or a repository and author to preview the decision before monitoring.
+2. In **Repositories → Add monitoring**, enter a user or organization for discovery, or `owner/repo` to watch one repository. Select an owner to edit defaults for its current and future repositories. Select a repository to override a field or restore inheritance. Explicit exclusions override discovery.
 3. Keep the service running. Use **Repositories** to check actual watch status, choose **Scan now** or adjust per-repository review overrides. Check **PR reviews** and **Runs** for results. **Usage → Breakdown** shows repeated reviews, failure streaks and missing reports.
 
-Once Margo knows about a PR, you can also pick it under **Try a PR** in **Settings** and choose **Preview**. On a PR, use **Effective settings** to inspect values and their sources. A preview uses local information, leaves settings unchanged and never starts a review or posts to GitHub. The examples cover only the selected PRs.
+For example, suppose `@reviewer` opens a PR in `acme/app`. The owner is `acme`. Its model takes priority over the author’s model. A model set for `acme/app` wins over the owner’s, a matching model rule wins over the repository’s, and a one-run override wins over all of them. Unspecified fields fall back independently to global defaults.
+
+For automatic review, the first explicit review or skip decision wins. Otherwise Margo checks the repository’s **Auto-review**, then the owner’s, then **Default review scope**. Open **Effective settings** on a PR to see the sources. **Review rules → Test rules** previews the selected case without changing settings, starting a review or publishing.
 
 After a timeout, choose **Try a time limit**. Select a scope, enter a duration such as `15m` and choose **Preview**.
 
@@ -66,7 +70,7 @@ After a timeout, choose **Try a time limit**. Select a scope, enter a duration s
 | Background watch, auto-post off for that PR | The service can run the review and save a local draft. |
 | Background watch, auto-post on for that PR | Eligible reviews post automatically if the account can publish. Upstream failures, including a stalled model stream (`StreamIdle`), fail the attempt without a draft. If active review time runs out after some directions finish, Margo may keep an incomplete draft locally. |
 
-The switch in **Publishing** changes only the global default. A matching rule's `auto_post` takes precedence over the repository setting (`repos[].auto_post`), which overrides the global default (`watch.auto_post`). Even with the default off, Margo can post automatically when a rule or repository explicitly allows it. Choose **Stop all now** to turn off the default and clear all opt-ins. Any change that could expand automatic posting requires a verified GitHub identity and your confirmation of the scope. `margo config explain` can show effective settings and their sources. Targeted replies triggered by `/margo recheck` have separate eligibility checks. See the [advanced reference](reference.md#inline-recheck-commands-and-requirement-discussions).
+**Global settings → Publishing** changes only `watch.auto_post`. For a given PR, Margo checks `routes[].auto_post`, `repos[].auto_post`, `owners[].auto_post`, then `watch.auto_post`. An explicit opt-in can still publish when the global default is off. Choose **Stop all now** to turn off the default and clear all opt-ins. Any change that could expand automatic posting requires a verified GitHub identity and your confirmation of the scope. `margo config explain` can show effective settings and their sources. Targeted replies triggered by `/margo recheck` have separate eligibility checks. See the [advanced reference](reference.md#inline-recheck-commands-and-requirement-discussions).
 
 ## CLI for agents and scripts
 

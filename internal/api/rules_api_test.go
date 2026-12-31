@@ -13,9 +13,9 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
-func TestAPIVersionIs3(t *testing.T) {
-	if APIVersion != 3 {
-		t.Fatalf("APIVersion = %d, want 3", APIVersion)
+func TestScopedConfigurationRequiresAPI4(t *testing.T) {
+	if APIVersion != 4 || (Status{APIVersion: 3}).Compatibility() != ServiceSchemaOlder {
+		t.Fatalf("expected incompatible unscoped API, current version %d", APIVersion)
 	}
 }
 

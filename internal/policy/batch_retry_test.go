@@ -33,6 +33,7 @@ func TestBatchRetryLimits(t *testing.T) {
 		{ReasonQuotaHour, func(i *Input) { i.Settings.PerHour = 1; i.WatchStarts = []time.Time{now} }},
 		{ReasonQuotaDay, func(i *Input) { i.Settings.PerDay = 1; i.WatchStarts = []time.Time{now} }},
 		{ReasonTokenBudgetGlobal, func(i *Input) { i.Settings.TokensPerDay = 1; i.TokenBudget.GlobalUsed = 1 }},
+		{ReasonTokenBudgetOwner, func(i *Input) { i.TokenBudget = TokenBudget{OwnerLimit: 1, OwnerUsed: 1} }},
 		{ReasonTokenBudgetRepo, func(i *Input) { i.TokenBudget = TokenBudget{RepoLimit: 1, RepoUsed: 1} }},
 		{ReasonBreakerOpen, func(i *Input) { i.BreakerOpenUntil = now.Add(time.Minute) }},
 	} {

@@ -28,11 +28,11 @@ func TestSettingsIndependentDisclosures(t *testing.T) {
 	f := sampleClient()
 	a, tt := newWindow(t, f)
 	click(t, tt, a.T("nav.settings"))
-	if tt.HasExactText(a.T("set.overview")) || !tt.HasExactText(a.T("overview.ask")) || !tt.HasExactText(a.T("trial.calculate")) {
+	if !tt.HasExactText(a.T("scope.global")) || tt.HasExactText(a.T("trial.calculate")) || tt.HasExactText(a.T("overview.watch")) || tt.HasExactText(a.T("overview.which")) {
 		t.Fatalf("unexpected settings header or missing tools: %q", tt.Texts())
 	}
 	for _, tc := range []struct{ title, field string }{
-		{"overview.watch", "repo.owners"}, {"overview.which", "rule.add"}, {"overview.model", "model.providers"},
+		{"overview.model", "overview.modelOrPool"}, {"scope.providers", "model.providers"},
 		{"overview.review", "field.intensity"}, {"overview.when", "set.concurrent"}, {"overview.post", "field.auto"},
 		{"overview.limits", "field.tokens"}, {"set.github", "gh.verify"}, {"set.general", "set.theme"},
 		{"set.backend", "set.fs.localTitle"}, {"set.advanced", "set.surveyMax"}, {"set.about", "set.configPath"},
@@ -52,13 +52,17 @@ func TestSettingsIndependentDisclosures(t *testing.T) {
 			t.Fatalf("%s did not close", title)
 		}
 	}
-	click(t, tt, a.T("overview.watch"))
-	click(t, tt, a.T("overview.which"))
-	if !tt.HasExactText(a.T("repo.owners")) || !tt.HasExactText(a.T("rule.add")) {
+	click(t, tt, a.T("overview.review"))
+	click(t, tt, a.T("overview.when"))
+	if !tt.HasExactText(a.T("field.intensity")) || !tt.HasExactText(a.T("set.concurrent")) {
 		t.Fatal("opening the second editor closed the first")
 	}
-	click(t, tt, a.T("overview.watch"))
-	if !tt.HasExactText(a.T("rule.add")) || tt.HasExactText(a.T("repo.owners")) {
+	if err := tt.Focus(a.T("overview.review")); err != nil {
+		t.Fatal(err)
+	}
+	tt.Key(0, ui.KeyEnter)
+	settleFrames(tt)
+	if !tt.HasExactText(a.T("set.concurrent")) || tt.HasExactText(a.T("field.intensity")) {
 		t.Fatal("closing one editor affected its sibling")
 	}
 	if a.cfg.dirty() || f.called("save config") {
@@ -70,10 +74,10 @@ func TestSettingsKeyboardAndDeepLinks(t *testing.T) {
 	f := sampleClient()
 	a := newTestApp(f)
 	a.drain()
-	a.jumpSettings("models")
+	a.jumpSettings("defaultModel")
 	tt := openTester(t, a.View, 800, 560, ui.TesterOptions{})
 	settleFrames(tt)
-	if !tt.HasText(a.T("model.new")) || settingsDisclosure(t, tt, a.T("overview.model")).Offscreen {
+	if !tt.HasText(a.T("overview.modelOrPool")) || settingsDisclosure(t, tt, a.T("overview.model")).Offscreen {
 		t.Fatal("initial model link did not reveal the editor")
 	}
 	if err := tt.Focus(a.T("overview.model")); err != nil {
@@ -101,16 +105,16 @@ func TestSettingsKeyboardAndDeepLinks(t *testing.T) {
 	}
 	tt.Key(0, ui.KeyHome)
 	tt.Frame()
-	if !tt.Focused(a.T("overview.watch")) {
-		t.Fatal("Home did not reach Watch scope")
+	if !tt.Focused(a.T("overview.model")) {
+		t.Fatal("Home did not reach the default model")
 	}
 	for _, tc := range []struct{ id, title, field string }{
-		{"rules", "overview.which", "rule.add"}, {"review", "overview.review", "field.intensity"},
+		{"models", "scope.providers", "model.new"}, {"review", "overview.review", "field.intensity"},
 		{"schedule", "overview.when", "set.debounce"}, {"post", "overview.post", "field.auto"},
 		{"limits", "overview.limits", "service.hourStarts"}, {"github", "set.github", "gh.verify"},
 		{"general", "set.general", "set.uiLang"}, {"fs", "set.backend", "set.fs.localTitle"},
 		{"advanced", "set.advanced", "set.surveyFirst"},
-		{"about", "set.about", "set.configPath"}, {"watch", "overview.watch", "repo.owners"},
+		{"about", "set.about", "set.configPath"}, {"defaultModel", "overview.model", "overview.modelOrPool"},
 		{"limits", "overview.limits", "service.hourStarts"},
 	} {
 		a.jumpSettings(tc.id)
@@ -124,8 +128,8 @@ func TestSettingsKeyboardAndDeepLinks(t *testing.T) {
 	a.jumpSettings("overview")
 	syncFrame(a, tt)
 	settleFrames(tt)
-	if node, ok := tt.AccessNamed(a.T("overview.ask")); !ok || node.Offscreen || a.currentFocus().Section != "overview" {
-		t.Fatalf("setup link did not reveal the assistant: %+v", node)
+	if a.currentFocus().Section != "overview" {
+		t.Fatalf("setup link did not reset settings focus: %+v", a.currentFocus())
 	}
 	if f.called("save config") {
 		t.Fatal("jump changed configuration")
@@ -188,15 +192,14 @@ func TestSettingsSearchPathsAndUniqueEditors(t *testing.T) {
 	a, tt := newWindow(t, sampleClient())
 	a.navigate(PageSettings)
 	for _, tc := range []struct{ query, title, field string }{
-		{"context_window", "overview.model", "model.individual"},
-		{"max_output", "overview.model", "model.individual"},
-		{"watch.include_forks", "overview.watch", "repo.forks"},
+		{"context_window", "scope.providers", "model.individual"},
+		{"max_output", "scope.providers", "model.individual"},
+		{"watch.include_forks", "overview.when", "repo.forks"},
 		{"watch.limits.per_day", "overview.limits", "service.dayStarts"},
 		{"watch.max_retries", "set.advanced", "set.retries"},
 		{"fs.layerfs.root", "set.backend", "set.fs.layerfsTitle"},
 		{a.T("set.labels"), "overview.post", "set.reviewer"},
-		{a.T("rule.addPerson"), "overview.which", "rule.addPerson"},
-		{a.T("set.defaultModel"), "overview.model", "model.providers"},
+		{a.T("set.defaultModel"), "overview.model", "overview.modelOrPool"},
 	} {
 		a.settings.search = tc.query
 		syncFrame(a, tt)
@@ -220,7 +223,7 @@ func TestSettingsSearchPathsAndUniqueEditors(t *testing.T) {
 	if !tt.HasExactText(a.T("set.noResults")) {
 		t.Fatal("missing no-results state")
 	}
-	a.jumpSettings("models")
+	a.jumpSettings("defaultModel")
 	syncFrame(a, tt)
 	for _, id := range []string{"review", "post", "advanced"} {
 		a.jumpSettings(id)

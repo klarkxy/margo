@@ -136,7 +136,7 @@ func previewLegacyModelChanges(data []byte, providers []ProviderConfig) []Config
 		}
 	}
 	recordEntry(file, "model")
-	for _, section := range []string{"repos", "people", "routes"} {
+	for _, section := range []string{"repos", "owners", "people", "routes"} {
 		if _, rawVal, ok := foldedMapKey(file, section); ok {
 			entries, _ := rawVal.([]any)
 			for i, item := range entries {
