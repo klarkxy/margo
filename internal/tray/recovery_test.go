@@ -15,7 +15,19 @@ func TestCanceledFailureNotRetriedOrCounted(t *testing.T) {
 	if len(items) != 1 || queueFor(items[0]) != queueSkipped || items[0].Attention != attnNone || len(failedIDs(items)) != 0 || historyTone(at) != toneNeutral || attemptCategory(at) != historyStopped {
 		t.Fatal("canceled attempt shown as failure")
 	}
+	a := newTestApp(sampleClient())
+	a.drain()
+	at.PR = "acme/web-app#4616"
+	p := &historyPage{}
+	p.setAttempts([]engine.AttemptView{*at}, true, a.snap.reviewScope())
+	if len(p.rows) != 1 || p.rows[0].Kind == kindFailed {
+		t.Fatalf("invalid canceled history row: %+v", p.rows)
+	}
+	if label, tone := a.itemStatusChip(p.rows[0]); label != a.T("stage.canceled") || tone != toneNeutral {
+		t.Fatal(label, tone)
+	}
 }
+
 func TestRecoveryDetailAndProgress(t *testing.T) {
 	a := newTestApp(sampleClient())
 	a.drain()
@@ -41,6 +53,7 @@ func TestRecoveryDetailAndProgress(t *testing.T) {
 		t.Fatal(v)
 	}
 }
+
 func TestUsageRecoverySettingsShortcut(t *testing.T) {
 	f := sampleClient()
 	f.metrics.RetryJobs = 18

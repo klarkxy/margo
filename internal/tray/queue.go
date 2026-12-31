@@ -465,6 +465,9 @@ func (a *App) itemStatusChip(it PRItem) (string, tone) {
 		return a.T("queue.removed"), toneNeutral
 	}
 	if it.Historical {
+		if it.View.Last.Canceled() {
+			return a.T("stage.canceled"), toneNeutral
+		}
 		return a.T(kindKey(it.Kind)), kindTone(it.Kind)
 	}
 	if it.Kind == kindRunning && (it.View.Publishing || it.Draft != nil && it.Draft.Posting) {

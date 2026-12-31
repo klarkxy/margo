@@ -223,10 +223,10 @@ func (p *historyPage) setAttempts(entries []engine.AttemptView, done bool, scope
 		seen[key.String()] = true
 		// A past attempt is never eligible for a current action.
 		v := engine.PRView{Key: key, Last: at, Head: at.Head, AttemptsRevision: p.revision, Current: &engine.RunStatus{Latest: at, State: "filtered"}}
-		switch at.Outcome {
-		case state.OutcomeSucceeded:
+		switch attemptCategory(at) {
+		case historySucceeded:
 			v.Current.State = "done"
-		case state.OutcomeTimedOut, state.OutcomeFailed:
+		case historyFailures:
 			v.Current.State = "failed"
 		}
 		row := classifyPRs([]engine.PRView{v}, nil)[0]

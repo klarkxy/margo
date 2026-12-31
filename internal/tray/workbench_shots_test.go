@@ -60,6 +60,7 @@ func TestWorkbenchShots(t *testing.T) {
 				it.Kind = kindQueued
 				it.Attention = attnNone
 				it.Reason = string(policy.ReasonRetryBackoff)
+				it.View.MatchedRuleName = "review-default"
 				it.View.Reason = policy.ReasonRetryBackoff
 				it.View.Action = policy.ActionWait
 				it.View.Current = &engine.RunStatus{State: "retry", Retry: 2, RetryLimit: 3, NextAt: time.Now().Add(5 * time.Minute), LastFailure: it.View.Last}
