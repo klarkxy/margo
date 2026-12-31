@@ -91,7 +91,7 @@ func TestPostedReviewDefaultsToPublishedDrops(t *testing.T) {
 	d := githubDraft("en")
 	d.Posted = &store.PostRecord{Dropped: []string{"fmulti"}, Verdict: VerdictApproved}
 	body, comments, _, skipped := GitHubReview(d, nil, nil)
-	if !strings.Contains(body, "\nReview: approved\n") || len(comments) != 2 || len(skipped) != 2 {
+	if !strings.HasPrefix(body, "Review: approved\n") || len(comments) != 2 || len(skipped) != 2 {
 		t.Fatalf("unexpected review: %s\ncomments: %v\nskipped: %v", body, comments, skipped)
 	}
 	preview := DraftPreview(d, map[string]bool{}, nil)
@@ -414,7 +414,7 @@ func TestGitHubReviewExplainsBlockingRechecks(t *testing.T) {
 				Rechecks: append([]finding.Recheck{low, resolved}, tc.rechecks...),
 			}
 			body, comments, _, _ := GitHubReview(d, nil, map[string]int64{open.ID: 42, resolved.ID: 43})
-			if !strings.Contains(body, "\nReview: "+tc.verdict+"\n") || len(comments) != 0 {
+			if !strings.HasPrefix(body, "Review: "+tc.verdict+"\n") || len(comments) != 0 {
 				t.Fatalf("body %q comments %#v", body, comments)
 			}
 			body, _, _ = strings.Cut(body, "\n\n<details>")
@@ -447,7 +447,7 @@ func TestGitHubReviewFrozenApprovedOmitsRecheckBlockers(t *testing.T) {
 		}},
 	}
 	body, _, _, _ := GitHubReview(d, nil, nil)
-	if !strings.Contains(body, "\nReview: approved\n") {
+	if !strings.HasPrefix(body, "Review: approved\n") {
 		t.Fatalf("expected frozen approved verdict in body:\n%s", body)
 	}
 	if strings.Contains(body, "#### Open / unclear rechecks") {
@@ -664,8 +664,9 @@ func TestGitHubReviewHeaderLines(t *testing.T) {
 	body, _, _, _ := GitHubReview(d, nil, nil)
 	lines := strings.Split(body, "\n")
 	want := []string{
-		`<!-- margo {"head":"abcdef1234567890"} -->`,
-		"<!--", "Review: changes-requested", "-->", "## 🔴 建议修改后再合入", "", "4 条意见",
+		"Review: changes-requested",
+		"Reviewer: [Margo](https://github.com/klarkxy/margo) (deepseek-flash max) @ `abcdef1`",
+		`<!-- margo {"head":"abcdef1234567890"} -->`, "", "## 🔴 建议修改后再合入", "", "4 条意见",
 	}
 	if len(lines) < len(want) {
 		t.Fatalf("body too short:\n%s", body)
@@ -685,7 +686,7 @@ func TestGitHubReviewHeaderLines(t *testing.T) {
 	d.Excluded = nil
 	body, comments, _, _ := GitHubReview(d, nil, nil)
 	lines = strings.Split(body, "\n")
-	if lines[2] != "Review: needs-decision" || !strings.Contains(body, "Reviewer: [Margo](https://github.com/klarkxy/margo) @ `abcdef1`") {
+	if lines[0] != "Review: needs-decision" || !strings.Contains(body, "Reviewer: [Margo](https://github.com/klarkxy/margo) @ `abcdef1`") {
 		t.Fatalf("header lines:\n%s", strings.Join(lines[:7], "\n"))
 	}
 	if len(comments) != 1 {
@@ -706,7 +707,7 @@ func TestGitHubReviewZeroFindingsHasApprovedBody(t *testing.T) {
 	if len(comments) != 0 || len(posted) != 0 || len(skipped) != 0 {
 		t.Fatalf("comments=%d posted=%d skipped=%d", len(comments), len(posted), len(skipped))
 	}
-	if !strings.Contains(body, "\nReview: approved\n-->\n## 🟢 建议合入\n\n<details><summary>审查详情</summary>") {
+	if !strings.Contains(body, "\n## 🟢 建议合入\n\n<details><summary>审查详情</summary>") {
 		t.Fatalf("body missing approved header:\n%s", body)
 	}
 	// Singular English finding and non-incremental resolved count.

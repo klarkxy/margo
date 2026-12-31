@@ -452,7 +452,7 @@ func testPostReconciliationPreservesSentVerdictBody(t *testing.T, lf ledgerFacto
 		t.Fatalf("lost response: %v", err)
 	}
 	var sent struct{ Body string }
-	if err := json.Unmarshal(ts.requestPayload(), &sent); err != nil || !strings.Contains(sent.Body, "\nReview: changes-requested\n") {
+	if err := json.Unmarshal(ts.requestPayload(), &sent); err != nil || !strings.HasPrefix(sent.Body, "Review: changes-requested\nReviewer: ") {
 		t.Fatalf("review did not carry the expected verdict: %q, %v", sent.Body, err)
 	}
 	if err := db.SetPRFindingStatus("o/r", 7, prior.ID, store.PRFindingResolved, draft.HeadSHA); err != nil {

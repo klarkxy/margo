@@ -13,12 +13,12 @@ import (
 // order. Never cut through a metadata marker or an evidence block.
 const summaryOnlyBudget = maxGitHubReviewBodyRunes - 256
 
-func compactSummary(header, summary string, findings []finding.Finding, labels reportLabels, l ReportLanguage, base string, actions, history []string, reviewer string) string {
+func compactSummary(header, summary string, findings []finding.Finding, labels reportLabels, l ReportLanguage, base string, actions, history []string) string {
 	notice := l.Text("Some details were shortened to fit the review limit.", "部分详情因审查正文长度限制已精简。", "文字数制限のため一部の詳細を省略しました。")
 	title := l.Text("%d review findings", "%d 条审查意见", "%d 件のレビュー指摘")
 	opening := fmt.Sprintf("<details><summary>"+title+"</summary>", len(findings))
 	const closing = "</details>"
-	footer := reviewContext(l, labels, reviewer, summary, nil)
+	footer := reviewContext(l, labels, summary, nil)
 	parts := []string{header, notice}
 	left := summaryOnlyBudget - utf8.RuneCountInString(strings.Join(parts, "\n\n")) - 1 - utf8.RuneCountInString(opening+closing+footer) - 6
 	short := make([]string, len(findings))
@@ -49,6 +49,6 @@ func compactSummary(header, summary string, findings []finding.Finding, labels r
 			left -= size
 		}
 	}
-	footer = reviewContext(l, labels, reviewer, summary, kept)
+	footer = reviewContext(l, labels, summary, kept)
 	return strings.Join(append(parts, footer), "\n\n") + "\n"
 }

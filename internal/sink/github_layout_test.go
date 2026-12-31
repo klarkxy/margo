@@ -57,7 +57,7 @@ func TestReviewLayout(t *testing.T) {
 			t.Fatalf("missing %q: %s", want, visible)
 		}
 	}
-	for _, hidden := range []string{"Reviewer:", labelsFor("zh").disclaimer, "Review:", "旧问题", "设计说明", "审查范围", "localhost"} {
+	for _, hidden := range []string{labelsFor("zh").disclaimer, "旧问题", "设计说明", "审查范围", "localhost"} {
 		if strings.Contains(visible, hidden) {
 			t.Fatalf("unexpected %q: %s", hidden, visible)
 		}
@@ -65,7 +65,7 @@ func TestReviewLayout(t *testing.T) {
 	if strings.Contains(body, "原线程问题") || !strings.Contains(body, "`http://localhost:8080`") {
 		t.Fatal(body)
 	}
-	if v, ok := ParseReviewVerdict(body, d.HeadSHA); !ok || v != VerdictApproved || !strings.HasPrefix(strings.TrimSpace(visible), "🟢 建议合入") {
+	if v, ok := ParseReviewVerdict(body, d.HeadSHA); !ok || v != VerdictApproved || !strings.Contains(visible, "🟢 建议合入") {
 		t.Fatal(body)
 	}
 
@@ -87,7 +87,7 @@ func TestFindingAppearsOnceWithReproduction(t *testing.T) {
 		d.Assessment = &finding.Assessment{Verdict: finding.AssessmentNeedsDecision, Direction: "Confirm the fallback.\n- Background.", Summary: "Full scope."}
 		body, comments, _, _ := GitHubReview(d, nil, nil)
 		visible := visibleReview(t, body)
-		if !strings.HasPrefix(strings.TrimSpace(visible), "🔴 Changes needed before merging") || !strings.Contains(visible, "Confirm the fallback.") || strings.Contains(visible, "Full scope.") {
+		if !strings.Contains(visible, "🔴 Changes needed before merging") || !strings.Contains(visible, "Confirm the fallback.") || strings.Contains(visible, "Full scope.") {
 			t.Fatal(visible)
 		}
 		combined := body
@@ -109,7 +109,7 @@ func TestCompactReviewKeepsHistoryAfterCurrentFindings(t *testing.T) {
 	d.Findings[0].Scenario = strings.Repeat("x", summaryOnlyBudget)
 	d.Rechecks = []finding.Recheck{{ID: "old", Status: finding.RecheckResolved, Title: "Previous issue"}}
 	body, _, _, _ := GitHubReview(d, nil, nil)
-	if len(ParseBodyFindingIDs(body)) != len(d.Findings) || strings.Count(body, "<details>") != strings.Count(body, "</details>") || !strings.Contains(body, "Previous issue") || strings.Index(body, "Previous issue") < strings.Index(body, "info nit") || !strings.HasSuffix(body, labelsFor("en").disclaimer+"\n\n</details>\n") {
+	if !strings.HasPrefix(body, "Review: changes-requested\nReviewer: [Margo]") || len(ParseBodyFindingIDs(body)) != len(d.Findings) || strings.Count(body, "<details>") != strings.Count(body, "</details>") || !strings.Contains(body, "Previous issue") || strings.Index(body, "Previous issue") < strings.Index(body, "info nit") || !strings.HasSuffix(body, labelsFor("en").disclaimer+"\n\n</details>\n") {
 		t.Fatal("compact review lost findings, history ordering or footer")
 	}
 	if visible := visibleReview(t, body); !strings.Contains(visible, "🔴 Changes needed before merging") || strings.Contains(visible, "Previous issue") {
@@ -125,7 +125,7 @@ func TestIncompleteReviewPreservesMergeRecommendation(t *testing.T) {
 	} {
 		body, _, _, _ := GitHubReview(d, nil, nil)
 		visible := strings.TrimSpace(visibleReview(t, body))
-		if v, ok := ParseReviewVerdict(body, d.HeadSHA); !ok || v != tc.verdict || !strings.HasPrefix(visible, tc.title) || !strings.Contains(visible, "审查未完成") {
+		if v, ok := ParseReviewVerdict(body, d.HeadSHA); !ok || v != tc.verdict || !strings.Contains(visible, tc.title) || !strings.Contains(visible, "审查未完成") {
 			t.Fatal(body)
 		}
 		d.Findings = foldedDraft("zh").Findings[:1]
@@ -153,9 +153,10 @@ func TestMergeRecommendationMapping(t *testing.T) {
 			d.Language = "zh"
 			d.HeadSHA = "abcdef1234"
 			body, _, _, _ := GitHubReview(d, nil, nil)
-			first, _, _ := strings.Cut(strings.TrimSpace(visibleReview(t, body)), "\n")
+			visible := visibleReview(t, body)
+			prefix := "Review: " + tc.verdict + "\nReviewer: [Margo](https://github.com/klarkxy/margo) @ `abcdef1`\n"
 			v, ok := ParseReviewVerdict(body, d.HeadSHA)
-			if !ok || v != tc.verdict || first != tc.title || !strings.Contains(body, "\n## "+tc.title+"\n") {
+			if !ok || v != tc.verdict || !strings.HasPrefix(body, prefix) || strings.Count(body, "Reviewer: ") != 1 || !strings.Contains(visible, "Review: "+tc.verdict) || !strings.Contains(visible, "Reviewer: Margo") || !strings.Contains(visible, tc.title) || !strings.Contains(body, "\n## "+tc.title+"\n") {
 				t.Fatal(body)
 			}
 		})

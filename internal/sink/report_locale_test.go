@@ -52,7 +52,7 @@ func TestLocalizedGitHubPublishRetainsMarkers(t *testing.T) {
 				}
 			}
 			published := recorder.requests[1].Body
-			if !strings.HasPrefix(published, "<!-- margo {\"head\":\"abcdef1234567890\"} -->\n<!--\nReview: changes-requested\n-->\n") || !slices.Equal(ParseBodyFindingIDs(published), []string{"fbody"}) {
+			if !strings.HasPrefix(published, "Review: changes-requested\nReviewer: [Margo](https://github.com/klarkxy/margo) @ `abcdef1`\n<!-- margo {\"head\":\"abcdef1234567890\"} -->\n") || !slices.Equal(ParseBodyFindingIDs(published), []string{"fbody"}) {
 				t.Fatalf("primary markers or verdict changed:\n%s", published)
 			}
 		})
@@ -107,6 +107,8 @@ func TestParseReviewVerdictTrustsOnlyPrimaryHeader(t *testing.T) {
 	const header = "<!-- margo {\"head\":\"abc\"} -->\n"
 	for _, tc := range []struct{ body, want string }{
 		{"Review: approved\n", VerdictApproved},
+		{"Review: approved\r\nReviewer: Margo\r\n<!-- margo {\"head\":\"abc\"} -->\r\n", VerdictApproved},
+		{"Review: approved\nReviewer: Margo\n<!-- margo {\"head\":\"other\"} -->\n", ""},
 		{header + "Review: changes-requested\nReview: approved", VerdictChangesRequested},
 		{"<!-- margo {\"head\":\"abc\"} -->\r\nReview: needs-decision\r\n", VerdictNeedsDecision},
 		{"<!-- margo {\"head\":\"other\"} -->\nReview: approved", ""},

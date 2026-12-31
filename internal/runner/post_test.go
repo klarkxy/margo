@@ -1337,7 +1337,7 @@ func testPostSameHeadReviewUsesUnresolvedFindingsForVerdictBody(t *testing.T, lf
 			if err := db.SaveDraft(&second); err != nil {
 				t.Fatal(err)
 			}
-			wantLine := "\nReview: " + tc.verdict + "\n"
+			wantLine := "Review: " + tc.verdict + "\nReviewer: "
 			preview, err := PreviewDraft(db, second, nil)
 			if err != nil {
 				t.Fatal(err)
@@ -1359,7 +1359,7 @@ func testPostSameHeadReviewUsesUnresolvedFindingsForVerdictBody(t *testing.T, lf
 			if err := json.Unmarshal(ts.requestPayload(), &payload); err != nil {
 				t.Fatal(err)
 			}
-			if !strings.Contains(payload.Body, wantLine) || len(payload.Comments) != 0 {
+			if !strings.HasPrefix(payload.Body, wantLine) || len(payload.Comments) != 0 {
 				t.Fatalf("unexpected review payload: %+v", payload)
 			}
 			ts.mu.Lock()
@@ -1407,8 +1407,8 @@ func testPostedReviewKeepsVerdictAfterPriorFindingIsResolvedBody(t *testing.T, l
 	if err := json.Unmarshal(ts.requestPayload(), &payload); err != nil {
 		t.Fatal(err)
 	}
-	want := "\nReview: changes-requested\n"
-	if !strings.Contains(payload.Body, want) {
+	want := "Review: changes-requested\nReviewer: "
+	if !strings.HasPrefix(payload.Body, want) {
 		t.Fatalf("published body missing %q:\n%s", want, payload.Body)
 	}
 	wantBlocker := "- 🟠 **Open:** bug title (`x.go:10`) · [Original comment](https://example.test/o/r/pull/7#discussion_r501)"

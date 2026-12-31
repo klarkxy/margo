@@ -1355,8 +1355,8 @@ func recheckHistory(d store.Draft, commentIDs map[string]int64, labels reportLab
 	return sections
 }
 
-func reviewContext(l ReportLanguage, labels reportLabels, reviewer, summary string, history []string) string {
-	details := append([]string{reviewer, summary}, history...)
+func reviewContext(l ReportLanguage, labels reportLabels, summary string, history []string) string {
+	details := append([]string{summary}, history...)
 	details = append(details, "> "+labels.disclaimer)
 	return reviewDetails(l.Text("Review details", "审查详情", "レビューの詳細"), strings.Join(details, "\n\n"))
 }
@@ -1472,7 +1472,7 @@ func buildGitHubReview(d store.Draft, drop map[string]bool, commentIDs map[strin
 		assessmentDirection = SanitizeAssessmentDirection(d.Assessment.Direction)
 	}
 	verdict := Verdict(d, drop)
-	// Keep the machine-readable verdict on its own line, out of the rendered text.
+	// Keep the localized heading independent from the automation verdict.
 	incomplete := reviewHasGaps(d)
 	display := mergeRecommendation(language, verdict, len(posted) > 0, incomplete)
 	var headline []string
@@ -1489,7 +1489,8 @@ func buildGitHubReview(d store.Draft, drop map[string]bool, commentIDs map[strin
 	if resolvedCount > 0 {
 		headline = append(headline, fmt.Sprintf(labels.resolvedCount, resolvedCount))
 	}
-	header := fmt.Sprintf("<!-- margo %s -->\n<!--\nReview: %s\n-->\n## %s", headMetadata(d.HeadSHA), verdict, display)
+	// Label workflows strip HTML comments before reading the first two lines.
+	header := fmt.Sprintf("Review: %s\n%s\n<!-- margo %s -->\n\n## %s", verdict, reviewer, headMetadata(d.HeadSHA), display)
 	if len(headline) > 0 {
 		header += "\n\n" + strings.Join(headline, " · ")
 	}
@@ -1533,10 +1534,10 @@ func buildGitHubReview(d store.Draft, drop map[string]bool, commentIDs map[strin
 	if assessmentDirection != "" {
 		history = append(history, "#### "+labels.directionAssessment+"\n\n"+assessmentDirection)
 	}
-	context := reviewContext(language, labels, reviewer, summary, history)
+	context := reviewContext(language, labels, summary, history)
 	body = strings.Join(append(sections, context), "\n\n") + "\n"
 	if threshold == store.InlineMinSeverityNone && len(folded) > 0 && utf8.RuneCountInString(body) > summaryOnlyBudget {
-		body = compactSummary(header, summary, folded, labels, language, blobBase, sections[1:beforeFindings], history, reviewer)
+		body = compactSummary(header, summary, folded, labels, language, blobBase, sections[1:beforeFindings], history)
 	}
 	return body, items, posted, skipped
 }

@@ -135,7 +135,7 @@ A `too_large` attempt ID stays ineligible for `margo jobs retry` after a new com
 
 GitHub shows five headings for three automation verdicts. `approved` displays “Ready to merge” or “Ready to merge with non-blocking comments” when the review publishes findings. `needs-decision` displays “Needs confirmation before merging” or “Unable to assess yet” for incomplete reviews. `changes-requested` always displays “Changes needed before merging”, even when coverage is incomplete.
 
-The merge recommendation appears first. Each finding describes the trigger, actual behavior and available reproduction steps in its inline thread or the review body. Review details contain the model, commit, counts and resolution history. Resolutions in existing threads count toward the total.
+The first two lines expose `Review:` and `Reviewer:` for automation. The localized recommendation follows. Each finding describes the trigger, actual behavior and available reproduction steps in its inline thread or the review body. Review details contain counts and resolution history. Resolutions in existing threads count toward the total.
 
 Set `inline_min_severity` to `none` to put all publishable findings, including critical ones, in a single review body per run. No inline threads are created for `/margo recheck`.
 
