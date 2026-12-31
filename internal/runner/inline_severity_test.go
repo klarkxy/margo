@@ -223,3 +223,30 @@ func TestFoldedFindingsRecheckAndResolution(t *testing.T) {
 		})
 	}
 }
+
+func TestSummaryOnlyPreservesPriorRoot(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			db := lf.open(t)
+			ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
+			deps := postDeps(db, ts)
+			for _, setting := range []string{"warning", "none"} {
+				deps.Config.InlineMinSeverity = setting
+				d := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
+				if _, err := Post(t.Context(), deps, d.ID, nil, confirmYes); err != nil {
+					t.Fatal(err)
+				}
+				rows, err := db.PRFindings("o/r", 7)
+				if err != nil || len(rows) != 1 || rows[0].CommentID == 0 {
+					t.Fatalf("%s ledger %+v %v", setting, rows, err)
+				}
+				if setting == "none" {
+					body, comments := reviewPayload(t, ts)
+					if len(comments) != 0 || !strings.Contains(body, "bug title") {
+						t.Fatal(body)
+					}
+				}
+			}
+		})
+	}
+}

@@ -63,7 +63,7 @@ func resolveInlineMinSeverity(cfg Config, repo *RepoConfig, repoExplainLabel str
 }
 
 // InlineMinSeverityFor returns the lowest severity that still earns an inline
-// review comment for a repository.
+// review comment for a repository, or none for a summary-only review.
 func InlineMinSeverityFor(cfg Config, repo *RepoConfig) string {
 	value, _, _ := resolveInlineMinSeverity(cfg, repo, "")
 	return value

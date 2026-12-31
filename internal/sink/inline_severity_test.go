@@ -183,3 +183,26 @@ func TestGitHubReviewLegacyMediumSnapshotKeepsLegacyLowFoldedAndCanonicalPreview
 		t.Fatalf("preview not-posted investigate did not canonicalize legacy severity:\n%s", preview)
 	}
 }
+
+func TestSummaryOnlyPreservesEveryFindingOnOverflow(t *testing.T) {
+	d := foldedDraft("en")
+	d.InlineMinSeverity = store.InlineMinSeverityNone
+	d.Findings[0].Scenario = strings.Repeat("文", 70000)
+	ids := map[string]int64{d.Findings[0].ID: 101}
+	rec := &localizedReviewRecorder{}
+	if _, err := PublishGitHubReview(t.Context(), rec, PublishOptions{Draft: d, CommentIDs: ids, BodySuffix: PublishMarker("test")}); err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.requests) != 1 || len(rec.requests[0].Comments) != 0 || len(PreviouslyPosted(d, ids)) != 0 {
+		t.Fatal("unexpected inline or skipped findings")
+	}
+	body := rec.requests[0].Body
+	if len([]rune(body)) > maxGitHubReviewBodyRunes || !strings.HasSuffix(body, PublishMarker("test")) {
+		t.Fatal("invalid published body")
+	}
+	for _, f := range d.Findings {
+		if strings.Count(body, findingMetadata(f)) != 1 || !strings.Contains(body, f.Title) {
+			t.Fatalf("missing %s", f.ID)
+		}
+	}
+}

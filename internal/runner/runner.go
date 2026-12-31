@@ -1619,6 +1619,13 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 			recheckCommentIDs[recheck.ID] = id
 		}
 	}
+	if inlineMinSeverity == store.InlineMinSeverityNone {
+		for _, f := range postedFindings {
+			if id := commentIDs[f.ID]; id > 0 {
+				recheckCommentIDs[f.ID] = id
+			}
+		}
+	}
 	var result PostResult
 	var record reviewReceipt
 	resolutionCommentIDs := plan.ResolutionCommentIDs
@@ -1918,7 +1925,11 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 	}
 	entries := make([]store.PRFinding, 0, len(postedFindings)+len(skippedFindings))
 	for _, f := range postedFindings {
-		entries = append(entries, store.PRFinding{Repo: strings.ToLower(draft.Owner + "/" + draft.Repo), Number: draft.Number, Finding: f, Status: store.PRFindingOpen, CommentID: postedCommentIDs[f.ID], PostedDraftID: draft.ID, LastCheckedHead: draft.HeadSHA})
+		cid := postedCommentIDs[f.ID]
+		if inlineMinSeverity == store.InlineMinSeverityNone {
+			cid = commentIDs[f.ID]
+		}
+		entries = append(entries, store.PRFinding{Repo: strings.ToLower(draft.Owner + "/" + draft.Repo), Number: draft.Number, Finding: f, Status: store.PRFindingOpen, CommentID: cid, PostedDraftID: draft.ID, LastCheckedHead: draft.HeadSHA})
 	}
 	for _, f := range skippedFindings {
 		if drop[f.ID] {

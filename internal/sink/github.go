@@ -1096,7 +1096,7 @@ func InlineFinding(d store.Draft, f finding.Finding) bool {
 // that this review would only fold. Announcing it again would duplicate the
 // earlier comment and overwrite the comment ID the ledger tracks it by.
 func foldedBefore(f finding.Finding, commentIDs map[string]int64, threshold finding.Severity) bool {
-	return commentIDs[f.ID] != 0 && belowInlineThreshold(f, threshold)
+	return threshold != store.InlineMinSeverityNone && commentIDs[f.ID] != 0 && belowInlineThreshold(f, threshold)
 }
 
 // PreviouslyPosted returns the IDs that would be folded into this review
@@ -1410,6 +1410,9 @@ func buildGitHubReview(d store.Draft, drop map[string]bool, commentIDs map[strin
 		sections = append(sections, rebuttedBody.String())
 	}
 	body = strings.Join(sections, "\n\n") + "\n"
+	if threshold == store.InlineMinSeverityNone && len(folded) > 0 && utf8.RuneCountInString(body) > summaryOnlyBudget {
+		body = compactSummary(header, summary, folded, labels, language, blobBase, sections[2:])
+	}
 	return body, items, posted, skipped
 }
 
@@ -1764,6 +1767,9 @@ func PublishGitHubReview(ctx context.Context, client GitHubReviewCreator, opts P
 	}
 
 	initialBody, items, posted, skipped := buildGitHubReview(opts.Draft, opts.Drop, opts.CommentIDs)
+	if inlineThreshold(opts.Draft) == store.InlineMinSeverityNone && len(posted) > 0 && ReviewBody(initialBody, opts.BodySuffix) != strings.TrimSpace(initialBody) {
+		return PublishResult{}, fmt.Errorf("summary exceeds the GitHub review limit even after compaction; reduce the selected findings")
+	}
 	result := PublishResult{
 		Skipped: skipped,
 	}
