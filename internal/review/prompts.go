@@ -446,7 +446,10 @@ func renderPullRequestText(pr *source.PRRef, prose func(string) string) string {
 	return out.String() + issueCatalogText(pr, prose)
 }
 
-const catalogRunes = 18000
+const (
+	catalogRunes   = 18000
+	issueBodyRunes = 8000
+)
 
 func excerpt(text string, limit int, marker string) string {
 	r := []rune(text)
@@ -475,7 +478,7 @@ func issueCatalogText(pr *source.PRRef, prose func(string) string) string {
 			core++
 		}
 	}
-	bodyLimit := max(64, min(4000, 8000/max(1, core)-64))
+	bodyLimit := max(64, min(4000, issueBodyRunes/max(1, core)-64))
 	rows := make([]string, len(pr.Issues))
 	var active []int
 	for i, item := range pr.Issues {
@@ -514,7 +517,7 @@ func issueCatalogText(pr *source.PRRef, prose func(string) string) string {
 				body = "(empty)"
 			}
 			fmt.Fprintf(&bodies, "\n\n### #%d\n\n%s", item.Number, excerpt(body, bodyLimit, "\n[issue truncated]"))
-		} else {
+		} else if item.Relation != "mention" {
 			row.WriteString(" · body omitted from catalog (use read_discussion kind=body)")
 		}
 		rows[i] = row.String()
@@ -523,7 +526,8 @@ func issueCatalogText(pr *source.PRRef, prose func(string) string) string {
 		}
 	}
 	// Reserve space for each coverage label before sharing all leftover space.
-	bodyText := excerpt(bodies.String(), 8000, "\n[issue bodies truncated, remaining bodies not loaded]")
+	appendMentionBodies(&bodies, pr.Issues, rows, prose)
+	bodyText := excerpt(bodies.String(), issueBodyRunes, "\n[issue bodies truncated, remaining bodies not loaded]")
 	remaining := catalogRunes - utf8.RuneCountInString(index.String()) - utf8.RuneCountInString(bodyText)
 	for _, row := range rows {
 		remaining -= utf8.RuneCountInString(row)

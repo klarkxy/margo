@@ -153,7 +153,9 @@ func TestPreparePRFetchTimeoutIsTransientAndNotRetried(t *testing.T) {
 	srv, hits := stalledRemote(t)
 	clone, _, head := prFixture(t)
 	runGit(t, clone, "remote", "set-url", "origin", srv.URL+"/repo.git")
-	useFetchTimings(t, 500*time.Millisecond, 1000, 60)
+	// Allow Git and its HTTP helper to start on busy Windows runners so the
+	// timeout exercises a stalled request, not process startup.
+	useFetchTimings(t, 3*time.Second, 1000, 60)
 
 	started := time.Now()
 	_, cleanup, err := PreparePR(context.Background(), PROptions{
