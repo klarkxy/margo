@@ -597,6 +597,15 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			}
 			observeFinal := func(injected string) {
 				if cfg.Observer != nil {
+					var issue string
+					if finishErr != nil {
+						switch {
+						case truncatedStop(stopReason):
+							issue = "truncated"
+						case text == "":
+							issue = "empty"
+						}
+					}
 					cfg.Observer.OnTurn(TurnEvent{
 						Turn:                  turn,
 						TTFT:                  turnTTFT,
@@ -607,6 +616,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 						PromptTokens:          lastPromptTokens,
 						EstimatedPromptTokens: estPromptTokens,
 						StopReason:            stats.StopReason,
+						FinalIssue:            issue,
 						InjectedCause:         injected,
 						WireFingerprint:       observedWireFP,
 						Timestamp:             time.Now(),

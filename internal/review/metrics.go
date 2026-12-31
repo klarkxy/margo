@@ -70,6 +70,7 @@ type AgentMetrics struct {
 	Turn1CacheHitRate    float64     `json:"turn1_cache_hit_rate"`
 	Turn1UsageMissing    bool        `json:"turn1_usage_missing,omitempty"`
 	PromptReuse          PromptReuse `json:"prompt_reuse,omitzero"`
+	PlannerOutputs       []string    `json:"planner_outputs,omitempty"`
 	CacheDrops           []CacheDrop `json:"cache_drops,omitempty"`
 	WireSystemToolsHash  string      `json:"wire_system_tools_hash,omitempty"`
 	WireSharedPrefixHash string      `json:"wire_shared_prefix_hash,omitempty"`
@@ -418,6 +419,7 @@ type AgentMetricsCollector struct {
 	turn1CacheHitRate float64
 	turn1UsageMissing bool
 	promptReuse       promptReuseTracker
+	plannerOutputs    []string
 	cacheDrops        []CacheDrop
 	stream            agent.StreamMetrics
 
@@ -534,6 +536,9 @@ func (a *AgentMetricsCollector) OnTurn(ev agent.TurnEvent) {
 	defer a.mu.Unlock()
 
 	a.turns++
+	if a.meta.Kind == "planner" && ev.FinalIssue != "" {
+		a.plannerOutputs = append(a.plannerOutputs, ev.FinalIssue)
+	}
 	turnNum := ev.Turn
 	if turnNum <= 0 {
 		turnNum = a.turns
@@ -789,6 +794,7 @@ func (a *AgentMetricsCollector) snapshot() agentSnapshot {
 			Turn1CacheHitRate:    a.turn1CacheHitRate,
 			Turn1UsageMissing:    a.turn1UsageMissing,
 			PromptReuse:          a.promptReuse.metrics,
+			PlannerOutputs:       append([]string(nil), a.plannerOutputs...),
 			CacheDrops:           drops,
 			WireSystemToolsHash:  wireSysToolsHash,
 			WireSharedPrefixHash: wireSharedPrefixHash,

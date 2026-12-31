@@ -440,8 +440,8 @@ func TestDedupDiffFoldedSegmentsAndSameRunFoldedRead(t *testing.T) {
 			}},
 		},
 	}
-	// Against inherited folded read (frozenEnd=2): non-diff segments dedup, full folded read does NOT shadow,
-	// then a second same-run read of the identical folded range DOES dedup.
+	// The inherited read can supply its verbatim lines but never stands
+	// in for the entire folded range. Inline receipts must remain resolvable.
 	out, _ := executeCallsTimedForTurn(t.Context(), cfg, 1, 2, history, []*llm.ToolUse{
 		{ID: "c1", Name: "read_file", Args: json.RawMessage(`{"path":"pkg/changed.go","start_line":1,"end_line":20}`)},
 		{ID: "c2", Name: "read_file", Args: json.RawMessage(`{"path":"pkg/changed.go","start_line":36,"end_line":60}`)},
@@ -451,11 +451,16 @@ func TestDedupDiffFoldedSegmentsAndSameRunFoldedRead(t *testing.T) {
 	if !IsDedupReceipt(out[0].ToolResult.Content) || !IsDedupReceipt(out[1].ToolResult.Content) {
 		t.Fatalf("non-diff segments did not dedup: c1=%q c2=%q", out[0].ToolResult.Content, out[1].ToolResult.Content)
 	}
-	if out[2].ToolResult.Content != foldedBody {
-		t.Fatalf("inherited folded read shadowed fresh folded read: %q", out[2].ToolResult.Content)
+	for _, p := range out[2:] {
+		content := p.ToolResult.Content
+		if IsDedupReceipt(content) || strings.Count(content, dedupReceiptPrefix) != 2 || !strings.Contains(content, "[Same as diff: head lines 21-35]") {
+			t.Fatalf("lost folded range or visible segment receipts: %q", content)
+		}
 	}
-	if !IsDedupReceipt(out[3].ToolResult.Content) {
-		t.Fatalf("same-run identical folded read did not dedup: %q", out[3].ToolResult.Content)
+	first, prior := dedupSingleSectionWithFold("read_file", "pkg/changed.go", false, foldedBody, nil, true)
+	again, _ := dedupSingleSectionWithFold("read_file", "pkg/changed.go", false, foldedBody, prior, true)
+	if first != foldedBody || !IsDedupReceipt(again) {
+		t.Fatal("identical same-run folded reads must still deduplicate")
 	}
 }
 

@@ -89,27 +89,17 @@ const reasoningFirstFindingsFormat = `{
   ]
 }`
 
-const defaultPlanJSONBlock = "```json\n" + `{
-  "directions": [
-    { "name": "short name", "focus": "what this reviewer looks at, and why", "questions": ["a question this reviewer must answer"] }
-  ],
-  "assessment": {
-    "verdict": "approved | needs-decision | changes-requested",
-    "summary": "...",
-    "direction": "..."
-  }
-}` + "\n```"
+const defaultPlanAssessment = `  "assessment": {
+    "verdict": "needs-decision",
+    "summary": "- Adds request validation.\n- The cancellation contract is unresolved.",
+    "direction": "Confirm which layer owns cleanup before merging."
+  }`
 
-const reasoningFirstPlanJSONBlock = "```json\n" + `{
-  "directions": [
-    { "name": "short name", "focus": "what this reviewer looks at, and why", "questions": ["a question this reviewer must answer"] }
-  ],
-  "assessment": {
-    "summary": "...",
-    "direction": "...",
-    "verdict": "approved | needs-decision | changes-requested"
-  }
-}` + "\n```"
+const reasoningFirstPlanAssessment = `  "assessment": {
+    "summary": "- Adds request validation.\n- The cancellation contract is unresolved.",
+    "direction": "Confirm which layer owns cleanup before merging.",
+    "verdict": "needs-decision"
+  }`
 
 const defaultRecheckJSONBlock = "```json\n" + `{"rechecks": [{"id": "...", "status": "resolved|open|unclear", "note": "..."}, {"id": "...", "status": "rebutted", "note": "...", "evidence": {"path": "...", "line": 12}}]}` + "\n```"
 
@@ -177,7 +167,7 @@ func planTaskWithOptions(input *source.ReviewInput, hints, language string, reas
 	if !reasoningFirst {
 		return base
 	}
-	return strings.Replace(base, defaultPlanJSONBlock, reasoningFirstPlanJSONBlock, 1)
+	return strings.Replace(base, defaultPlanAssessment, reasoningFirstPlanAssessment, 1)
 }
 
 func recheckTaskWithOptions(prior []source.PriorFinding, language string, reasoningFirst bool) string {
