@@ -1907,7 +1907,8 @@ func runDirectionReviewersWithCheckpoint(
 					return
 				}
 				var timing workerTurnTiming
-				slot, found, res, attemptErr, retrySpill, handled := func() (agentSlot, []finding.Candidate, agent.Result, error, bool, bool) {
+				var tripped bool
+				slot, found, res, attemptErr, retrySpill, handled := func() (selected agentSlot, candidates []finding.Candidate, result agent.Result, attemptFailure error, spillAgain, done bool) {
 					// Acquire prefillGate AFTER launchGate and BEFORE WorkerPool slot so
 					// waiting large prefillers never hold WorkerPool capacity.
 					releasePrefill := noopPrefillRelease
@@ -1942,6 +1943,17 @@ func runDirectionReviewersWithCheckpoint(
 						return agentSlot{}, nil, agent.Result{}, nil, false, true
 					}
 					defer slot.release()
+					// Publish the result before releasing capacity to a queued sibling.
+					defer func() {
+						if done || spillAgain {
+							return
+						}
+						if attemptFailure == nil {
+							opts.passTracker.recordSuccess(selected.Name)
+						} else {
+							tripped = opts.passTracker.recordFailure(selected.Name, name, attemptFailure)
+						}
+					}()
 					if trippedErr := opts.passTracker.trippedError(slot.Name); trippedErr != nil {
 						if slot.spilled && !opts.passTracker.isTripped(opts.checkpointEndpoint()) {
 							// Only the spilled overflow endpoint tripped while queued;
@@ -2075,7 +2087,6 @@ func runDirectionReviewersWithCheckpoint(
 					continue
 				}
 				if attemptErr == nil {
-					opts.passTracker.recordSuccess(slot.Name)
 					for j := range found {
 						found[j].Group = k
 					}
@@ -2087,7 +2098,6 @@ func runDirectionReviewersWithCheckpoint(
 					return
 				}
 
-				tripped := opts.passTracker.recordFailure(slot.Name, name, attemptErr)
 				delay, retry := shouldRetryWorkerInPass(ctx, opts, slot, attemptErr, res.Stats, attempt+1)
 				stoppedByProgress := retryProgress.recordAttempt(attemptErr, timing.advanced)
 				retryErr = slot.wrap(attemptErr)

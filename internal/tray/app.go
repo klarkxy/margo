@@ -163,6 +163,8 @@ type App struct {
 	cfg       configDraft
 	trial     *reviewTrial
 
+	breakerView breakerView
+
 	dismissedBatches batchDismissals
 	resumeBatches    engine.BatchIndex
 }
