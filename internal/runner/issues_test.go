@@ -75,7 +75,7 @@ func TestLinkedIssuesSnapshot(t *testing.T) {
 		case "/repos/o/r/issues/1":
 			fmt.Fprint(w, `{"number":1,"title":"other change","pull_request":{},"body":"unrelated implementation"}`)
 		case "/repos/o/r/issues/3":
-			fmt.Fprint(w, `{"number":3,"title":"background","comments":0,"body":"omitted mention"}`)
+			fmt.Fprint(w, `{"number":3,"title":"background","comments":0,"body":"background details"}`)
 		default:
 			t.Errorf("unexpected request %s", r.URL)
 			http.NotFound(w, r)
@@ -90,12 +90,12 @@ func TestLinkedIssuesSnapshot(t *testing.T) {
 	}
 	input := &source.ReviewInput{Mode: source.ModePR, PR: pr, Diff: &diff.Set{}}
 	got := review.BuildCommon(input, "en").Change
-	for _, want := range []string{"#42 [closing]", "keep this requirement", "80 comments", "discussion not loaded (permission denied)", "#1 [related PR]", "body omitted from catalog (use read_discussion kind=body)", "#2 [mention]", "metadata, body and discussion not loaded (permission denied)", "#3 [mention]"} {
+	for _, want := range []string{"#42 [closing]", "keep this requirement", "80 comments", "discussion not loaded (permission denied)", "#1 [related PR]", "body omitted from catalog (use read_discussion kind=body)", "#2 [mention]", "metadata, body and discussion not loaded (permission denied)", "### #3 [mention]\n\nbackground details"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in %s", want, got)
 		}
 	}
-	for _, bad := range []string{"private error", "unrelated implementation", "omitted mention"} {
+	for _, bad := range []string{"private error", "unrelated implementation"} {
 		if strings.Contains(got, bad) {
 			t.Errorf("unexpected %q", bad)
 		}
