@@ -22,8 +22,8 @@ func (r *localizedReviewRecorder) CreateReview(_ context.Context, _, _ string, _
 
 func TestLocalizedGitHubPublishRetainsMarkers(t *testing.T) {
 	for _, tc := range []struct{ lang, verdict, preview string }{
-		{"zh", "## 建议修改后再合入", "行内评论:"},
-		{"ja", "## 修正後のマージを推奨", "インラインコメント:"},
+		{"zh", "## 🔴 建议修改后再合入", "行内评论:"},
+		{"ja", "## 🔴 修正後のマージを推奨", "インラインコメント:"},
 		{"en", "Review: changes-requested", "Inline comments:"},
 	} {
 		t.Run(tc.lang, func(t *testing.T) {

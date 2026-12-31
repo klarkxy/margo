@@ -1365,6 +1365,38 @@ func reviewDetails(title, content string) string {
 	return "<details><summary>" + title + "</summary>\n\n" + content + "\n\n</details>"
 }
 
+// A scope limit can prevent a complete review even on drafts without coverage metadata.
+func reviewHasGaps(d store.Draft) bool {
+	if d.Coverage.IsIncomplete() || d.IsIncomplete() {
+		return true
+	}
+	for _, item := range d.Excluded {
+		if item.Reason.BlocksApproval() {
+			return true
+		}
+	}
+	return d.Assessment == nil && len(d.Findings) == 0 && len(d.Rechecks) == 0 && hasSensitiveExclusion(d.Excluded)
+}
+
+// Only the heading has five states. Receipts, automation and labels keep the
+// original verdict. A confirmed blocker takes precedence over missing coverage.
+func mergeRecommendation(l ReportLanguage, verdict string, hasFindings, incomplete bool) string {
+	switch verdict {
+	case VerdictChangesRequested:
+		return "🔴 " + l.Text("Changes needed before merging", "建议修改后再合入", "修正後のマージを推奨")
+	case VerdictApproved:
+		if hasFindings {
+			return "🟢 " + l.Text("Ready to merge with non-blocking comments", "建议合入，附有意见", "マージを推奨（指摘あり）")
+		}
+		return "🟢 " + l.Text("Ready to merge", "建议合入", "マージを推奨")
+	case VerdictNeedsDecision:
+		if !incomplete {
+			return "🟡 " + l.Text("Needs confirmation before merging", "合入前需确认", "マージ前に要確認")
+		}
+	}
+	return "⚪ " + l.Text("Unable to assess yet", "暂无法判断", "現時点では判断できません")
+}
+
 func buildGitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int64) (body string, items []inlineCommentItem, posted, skipped []finding.Finding) {
 	drop = reviewDrops(d, drop)
 	quarantined := reviewQuarantined(d)
@@ -1441,13 +1473,8 @@ func buildGitHubReview(d store.Draft, drop map[string]bool, commentIDs map[strin
 	}
 	verdict := Verdict(d, drop)
 	// Keep the machine-readable verdict on its own line, out of the rendered text.
-	display := language.Text("Needs maintainer review before merging", "合入前需人工确认", "マージ前に要確認")
-	switch verdict {
-	case VerdictApproved:
-		display = language.Text("Ready to merge", "建议合入", "マージを推奨")
-	case VerdictChangesRequested:
-		display = language.Text("Changes needed before merging", "建议修改后再合入", "修正後のマージを推奨")
-	}
+	incomplete := reviewHasGaps(d)
+	display := mergeRecommendation(language, verdict, len(posted) > 0, incomplete)
 	var headline []string
 	if len(posted) > 0 {
 		format := labels.findingPlural
@@ -1467,7 +1494,7 @@ func buildGitHubReview(d store.Draft, drop map[string]bool, commentIDs map[strin
 		header += "\n\n" + strings.Join(headline, " · ")
 	}
 	sections := []string{header}
-	if verdict != VerdictApproved && (d.Coverage.IsIncomplete() || d.IsIncomplete()) {
+	if verdict != VerdictApproved && incomplete {
 		sections = append(sections, language.Text("Review incomplete. Some changes or previous findings remain unverified.", "审查未完成，部分改动或历史意见尚未核实。", "レビュー未完了。一部の変更または過去の指摘は未確認です。"))
 	}
 	if verdict != VerdictApproved && d.Assessment != nil && (d.Assessment.Verdict == finding.AssessmentNeedsDecision || d.Assessment.Verdict == finding.AssessmentChangesRequested) {

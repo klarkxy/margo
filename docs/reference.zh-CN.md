@@ -133,6 +133,8 @@ margo config explain --repo my-org/service
 
 `--max-lines unlimited`、`--max-lines default` 与 `--max-lines 0` 都是清除单仓覆盖、让该仓库跟随全局 `max_lines`，都不是让该仓库豁免全局上限。全局为 100、单仓覆盖为 5000 时，清除覆盖后该仓库回到 100，`margo config explain --repo` 显示 `source=config`。
 
+GitHub 展示五种标题，自动化仍使用三种判定。`approved` 显示「建议合入」，本轮发布了非阻塞意见时显示「建议合入，附有意见」。`needs-decision` 显示「合入前需确认」，审查不完整时显示「暂无法判断」。`changes-requested` 始终显示「建议修改后再合入」，审查未完成时另附说明。
+
 合入建议置顶。每条意见只在行内讨论或总评中展示一次，说明触发条件、实际表现和复现方式。模型、提交号、详细统计和历史记录收在「审查详情」中。已在原讨论中回复的解决记录计入总数。
 
 将 `inline_min_severity` 设为 `none` 时，每次审查只发布一条总结，包含严重问题在内的所有可发布意见都会收入正文。由于没有新建行内线程，这些意见无法通过 `/margo recheck` 单独复核。

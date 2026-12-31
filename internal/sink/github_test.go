@@ -665,7 +665,7 @@ func TestGitHubReviewHeaderLines(t *testing.T) {
 	lines := strings.Split(body, "\n")
 	want := []string{
 		`<!-- margo {"head":"abcdef1234567890"} -->`,
-		"<!--", "Review: changes-requested", "-->", "## 建议修改后再合入", "", "4 条意见",
+		"<!--", "Review: changes-requested", "-->", "## 🔴 建议修改后再合入", "", "4 条意见",
 	}
 	if len(lines) < len(want) {
 		t.Fatalf("body too short:\n%s", body)
@@ -706,7 +706,7 @@ func TestGitHubReviewZeroFindingsHasApprovedBody(t *testing.T) {
 	if len(comments) != 0 || len(posted) != 0 || len(skipped) != 0 {
 		t.Fatalf("comments=%d posted=%d skipped=%d", len(comments), len(posted), len(skipped))
 	}
-	if !strings.Contains(body, "\nReview: approved\n-->\n## 建议合入\n\n<details><summary>审查详情</summary>") {
+	if !strings.Contains(body, "\nReview: approved\n-->\n## 🟢 建议合入\n\n<details><summary>审查详情</summary>") {
 		t.Fatalf("body missing approved header:\n%s", body)
 	}
 	// Singular English finding and non-incremental resolved count.
