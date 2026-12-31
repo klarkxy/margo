@@ -254,7 +254,7 @@ Git remains the only required external runtime. Configure the filesystem backend
 
 PR and committed range reviews default to `git-tree`. Git reads pinned objects directly. If preparation fails, Margo uses `local`. Local changes always use the current directory unless you explicitly request a snapshot with `margo review --fs layerfs`.
 
-For committed reviews, `local` leases a private detached worktree. Clean checkouts can be reused across reviews. Concurrent reviews use separate directories. Idle checkouts retain source files in the private cache until eviction (one per repository, up to 16 or 5 GiB total, 24 hours idle, checked on release or pruning).
+For committed reviews, `local` leases a private detached worktree. Clean checkouts can be reused across reviews. Concurrent reviews use separate directories. Idle checkouts retain source files in the private cache until eviction (one per repository, up to 16 or 5 GiB total, 24 hours idle, checked on release or pruning). These are eviction targets. Locked or unverified directories are logged and retried. If all slots are unsafe, a separate temporary worktree is used.
 
 With `layerfs`, preparation tries LayerFS, then Git objects, then a managed checkout. Regular imports with 128 or more changed asset paths use Git directly. A failed import can suppress further attempts for up to 30 minutes. Strict requests bypass this policy.
 

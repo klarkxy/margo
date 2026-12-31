@@ -2,6 +2,7 @@ package source
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -240,7 +241,7 @@ func leaseWorktree(ctx context.Context, dir, sha string, pr int) (string, func()
 			}), reused, nil
 		}
 		if !busy {
-			return "", nil, false, errUnsafeSlot
+			return overflowCheckout(ctx, repo, sha)
 		}
 		select {
 		case <-ctx.Done():
@@ -408,4 +409,52 @@ func (r *reviewCheckout) close() {
 		r.release()
 		r.release = nil
 	}
+}
+
+// If every slot is quarantined, use the PID-aware one-shot cleanup path.
+// Do not bypass the concurrency limit when slots are actively leased.
+func overflowCheckout(ctx context.Context, repo, sha string) (string, func(), bool, error) {
+	cache, err := store.CacheDir()
+	if err != nil {
+		return "", nil, false, err
+	}
+	root := filepath.Join(cache, "worktrees")
+	if err := ensurePrivateDir(root); err != nil {
+		return "", nil, false, err
+	}
+	var tag [6]byte
+	if _, err := rand.Read(tag[:]); err != nil {
+		return "", nil, false, err
+	}
+	path := filepath.Join(root, formatWorktreeDirName(os.Getpid(), 1, fmt.Sprintf("%x", tag)))
+	if err := os.Mkdir(path, 0700); err != nil {
+		return "", nil, false, err
+	}
+	cleanup := sync.OnceFunc(func() {
+		clean, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if registeredSlot(clean, repo, path) {
+			if _, e := gitRun(clean, repo, "-c", "core.longpaths=true", "worktree", "remove", "--force", path); e == nil {
+				return
+			}
+		}
+		if e := os.Remove(path); e != nil && !os.IsNotExist(e) {
+			logf("warning: leaving temporary checkout for stale worktree cleanup: %v", e)
+		}
+	})
+	unlock, err := lockRepo(ctx, repo)
+	if err != nil {
+		cleanup()
+		return "", nil, false, err
+	}
+	_, err = gitRun(ctx, repo, "-c", "core.longpaths=true", "worktree", "add", "--detach", path, sha)
+	unlock()
+	if err == nil && (!registeredSlot(ctx, repo, path) || !cleanSlot(ctx, path, sha)) {
+		err = errUnsafeSlot
+	}
+	if err != nil {
+		cleanup()
+		return "", nil, false, err
+	}
+	return path, cleanup, false, nil
 }

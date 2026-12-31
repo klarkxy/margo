@@ -231,3 +231,35 @@ func TestPoolDoesNotTouchUnownedDirectories(t *testing.T) {
 		t.Fatal("foreign directory changed")
 	}
 }
+
+func TestQuarantinedPoolFallsBackWithoutDeletingUnknownFiles(t *testing.T) {
+	store.IsolateUserDirsForTest(t)
+	dir := initRepo(t)
+	writeFile(t, dir, "tracked", "test")
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-m", "first")
+	root, err := poolRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var paths []string
+	for i := range poolSlots {
+		s := poolSlot{Repo: canonicalLockKey(dir), Slot: i}
+		path := s.path(root)
+		paths = append(paths, path)
+		writeFile(t, path, "foreign", "preserve")
+	}
+	path, release, reused, err := leaseWorktree(t.Context(), dir, gitOutput(t, dir, "rev-parse", "HEAD"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	if _, err := os.Stat(path); reused || !os.IsNotExist(err) {
+		t.Fatal("temporary worktree leaked")
+	}
+	for _, p := range paths {
+		if b, e := os.ReadFile(filepath.Join(p, "foreign")); e != nil || string(b) != "preserve" {
+			t.Fatal("unverified files modified")
+		}
+	}
+}
