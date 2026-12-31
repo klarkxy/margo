@@ -2,6 +2,7 @@ package review
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -17,6 +18,8 @@ func TestPlannerExamplesPassProductionValidation(t *testing.T) {
 	for _, rf := range []bool{false, true} {
 		for _, lines := range []int{20, 1201} {
 			input := makeDiffInput(t, 1, lines)
+			input.Diff.Files[0].Path = "request.go"
+			input.Diff.Files[0].Hunks[0].HeadStart = 24
 			task := planTaskWithOptions(input, "", "en", rf)
 			_, after, ok := strings.Cut(task, "```json\n")
 			example, _, end := strings.Cut(after, "\n```")
@@ -71,8 +74,47 @@ func TestPlannerRepresentationRepairAndRejectionMetrics(t *testing.T) {
 	}
 }
 
+func TestPlannerDecisionRepairKeepsDiff(t *testing.T) {
+	const ungrounded = `{"directions":[{"name":"logic","focus":"correctness","questions":[]}],"assessment":{"verdict":"needs-decision","summary":"No diff was supplied.","direction":"How should we review without the diff?"}}`
+	const corrected = `{"decision_basis":{"path":"x.go","head_start":1},"directions":[{"name":"logic","focus":"package ownership","questions":[]}],"assessment":{"verdict":"needs-decision","summary":"Adds package x.","direction":"Should x own this API?"}}`
+	stream := &sequenceStreamer{responses: [][]llm.Event{
+		terminalEvents("", "Survey facts."), terminalEvents("", `{}`), terminalEvents("", ungrounded),
+		terminalEvents("", corrected), terminalEvents("", `{"findings":[]}`),
+	}}
+	res, err := Run(t.Context(), Options{Client: stream, Input: surveyTestInput(t), Model: "gateway/model", Plan: "survey", Artifacts: &Artifacts{Dir: t.TempDir()}})
+	if err != nil || res.Assessment == nil || res.Assessment.Direction != "Should x own this API?" || len(stream.requests) != 5 {
+		t.Fatalf("assessment=%+v requests=%d err=%v", res.Assessment, len(stream.requests), err)
+	}
+	for i, req := range stream.requests[1:4] {
+		var text strings.Builder
+		for _, msg := range req.Messages {
+			for _, part := range msg.Parts {
+				text.WriteString(part.Text)
+			}
+		}
+		if !strings.Contains(text.String(), "package x") || !strings.Contains(text.String(), "package y") {
+			t.Fatalf("planner turn %d lost the diff", i+1)
+		}
+	}
+}
+
+func TestPlannerDecisionCannotFallBackAfterInvalidCitations(t *testing.T) {
+	bad := func(basis string) []llm.Event {
+		return terminalEvents("", `{"decision_basis":`+basis+`,"directions":[{"name":"logic","focus":"correctness","questions":[]}],"assessment":{"verdict":"needs-decision","summary":"Missing patch."}}`)
+	}
+	stream := &sequenceStreamer{responses: [][]llm.Event{
+		terminalEvents("", "Survey facts."), bad(`{"path":"other.go","head_start":1}`),
+		bad(`{"path":"x.go","head_start":42}`), bad(`{"path":"x.go"}`),
+	}}
+	res, err := Run(t.Context(), Options{Client: stream, Input: surveyTestInput(t), Model: "gateway/model", Plan: "survey", Artifacts: &Artifacts{Dir: t.TempDir()}})
+	var failure *IncompleteRetryableError
+	if !errors.As(err, &failure) || len(stream.requests) != 4 || res.Assessment != nil {
+		t.Fatalf("assessment=%+v requests=%d err=%v", res.Assessment, len(stream.requests), err)
+	}
+}
+
 func TestPlannerCorrectionsThroughRun(t *testing.T) {
-	const plan = `{"directions":[{"name":"race","focus":"lock","questions":["Who writes?"]}],"assessment":{"verdict":"needs-decision","summary":["- First","- Second"]}}`
+	const plan = `{"decision_basis":{"path":"x.go","head_start":1},"directions":[{"name":"race","focus":"lock","questions":["Who writes?"]}],"assessment":{"verdict":"needs-decision","summary":["- First","- Second"]}}`
 	for _, tc := range []struct {
 		name  string
 		first []llm.Event

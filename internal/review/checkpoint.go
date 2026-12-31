@@ -77,6 +77,7 @@ type Checkpoint struct {
 
 	Directions         []Direction         `json:"directions,omitempty"`
 	Assessment         *finding.Assessment `json:"assessment,omitempty"`
+	DecisionChecked    bool                `json:"decision_checked,omitempty"`
 	PlannerReport      *AgentReport        `json:"planner_report,omitempty"`
 	PlannerCold        bool                `json:"planner_cold,omitempty"`
 	PlannerPrefixInput int                 `json:"planner_prefix_input,omitempty"`
@@ -738,6 +739,7 @@ func (c *checkpointCoordinator) recordDirectionsDone(directions []Direction, ass
 	}
 	c.cp.Directions = dirs
 	c.cp.Assessment = clonedAssessment
+	c.cp.DecisionChecked = clonedAssessment != nil && clonedAssessment.Verdict == finding.AssessmentNeedsDecision
 	c.cp.PlannerReport = &repCopy
 	// A different endpoint or a compacted planner prefix cannot establish
 	// warmth of the original survey on a later switch back.

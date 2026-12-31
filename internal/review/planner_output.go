@@ -7,8 +7,39 @@ import (
 
 	"github.com/klarkxy/margo/internal/agent"
 	"github.com/klarkxy/margo/internal/diff"
+	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/structured"
 )
+
+var errDecisionBasis = errors.New("re-read the earlier ## Diff section and survey. For needs-decision, supply a top-level decision_basis with the exact path and head_start from a relevant @@ head header. Ask about changed behavior, not how to conduct the review")
+
+// Keep the citation internal. Only the assessment is published.
+func validDecisionBasis(raw json.RawMessage, reviewed []*diff.File) bool {
+	var reply struct {
+		Basis struct {
+			Path  string `json:"path"`
+			Start *int   `json:"head_start"`
+		} `json:"decision_basis"`
+	}
+	if json.Unmarshal(raw, &reply) != nil {
+		return false
+	}
+	hasHunks := false
+	for _, file := range reviewed {
+		if len(file.Hunks) == 0 {
+			continue
+		}
+		hasHunks = true
+		if file.Path == reply.Basis.Path && reply.Basis.Start != nil {
+			for _, h := range file.Hunks {
+				if h.HeadStart == *reply.Basis.Start {
+					return true
+				}
+			}
+		}
+	}
+	return !hasHunks
+}
 
 // Record one outcome per tool-free reply. Never put model content or raw
 // validator messages in the metrics artifact.
@@ -24,6 +55,7 @@ func (a *AgentMetricsCollector) plannerOutput(result string) {
 func plannerValidator(reasoningFirst bool, budget reviewScaleBudget, reviewed []*diff.File, logger agent.Logger, obs *AgentMetricsCollector) func(string) (json.RawMessage, error) {
 	schema := directionsSchemaFor(reasoningFirst)
 	parse := jsonFinish(schema, logger)
+	decisionPending := false
 	return func(text string) (json.RawMessage, error) {
 		raw, err := parse(text)
 		outcome := "accepted"
@@ -43,10 +75,16 @@ func plannerValidator(reasoningFirst bool, budget reviewScaleBudget, reviewed []
 			obs.plannerOutput(reason)
 			return raw, err
 		}
-		directions, _, err := decodeDirectionsPlan(raw)
+		directions, assessment, err := decodeDirectionsPlan(raw)
 		if err != nil {
 			obs.plannerOutput("decode")
 			return raw, err
+		}
+		// A retry must resolve the decision, even if it changes the verdict.
+		if (decisionPending && assessment == nil) || (assessment != nil && assessment.Verdict == finding.AssessmentNeedsDecision && !validDecisionBasis(raw, reviewed)) {
+			decisionPending = true
+			obs.plannerOutput("invalid_decision_basis")
+			return raw, errDecisionBasis
 		}
 		if _, err = checkedDirections(budget, directions, reviewed); err != nil {
 			obs.plannerOutput("direction_scope")

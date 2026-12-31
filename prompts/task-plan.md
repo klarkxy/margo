@@ -14,6 +14,8 @@ For a file-specific direction, add an optional `files` array with exact paths fr
 
 Keep internal review coordination strictly inside `directions`. `assessment.summary` and `assessment.direction` are published verbatim to the pull request author and maintainers as final review commentary—write them as standalone, user-facing prose and never refer to downstream reviewers, subsequent review stages, follow-up checks, or internal handoffs.
 
+Use the earlier `## Diff` section and survey as evidence, including on format retries. For `needs-decision`, describe the specific changed behavior that requires a maintainer decision. Include a top-level `decision_basis` object citing one relevant reviewed hunk. Copy its exact repository-relative `path` and the first number after `@@ head` (or `@@ head after` for a deletion) as `head_start`. Omit this internal citation for other verdicts or changes with no hunks. Review logistics and missing review input are internal issues. Keep them out of the assessment.
+
 {{ASSESSMENT_INSTRUCTIONS}}
 
 Reply without calling a tool, with JSON in this format and nothing else:
@@ -25,6 +27,7 @@ Choose exactly one verdict. Both summary and direction must be JSON strings. Use
     { "name": "input validation", "focus": "Malformed input may reach storage before validation.", "questions": ["Can an invalid request write a record?"] },
     { "name": "cleanup", "focus": "Cancellation after allocation may leak the resource.", "questions": ["Who releases the handle when the request is canceled?"] }
   ],
+  "decision_basis": { "path": "request.go", "head_start": 24 },
   "assessment": {
     "verdict": "needs-decision",
     "summary": "- Adds request validation.\n- The cancellation contract is unresolved.",

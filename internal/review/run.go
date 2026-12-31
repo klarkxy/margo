@@ -1621,7 +1621,7 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 	plannerEndpoint := opts.checkpointEndpoint()
 	liveWorker.SlotAcquired(plannerEndpoint, false)
 	validate := plannerValidator(opts.Experiments.ReasoningFirst, scaleBudget, reviewed, logger, obs)
-	var invalidOutput bool
+	var invalidOutput, missingBasis bool
 	onPlannerEvent := func(ev agent.LiveEvent) {
 		// A later provider error must not inherit an earlier format failure.
 		if ev.Kind == agent.LiveEventTurnStart {
@@ -1655,6 +1655,7 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 		Finish: func(text string) (json.RawMessage, error) {
 			raw, err := validate(text)
 			invalidOutput = err != nil
+			missingBasis = missingBasis || errors.Is(err, errDecisionBasis)
 			return raw, err
 		},
 	}
@@ -1667,7 +1668,10 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 	addUsage("planner", res.Usage)
 	if runErr != nil {
 		err = timeoutError(ctx, runErr, opts.Timeout)
-		if invalidOutput {
+		if invalidOutput && missingBasis {
+			// A general-review fallback would discard an unresolved decision.
+			err = &IncompleteRetryableError{FailedAgents: []string{"planner"}, Cause: err}
+		} else if invalidOutput {
 			err = fmt.Errorf("%w: %w", errInvalidPlan, err)
 		}
 		report.fail(err)

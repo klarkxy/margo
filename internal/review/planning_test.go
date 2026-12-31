@@ -137,6 +137,23 @@ func TestXlargeReplansWithoutReusingOldDirectionWork(t *testing.T) {
 	}
 }
 
+func TestLegacyDecisionRequiresNewPlan(t *testing.T) {
+	opts, key := planningCheckpoint(t, 20)
+	cp := newCheckpointCoordinator(opts.Checkpoints, key, opts.Model, false)
+	cp.recordSurveyDone(agent.Result{Text: "Survey ready."}, AgentReport{Name: "survey"}, "task")
+	cp.recordDirectionsDone([]Direction{{Name: "State", Focus: "Writes"}}, &finding.Assessment{Verdict: finding.AssessmentNeedsDecision}, AgentReport{Name: "planner"}, plannerCache{}, true)
+	budget := reviewScaleBudgetFor(opts.Input, opts.Intensity)
+	cp.validatePlanningState(budget, opts.Input.Diff.Reviewed())
+	if len(cp.cp.Directions) != 1 {
+		t.Fatal("discarded checked decision")
+	}
+	cp.cp.DecisionChecked = false
+	cp.validatePlanningState(budget, opts.Input.Diff.Reviewed())
+	if !cp.cp.SurveyDone || cp.cp.Assessment != nil || len(cp.cp.Directions) != 0 {
+		t.Fatal("expected survey alone to survive an unchecked decision")
+	}
+}
+
 func TestReplanningClearsSavedHandoff(t *testing.T) {
 	opts, key := planningCheckpoint(t, 1201)
 	cp := newCheckpointCoordinator(opts.Checkpoints, key, opts.Model, false)
