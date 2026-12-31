@@ -38,8 +38,16 @@ func (b *gitTreeBackend) recoverBlob(ctx context.Context, rel, oid string, err e
 	if _, e = env.cleanRel(rel); e != nil {
 		return "", err
 	}
-	file, e := env.secureJoin(path, rel)
-	if e != nil || filepath.Clean(file) != filepath.Join(path, rel) {
+	root, e := fileRoot(path)
+	if e != nil {
+		return "", err
+	}
+	file, e := env.secureJoin(root, rel)
+	if e != nil {
+		return "", err
+	}
+	resolved, e := filepath.Rel(root, file)
+	if e != nil || resolved != filepath.FromSlash(rel) {
 		return "", err
 	}
 	st, e := os.Lstat(file)

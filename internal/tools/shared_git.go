@@ -114,7 +114,7 @@ func (env Env) takeReader(caller context.Context, idleReaders *readerPool) (*blo
 		r.timer.Stop()
 		return r, nil
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(context.WithoutCancel(caller))
 	cmd, err := gitx.Command(ctx, dir, "cat-file", "--batch")
 	if err != nil {
 		cancel()
@@ -190,6 +190,7 @@ func (env Env) readObject(ctx context.Context, oid string) (string, error) {
 		}
 		r, err := env.takeReader(ctx, pool)
 		if err == nil {
+			// Unregister before parking. The flight cancels ctx on normal completion.
 			stop := context.AfterFunc(ctx, r.cancel)
 			var data []byte
 			if _, err = io.WriteString(r.input, oid+"\n"); err == nil {

@@ -28,7 +28,17 @@ func TestReviewBlobReadersAndSharedCache(t *testing.T) {
 	if _, err := denied.ReadHead(ctx, "pkg/file001.go"); err == nil {
 		t.Fatal("reused restricted path")
 	}
+	pool := ctx.Value(readerKey{}).(*readerPool)
+	pool.Lock()
+	reader := pool.m[dir]
+	pool.Unlock()
+	if reader == nil || reader.batch.ctx.Err() != nil {
+		t.Fatal("idle stream canceled after flight")
+	}
 	close()
+	if reader.batch.ctx.Err() == nil || !reader.batch.closed {
+		t.Fatal("reader survived review")
+	}
 }
 
 func TestSharedGitBudget(t *testing.T) {
@@ -48,6 +58,11 @@ func TestRecoverBlobOnlyWithMatchingContent(t *testing.T) {
 	dir, sha := treeCacheFixture(t, 1)
 	rel := "pkg/file000.go"
 	oid := strings.TrimSpace(gitRun(t, dir, "rev-parse", sha+":"+rel))
+	// The successful case needs original bytes even on autocrlf/input hosts.
+	raw := gitRun(t, dir, "cat-file", "blob", oid)
+	if err := os.WriteFile(filepath.Join(dir, rel), []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
 	b := WithCheckoutFallback(NewGitTreeBackend(dir, sha, sha, nil), func(context.Context) (string, error) { return dir, nil }).(*gitTreeBackend)
 	cause := &gitError{ExitCode: 128, Output: "object read failed"}
 	if data, err := b.recoverBlob(t.Context(), rel, oid, cause); err != nil || data == "" {

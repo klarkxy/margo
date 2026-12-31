@@ -26,6 +26,7 @@ const poolBudget int64 = 5 << 30
 const poolTTL = 24 * time.Hour
 
 type poolSlot struct {
+	Admin string
 	Repo  string
 	Slot  int
 	SHA   string
@@ -61,10 +62,19 @@ func (s poolSlot) save(path string) error {
 	if err != nil {
 		return err
 	}
-	if err = os.WriteFile(path+".new", b, 0600); err != nil {
+	f, err := os.CreateTemp(filepath.Dir(path), "pool-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(path+".new", path+".json")
+	defer os.Remove(f.Name())
+	_, writeErr := f.Write(b)
+	if err = f.Close(); err != nil {
+		return err
+	}
+	if writeErr != nil {
+		return writeErr
+	}
+	return os.Rename(f.Name(), path+".json")
 }
 
 // Validate both directions of the linked-worktree registration before
@@ -100,15 +110,49 @@ func cleanSlot(ctx context.Context, path, sha string) bool {
 	return strings.TrimSpace(out) == "# branch.oid "+sha+"\n# branch.head (detached)"
 }
 
-func discardSlot(ctx context.Context, repo, path string) bool {
-	if !registeredSlot(ctx, repo, path) {
+// Only remove an orphan if its Git marker still matches the registration
+// captured under the lease. A foreign directory is never recursively deleted.
+func slotAdmin(path string) string {
+	marker := filepath.Join(path, ".git")
+	st, err := os.Lstat(marker)
+	if err != nil || !st.Mode().IsRegular() {
+		return ""
+	}
+	b, err := os.ReadFile(marker)
+	if err != nil {
+		return ""
+	}
+	admin, ok := strings.CutPrefix(strings.TrimSpace(string(b)), "gitdir: ")
+	if !ok || !filepath.IsAbs(admin) {
+		return ""
+	}
+	return filepath.Clean(admin)
+}
+func discardSlot(ctx context.Context, repo, path string) (removed bool) {
+	defer func() {
+		if removed {
+			_ = os.Remove(path + ".json")
+		} else {
+			logf("warning: could not reclaim checkout %s, will retry", filepath.Base(path))
+		}
+	}()
+	if registeredSlot(ctx, repo, path) {
+		_, err := gitRun(ctx, repo, "-c", "core.longpaths=true", "worktree", "remove", "--force", path)
+		return err == nil
+	}
+	root := filepath.Dir(path)
+	s, known := poolInfo(root, path)
+	st, err := os.Lstat(path)
+	if !known || s.Repo != repo || err != nil || !st.IsDir() || canonicalLockKey(path) != filepath.Join(canonicalLockKey(root), filepath.Base(path)) {
 		return false
 	}
-	_, err := gitRun(ctx, repo, "-c", "core.longpaths=true", "worktree", "remove", "--force", path)
-	if err == nil {
-		_ = os.Remove(path + ".json")
+	if s.Bytes == 0 && os.Remove(path) == nil {
+		return true
 	}
-	return err == nil
+	if _, err = os.Stat(repo); !os.IsNotExist(err) || s.Admin == "" || slotAdmin(path) != s.Admin {
+		return false
+	}
+	return os.RemoveAll(path) == nil
 }
 
 func poolSize(path string) int64 {
@@ -136,6 +180,7 @@ func poolSize(path string) int64 {
 }
 
 func leaseWorktree(ctx context.Context, dir, sha string, pr int) (string, func(), bool, error) {
+	sha = strings.ToLower(sha)
 	if (len(sha) != 40 && len(sha) != 64) || !isLowerHex(sha) {
 		return "", nil, false, errors.New("worktree requires a full commit ID")
 	}
@@ -214,8 +259,17 @@ func (s *poolSlot) prepare(ctx context.Context, root, path string) (bool, error)
 	}
 	_, statErr := os.Lstat(path)
 	exists := statErr == nil
-	if exists && (!known || !registeredSlot(ctx, s.Repo, path)) {
+	if exists && !known {
 		return false, errUnsafeSlot
+	}
+	if exists && !registeredSlot(ctx, s.Repo, path) {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		if old.Bytes != 0 || !discardSlot(ctx, s.Repo, path) {
+			return false, errUnsafeSlot
+		}
+		exists = false
 	}
 	if statErr != nil && !os.IsNotExist(statErr) {
 		return false, statErr
@@ -230,8 +284,12 @@ func (s *poolSlot) prepare(ctx context.Context, root, path string) (bool, error)
 		exists = false
 	}
 	if exists && old.Bytes > 0 && old.SHA == s.SHA {
+		s.Admin = old.Admin
 		s.Bytes = old.Bytes
 		return true, nil
+	}
+	if exists {
+		s.Admin = old.Admin
 	}
 	// Mark an interrupted transition so it cannot be mistaken for a valid checkout.
 	s.Used = time.Now()
@@ -248,12 +306,20 @@ func (s *poolSlot) prepare(ctx context.Context, root, path string) (bool, error)
 	} else {
 		_, err = gitRun(ctx, s.Repo, "-c", "core.longpaths=true", "worktree", "add", "--detach", path, s.SHA)
 	}
+	if err == nil && (!registeredSlot(ctx, s.Repo, path) || !cleanSlot(ctx, path, s.SHA)) {
+		err = fmt.Errorf("checkout failed verification for %s", s.SHA)
+	}
 	if err != nil {
+		cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if _, statErr := os.Lstat(path); os.IsNotExist(statErr) {
+			_ = os.Remove(path + ".json")
+		} else {
+			discardSlot(cleanup, s.Repo, path)
+		}
 		return false, err
 	}
-	if !registeredSlot(ctx, s.Repo, path) || !cleanSlot(ctx, path, s.SHA) {
-		return false, fmt.Errorf("checkout failed verification for %s", s.SHA)
-	}
+	s.Admin = slotAdmin(path)
 	s.Bytes = poolSize(path)
 	return exists, s.save(path)
 }
@@ -294,7 +360,10 @@ func trimWorktrees(root string) {
 				if _, err := os.Lstat(path); os.IsNotExist(err) {
 					_ = os.Remove(path + ".json")
 				} else {
-					discardSlot(ctx, s.Repo, path)
+					if !discardSlot(ctx, s.Repo, path) {
+						size += s.Bytes
+						kept[s.Repo] = true
+					}
 				}
 			} else {
 				kept[s.Repo] = true

@@ -525,9 +525,13 @@ func (a *App) attemptRow(d *prDetails, at *engine.AttemptView) {
 					a.attemptCacheDetails(d, attempt)
 					if p := attempt.Perf; p != nil && p.FS != nil {
 						f := p.FS
-						label := f.Effective
+						label := a.fsBackendSummary(f.Effective)
 						if f.Fallback != "" {
-							label = f.Requested + " → " + label + " (" + f.Fallback + ")"
+							reason := f.Fallback
+							if _, ok := catalog["pr.fsFallback."+reason]; ok {
+								reason = a.T("pr.fsFallback." + reason)
+							}
+							label = a.fsBackendSummary(f.Requested) + " → " + label + " (" + reason + ")"
 						}
 						if f.Reused {
 							label += " · " + a.T("pr.fsReused")

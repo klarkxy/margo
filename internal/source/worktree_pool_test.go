@@ -168,3 +168,66 @@ func TestSerialPoolReuse(t *testing.T) {
 	}
 	t.Logf("100 leases, %d adds in %s", adds, time.Since(start))
 }
+
+func TestPoolReclaimsOrphanAndInterruptedSlots(t *testing.T) {
+	store.IsolateUserDirsForTest(t)
+	dir := initRepo(t)
+	writeFile(t, dir, "tracked", "test")
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-m", "first")
+	root, err := poolRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sha := gitOutput(t, dir, "rev-parse", "HEAD")
+	interrupted := poolSlot{Repo: canonicalLockKey(dir), Slot: 0, SHA: sha, Used: time.Now()}
+	path := interrupted.path(root)
+	if err := interrupted.save(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	got, release, _, err := leaseWorktree(t.Context(), dir, sha, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	if got != path {
+		t.Fatalf("did not reclaim interrupted checkout %s", got)
+	}
+	old, ok := poolInfo(root, path)
+	if !ok || old.Admin == "" {
+		t.Fatal("no registration")
+	}
+	old.Used = time.Now().Add(-2 * poolTTL)
+	if err := old.save(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	trimWorktrees(root)
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("orphan still present")
+	}
+}
+
+func TestPoolDoesNotTouchUnownedDirectories(t *testing.T) {
+	store.IsolateUserDirsForTest(t)
+	root, err := poolRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := initRepo(t)
+	s := poolSlot{Repo: canonicalLockKey(dir), Used: time.Now().Add(-2 * poolTTL)}
+	path := s.path(root)
+	writeFile(t, path, "foreign", "keep")
+	if err := s.save(path); err != nil {
+		t.Fatal(err)
+	}
+	trimWorktrees(root)
+	if got, err := os.ReadFile(filepath.Join(path, "foreign")); err != nil || string(got) != "keep" {
+		t.Fatal("foreign directory changed")
+	}
+}
