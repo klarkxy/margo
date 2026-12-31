@@ -84,6 +84,7 @@ func verifyReply(ctx context.Context, c *gh.Client, login string, viewer int64, 
 		return fmt.Errorf("%w: missing or foreign review root", ErrInvalidTrigger)
 	}
 	valid := 0
+	var authCache recheckAuthCache
 	for _, t := range q.Triggers {
 		r := live[t.CommentID]
 		_, command := ParseRecheck(r.Body)
@@ -94,7 +95,7 @@ func verifyReply(ctx context.Context, c *gh.Client, login string, viewer int64, 
 			excluded[t.CommentID] = true
 			continue
 		}
-		allowed, err := c.CanRecheck(ctx, pr, r)
+		allowed, err := authCache.canRecheck(ctx, c, pr, r)
 		if err != nil {
 			return err
 		}

@@ -7,6 +7,8 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/klarkxy/margo/internal/gh"
@@ -14,7 +16,10 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
-const prQuarantineThreshold = 5
+const (
+	prQuarantineThreshold       = 5
+	defaultRecheckPRConcurrency = 4
+)
 
 var followupNow = time.Now
 
@@ -132,14 +137,14 @@ func QueueRechecksAt(ctx context.Context, st *state.Store, book *state.Book, c *
 	return QueueRechecksAtWithCommit(ctx, st, book, c, login, repo, idx, now, nil)
 }
 
-func cloneRechecks(src []Recheck) []Recheck {
-	if len(src) == 0 {
-		return nil
-	}
-	out := make([]Recheck, len(src))
-	for i, q := range src {
+func cloneRechecksForPR(src []Recheck, k state.PRKey) []Recheck {
+	var out []Recheck
+	for _, q := range src {
+		if q.PR != k {
+			continue
+		}
 		q.Triggers = slices.Clone(q.Triggers)
-		out[i] = q
+		out = append(out, q)
 	}
 	return out
 }
@@ -174,11 +179,12 @@ func findRetryTarget(b *Inbox, book *state.Book, k state.PRKey, thread Thread, t
 	return group, candidate, true
 }
 
-// QueueOptions configures local commit hooks for QueueRechecksWithOptions.
+// QueueOptions configures local commit hooks and concurrency for QueueRechecksWithOptions.
 type QueueOptions struct {
-	Commit      func(func() error) error
-	HeadSeq     func() uint64
-	ResolveHead func(k state.PRKey, fetchedHead string, beforeSeq uint64) string
+	Commit         func(func() error) error
+	HeadSeq        func() uint64
+	ResolveHead    func(k state.PRKey, fetchedHead string, beforeSeq uint64) string
+	MaxConcurrency int
 }
 
 // PendingCommandFindings returns finding IDs on k that already have a
@@ -305,30 +311,32 @@ func QueueRechecksWithOptions(ctx context.Context, st *state.Store, book *state.
 		auths            map[int64]rowAuth
 	}
 
-	sim := Inbox{Rechecks: cloneRechecks(b.Rechecks)}
-	var fetched []fetchedPR
-	for _, k := range prKeys {
+	type prFetchResult struct {
+		ok      bool
+		fetched fetchedPR
+		readErr error
+	}
+	type prJob struct {
+		idx int
+		key state.PRKey
+	}
+
+	var authCache recheckAuthCache
+	fetchPR := func(k state.PRKey) prFetchResult {
 		rows := pending[k]
-		if ctx.Err() != nil || c.ViewerID(login) != viewer {
-			return context.Canceled
-		}
-		if fail, ok := b.PRFailures[k.Number]; ok && now.Before(fail.NextTryAt) {
-			continue
-		}
 		var beforeSeq uint64
 		if opts.HeadSeq != nil {
 			beforeSeq = opts.HeadSeq()
 		}
 		pr, err := c.GetPR(ctx, k.Owner, k.Repo, k.Number)
 		if err != nil {
-			readErr = errors.Join(readErr, err)
-			continue
+			return prFetchResult{readErr: err}
 		}
 		if pr.State != "open" || !pr.Matches(k.Owner, k.Repo, k.Number) || pr.HeadSHA == "" {
 			if _, ok := b.PRFailures[k.Number]; ok {
-				fetched = append(fetched, fetchedPR{key: k, clearFailure: true})
+				return prFetchResult{ok: true, fetched: fetchedPR{key: k, clearFailure: true}}
 			}
-			continue
+			return prFetchResult{}
 		}
 		comments, err := c.ListPullComments(ctx, k.Owner, k.Repo, k.Number)
 		if err != nil {
@@ -338,14 +346,13 @@ func QueueRechecksWithOptions(ctx context.Context, st *state.Store, book *state.
 				fail.Code = gh.ReadErrorCode(err)
 				fail.LastAt = now
 				fail.NextTryAt = now.Add(prFailureBackoff(fail.Count))
-				fetched = append(fetched, fetchedPR{key: k, failure: &fail})
+				res := prFetchResult{ok: true, fetched: fetchedPR{key: k, failure: &fail}}
 				if fail.Count < prQuarantineThreshold {
-					readErr = errors.Join(readErr, err)
+					res.readErr = err
 				}
-			} else {
-				readErr = errors.Join(readErr, err)
+				return res
 			}
-			continue
+			return prFetchResult{readErr: err}
 		}
 		live := Build(book.PublishedPR(k), Snapshot{PR: pr, Monitored: true, ViewerID: viewer, Comments: comments})
 		current := make(map[int64]gh.PullComment, len(comments))
@@ -367,6 +374,8 @@ func QueueRechecksWithOptions(ctx context.Context, st *state.Store, book *state.
 			deleteIncomplete: make(map[int64]bool),
 			auths:            make(map[int64]rowAuth),
 		}
+		var localReadErr error
+		prSim := Inbox{Rechecks: cloneRechecksForPR(b.Rechecks, k)}
 		// Offset pagination can skip a live row after an earlier deletion. Share
 		// one probe per missing ID and retry from a fresh PR snapshot next poll.
 		deleted := make(map[int64]bool)
@@ -381,7 +390,7 @@ func QueueRechecksWithOptions(ctx context.Context, st *state.Store, book *state.
 					gone, err := c.PullCommentDeleted(ctx, k.FullName(), id)
 					deleted[id] = gone
 					if err != nil {
-						readErr = errors.Join(readErr, err)
+						localReadErr = errors.Join(localReadErr, err)
 					}
 				}
 				if deleted[id] {
@@ -407,29 +416,98 @@ func QueueRechecksWithOptions(ctx context.Context, st *state.Store, book *state.
 			var candidate Recheck
 			if thread.retryOnly() {
 				var eligible bool
-				group, candidate, eligible = findRetryTarget(&sim, book, k, thread, t)
+				group, candidate, eligible = findRetryTarget(&prSim, book, k, thread, t)
 				if !eligible {
 					continue
 				}
 			}
-			allowed, err := c.CanRecheck(ctx, pr, r)
+			allowed, err := authCache.canRecheck(ctx, c, pr, r)
 			if err != nil {
 				f.auths[row.ID] = rowAuth{err: true}
-				readErr = errors.Join(readErr, err)
+				localReadErr = errors.Join(localReadErr, err)
 				continue
 			}
 			f.auths[row.ID] = rowAuth{checked: true, allowed: allowed}
 			if allowed {
 				if thread.retryOnly() && group == nil {
-					sim.Rechecks = append(sim.Rechecks, candidate)
+					prSim.Rechecks = append(prSim.Rechecks, candidate)
 				} else if group != nil {
 					group.Triggers = append(group.Triggers, t)
 				} else {
-					sim.enqueue(thread, pr.HeadSHA, t)
+					prSim.enqueue(thread, pr.HeadSHA, t)
 				}
 			}
 		}
-		fetched = append(fetched, f)
+		return prFetchResult{ok: true, fetched: f, readErr: localReadErr}
+	}
+
+	results := make([]prFetchResult, len(prKeys))
+	if len(prKeys) > 0 {
+		if ctx.Err() != nil || c.ViewerID(login) != viewer {
+			return context.Canceled
+		}
+		jobs := make([]prJob, 0, len(prKeys))
+		for i, k := range prKeys {
+			if fail, ok := b.PRFailures[k.Number]; ok && now.Before(fail.NextTryAt) {
+				continue
+			}
+			jobs = append(jobs, prJob{idx: i, key: k})
+		}
+		maxConcurrency := opts.MaxConcurrency
+		if maxConcurrency <= 0 {
+			maxConcurrency = defaultRecheckPRConcurrency
+		}
+		workerCount := min(maxConcurrency, len(jobs))
+		if workerCount == 1 {
+			for _, job := range jobs {
+				if ctx.Err() != nil || c.ViewerID(login) != viewer {
+					return context.Canceled
+				}
+				if c.ReadBlockedUntil("core").After(now) {
+					break
+				}
+				results[job.idx] = fetchPR(job.key)
+			}
+		} else if workerCount > 1 {
+			var nextIdx atomic.Int64
+			var aborted atomic.Bool
+			var wg sync.WaitGroup
+			for range workerCount {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for {
+						if ctx.Err() != nil || c.ViewerID(login) != viewer {
+							aborted.Store(true)
+							return
+						}
+						if c.ReadBlockedUntil("core").After(now) {
+							return
+						}
+						j := int(nextIdx.Add(1) - 1)
+						if j >= len(jobs) {
+							return
+						}
+						job := jobs[j]
+						results[job.idx] = fetchPR(job.key)
+					}
+				}()
+			}
+			wg.Wait()
+			if aborted.Load() || ctx.Err() != nil || c.ViewerID(login) != viewer {
+				return context.Canceled
+			}
+		}
+	}
+
+	var fetched []fetchedPR
+	for i := range results {
+		if results[i].readErr != nil {
+			readErr = errors.Join(readErr, results[i].readErr)
+		}
+		if results[i].ok {
+			fetched = append(fetched, results[i].fetched)
+		}
 	}
 	if len(seenIDs) == 0 && len(pruneFailures) == 0 && len(fetched) == 0 {
 		return readErr
