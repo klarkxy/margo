@@ -9,6 +9,7 @@ import (
 
 	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/state"
+	"github.com/klarkxy/margo/internal/store"
 )
 
 func (e *Engine) publishSnapshot(readiness string) {
