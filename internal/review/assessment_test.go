@@ -88,6 +88,7 @@ func TestSurveyPlannerPropagatesAndCheckpointsAssessment(t *testing.T) {
 				return terminalEvents("", "1. Purpose\nIsolate auth.\n2. Facts\na.go:1\n3. Open questions\nLocking?"), nil
 			case strings.Contains(prompt, "plan the review"):
 				return terminalEvents("", `{
+					"decision_basis": {"path":"a.go","head_start":1},
 					"assessment": {
 						"verdict": "needs-decision",
 						"summary": "Verified credential isolation across `+"`a.go`"+` through `+"`d.go`"+`.",

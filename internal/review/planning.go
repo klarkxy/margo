@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/klarkxy/margo/internal/diff"
+	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -89,7 +90,8 @@ func (c *checkpointCoordinator) validatePlanningState(b reviewScaleBudget, revie
 	cp := &c.cp
 	badSurvey := cp.SurveyDone && incompleteSurvey(cp.SurveyText, false)
 	// Removing a duplicate would shift d:N keys, so never compact a saved plan in place.
-	if !badSurvey {
+	legacyDecision := cp.Assessment != nil && cp.Assessment.Verdict == finding.AssessmentNeedsDecision && !cp.DecisionChecked
+	if !badSurvey && !legacyDecision {
 		if distinct, err := checkedDirections(b, cp.Directions, reviewed); err == nil && len(distinct) == len(cp.Directions) {
 			cp.Directions = distinct
 			c.mu.Unlock()
@@ -106,6 +108,7 @@ func (c *checkpointCoordinator) validatePlanningState(b reviewScaleBudget, revie
 		cp.RecheckDone, cp.Rechecks, cp.RecheckReport = false, nil, nil
 	}
 	cp.Directions, cp.Assessment, cp.PlannerReport = nil, nil, nil
+	cp.DecisionChecked = false
 	cp.PlannerCold, cp.PlannerPrefixInput, cp.PlannerFullHistory = false, 0, nil
 	clear(cp.CompletedReviewers)
 	delete(cp.InProgressAgents, "planner")
