@@ -147,13 +147,17 @@ A `too_large` attempt ID stays ineligible for `margo jobs retry` after a new com
 
 With a global limit of 100, an owner limit of 500 and a repository limit of 5000, clearing the repository override restores 500. Clearing the owner limit as well restores 100.
 
-`inline_min_severity` sets the lowest severity that still gets an inline review comment: `critical`, `error`, `warning` or `info`. The default is `warning`, so `info` findings go into a collapsible `<details>` block in the review summary instead of inline comments and notifications; `info` restores the previous behavior where every finding is an inline comment. Repository settings override owner settings, which override global defaults. `margo config explain --repo` reports the value and its source. The verdict still counts every finding, while local drafts, the tray detail view and `margo drafts preview` mark findings that will be folded. A published review keeps the threshold that was active when it was posted, so changing the setting later leaves existing history and reconciliation previews unchanged.
+Set `inline_min_severity` to `none` to put all publishable findings, including critical ones, in a single review body per run. No inline threads are created for `/margo recheck`.
+
+`inline_min_severity` sets the lowest severity that still gets an inline review comment: `critical`, `error`, `warning`, `info` or `none`. The default is `warning`, so `info` findings go into a collapsible `<details>` block in the review summary instead of inline comments and notifications; `info` restores the previous behavior where every finding is an inline comment. Repository settings override owner settings, which override global defaults. `margo config explain --repo` reports the value and its source. The verdict still counts every finding, while local drafts, the tray detail view and `margo drafts preview` mark findings that will be folded. A published review keeps the threshold that was active when it was posted, so changing the setting later leaves existing history and reconciliation previews unchanged.
 
 In **Global settings → Publishing**, set **Minimum inline severity**. To override it, select the owner or repository in **Repositories** and open **Model and review options**.
 
 ```sh
 # Fold warning and info findings for one noisy repository
 margo repos set my-org/service --inline-min-severity error
+
+margo repos set my-org/service --inline-min-severity none
 
 # Restore inheritance for this repository
 margo repos set my-org/service --inline-min-severity default

@@ -8,6 +8,38 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
+func TestSummaryOnlyPublication(t *testing.T) {
+	for lang, title := range map[string]string{"en": "5 review findings", "zh": "5 条审查意见", "ja": "5 件のレビュー指摘"} {
+		d := foldedDraft(lang)
+		d.Findings[0].Severity = finding.SeverityCritical
+		d.Findings[1].Severity = ""
+		verdict := Verdict(d, nil)
+		d.InlineMinSeverity = store.InlineMinSeverityNone
+		rec := &localizedReviewRecorder{}
+		if _, err := PublishGitHubReview(t.Context(), rec, PublishOptions{Draft: d, BatchSize: 1}); err != nil {
+			t.Fatal(err)
+		}
+		if len(rec.requests) != 1 || len(rec.requests[0].Comments) != 0 {
+			t.Fatalf("wanted one body-only review: %+v", rec.requests)
+		}
+		body := rec.requests[0].Body
+		if !strings.Contains(body, "<summary>"+title+"</summary>") || !strings.Contains(body, "Review: "+verdict) ||
+			!strings.Contains(body, "x.go#L10") || !strings.Contains(DraftPreview(d, nil, nil), body) {
+			t.Fatalf("unexpected summary or preview for %s: %s", lang, body)
+		}
+		for _, f := range d.Findings {
+			if InlineFinding(d, f) || strings.Count(body, `"id":"`+f.ID+`"`) != 1 {
+				t.Fatalf("expected %s once in summary: %s", f.ID, body)
+			}
+		}
+		d.Posted = &store.PostRecord{InlineMinSeverity: d.InlineMinSeverity}
+		d.InlineMinSeverity = store.InlineMinSeverityInfo
+		if InlineFinding(d, d.Findings[0]) {
+			t.Fatal("published summary lost its snapshot")
+		}
+	}
+}
+
 func TestGitHubReviewInlineMinSeverityErrorFoldsWarningAndInfo(t *testing.T) {
 	d := foldedDraft("en")
 	d.InlineMinSeverity = store.InlineMinSeverityError
@@ -149,5 +181,28 @@ func TestGitHubReviewLegacyMediumSnapshotKeepsLegacyLowFoldedAndCanonicalPreview
 	}
 	if !strings.Contains(preview, "- finv: investigate [error] z.go:30 legacy investigate") {
 		t.Fatalf("preview not-posted investigate did not canonicalize legacy severity:\n%s", preview)
+	}
+}
+
+func TestSummaryOnlyPreservesEveryFindingOnOverflow(t *testing.T) {
+	d := foldedDraft("en")
+	d.InlineMinSeverity = store.InlineMinSeverityNone
+	d.Findings[0].Scenario = strings.Repeat("文", 70000)
+	ids := map[string]int64{d.Findings[0].ID: 101}
+	rec := &localizedReviewRecorder{}
+	if _, err := PublishGitHubReview(t.Context(), rec, PublishOptions{Draft: d, CommentIDs: ids, BodySuffix: PublishMarker("test")}); err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.requests) != 1 || len(rec.requests[0].Comments) != 0 || len(PreviouslyPosted(d, ids)) != 0 {
+		t.Fatal("unexpected inline or skipped findings")
+	}
+	body := rec.requests[0].Body
+	if len([]rune(body)) > maxGitHubReviewBodyRunes || !strings.HasSuffix(body, PublishMarker("test")) {
+		t.Fatal("invalid published body")
+	}
+	for _, f := range d.Findings {
+		if strings.Count(body, findingMetadata(f)) != 1 || !strings.Contains(body, f.Title) {
+			t.Fatalf("missing %s", f.ID)
+		}
 	}
 }

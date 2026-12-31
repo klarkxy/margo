@@ -147,13 +147,17 @@ margo config explain --repo my-org/service
 
 例如全局上限为 100 行，组织为 500 行，仓库为 5000 行。清除单仓覆盖后回到 500 行，再清除组织上限后回到 100 行。
 
-`inline_min_severity` 设置仍会发行内评论的最低严重程度，取值为 `critical`、`error`、`warning` 或 `info`，默认 `warning`：低于门槛的 `info` 意见不再产生行内评论和通知，而是统一放进评审总结里的 `<details>` 折叠区块；设为 `info` 可恢复所有意见都发行内评论的行为。按仓库、用户或组织、全局的顺序取值，`margo config explain --repo` 会显示生效值及其来源。评审结论仍会计入全部意见；本地草稿、托盘详情和 `margo drafts preview` 会标明哪些意见将放入折叠区块。已发布的审查会保留发布当时生效的门槛，之后修改配置不会改变历史记录的展示与对账预览。
+将 `inline_min_severity` 设为 `none` 时，每次审查只发布一条总结，包含严重问题在内的所有可发布意见都会收入正文。由于没有新建行内线程，这些意见无法通过 `/margo recheck` 单独复核。
+
+`inline_min_severity` 设置仍会发行内评论的最低严重程度，取值为 `critical`、`error`、`warning`、`info` 或 `none`，默认 `warning`：低于门槛的 `info` 意见不再产生行内评论和通知，而是统一放进评审总结里的 `<details>` 折叠区块；设为 `info` 可恢复所有意见都发行内评论的行为。按仓库、用户或组织、全局的顺序取值，`margo config explain --repo` 会显示生效值及其来源。评审结论仍会计入全部意见；本地草稿、托盘详情和 `margo drafts preview` 会标明哪些意见将放入折叠区块。已发布的审查会保留发布当时生效的门槛，之后修改配置不会改变历史记录的展示与对账预览。
 
 在 **全局设置 → 发布方式** 设置 **行内评论最低级别**。如需单独设置，在 **仓库** 选择用户、组织或仓库，展开 **模型与审查方式**。
 
 ```sh
 # 对噪音较多的仓库，把 warning 与 info 意见都收入折叠区块
 margo repos set my-org/service --inline-min-severity error
+
+margo repos set my-org/service --inline-min-severity none
 
 # 恢复该仓库的继承设置
 margo repos set my-org/service --inline-min-severity default

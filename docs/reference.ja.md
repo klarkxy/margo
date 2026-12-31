@@ -151,7 +151,9 @@ margo config explain --repo my-org/service
 
 全体が 100 行、所有者が 500 行、リポジトリが 5000 行の場合、リポジトリ設定の解除で 500 行に戻り、所有者の上限も解除すると 100 行に戻ります。
 
-`inline_min_severity` は、インラインコメントとして投稿する指摘の最低重大度です。`critical`、`error`、`warning`、`info` を指定できます。既定値は `warning` です。その場合、`info` の指摘は別々のインラインコメントや通知ではなく、レビュー要約の折りたたみ可能な `<details>` 欄に入ります。`info` に設定すると、すべての指摘をインラインにする従来の動作に戻せます。リポジトリ、所有者、全体の順で優先され、その値と出所は `margo config explain --repo` で確認できます。
+`inline_min_severity` を `none` にすると、重大な指摘を含む投稿対象の全件を、レビューごとに一つの要約にまとめます。インラインスレッドが作成されないため、個別の `/margo recheck` は使えません。
+
+`inline_min_severity` は、インラインコメントとして投稿する指摘の最低重大度です。`critical`、`error`、`warning`、`info`、`none` を指定できます。既定値は `warning` です。その場合、`info` の指摘は別々のインラインコメントや通知ではなく、レビュー要約の折りたたみ可能な `<details>` 欄に入ります。`info` に設定すると、すべての指摘をインラインにする従来の動作に戻せます。リポジトリ、所有者、全体の順で優先され、その値と出所は `margo config explain --repo` で確認できます。
 
 レビューの判定にはすべての指摘が引き続き反映されます。ローカルの下書き、トレイの詳細画面、`margo drafts preview` では、折りたたみ欄に入る指摘が表示で区別されます。投稿済みのレビューには投稿時点のしきい値が保持されるため、後で設定を変えても既存の履歴や投稿結果の照合用プレビューは変わりません。
 
@@ -160,6 +162,8 @@ margo config explain --repo my-org/service
 ```sh
 # 指摘の多いリポジトリで warning と info の指摘を要約の折りたたみ欄にまとめる
 margo repos set my-org/service --inline-min-severity error
+
+margo repos set my-org/service --inline-min-severity none
 
 # リポジトリの設定を継承に戻す
 margo repos set my-org/service --inline-min-severity default

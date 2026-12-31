@@ -30,6 +30,7 @@ func TestWorkbenchShotsInlineSettings(t *testing.T) {
 		}{{"zh", 1164, 721}, {"en", 800, 560}, {"ja", 800, 560}} {
 			t.Run(theme+"-"+tc.lang, func(t *testing.T) {
 				f := sampleClient()
+				f.config.Config.InlineMinSeverity = store.InlineMinSeverityNone
 				f.config.Config.Watch.MaxJobs = 2
 				f.config.Config.Routes = append(f.config.Config.Routes, store.DefaultRoutes()...)
 				a := newTestApp(f)
@@ -73,6 +74,9 @@ func TestWorkbenchShotsInlineSettings(t *testing.T) {
 					jump("models")
 					shot("model")
 					jump("post")
+					if !tt.HasText(a.T("field.summaryOnly")) {
+						t.Fatalf("summary-only setting missing: %v", tt.Texts())
+					}
 					shot("post")
 					jump("github")
 					shot("github")
