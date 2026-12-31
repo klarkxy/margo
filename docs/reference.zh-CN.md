@@ -195,7 +195,7 @@ Margo 将新增行和删除行相加，单个文件的变更超过 3,000 行时�
 - **授权范围**：仅允许人工 GitHub 账号（`type == "User"`）中的当前 PR 作者，或经核实拥有仓库 `maintain` / `admin` 权限的协作者触发 `/margo recheck`。机器人账号、Margo 自身回执、未授权用户及权限无法核实的请求都会被忽略。回复正文仅作为不可信调查线索，不会改变权限或发布设置。
 - **轮询、预算与关闭开关**：回复发现仅针对存在活跃本地行内线程的受监控仓库，每 5 分钟通过仓库级增量接口（`GET /repos/{owner}/{repo}/pulls/comments`，空窗口复用条件请求 `ETag`）在低优先级读取队列中轮询，不挤占正常审查读取并在暂停时停止。普通回复不触发任何模型调用。明确的 `/margo recheck` 请求仅运行目标单条 `Recheck` 阶段（不重跑 Survey、Planner 或全量 Reviewer），会合并短时间内的同线程请求并忽略已处理命令的编辑，且与自动审查共享并发、每小时/每日次数上限（`watch.limits.per_hour`、`watch.limits.per_day`）及每日 token 预算（`watch.limits.tokens_per_day`、`repos[].tokens_per_day`）。在 `config.json` 中设置 `{"watch":{"followup":false}}`（可通过 `margo config explain` 查看）即可关闭跟进轮询与命令触发，同时完整保留原有新提交审查与本地历史。
 - **发布行为**：单条复核只更新目标意见（带核验提交短 SHA 与代码/测试证据的 `rebutted`、`resolved`、`open` 或 `unclear`），保留其他阻塞项与整单审查基线不变。回复沿用当前生效的自动发布策略（匹配的 `routes[].auto_post`，其次是 `repos[].auto_post`，最后是全局 `watch.auto_post`）、发布身份和审查语言，并在执行前与发布前复核 PR 状态、`HEAD`、身份、权限和线程是否关闭。关闭自动发布或原线程已被人工关闭时，结果保留为本地待确认回复草稿（支持 `margo drafts preview`、`margo post`、`margo discard`），Margo 不会自动关闭或重开 GitHub 线程。复用发布意图与标记在超时或重启后先对账再决定，确保每次请求至多发出一条回复。
-- **需求讨论上下文**：PR 审查会合并 GitHub 正式关联的关闭 Issue 与 PR 描述中的同仓库引用，生成有界需求目录，并通过只读工具 `read_discussion` 按需分页检索授权范围内的关联 Issue 与当前 PR 讨论。
+- **需求讨论上下文**：PR 审查会合并 GitHub 正式关联的关闭 Issue 与 PR 描述中的同仓库引用，生成有界需求目录，并通过只读工具 `read_discussion` 按需分页检索授权范围内的关联 Issue 与当前 PR 讨论。正文预算为 8,000 个字符，优先用于关闭关联和需求引用，余量由普通提及的 Issue 共享。相关 PR 正文仍按需读取。目录省略正文不代表读取失败。
 
 ## 审查时限与重试
 
