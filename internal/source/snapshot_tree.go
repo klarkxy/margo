@@ -1,7 +1,6 @@
 package source
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -129,29 +128,21 @@ func (c *snapshotCache) importTree(ctx context.Context, ancestor, sha, branch st
 	if c.preferGitForAssets && tooManyAssets(changes) {
 		return errAssetImport
 	}
-	var ids bytes.Buffer
+	var specs []string
 	for _, ch := range changes {
 		if ch.oid != "" {
-			ids.WriteString(ch.oid)
-			ids.WriteByte('\n')
+			specs = append(specs, ch.oid)
 		}
 	}
-	cmd, err := catFileBatchCommand(ctx, c.dir)
+	batch, err := gitx.OpenBatch(ctx, c.dir, specs, gitx.BatchOptions{Command: catFileBatchCommand})
 	if err != nil {
 		return err
 	}
-	cmd.Stdin = &ids
-	mp, stdout, done, err := perf.StartStdoutPipe(ctx, cmd)
-	if err != nil {
-		return err
-	}
-	defer done()
-	applyErr := c.applyChanges(ctx, branch, sha, changes, bufio.NewReader(stdout))
+	defer batch.Abort()
+	applyErr := c.applyChanges(ctx, branch, sha, changes, batch)
 	if applyErr != nil {
 		ctxErr := ctx.Err()
-		_ = mp.Terminate()
-		_ = stdout.Close()
-		_ = mp.Wait()
+		_ = batch.Abort()
 		if ctxErr != nil {
 			var opErr *layerfs.OpError
 			if errors.As(applyErr, &opErr) {
@@ -165,7 +156,7 @@ func (c *snapshotCache) importTree(ctx context.Context, ancestor, sha, branch st
 		}
 		return applyErr
 	}
-	waitErr := mp.Wait()
+	waitErr := batch.Close()
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		var src layerfs.TimeoutSource
 		if errors.Is(ctxErr, context.DeadlineExceeded) {
@@ -176,7 +167,7 @@ func (c *snapshotCache) importTree(ctx context.Context, ancestor, sha, branch st
 	return waitErr
 }
 
-func (c *snapshotCache) applyChanges(ctx context.Context, branch, sha string, changes []treeChange, r *bufio.Reader) error {
+func (c *snapshotCache) applyChanges(ctx context.Context, branch, sha string, changes []treeChange, br *gitx.BatchReader) error {
 	message := "sync " + sha[:12]
 	var batch bytes.Buffer
 	count := 0
@@ -197,26 +188,29 @@ func (c *snapshotCache) applyChanges(ctx context.Context, branch, sha string, ch
 		op := map[string]string{"op": "rm", "path": ch.path}
 		var blob []byte
 		if ch.oid != "" {
-			header, err := r.ReadString('\n')
+			entry, err := br.Next()
 			if err != nil {
+				if errors.Is(err, gitx.ErrBatchHeader) {
+					return errors.New("invalid cat-file blob header")
+				}
 				return err
 			}
-			fields := strings.Fields(header)
-			if len(fields) != 3 || fields[0] != ch.oid || fields[1] != "blob" {
+			if entry.Status != gitx.BatchFound || entry.OID != ch.oid || entry.Type != "blob" {
 				return errors.New("invalid cat-file blob header")
 			}
-			size, err := strconv.Atoi(fields[2])
-			if err != nil || size < 0 || size > maxApplyBytes {
-				return fmt.Errorf("unsupported LayerFS blob size %s", fields[2])
+			if entry.Size > maxApplyBytes {
+				return fmt.Errorf("unsupported LayerFS blob size %d", entry.Size)
 			}
-			data := make([]byte, size+1)
-			if _, err := io.ReadFull(r, data); err != nil {
+			blob = make([]byte, entry.Size)
+			if _, err := io.ReadFull(entry.Body, blob); err != nil {
 				return err
 			}
-			if data[size] != '\n' {
-				return errors.New("invalid cat-file blob delimiter")
+			if err := br.FinishEntry(); err != nil {
+				if errors.Is(err, gitx.ErrBatchDelimiter) {
+					return errors.New("invalid cat-file blob delimiter")
+				}
+				return err
 			}
-			blob = data[:size]
 			op["op"] = "write"
 			op["content"] = string(blob)
 		}

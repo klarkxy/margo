@@ -71,7 +71,19 @@ func repoAutoPostMap(cfg store.Config) map[string]string {
 	return rules
 }
 
+func forkScopeChanged(a, b store.Config) bool {
+	for _, name := range watch.WatchedOwners(b) {
+		if watch.IncludeForks(a, name) != watch.IncludeForks(b, name) {
+			return true
+		}
+	}
+	return false
+}
+
 func watchScopeChanged(a, b store.Config) bool {
+	if forkScopeChanged(a, b) {
+		return true
+	}
 	return a.Watch.IncludeForks != b.Watch.IncludeForks || !maps.EqualFunc(ownerKeys(a), ownerKeys(b), strings.EqualFold) || !maps.Equal(scopeRules(a), scopeRules(b)) || !strings.EqualFold(a.GitHub.User, b.GitHub.User)
 }
 
@@ -143,7 +155,7 @@ func (s *Snapshot) PreviewWatch(next store.Config, revision string) (WatchPrevie
 	if !maps.Equal(a, b) {
 		p.PolicyChanges = append(p.PolicyChanges, "repos")
 	}
-	if old.Watch.IncludeForks != next.Watch.IncludeForks {
+	if old.Watch.IncludeForks != next.Watch.IncludeForks || forkScopeChanged(old, next) {
 		p.PolicyChanges = append(p.PolicyChanges, "watch.include_forks")
 	}
 	if old.Watch.AutoPost != next.Watch.AutoPost {
@@ -249,32 +261,39 @@ func (s *Snapshot) PreviewWatch(next store.Config, revision string) (WatchPrevie
 		// subsequent action rule whose conditions are not definitively false.
 		decided := false
 		blockedUnknown := false
-		for i, r := range nextRoutes {
+		for i, r := range store.EffectiveRoutesFor(next, pr.Repo) {
 			if r.Action == "" {
 				continue
+			}
+			// A scoped fallback contributes to repository totals only. It
+			// can replace the last default or be appended after all rules.
+			var local WatchRuleHit
+			hit := &local
+			if i < len(nextRoutes) && store.EqualRouteConfig(nextRoutes[i], r) {
+				hit = &p.RuleHits[i]
 			}
 			st := store.MatchRouteConditionsState(r, ctx)
 			if !blockedUnknown {
 				switch st {
 				case store.RouteMatchYes:
-					p.RuleHits[i].OpenPRs++
+					hit.OpenPRs++
 					if r.Action == store.RouteActionReview {
-						p.RuleHits[i].Review++
+						hit.Review++
 						rp.ReviewPRs++
 					} else if r.Action == store.RouteActionSkip {
-						p.RuleHits[i].Skip++
+						hit.Skip++
 						rp.SkipPRs++
 					}
 					decided = true
 				case store.RouteMatchIdentityUnknown, store.RouteMatchReviewersUnknown:
-					p.RuleHits[i].UnknownPRs++
+					hit.UnknownPRs++
 					blockedUnknown = true
 				}
 				if decided {
 					break
 				}
 			} else if st != store.RouteMatchNo {
-				p.RuleHits[i].UnknownPRs++
+				hit.UnknownPRs++
 			}
 		}
 		if !decided {

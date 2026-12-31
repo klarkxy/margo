@@ -2043,6 +2043,10 @@ func TestReplyResolveReviewHeadNeverDowngrades(t *testing.T) {
 			case "/repos/o/r/pulls/7/comments":
 				fmt.Fprintf(w, `[{"id":100,"pull_request_review_id":7,"user":{"id":9}},%s]`, r7)
 			case "/repos/o/r/pulls/8":
+				select {
+				case <-releasePR7:
+				case <-r.Context().Done():
+				}
 				fmt.Fprintf(w, `{"number":8,"state":"open","user":{"id":42,"login":"alice"},"base":{"repo":{"full_name":"o/r"}},"head":{"sha":%q}}`, pr8ServerHead.Load().(string))
 			case "/repos/o/r/pulls/8/comments":
 				fmt.Fprintf(w, `[{"id":200,"pull_request_review_id":8,"user":{"id":9}},%s]`, r8)

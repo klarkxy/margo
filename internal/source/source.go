@@ -1,7 +1,6 @@
 package source
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/hex"
@@ -1318,65 +1317,69 @@ func loadRules(ctx context.Context, dir, base string) ([]RuleFile, error) {
 }
 
 func batchReadBlobs(ctx context.Context, dir, rev string, paths []string) ([]RuleFile, int, error) {
-	cmd, err := gitx.Command(ctx, dir, "cat-file", "--batch")
+	specs := make([]string, len(paths))
+	for i, p := range paths {
+		specs[i] = rev + ":" + p
+	}
+	batch, err := gitx.OpenBatch(ctx, dir, specs, gitx.BatchOptions{})
 	if err != nil {
 		return nil, 0, err
 	}
-	var stdin bytes.Buffer
-	for _, p := range paths {
-		stdin.WriteString(rev)
-		stdin.WriteByte(':')
-		stdin.WriteString(p)
-		stdin.WriteByte('\n')
+	defer batch.Abort()
+
+	rules, consumed, parseErr := readBatchBlobs(batch, paths)
+	if parseErr != nil {
+		if errors.Is(parseErr, io.EOF) || errors.Is(parseErr, io.ErrUnexpectedEOF) {
+			if closeErr := batch.Close(); closeErr != nil {
+				if stderr := batch.Stderr(); stderr != "" {
+					return rules, consumed, fmt.Errorf("%w: %s", closeErr, stderr)
+				}
+				return rules, consumed, closeErr
+			}
+			if stderr := batch.Stderr(); stderr != "" {
+				return rules, consumed, fmt.Errorf("%w: %s", parseErr, stderr)
+			}
+		}
+		_ = batch.Abort()
+		return rules, consumed, parseErr
 	}
-	cmd.Stdin = &stdin
-	var stdout bytes.Buffer
-	cmd.Stdout = &stdout
-	runErr := perf.Run(ctx, cmd)
-	rules, consumed, parseErr := parseBatchBlobs(&stdout, paths)
-	if runErr != nil {
-		return rules, consumed, runErr
+	if err := batch.Close(); err != nil {
+		if stderr := batch.Stderr(); stderr != "" {
+			return rules, consumed, fmt.Errorf("%w: %s", err, stderr)
+		}
+		return rules, consumed, err
 	}
-	return rules, consumed, parseErr
+	return rules, consumed, nil
 }
 
 func parseBatchBlobs(rd io.Reader, paths []string) ([]RuleFile, int, error) {
-	r := bufio.NewReader(rd)
+	return readBatchBlobs(gitx.NewBatchStream(rd), paths)
+}
+
+func readBatchBlobs(batch *gitx.BatchReader, paths []string) ([]RuleFile, int, error) {
 	rules := make([]RuleFile, 0, len(paths))
 	for i, p := range paths {
-		header, err := r.ReadString('\n')
+		entry, err := batch.Next()
 		if err != nil {
 			return rules, i, fmt.Errorf("cat-file header for %s: %w", p, err)
 		}
-		header = strings.TrimRight(header, "\r\n")
-		if strings.HasSuffix(header, " missing") || strings.HasSuffix(header, " ambiguous") {
+		if entry.Status != gitx.BatchFound {
 			continue
 		}
-		fields := strings.Fields(header)
-		if len(fields) != 3 {
-			return rules, i, fmt.Errorf("unexpected cat-file header %q for %s", header, p)
-		}
-		size, err := strconv.Atoi(fields[2])
-		if err != nil || size < 0 {
-			return rules, i, fmt.Errorf("invalid cat-file size %q for %s", fields[2], p)
-		}
-		if size > MaxRuleFileBytes {
-			if _, err := io.CopyN(io.Discard, r, int64(size)); err != nil {
+		if entry.Size > MaxRuleFileBytes {
+			if err := batch.FinishEntry(); err != nil {
 				return rules, i, fmt.Errorf("short cat-file payload for %s: %w", p, err)
 			}
-			if b, err := r.ReadByte(); err != nil || b != '\n' {
-				return rules, i, fmt.Errorf("missing cat-file trailing newline for %s", p)
-			}
 			continue
 		}
-		buf := make([]byte, size)
-		if _, err := io.ReadFull(r, buf); err != nil {
+		buf := make([]byte, entry.Size)
+		if _, err := io.ReadFull(entry.Body, buf); err != nil {
 			return rules, i, fmt.Errorf("short cat-file payload for %s: %w", p, err)
 		}
-		if b, err := r.ReadByte(); err != nil || b != '\n' {
-			return rules, i, fmt.Errorf("missing cat-file trailing newline for %s", p)
+		if err := batch.FinishEntry(); err != nil {
+			return rules, i, fmt.Errorf("missing cat-file trailing newline for %s: %w", p, err)
 		}
-		if fields[1] == "blob" {
+		if entry.Type == "blob" {
 			rules = append(rules, RuleFile{Path: p, Content: string(buf)})
 		}
 	}

@@ -101,6 +101,7 @@ const (
 	PageAssistant Page = "/assistant"
 	PageHistory   Page = "/history"
 	PageRepos     Page = "/repos"
+	PageRules     Page = "/rules"
 	PageUsage     Page = "/usage"
 	PageSettings  Page = "/settings"
 )
@@ -156,6 +157,7 @@ type App struct {
 	prs       prsPage
 	assistant assistantPage
 	repos     reposPage
+	rulesTab  rulesTab
 	usage     usagePage
 	settings  settingsPage
 	models    modelsState
@@ -568,7 +570,6 @@ func (a *App) openPR(repo string, number int) {
 
 // navigate switches the sidebar page. UI thread only.
 func (a *App) navigate(p Page) {
-	a.assistant.drawer = false
 	a.closeWorkerStream()
 	a.invalidateTargets()
 	a.frameHints.live = false
@@ -645,7 +646,7 @@ func (a *App) toaster() {
 }
 
 func (a *App) HasUnsavedInput() bool {
-	return a.cfg.dirty() || a.settings.intent != "" || a.assistant.input != "" || a.models.provider.secret != "" || a.settings.github.token != "" ||
+	return a.cfg.dirty() || a.assistant.input != "" || a.models.provider.secret != "" || a.settings.github.token != "" ||
 		a.models.poolOpen || a.models.individualOpen || a.models.provider.edit || a.repos.rule.edit || a.repos.rule.person ||
 		a.repos.adding && a.repos.name != "" || a.repos.discovery || a.prs.manual.open && (a.prs.manual.repo != "" || a.prs.manual.number != "")
 }

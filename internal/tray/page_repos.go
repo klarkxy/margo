@@ -25,6 +25,7 @@ const (
 )
 
 type reposPage struct {
+	editorRev                 string
 	inviteIdentity            string
 	inviteVersion             string
 	tab, filter               int
@@ -32,12 +33,12 @@ type reposPage struct {
 	table                     sortedTable
 	split                     float32
 	discovery, adding, invite bool
-	owners                    []string
+	collapsed                 map[string]bool
 	name                      string
 	inviteRepo                string
-	editorRev                 string
-	rule                      ruleEditor
-	reviewOpen, limitsOpen    bool
+
+	rule                   ruleEditor
+	reviewOpen, limitsOpen bool
 }
 
 type repositoryRow struct {
@@ -45,6 +46,8 @@ type repositoryRow struct {
 	tokens            int64
 	overrides, status string
 	problem, watched  bool
+	group             bool
+	children          int
 }
 
 func (a *App) reposView() {
@@ -60,103 +63,55 @@ func (a *App) reposView() {
 }
 
 func (a *App) reposLoadedView(p *reposPage) {
-	tabNames := []string{a.T("repo.list"), a.T("rule.test")}
-	tabSig := bindValue(a, func() string {
-		if p.tab == 1 {
-			return tabNames[1]
-		}
-		return tabNames[0]
-	})
-
 	pageHeader(a.T("nav.repos"), func() {
-		ui.Show(func() bool { a.watch(); return p.tab == 0 }, func() {
-			ui.Show(func() bool {
-				a.watch()
-				return p.selected == "" && a.snap.Status.Assistant && a.snap.Status.AssistantDrafts
-			}, func() {
-				actionButton(a.T("repo.askAssistant"), func() {
-					a.openAssistant(a.T("asst.prefillRepos"))
-				}).Disabled(func() bool { a.watch(); return !a.snap.Online })
-			})
-		}, func() {
-			a.askButton(a.T("repo.askAssistant"), func() { a.openAssistant("") })
-			actionButton(a.T("rule.preview"), func() {
-				a.previewRules()
-			}).Disabled(func() bool {
-				a.watch()
-				return a.isBusy("rule.preview") || !a.configReady()
-			})
-		})
-		actionButton(a.T("repo.rules"), func() { a.jumpSettings("rules") })
+		primaryButton(a.T("repo.add"), func() { p.name = ""; p.adding = true; a.bump() }).Disabled(func() bool { a.watch(); return !a.configReady() })
 	})
-
-	// Tabs pad their labels by sp3; the inset lines them up with the title.
-	ui.Row().Style(fillW, s.Padding(0, sp5, sp3, sp5-sp3)).Children(func() {
-		navigation.UnderlineTabs(a.T("nav.repos"), tabNames, tabSig).OnChange(func() {
-			if tabSig.Peek() == tabNames[1] {
-				p.tab = 1
-			} else {
-				p.tab = 0
-			}
-			a.bump()
-		})
-	})
-
 	size := ui.Current().Size()
-	ui.DynamicOn(func() int {
-		a.watch()
-		return p.tab
-	}, func(tab int) {
-		if tab == 1 {
-			a.rulesView()
-			return
-		}
-		ui.Column().Style(fillW, growV).Children(func() {
-			ui.Show(func() bool { a.watch(); return a.snap.InventoryErr != nil }, func() {
-				ui.Dynamic(func() {
-					a.watch()
-					if a.snap.InventoryErr != nil {
-						banner(toneWarning, firstLine(errText(a.snap.InventoryErr)), "", nil)
-					}
-				})
-			})
-			a.repoToolbar()
-			ui.DynamicOn(func() string {
+	ui.Column().Style(fillW, growV).Children(func() {
+		ui.Show(func() bool { a.watch(); return a.snap.InventoryErr != nil }, func() {
+			ui.Dynamic(func() {
 				a.watch()
-				if p.selected == "" {
-					return "table"
-				}
-				if size.Get().Width < 1010 {
-					return "detail"
-				}
-				return "split"
-			}, func(mode string) {
-				switch mode {
-				case "table":
-					a.repoTable(false)
-				case "detail":
-					a.repoDetail()
-				default:
-					if p.split == 0 {
-						p.split = 370
-					}
-					splitSig := bindSignal(a, &p.split)
-					ui.Split(splitSig, func() { a.repoTable(true) }, func() { a.repoDetail() }).
-						Reset(370).
-						Limits(ui.SplitLimits{FirstMin: 280, SecondMin: 490}).
-						Style(growV, fillW).
-						OnChange(func() {
-							p.split = splitSig.Peek()
-						})
+				if a.snap.InventoryErr != nil {
+					banner(toneWarning, firstLine(errText(a.snap.InventoryErr)), "", nil)
 				}
 			})
-			a.invitationDialog()
 		})
+		a.repoToolbar()
+		ui.DynamicOn(func() string {
+			a.watch()
+			if p.selected == "" {
+				return "table"
+			}
+			if size.Get().Width < 1010 {
+				return "detail"
+			}
+			return "split"
+		}, func(mode string) {
+			switch mode {
+			case "table":
+				a.repoTable(false)
+			case "detail":
+				a.repoDetail()
+			default:
+				if p.split == 0 {
+					p.split = 370
+				}
+				splitSig := bindSignal(a, &p.split)
+				ui.Split(splitSig, func() { a.repoTable(true) }, func() { a.repoDetail() }).
+					Reset(370).
+					Limits(ui.SplitLimits{FirstMin: 280, SecondMin: 490}).
+					Style(growV, fillW).
+					OnChange(func() {
+						p.split = splitSig.Peek()
+					})
+			}
+		})
+		a.invitationDialog()
+		a.addWatchDialog()
 	})
 }
 
 func (a *App) repoToolbar() {
-	p := &a.repos
 	cfg := &a.cfg.work
 	size := ui.Current().Size()
 	ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Center), s.Padding(0, sp5, sp3, sp5)).Children(func() {
@@ -169,9 +124,6 @@ func (a *App) repoToolbar() {
 			return a.Tf("repo.discovery", names)
 		}
 		muted(discoveryLabel).Style(grow1, s.SingleLine(true)).Tooltip(discoveryLabel)
-		ui.Show(func() bool { a.watch(); return len(cfg.Routes) > 0 }, func() {
-			muted(func() string { a.watch(); return a.Tf("repo.ruleCount", len(cfg.Routes)) }).Style(s.SingleLine(true))
-		})
 		ui.Show(func() bool {
 			a.watch()
 			return a.snap.Inventory.LastFullCoverageAt != nil && size.Get().Width >= 1100
@@ -184,7 +136,6 @@ func (a *App) repoToolbar() {
 				return ""
 			}).Style(s.SingleLine(true))
 		})
-		actionButton(a.T("repo.scope"), func() { a.jumpWatchSettings(p.selected) })
 		actionButton(a.T("repo.scan"), a.scanRepositories).Disabled(func() bool {
 			a.watch()
 			return !a.snap.Online || a.isBusy("scan")
@@ -311,6 +262,7 @@ func (a *App) overrideLabels(r store.RepoConfig) string {
 		}
 	}
 	add(r.Model != "", "pr.model")
+	add(r.AutoReview != nil, "repo.autoReview")
 	add(r.AutoPost != nil, "field.auto")
 	add(r.Effort != "", "field.effort")
 	add(r.Intensity != "", "field.intensity")
@@ -342,7 +294,7 @@ func (a *App) repoTable(compact bool) {
 	snapMemo := ui.NewMemoFunc(func() repoRowsSnap {
 		a.watch()
 		rows, counts := a.repoRows()
-		return repoRowsSnap{rows: rows, counts: counts}
+		return repoRowsSnap{rows: a.groupRepos(rows), counts: counts}
 	}, nil)
 	rowsMemo := ui.NewMemoFunc(func() []repositoryRow {
 		return snapMemo.Get().rows
@@ -415,10 +367,37 @@ func (a *App) repoTable(compact bool) {
 					func(r repositoryRow) string { return store.RepoKey(r.Name) },
 					cols,
 					func(r repositoryRow, col int) {
+						selected := s.Dynamic(func() s.Attr {
+							a.watch()
+							if strings.EqualFold(p.selected, r.Name) {
+								return s.Of(s.Background(colAccentSoft), s.TextColor(colAccentInk), s.Radius(radius))
+							}
+							return s.Attr{}
+						})
+						if r.group {
+							switch col {
+							case 0:
+								ui.Row().Style(fillW, selected, s.Align(s.Center), s.Gap(sp1)).Children(func() {
+									arrow := "chevron-down"
+									if p.collapsed[store.RepoKey(r.Name)] && strings.TrimSpace(p.query) == "" {
+										arrow = "chevron-right"
+									}
+									plainIcon(a.Tf("repo.toggle", r.Name), arrow, func() { p.toggleGroup(r.Name); a.bump() })
+									ui.Text(r.Name).Style(grow1, s.FontWeight(s.Bold), s.SingleLine(true)).Tooltip(r.Name)
+									muted(fmt.Sprint(r.children))
+								})
+							case 1:
+								muted(r.status).Style(s.SingleLine(true)).Tooltip(r.status)
+							case 4:
+								muted(r.overrides).Style(s.SingleLine(true)).Tooltip(r.overrides)
+							}
+							return
+						}
 						val := "—"
 						switch col {
 						case 0:
-							val = r.Name
+							ui.Text(r.Name).Style(fillW, selected, s.Padding(sp1, 0, sp1, sp4), s.SingleLine(true)).TruncateMiddle().Tooltip(r.Name)
+							return
 						case 1:
 							tn := toneNeutral
 							if r.watched {
@@ -452,8 +431,7 @@ func (a *App) repoTable(compact bool) {
 					func(key string) {
 						for _, r := range rowsMemo.Peek() {
 							if store.RepoKey(r.Name) == key {
-								p.selected = r.Name
-								t.selected = key
+								p.selectTarget(r.Name)
 								break
 							}
 						}
@@ -558,33 +536,31 @@ func (a *App) invitationDialog() {
 
 func init() {
 	register(map[string]msg{
-		"repo.discovery":    {"自动发现   %s", "Discovery   %s", "自動検出   %s"},
-		"repo.scope":        {"设置监控范围", "Edit watch scope", "監視範囲を設定"},
-		"repo.ruleCount":    {"%d 条规则", "%d rules", "ルール %d 件"},
-		"repo.last":         {"上次扫描 %s", "Scanned %s", "スキャン %s"},
-		"repo.scan":         {"立即扫描", "Scan now", "今すぐスキャン"},
-		"repo.scanning":     {"已请求扫描", "Scan requested", "スキャンを依頼しました"},
-		"repo.askAssistant": {"询问助手", "Ask Assistant", "アシスタントに相談"},
-		"repo.status":       {"状态", "Status", "状態"},
-		"repo.watched":      {"监控中", "Watching", "監視中"},
-		"repo.pending":      {"待应用", "Pending", "適用待ち"},
-		"repo.excluded":     {"已排除", "Excluded", "除外"},
-		"repo.problem":      {"异常", "Issues", "問題あり"},
-		"repo.all":          {"全部", "All", "すべて"},
-		"repo.search":       {"搜索仓库", "Search repositories", "リポジトリ検索"},
-		"repo.open":         {"开放 PR", "Open PRs", "未完了 PR"},
-		"repo.tokens":       {"今日 Token", "Tokens today", "本日 Token"},
-		"repo.overrides":    {"覆盖项", "Overrides", "上書き項目"},
-		"repo.empty":        {"当前筛选下没有仓库", "No repositories match", "一致するリポジトリなし"},
-		"repo.accept":       {"接受邀请", "Accept invitation", "招待を承諾"},
-		"repo.ask":          {"以 @%s 接受 %s 的 GitHub 仓库邀请？", "Accept the invitation for @%s to join %s on GitHub?", "@%s として %s への GitHub 招待を承諾しますか？"},
-		"repo.list":         {"仓库列表", "Repository list", "リポジトリ一覧"},
-		"repo.rules":        {"规则与人员", "Rules and people", "ルールとユーザー"},
-		"repo.auto":         {"自动发现", "Discovery", "自動検出"},
-		"repo.add":          {"添加仓库", "Add repository", "リポジトリを追加"},
-		"repo.invalid":      {"请填写 owner/repo 格式的仓库名", "Enter a repository as owner/repo", "owner/repo の形式で入力"},
-		"repo.owners":       {"用户或组织", "Users or organizations", "ユーザーまたは組織"},
-		"repo.forks":        {"自动监控发现的 Fork 仓库", "Include forks in discovery", "フォークを監視対象に含める"},
+		"repo.discovery": {"自动发现   %s", "Discovery   %s", "自動検出   %s"},
+		"repo.scope":     {"设置监控范围", "Edit watch scope", "監視範囲を設定"},
+		"repo.last":      {"上次扫描 %s", "Scanned %s", "スキャン %s"},
+		"repo.scan":      {"立即扫描", "Scan now", "今すぐスキャン"},
+		"repo.scanning":  {"已请求扫描", "Scan requested", "スキャンを依頼しました"},
+		"repo.status":    {"状态", "Status", "状態"},
+		"repo.watched":   {"监控中", "Watching", "監視中"},
+		"repo.pending":   {"待应用", "Pending", "適用待ち"},
+		"repo.excluded":  {"已排除", "Excluded", "除外"},
+		"repo.problem":   {"异常", "Issues", "問題あり"},
+		"repo.all":       {"全部", "All", "すべて"},
+		"repo.search":    {"搜索用户、组织或仓库", "Search owners or repositories", "所有者またはリポジトリを検索"},
+		"repo.open":      {"开放 PR", "Open PRs", "未完了 PR"},
+		"repo.tokens":    {"今日 Token", "Tokens today", "本日 Token"},
+		"repo.overrides": {"覆盖项", "Overrides", "上書き項目"},
+		"repo.empty":     {"当前筛选下没有仓库", "No repositories match", "一致するリポジトリなし"},
+		"repo.accept":    {"接受邀请", "Accept invitation", "招待を承諾"},
+		"repo.ask":       {"以 @%s 接受 %s 的 GitHub 仓库邀请？", "Accept the invitation for @%s to join %s on GitHub?", "@%s として %s への GitHub 招待を承諾しますか？"},
+		"repo.list":      {"仓库列表", "Repository list", "リポジトリ一覧"},
+		"repo.rules":     {"规则与人员", "Rules and people", "ルールとユーザー"},
+		"repo.auto":      {"自动发现", "Discovery", "自動検出"},
+		"repo.add":       {"添加监控", "Add monitoring", "監視を追加"},
+		"repo.invalid":   {"请输入有效的用户、组织、仓库名或 GitHub 链接", "Enter an owner, owner/repo or GitHub URL", "所有者名、owner/repo または GitHub URL を入力"},
+		"repo.owners":    {"用户或组织", "Users or organizations", "ユーザーまたは組織"},
+		"repo.forks":     {"自动监控发现的 Fork 仓库", "Include forks in discovery", "フォークを監視対象に含める"},
 
 		"repo.badOwner": {"无效的账号或组织名 %s", "Invalid account or organization %s", "無効なアカウントまたは組織 %s"},
 	})

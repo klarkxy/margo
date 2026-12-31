@@ -50,7 +50,7 @@ func TestDraftOpensWithFindingsVisible(t *testing.T) {
 	publish, ok := tt.Find(a.T("pr.publish"))
 	link, okLink := tt.Find(a.T("common.openGH"))
 	discard, okDiscard := tt.Find(a.T("pr.discard"))
-	if !ok || !okLink || !okDiscard || publish.X >= link.X || link.X >= discard.X || tt.HasText(a.T("common.more")) || tt.HasText(a.T("repo.askAssistant")) {
+	if !ok || !okLink || !okDiscard || publish.X >= link.X || link.X >= discard.X || tt.HasText(a.T("common.more")) {
 		t.Fatalf("expected a direct GitHub link between publish and discard: %q", tt.Texts())
 	}
 }

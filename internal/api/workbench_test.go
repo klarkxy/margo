@@ -30,6 +30,7 @@ func TestWorkbenchPullStates(t *testing.T) {
 		{"verify", policy.ReasonVerificationPending, "queued", "verify"}, {"filtered", policy.ReasonRuleSkip, "skipped", ""},
 		{"filtered", policy.ReasonAccessBlocked, "skipped", "blocked"},
 		{"verify", policy.ReasonAccessBlocked, "queued", "blocked"},
+		{"candidate", policy.ReasonTokenBudgetOwner, "queued", "blocked"},
 		{"candidate", policy.ReasonTokenBudgetRepo, "queued", "blocked"}, {"done", policy.ReasonAlreadyReviewed, "done", ""},
 		{"candidate", policy.ReasonTokenBudgetGlobal, "queued", "blocked"},
 		{"candidate", policy.ReasonQuotaHour, "queued", "blocked"},

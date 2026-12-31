@@ -20,7 +20,7 @@ func (a *App) resetAssistantFocus() {
 	a.stopAssistantStream()
 	as := &a.assistant
 	as.focus, as.suggestionFocus = assistant.Focus{}, assistant.Focus{}
-	as.drawer, as.suggestion = false, ""
+	as.suggestion = ""
 	as.snap = assistant.Snapshot{}
 	as.loaded = false
 	as.expandedTools = nil
@@ -40,11 +40,30 @@ func (as *assistantPage) replyAheadOf(ack assistant.Snapshot) bool {
 
 func (a *App) currentFocus() assistant.Focus {
 	switch Page(a.page) {
-	case PageRepos:
-		if a.repos.tab == 1 {
-			return assistant.Focus{Area: "rules"}
+	case PageRules:
+		switch a.rulesTab {
+		case rulesTrial:
+			return assistant.Focus{Area: "rules", Section: "trial"}
+		case rulesAuthors:
+			return assistant.Focus{Area: "rules", Section: "authors"}
 		}
-		return assistant.Focus{Area: "repositories", Repo: a.repos.selected}
+		return assistant.Focus{Area: "rules"}
+	case PageRepos:
+		f := assistant.Focus{Area: "repositories"}
+		if name := a.repos.selected; store.ValidRepoName(name) {
+			f.Repo = name
+		} else if store.ValidOwner(name) {
+			f.Section = name
+		}
+		return f
+	case PageHistory:
+		h := &a.prs.history
+		for _, at := range h.attempts {
+			if h.selected != "" && at.ID == h.selected {
+				return assistant.Focus{Area: "history", PR: at.PR, Attempt: at.ID, Head: at.Head}
+			}
+		}
+		return assistant.Focus{Area: "history"}
 	case PageUsage:
 		return assistant.Focus{Area: "usage", Window: metricWindows[clampFilter(a.usage.rangeIdx, len(metricWindows))]}
 	case PageSettings:
@@ -98,6 +117,9 @@ func (a *App) focusLabel(f assistant.Focus) string {
 		}
 		return a.T("nav.usage")
 	case f.Area == "settings":
+		if f.Section == "" || f.Section == "overview" {
+			return a.T("scope.global")
+		}
 		key := "set." + f.Section
 		for _, g := range a.sections() {
 			if g.id == f.Section && g.title != "" {
@@ -106,72 +128,42 @@ func (a *App) focusLabel(f assistant.Focus) string {
 			}
 		}
 		if _, ok := catalog[key]; ok {
-			return a.T("nav.settings") + "  ·  " + a.T(key)
+			return a.T("scope.global") + "  ·  " + a.T(key)
 		}
-		return a.T("nav.settings")
+		return a.T("scope.global")
 	case f.Area == "repositories":
+		if f.Section != "" {
+			return a.T("nav.repos") + "  ·  " + f.Section
+		}
 		return a.T("nav.repos")
 	case f.Area == "rules":
-		return a.T("repo.rules")
+		switch f.Section {
+		case "trial":
+			return a.T("nav.rules") + "  ·  " + a.T("rule.test")
+		case "authors":
+			return a.T("nav.rules") + "  ·  " + a.T("rule.people")
+		}
+		return a.T("nav.rules")
+	case f.Area == "history":
+		return a.T("nav.history")
 	case f.Area == "setup":
 		return a.T("setup.welcome")
 	}
 	return a.T("nav.prs")
 }
 
-func (a *App) openAssistant(prefill string) {
-	a.askAt(a.currentFocus(), prefill)
-}
-
-// The pinned context belongs to the unsent text. Opening a different PR
-// never silently retargets a message that was already being composed.
-func (a *App) askAt(focus assistant.Focus, prefill string) {
+// Capture the source before navigation clears its selection. An unsent draft
+// owns its context, even when the user has deliberately removed that context.
+func (a *App) captureAssistantFocus(setup bool) {
 	as := &a.assistant
-	if !a.snap.Online || !a.snap.Status.Assistant {
+	if as.input != "" || (!setup && Page(a.page) == PageAssistant) {
 		return
 	}
-	as.drawer = Page(a.page) != PageAssistant
-	if strings.TrimSpace(as.input) != "" && as.focus != focus {
-		as.suggestionFocus = focus
-		as.suggestion = fallback(prefill, a.T("guide.question"))
+	if setup {
+		as.focus = assistant.Focus{Area: "setup"}
 	} else {
-		as.focus = focus
-		a.suggestAssistant(prefill)
+		as.focus = a.currentFocus()
 	}
-	as.stickToBottom = true
-	as.scrollGen++
-	a.bump()
-}
-
-func (a *App) askButton(label string, run func()) {
-	ui.Show(func() bool { a.watch(); return a.snap.Status.Assistant && a.snap.Status.AssistantDrafts }, func() {
-		ghostButton(label, run).Disabled(func() bool { a.watch(); return !a.snap.Online || a.snap.Status.Draining() })
-	})
-}
-
-func (a *App) assistantDrawer() {
-	as := &a.assistant
-	open := bindSignal(a, &as.drawer)
-	ui.Watch(open.Get, func(v, prev bool) {
-		if prev && !v && as.drawer {
-			as.drawer = false
-			a.bump()
-		}
-	})
-	size := ui.Current().Size()
-	ui.DialogBase(open, func(back, panel ui.Element) {
-		back.Style(s.Direction(s.Horizontal), s.Justify(s.End), s.Align(s.Stretch), s.Background(colDrawerShade))
-		panel.Label(a.T("asst.welcomeTitle")).Style(s.Width(func() s.Length {
-			w := size.Get().Width
-			return s.Px(min(w, max(454, min(590, w*0.44))))
-		}), fillH, s.Background(s.Palette.Background), s.BorderWidth(0, 0, 0, 1), s.BorderColor(colDivider))
-		ui.Row().Style(fillW, s.Gap(sp2), s.Padding(sp3, sp4), s.Align(s.Center), s.BorderWidth(0, 0, 1, 0), s.BorderColor(colDivider)).Children(func() {
-			ui.Text(a.T("nav.assistant")).Style(s.FontSize(fsSection), s.FontWeight(s.Bold), grow1)
-			actionButton(a.T("guide.full"), func() { a.navigate(PageAssistant) })
-			plainIcon(a.T("common.close"), "x", func() { as.drawer = false; a.bump() }).Tooltip(a.T("common.close"))
-		})
-		a.assistantView()
-	})
 }
 
 func (a *App) focusBar() {
@@ -180,57 +172,13 @@ func (a *App) focusBar() {
 		if f.Area == "" {
 			return
 		}
-		ui.Row().Style(fillW, s.Padding(sp2, sp5, 0, sp5), s.Align(s.Center), s.Gap(sp2)).Children(func() {
+		ui.Row().Style(fillW, s.Align(s.Center), s.Gap(sp2)).Children(func() {
 			dot(toneAccent)
 			label := a.focusLabel(f)
 			ui.Text(label).Tooltip(label).Style(grow1, s.SingleLine(true), s.FontWeight(s.Semibold), s.TextColor(colAccentInk))
-			if !as.drawer {
-				plainIcon(a.T("guide.clearFocus"), "x", func() { as.focus = assistant.Focus{}; a.bump() }).Tooltip(a.T("guide.clearFocus"))
-			}
+			plainIcon(a.T("guide.clearFocus"), "x", func() { as.focus = assistant.Focus{}; a.bump() }).Tooltip(a.T("guide.clearFocus"))
 		})
 	})
-}
-
-// Never offer a pending action under the heading of an unrelated PR.
-func (as *assistantPage) otherDecision() bool {
-	if !as.drawer {
-		return false
-	}
-	match := false
-	for _, m := range as.snap.Messages {
-		if m.Role == "user" {
-			match = m.Context != nil && *m.Context == as.focus
-		}
-		if match {
-			continue
-		}
-		if as.snap.Proposal != nil && m.ID == as.snap.Proposal.ID {
-			return true
-		}
-		for _, b := range m.Blocks {
-			if b.Tool != nil && b.Tool.Status == assistant.ToolStatusPendingConfirm {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// The full page retains the entire transcript. The drawer shows only turns
-// with the same explicit focus, including the revision and attempt.
-func (a *App) assistantMessageIDs() []string {
-	as := &a.assistant
-	var ids []string
-	include := false
-	for _, m := range as.snap.Messages {
-		if m.Role == "user" {
-			include = m.Context != nil && *m.Context == as.focus
-		}
-		if !as.drawer || include {
-			ids = append(ids, m.ID)
-		}
-	}
-	return ids
 }
 
 func (a *App) focusWelcome() {
@@ -278,9 +226,6 @@ func (a *App) assistantProposal() {
 	as := &a.assistant
 	ui.DynamicOn(func() string {
 		a.watch()
-		if as.otherDecision() {
-			return ""
-		}
 		if p := as.snap.Proposal; p != nil {
 			return p.ID
 		}
@@ -358,7 +303,6 @@ func (a *App) resolveAssistant(id string, accept bool) {
 		}
 		a.repos.rule.result = nil
 		a.repos.rule.showPreview = false
-		as.drawer = false
 		a.changeSetting(func() { a.cfg.work = cloneConfig(*out.Config) })
 	})
 }

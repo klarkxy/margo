@@ -7,7 +7,6 @@ import (
 	"github.com/ELY-Open-Source/CrychicUI/icon"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
-	"github.com/klarkxy/margo/internal/assistant"
 )
 
 func (a *App) settingsOverview(groups []settingsSection, query, target string) {
@@ -22,13 +21,6 @@ func (a *App) settingsOverview(groups []settingsSection, query, target string) {
 		}
 		return false
 	}
-	showIntent := matches("overview.intent overview.input overview.ask set.openAssistant") &&
-		a.snap.Status.AssistantDrafts && a.snap.Status.Assistant && a.modelReady()
-	showTrial := matches("overview.try trial.calculate rule.ref") &&
-		a.snap.Status.RulePreviews && len(a.snap.Items) > 0
-	if query == "" || showIntent {
-		a.settingsIntent()
-	}
 	ui.Show(func() bool {
 		a.watch()
 		d := &a.cfg
@@ -37,7 +29,8 @@ func (a *App) settingsOverview(groups []settingsSection, query, target string) {
 	}, func() {
 		banner(toneWarning, a.T("cfg.notApplied"), "", nil)
 	})
-	found := showIntent || showTrial
+	found := false
+	group := ""
 	list := ui.AccordionBase()
 	list.Root.Style(fillW).Children(func() {
 		for i, g := range groups {
@@ -52,14 +45,15 @@ func (a *App) settingsOverview(groups []settingsSection, query, target string) {
 			if len(fields) == 0 {
 				continue
 			}
+			if next := settingsGroup(g.id); next != group {
+				group = next
+				ui.Text(a.T(group)).Style(fillW, s.FontWeight(s.Semibold), s.TextColor(colAccentInk), s.Padding(sp3, 0, sp1, 0))
+			}
 			found = true
 			section := ui.Column().Key("section-"+g.id).Style(fillW, s.NoShrink(true))
 			section.Children(func() { a.settingsRow(list, section, i, g.id, a.T(title), fields, query != "", target == g.id) })
 		}
 	})
-	if query == "" || showTrial {
-		a.examplePicker()
-	}
 	if !found {
 		emptyState(a.T("set.noResults"), a.T("set.searchHint"))
 	}
@@ -136,6 +130,9 @@ func (a *App) settingsRow(list *ui.AccordionParts, section ui.Element, index int
 		if id == "limits" {
 			muted(a.T("set.limitsDesc")).Style(fillW)
 		}
+		if id == "defaultModel" {
+			a.scopeOverrides(false)
+		}
 		ui.Watch(panel.FocusWithin, func(active, _ bool) {
 			if active {
 				state.expanded[id] = true
@@ -168,35 +165,6 @@ func (a *App) settingsRow(list *ui.AccordionParts, section ui.Element, index int
 	if jump {
 		row.Trigger.ScrollIntoView(ui.ScrollIntoViewOptions{Align: s.Start})
 	}
-}
-
-func (a *App) settingsIntent() {
-	state := &a.settings
-	ui.Show(func() bool {
-		a.watch()
-		return a.snap.Status.AssistantDrafts && a.snap.Status.Assistant && a.modelReady()
-	}, func() {
-		intent := bindSignal(a, &state.intent)
-		ui.Column().Style(fillW, s.Gap(sp2), s.Padding(sp2, 0, sp3, 0)).Children(func() {
-			ui.Text(a.T("overview.intent")).Style(s.FontSize(fsSection), s.FontWeight(s.Semibold))
-			ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Center)).Children(func() {
-				ui.TextInput(intent).Key("settings-goal").Label(a.T("overview.input")).Placeholder(a.T("overview.input")).Style(grow1).OnChange(func() {
-					state.intent = intent.Peek()
-					a.bump()
-				})
-				primaryButton(a.T("overview.ask"), func() {
-					prompt := strings.TrimSpace(state.intent)
-					if prompt == "" {
-						prompt = a.T("overview.plan")
-					}
-					a.askAt(assistant.Focus{Area: "settings", Section: "overview"}, prompt)
-					if a.assistant.input == prompt && a.assistant.suggestion == "" {
-						state.intent = ""
-					}
-				}).Disabled(func() bool { a.watch(); return !a.snap.Online || a.snap.Status.Draining() })
-			})
-		})
-	})
 }
 
 func (a *App) sampleChoice() string {

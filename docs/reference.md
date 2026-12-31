@@ -33,7 +33,7 @@ margo pools add heavy upstream/claude-opus-4-1 --strategy failover --effort high
 margo doctor --quick @daily
 ```
 
-`concurrency` caps how many PR reviews run at once (default 2), and `worker_concurrency` caps how many workers run at once across all models (default 8, model-independent). A queued PR only starts when both a PR slot and a free worker slot are available—so even 1–2 free workers let the next PR begin its survey and planner stages early, while a saturated worker pool never force-starts extra PRs. Direct local manual reviews (`margo pr`, `margo jobs retry`, `margo-tray` manual submissions, and local `POST /api/reviews`, excluding background `watch`, `batch_retry`, and `/margo recheck`) take priority over background work: when background jobs fill `concurrency` (and worker capacity is available), a direct local review can immediately borrow one express slot (`+1`) without aborting in-flight background reviews, and jumps ahead of background jobs in both the worker pool and the GitHub read scheduler. Per-model `max_concurrency` is optional and defaults to unlimited. In the tray, expand **Default model** in **Settings** and open **Per-model settings**. You can also use `margo models --model <provider/model> --max-concurrency <N>` without changing your default `@pool`. A pool with `overflow` (`margo pools add --overflow`) lets a reviewer or recheck agent start on a later pool member when the attempt's model hits its per-model cap while global workers remain free; the agent stays on that member for its whole run and starts from the survey summary, while survey and planner always stay on the attempt's model:
+`concurrency` caps how many PR reviews run at once (default 2), and `worker_concurrency` caps how many workers run at once across all models (default 8, model-independent). A queued PR only starts when both a PR slot and a free worker slot are available—so even 1–2 free workers let the next PR begin its survey and planner stages early, while a saturated worker pool never force-starts extra PRs. Direct local manual reviews (`margo pr`, `margo jobs retry`, `margo-tray` manual submissions, and local `POST /api/reviews`, excluding background `watch`, `batch_retry`, and `/margo recheck`) take priority over background work: when background jobs fill `concurrency` (and worker capacity is available), a direct local review can immediately borrow one express slot (`+1`) without aborting in-flight background reviews, and jumps ahead of background jobs in both the worker pool and the GitHub read scheduler. Per-model `max_concurrency` is optional and defaults to unlimited. In the tray, open **Global settings → Models and providers → Per-model settings**. You can also use `margo models --model <provider/model> --max-concurrency <N>` without changing your default `@pool`. A pool with `overflow` (`margo pools add --overflow`) lets a reviewer or recheck agent start on a later pool member when the attempt's model hits its per-model cap while global workers remain free; the agent stays on that member for its whole run and starts from the survey summary, while survey and planner always stay on the attempt's model:
 
 ```json
 {
@@ -46,7 +46,7 @@ margo doctor --quick @daily
 }
 ```
 
-For multi-repo and multi-organization setups, `routes` in `config.json` evaluates matching rules top-to-bottom per field (`repos` globs with `!` exclusions x `authors` `@login*` globs or GitHub roles such as `OWNER`, `MEMBER`, `COLLABORATOR`, `CONTRIBUTOR`, `FIRST_TIME_CONTRIBUTOR`), taking precedence over legacy `repos[]` and `people[]` entries:
+For multi-repo and multi-organization setups, `routes` in `config.json` evaluates matching rules top-to-bottom per field (`repos` globs with `!` exclusions x `authors` `@login*` globs or GitHub roles such as `OWNER`, `MEMBER`, `COLLABORATOR`, `CONTRIBUTOR`, `FIRST_TIME_CONTRIBUTOR`), taking precedence over `repos[]`, `owners[]`, and `people[]` entries:
 
 ```json
 {
@@ -91,13 +91,27 @@ Inspect effective settings and rule attribution for any repository, author, and 
 margo config explain --repo my-org/service --author guest-dev --role CONTRIBUTOR
 ```
 
-## Repository-Level Settings and Daily Token Budgets
+## Owner and repository settings and daily token budgets
 
-In the desktop **Settings** list, expand **Watch scope** to edit discovery and `repos[].watch_mode`. Expand **Which PRs** to edit rules (`routes`) and author settings (`people`). **Repositories** shows actual watch status, offers a scan and lets you override review settings per repository. Its monitoring and rule shortcuts open the corresponding rows in **Settings**.
+In **Repositories**, select a user, organization or repository. The top-level `owners[]` array stores defaults for repositories owned by that GitHub login, including future repositories. `people[]` refers to PR authors. Only `watch.owners` selects accounts for automatic discovery. Setting or clearing owner overrides leaves that list and individual repositories intact. `owners[].include_forks` overrides `watch.include_forks` for discovery.
 
-The switch in **Publishing** changes `watch.auto_post` only. Explicit `repos[].auto_post` and `routes[].auto_post` values survive both enabling and disabling that default. **Stop all now** disables the default and clears all explicit opt-ins. Explicit draft-only settings remain. Expanding automatic posting requires a verified GitHub account and confirmation of the scope.
+Use **Repositories → Add monitoring** to discover an owner’s repositories or watch a single repository. Edit ordered rules under **Review rules → Rules** and author defaults under **Review rules → PR authors**. In **Review rules → Test rules**, check a repository and author before enabling monitoring. Open **Assistant** from the sidebar for help.
 
-Configure per-repository review overrides (`model`, `effort`, `intensity`, `plan`, `timeout`, `idle_timeout`, `language`, `tokens_per_day`, `max_lines`, `inline_min_severity`, `auto_post`, and `generated_globs`) in `repos[]` or from the CLI with `margo repos`. Matching `routes` entries take precedence over `repos[]`, and `repos[]` overrides global defaults:
+The switch in **Publishing** changes `watch.auto_post` only. Explicit `repos[].auto_post`, `owners[].auto_post` and `routes[].auto_post` values survive both enabling and disabling that default. **Stop all now** disables the default and clears all explicit opt-ins. Explicit draft-only settings remain. Expanding automatic posting requires a verified GitHub account and confirmation of the scope.
+
+For each supported field, the first matching rule that sets it wins, followed by `repos[]`, `owners[]`, author settings for model and effort, then global defaults. Explicit run flags take priority. Set `model`, `effort`, `intensity`, `plan`, `timeout`, `idle_timeout`, `language`, `max_lines`, `inline_min_severity`, `tokens_per_day`, `auto_review` and `auto_post` with `owners set` or `repos set`. Configure `generated_globs` in JSON. Patterns from all three scopes are combined.
+
+`auto_review` chooses review or skip when explicit rules leave the decision open. `auto_post` controls publishing separately. Both flags and `--include-forks` accept `on`/`true`, `off`/`false`, or `inherit`/`default` to remove the override. An explicit value stays fixed when its parent changes. The owner’s daily token budget is shared across repositories. Global and individual repository budgets still apply.
+
+```sh
+margo owners set acme --include-forks off --auto-review off --auto-post off --tokens-per-day 2M
+margo owners list --json
+margo repos set acme/app --auto-review on
+margo config explain --repo acme/app --author reviewer --requested=false --json
+margo repos set acme/app --auto-review inherit
+```
+
+In this example, automatic reviews default to off for acme and on for acme/app. Compare `repo.auto_review` with `review.decision` and check `source` for the winning rule or setting. `owners list` shows only explicit overrides. To remove all of acme’s overrides, run `margo owners clear acme`.
 
 ```sh
 # Configure per-repository model, review settings, daily token budget, and auto-post policy
@@ -118,26 +132,26 @@ margo config explain --repo my-org/service
 margo serve status
 ```
 
-`max_lines` caps the review scope by changed lines. Set it globally in `config.json` or per repository in `repos[]`; the repository value overrides the global one. The two scopes read `0` differently: a global `0` or an omitted global value means no limit, while a repository `0`, `default` or `unlimited` clears the repository override so the repository follows the global value. A negative value is rejected in either scope. The limit applies to watch reviews, single retries in the tray, batch retries and `margo jobs retry`. Starting a new manual review in the tray or with `margo pr` bypasses the limit. The count comes from the diff Margo will actually review (added plus deleted lines), so lockfiles, generated files, binaries and other excluded files do not count. An oversized pull request is skipped before any model call and recorded as `too_large`, which is not retried on the same head and is judged again after a new commit:
+`max_lines` caps changed lines. A global `0` or omitted value means unlimited. For owners and repositories, `0`, `default` and `unlimited` restore inheritance. Negative values are invalid. The limit applies to watch reviews, single retries in the tray, batch retries and `margo jobs retry`. Starting a new manual review in the tray or with `margo pr` bypasses the limit. The count comes from the diff Margo will actually review (added plus deleted lines), so lockfiles, generated files, binaries and other excluded files do not count. An oversized pull request is skipped before any model call and recorded as `too_large`, which is not retried on the same head and is judged again after a new commit:
 
 ```sh
 # Skip automatic reviews of pull requests above 5000 changed lines
 margo repos set my-org/service --max-lines 5000
 
-# Clear the repository override so it follows the global limit again
+# Restore inheritance for this repository
 margo repos set my-org/service --max-lines unlimited
 margo config explain --repo my-org/service
 ```
 
 A `too_large` attempt ID stays ineligible for `margo jobs retry` after a new commit or a limit change. Watch reviews reassess the new commit. To explicitly review the current head without the line limit, start a new manual review with `margo pr`.
 
-`--max-lines unlimited`, `--max-lines default` and `--max-lines 0` all clear the repository override so the repository follows the global `max_lines`; none of them exempts the repository from a global limit. With a global limit of 100 and a repository override of 5000, clearing the override brings that repository back to 100, and `margo config explain --repo` reports `source=config`.
+With a global limit of 100, an owner limit of 500 and a repository limit of 5000, clearing the repository override restores 500. Clearing the owner limit as well restores 100.
 
 Set `inline_min_severity` to `none` to put all publishable findings, including critical ones, in a single review body per run. No inline threads are created for `/margo recheck`.
 
-`inline_min_severity` sets the lowest severity that still gets an inline review comment: `critical`, `error`, `warning`, `info` or `none`. The default is `warning`, so `info` findings go into a collapsible `<details>` block in the review summary instead of inline comments and notifications; `info` restores the previous behavior where every finding is an inline comment. Set it globally in `config.json` or per repository in `repos[]`; the repository value overrides the global one, and `margo config explain --repo` reports the value and its source. The verdict still counts every finding, while local drafts, the tray detail view and `margo drafts preview` mark findings that will be folded. A published review keeps the threshold that was active when it was posted, so changing the setting later leaves existing history and reconciliation previews unchanged.
+`inline_min_severity` sets the lowest severity that still gets an inline review comment: `critical`, `error`, `warning`, `info` or `none`. The default is `warning`, so `info` findings go into a collapsible `<details>` block in the review summary instead of inline comments and notifications; `info` restores the previous behavior where every finding is an inline comment. Repository settings override owner settings, which override global defaults. `margo config explain --repo` reports the value and its source. The verdict still counts every finding, while local drafts, the tray detail view and `margo drafts preview` mark findings that will be folded. A published review keeps the threshold that was active when it was posted, so changing the setting later leaves existing history and reconciliation previews unchanged.
 
-In **Settings**, expand **Publishing** to set **Minimum inline severity**. To override it for one repository, select the repository in **Repositories** and expand **Model and review options**. Selecting a threshold applies it automatically.
+In **Global settings → Publishing**, set **Minimum inline severity**. To override it, select the owner or repository in **Repositories** and open **Model and review options**.
 
 ```sh
 # Fold warning and info findings for one noisy repository
@@ -145,7 +159,7 @@ margo repos set my-org/service --inline-min-severity error
 
 margo repos set my-org/service --inline-min-severity none
 
-# Clear the repository override so it follows the global value again
+# Restore inheritance for this repository
 margo repos set my-org/service --inline-min-severity default
 margo config explain --repo my-org/service
 ```
@@ -193,8 +207,8 @@ Callers already acquire s.mu.Lock() before calling writeLocked.
 
 - **Command and ownership scope**: Only inline review threads published by this local Margo instance under the current GitHub account on monitored open PRs are tracked. Ordinary discussion replies, `@`-mentions, Markdown quotes, fenced or inline code, other bots' or instances' threads, and general PR comments do not trigger a recheck.
 - **Authorization**: Only human GitHub accounts (`type == "User"`) who are the current PR author or verified repository `maintain` or `admin` collaborators can trigger `/margo recheck`. Bot accounts, Margo's own replies and receipts, unauthorized users, and unverified permissions are ignored. Reply text is treated as untrusted investigation evidence only and never alters permissions or publishing settings.
-- **Polling, budgets, and disabling**: Reply discovery polls only monitored repositories with active local Margo threads every 5 minutes via repository-level incremental listing (`GET /repos/{owner}/{repo}/pulls/comments` with conditional `ETag` reuse on empty windows) on a low-priority read queue that yields to normal review reads and stops when paused. Ordinary replies incur zero model calls. Explicit `/margo recheck` requests run only the targeted `Recheck` stage (not Survey, Planner, or full Reviewers), merge short-window triggers in the same thread, ignore edits to already-handled commands, and share automatic watch concurrency, hourly/daily review limits (`watch.limits.per_hour`, `watch.limits.per_day`), and daily token budgets (`watch.limits.tokens_per_day`, `repos[].tokens_per_day`). Set `{"watch":{"followup":false}}` in `config.json` (inspect with `margo config explain`) to disable follow-up polling and command execution while keeping normal push reviews and local history intact.
-- **Publishing behavior**: Targeted rechecks update only the requested finding (`rebutted`, `resolved`, `open`, or `unclear` with current code/test evidence), leaving other open blockers and the whole-PR review baseline intact. Replies follow the effective auto-post policy (matching `routes[].auto_post`, then `repos[].auto_post`, then global `watch.auto_post`), current publishing identity, and review language, and re-verify PR state, `HEAD`, identity, authorization, and thread status before running and before posting. When auto-post is disabled or the thread is already resolved, Margo keeps the pending reply draft locally (`margo drafts preview`, `margo post`, `margo discard`) and never closes or reopens GitHub threads automatically. Publish intents and markers reconcile after timeouts or restarts so each request produces at most one reply.
+- **Polling, budgets, and disabling**: Reply discovery polls only monitored repositories with active local Margo threads every 5 minutes via repository-level incremental listing (`GET /repos/{owner}/{repo}/pulls/comments` with conditional `ETag` reuse on empty windows) on a low-priority read queue that yields to normal review reads and stops when paused. Ordinary replies incur zero model calls. Explicit `/margo recheck` requests run only the targeted `Recheck` stage (not Survey, Planner, or full Reviewers), merge short-window triggers in the same thread, ignore edits to already-handled commands, and share automatic watch concurrency, hourly/daily review limits (`watch.limits.per_hour`, `watch.limits.per_day`), and daily token budgets (`watch.limits.tokens_per_day`, `owners[].tokens_per_day`, `repos[].tokens_per_day`). Set `{"watch":{"followup":false}}` in `config.json` (inspect with `margo config explain`) to disable follow-up polling and command execution while keeping normal push reviews and local history intact.
+- **Publishing behavior**: Targeted rechecks update only the requested finding (`rebutted`, `resolved`, `open`, or `unclear` with current code/test evidence), leaving other open blockers and the whole-PR review baseline intact. Replies follow the effective auto-post policy (matching `routes[].auto_post`, then `repos[].auto_post`, `owners[].auto_post`, then global `watch.auto_post`), current publishing identity, and review language, and re-verify PR state, `HEAD`, identity, authorization, and thread status before running and before posting. When auto-post is disabled or the thread is already resolved, Margo keeps the pending reply draft locally (`margo drafts preview`, `margo post`, `margo discard`) and never closes or reopens GitHub threads automatically. Publish intents and markers reconcile after timeouts or restarts so each request produces at most one reply.
 - **Requirement context**: PR reviews merge formal GitHub closing-issue links with same-repository description references into a bounded requirement catalog and expose a read-only `read_discussion` tool for paging through authorized linked issues and current PR comments on demand.
 
 ## Review deadlines and retries
@@ -248,11 +262,12 @@ Key invariants:
 - **Resumable checkpoints**: Reviews persist two-tier checkpoints keyed by input fingerprint (`survey`, `planner`, per-direction `reviewer`, and `recheck` stages, plus intra-agent turn state on the same model endpoint). Interrupted runs, transient retries, `margo serve` restarts, and `@pool` failovers resume from completed work automatically; pass `--fresh` on `margo review`, `margo pr`, or `margo jobs retry` to start from scratch, and any diff change invalidates old checkpoints automatically. Legacy `plan: "groups"` and `intensity` settings remain accepted for config compatibility and run through the unified pipeline.
 - With `watch.wait_for_checks` enabled, automatic reviews distinguish a confirmed empty CI result from an unreadable one (including 403/404). Failed or unreadable checks block the review. The same head is rechecked with exponential backoff for up to 24 hours in the running service, starting at the watch interval and doubling up to an hour. Longer configured intervals and rate-limit delays are respected. Pausing suspends these reads. After retries end, request a manual review or push a new commit. Confirmed pending CI retains its separate 30-minute wait from first seeing the head.
 - `watch.who: requested` tracks individual reviewer requests, not team membership. If eligibility is lost before auto-post, the draft stays local. Restoring the request does not automatically repost an existing draft.
-- Manual PR reviews keep drafts local. Watch and batch retries use the matching `routes[].auto_post`, then `repos[].auto_post`, then `watch.auto_post`. Eligible watch failures can resume completed work from checkpoints up to `watch.max_retries` times (default 3).
+- Manual PR reviews keep drafts local. Watch and batch retries use the matching `routes[].auto_post`, then `repos[].auto_post`, `owners[].auto_post`, then `watch.auto_post`. Eligible watch failures can resume completed work from checkpoints up to `watch.max_retries` times (default 3).
 - An upstream failure such as a provider rejection or stream idle timeout (`StreamIdle`) fails the attempt without a draft. If the active review budget expires before any direction finishes, the attempt fails. Otherwise, a time or turn limit can leave completed findings in a local draft. Failed or truncated rechecks cannot resolve findings. Incomplete drafts are never auto-posted. Even when posted manually, `partial` and `failed` reviews cannot be `approved`.
 - If a draft is marked reconciliation pending after an interrupted publish, run `margo post <draft-id> --reconcile` to look up the original review without posting a duplicate.
 - For a compatible update, run `margo serve restart` from the newly installed CLI. The replacement checks the configuration, waits for active writes, and takes ownership after the previous service closes its journal. The queue and discovery pause setting survive the switch. Running attempts are marked interrupted and resume from compatible saved checkpoints. An unfinished model call may repeat. The command waits for the new service to become ready. Check the running build with `margo serve status`.
-- Restart the tray separately to load UI changes. For the first upgrade from a service without checkpoint restart, or when the API or state format changes, wait for work to finish, stop both processes and back up the state directory before upgrading.
+- Local API 4 requires upgrading the `margo serve` daemon and `margo-tray` together using the same build. When upgrading from an earlier API, let active reviews finish, quit the tray, stop the service with `margo serve stop` and back up the state directory. Replace both executables, run `margo gui` and verify the running build with `margo serve status`. Older clients can lose owner and auto-review settings when saving.
+- For compatible updates, restart the tray to load UI changes. For the first upgrade from a service without checkpoint restart, or when the API or state format changes, wait for work to finish, stop both processes and back up the state directory before upgrading.
 
 ## Filesystem backends and LayerFS
 

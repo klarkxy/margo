@@ -9,7 +9,9 @@ import (
 
 const (
 	unknownBuild = "unknown"
-	APIVersion   = 3
+	// Older desktop clients round-trip the entire configuration and would
+	// silently discard owner settings and repository auto-review overrides.
+	APIVersion = 4
 )
 
 var buildVersion = func() string {

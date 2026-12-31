@@ -78,7 +78,7 @@ func legacyReviewState(reason policy.Reason, r api.ReviewState) bool {
 	switch reason {
 	case policy.ReasonAccessBlocked:
 		return r.Attention == "verify" || r.State == "skipped" && r.Attention == "blocked"
-	case policy.ReasonQuotaHour, policy.ReasonQuotaDay, policy.ReasonTokenBudgetGlobal, policy.ReasonTokenBudgetRepo, policy.ReasonRuleSkip:
+	case policy.ReasonQuotaHour, policy.ReasonQuotaDay, policy.ReasonTokenBudgetGlobal, policy.ReasonTokenBudgetRepo, policy.ReasonTokenBudgetOwner, policy.ReasonRuleSkip:
 		return r.State == "skipped" && r.Attention == "blocked"
 	}
 	return false

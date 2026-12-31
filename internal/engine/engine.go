@@ -296,12 +296,14 @@ type AttemptView struct {
 }
 
 type StatusSummary struct {
-	Attempts      map[string]int
-	Publish       map[string]int
-	WatchHour     int
-	WatchDay      int
-	DayTokens     int64
-	RepoDayTokens map[string]int64
+	Attempts            map[string]int
+	Publish             map[string]int
+	WatchHour           int
+	WatchDay            int
+	DayTokens           int64
+	RepoDayTokens       map[string]int64
+	OwnerDayTokens      map[string]int64
+	OwnerDayTokenLimits map[string]int64
 }
 
 type attemptIndexMeta struct {

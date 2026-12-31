@@ -566,6 +566,15 @@ func (e *Engine) statusSummary(now time.Time) StatusSummary {
 	dayStart, nextDay := policy.DayWindow(now)
 	var dayTokens int64
 	var repoDayTokens map[string]int64
+	var ownerDayTokens, ownerDayTokenLimits map[string]int64
+	for _, owner := range e.cfg.Owners {
+		if owner.TokensPerDay > 0 {
+			if ownerDayTokenLimits == nil {
+				ownerDayTokenLimits = make(map[string]int64)
+			}
+			ownerDayTokenLimits[store.RepoKey(owner.Name)] = owner.TokensPerDay
+		}
+	}
 	if len(e.metricByDay) > 0 {
 		tokenStartDay := unixDay(dayStart)
 		tokenEndDay := unixDay(nextDay)
@@ -584,8 +593,10 @@ func (e *Engine) statusSummary(now time.Time) StatusSummary {
 					if k, err := state.ParsePRKey(view.PR); err == nil {
 						if repoDayTokens == nil {
 							repoDayTokens = make(map[string]int64)
+							ownerDayTokens = make(map[string]int64)
 						}
 						repoDayTokens[k.FullName()] += tok
+						ownerDayTokens[k.Owner] += tok
 					}
 				}
 			}
@@ -604,12 +615,14 @@ func (e *Engine) statusSummary(now time.Time) StatusSummary {
 	}
 
 	return StatusSummary{
-		Attempts:      counts,
-		Publish:       publish,
-		WatchHour:     watchHour,
-		WatchDay:      watchDay,
-		DayTokens:     dayTokens,
-		RepoDayTokens: repoDayTokens,
+		Attempts:            counts,
+		Publish:             publish,
+		WatchHour:           watchHour,
+		WatchDay:            watchDay,
+		DayTokens:           dayTokens,
+		RepoDayTokens:       repoDayTokens,
+		OwnerDayTokens:      ownerDayTokens,
+		OwnerDayTokenLimits: ownerDayTokenLimits,
 	}
 }
 

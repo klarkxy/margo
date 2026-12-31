@@ -1,7 +1,6 @@
 package tools
 
 import (
-	"bufio"
 	"context"
 	"io"
 	"strings"
@@ -115,32 +114,18 @@ func (env Env) takeReader(caller context.Context, idleReaders *readerPool) (*blo
 		return r, nil
 	}
 	ctx, cancel := context.WithCancel(context.WithoutCancel(caller))
-	cmd, err := gitx.Command(ctx, dir, "cat-file", "--batch")
+	batch, input, err := gitx.OpenBatchInteractive(ctx, dir, gitx.BatchOptions{
+		WaitDelay:   gitBlobBatchWaitDelay,
+		StderrLimit: maxGitBatchStderrBytes,
+	})
 	if err != nil {
 		cancel()
-		return nil, err
-	}
-	cmd.WaitDelay = gitBlobBatchWaitDelay
-	input, err := cmd.StdinPipe()
-	if err != nil {
-		cancel()
-		return nil, err
-	}
-	b := &gitBlobBatch{ctx: ctx, env: Env{RepoDir: dir}, cmd: cmd, stderr: limitedBuffer{limit: maxGitBatchStderrBytes}}
-	cmd.Stderr = &b.stderr
-	mp, stdout, done, err := perf.StartStdoutPipe(ctx, cmd)
-	if err != nil {
-		cancel()
-		_ = input.Close()
 		return nil, err
 	}
 	if stats := perf.FSFrom(caller); stats != nil {
 		stats.Starts.Add(1)
 	}
-	b.mp = mp
-	b.stdout = stdout
-	b.done = done
-	b.br = bufio.NewReader(stdout)
+	b := &gitBlobBatch{ctx: ctx, env: Env{RepoDir: dir}, batch: batch}
 	return &blobReader{batch: b, input: input, cancel: cancel}, nil
 }
 

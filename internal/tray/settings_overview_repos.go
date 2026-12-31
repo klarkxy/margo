@@ -12,8 +12,10 @@ import (
 )
 
 func (a *App) jumpWatchSettings(repo string) {
+	a.jumpRepos(repoFilterAll)
 	a.repos.name = repo
-	a.jumpSettings("watch")
+	a.repos.selectTarget(repo)
+	a.bump()
 }
 
 func (a *App) watchModeLabel(mode string) string {
@@ -26,133 +28,88 @@ func (a *App) watchModeLabel(mode string) string {
 	return a.T("repo.follow")
 }
 
-func (a *App) discoveryFields(owners *[]string, forks *bool) {
-	label := a.T("repo.owners")
-	ownersSig := bindStrings(a, owners)
-	var batchBefore *configEdit
-	fieldRow(label, a.T("field.enter"), func() {
-		ui.TokenField(ownersSig, []string(nil)).Label(label).Key("repo.owners").Style(grow1).OnChange(func() {
-			if batchBefore == nil {
-				batchBefore = a.currentEdit()
-				a.post(func() {
-					before := batchBefore
-					batchBefore = nil
-					if before != nil && !a.matchesEdit(before) {
-						a.recordScopeRollback(before)
-						a.applyConfigEdits()
-					} else {
-						a.bump()
-					}
-				})
-			}
-			*owners = slices.Clone(ownersSig.Peek())
-			a.bump()
-		})
-	})
-	forksSig := bindSignal(a, forks)
-	cuiChoice.Check(a.T("repo.forks"), forksSig).
-		Disabled(func() bool { a.watch(); return !a.snap.Status.Workbench }).
-		OnChange(func() {
-			a.changeSetting(func() { *forks = forksSig.Peek() })
-		})
-	badOwners := ui.NewMemoFunc(func() []string {
-		a.watch()
-		var bad []string
-		for _, o := range *owners {
-			if !store.ValidOwner(o) {
-				bad = append(bad, o)
-			}
+func watchTarget(raw string) string {
+	name := strings.TrimSpace(raw)
+	const prefix = "https://github.com/"
+	if len(name) >= len(prefix) && strings.EqualFold(name[:len(prefix)], prefix) {
+		name = strings.TrimSuffix(name[len(prefix):], "/")
+	}
+	if strings.TrimSpace(name) == name && (store.ValidOwner(name) || store.ValidRepoName(name)) {
+		return name
+	}
+	return ""
+}
+
+func (a *App) setOwnerDiscovery(name string, on bool) {
+	w := &a.cfg.work.Watch
+	if on {
+		if !w.HasOwner(name) && store.ValidOwner(name) {
+			w.Owners = append(w.Owners, name)
 		}
-		return bad
-	}, slices.Equal)
-	ui.Show(func() bool { return len(badOwners.Get()) > 0 }, func() {
-		ui.For(badOwners, func(o string) string { return o }, func(o string) {
-			ui.Text(a.Tf("repo.badOwner", o)).Style(s.TextColor(colDangerInk))
-		})
+	} else {
+		w.Owners = slices.DeleteFunc(w.Owners, func(v string) bool { return strings.EqualFold(strings.TrimSpace(v), name) })
+		if len(w.Owners) == 0 && a.cfg.base.Watch.Owners == nil {
+			w.Owners = nil
+		}
+	}
+}
+
+func (a *App) addWatchDialog() {
+	p := &a.repos
+	valid := func() bool {
+		name := watchTarget(p.name)
+		return a.configReady() && name != "" && len(store.RepoIndices(a.cfg.work, name)) <= 1
+	}
+	a.formDialog(a.T("repo.add"), &p.adding, func() {
+		textField(a, "repo.target", a.T("repo.target"), &p.name, a.T("repo.placeholder"))
+		muted(func() string {
+			a.watch()
+			name := watchTarget(p.name)
+			if strings.TrimSpace(p.name) == "" {
+				return a.T("repo.addHint")
+			}
+			if name == "" {
+				return a.T("repo.invalid")
+			}
+			if store.ValidOwner(name) {
+				return a.Tf("repo.discoverHint", name)
+			}
+			if len(store.RepoIndices(a.cfg.work, name)) > 1 {
+				return a.T("repo.duplicate")
+			}
+			return a.Tf("repo.watchHint", name)
+		}).Style(fillW)
+	}, a.T("common.confirm"), valid, func() {
+		if !valid() {
+			return
+		}
+		name := watchTarget(p.name)
+		if store.ValidOwner(name) {
+			a.setOwnerDiscovery(name, true)
+		} else {
+			r := a.currentRepoConfig(name)
+			r.SetWatchMode(store.RepoWatchInclude)
+			a.storeRepo(r)
+			name = r.Name
+		}
+		p.filter, p.query = repoFilterAll, ""
+		p.selectTarget(name)
 	})
 }
 
-// Choosing a name only selects a target. Changing its mode uses the same
-// draft as the review overrides, including for a repository not yet scanned.
-func (a *App) settingsWatchRepos() {
-	cfg := &a.cfg.work
-	selection := bindSignal(a, &a.repos.name)
-	name := func() string { return strings.TrimSpace(selection.Peek()) }
-	options := ui.NewMemoFunc(func() []string {
-		a.watch()
-		names := make([]string, 0, len(a.snap.Inventory.Repos)+len(cfg.Repos))
-		seen := map[string]bool{}
-		add := func(name string) {
-			key := store.RepoKey(name)
-			if key != "" && !seen[key] {
-				seen[key] = true
-				names = append(names, name)
-			}
-		}
-		for _, r := range a.snap.Inventory.Repos {
-			add(r.Name)
-		}
-		for _, r := range cfg.Repos {
-			add(r.Name)
-		}
-		slices.Sort(names)
-		return names
-	}, slices.Equal)
-	valid := func() bool { return store.ValidRepoName(name()) && len(store.RepoIndices(*cfg, name())) <= 1 }
+func (a *App) repoMode(name string) {
 	modes := []string{"", store.RepoWatchInclude, store.RepoWatchExclude}
 	labels := []string{a.watchModeLabel(""), a.watchModeLabel(store.RepoWatchInclude), a.watchModeLabel(store.RepoWatchExclude)}
-	mode := bindValue(a, func() string { return a.watchModeLabel(a.currentRepoConfig(name()).EffectiveWatchMode()) })
-
+	mode := bindValue(a, func() string { return a.watchModeLabel(a.currentRepoConfig(name).EffectiveWatchMode()) })
 	fieldRow(a.T("repo.mode"), "", func() {
-		input := ui.Autocomplete(selection, options, ui.AutocompleteOptions{OpenOnClick: true})
-		input.Key("settings-repo").Label(a.T("overview.repoName")).Placeholder(a.T("overview.repoName")).Style(grow1).OnChange(func() {
-			a.repos.name = selection.Peek()
-			a.bump()
-		})
-		cuiChoice.Dropdown(a.T("repo.mode"), labels, mode).Style(grow1, s.MaxWidth(192)).Disabled(func() bool {
-			a.watch()
-			return !valid()
-		}).OnChange(func() {
-			if idx := slices.Index(labels, mode.Peek()); idx >= 0 && valid() {
-				r := a.currentRepoConfig(name())
-				r.SetWatchMode(modes[idx])
+		cuiChoice.Dropdown(a.T("repo.mode"), labels, mode).Style(grow1, s.MaxWidth(320)).OnChange(func() {
+			if i := slices.Index(labels, mode.Peek()); i >= 0 {
+				r := a.currentRepoConfig(name)
+				r.SetWatchMode(modes[i])
 				a.changeSetting(func() { a.storeRepo(r) })
 			}
 		})
 	})
-	ui.DynamicOn(func() string { a.watch(); return name() }, func(repo string) {
-		if repo == "" {
-			return
-		}
-		ui.Show(func() bool {
-			a.watch()
-			ids := store.RepoIndices(*cfg, repo)
-			return len(ids) > 1 || len(ids) == 1 && !store.ValidRepoName(cfg.Repos[ids[0]].Name)
-		}, func() { a.repoConflicts(repo) }, func() {
-			ui.Show(func() bool {
-				a.watch()
-				ids := store.RepoIndices(*cfg, repo)
-				return len(ids) == 0 && !store.ValidRepoName(repo)
-			}, func() {
-				ui.Text(a.T("repo.invalid")).Style(fillW, s.TextColor(colDangerInk))
-			})
-		})
-	})
-	for _, m := range modes[1:] {
-		names := ui.NewMemo(func() string {
-			a.watch()
-			var names []string
-			for _, r := range cfg.Repos {
-				if r.EffectiveWatchMode() == m {
-					names = append(names, r.Name)
-				}
-			}
-			return strings.Join(names, ", ")
-		})
-		ui.Show(func() bool { return names.Get() != "" }, func() {
-			fieldRow(a.watchModeLabel(m), "", func() { muted(names).Style(grow1, s.MaxLines(2)).Tooltip(names) })
-		})
-	}
 }
 
 func (a *App) repoConflicts(name string) {
@@ -170,6 +127,11 @@ func (a *App) repoConflicts(name string) {
 							cfg.Repos = slices.Delete(cfg.Repos, i, i+1)
 							if rem := store.RepoIndices(*cfg, name); len(rem) == 1 && store.ValidRepoName(cfg.Repos[rem[0]].Name) {
 								a.repos.name = cfg.Repos[rem[0]].Name
+								a.repos.selectTarget(a.repos.name)
+							} else if len(rem) == 0 {
+								a.repos.selectTarget("")
+							} else {
+								a.repos.selectTarget(cfg.Repos[rem[0]].Name)
 							}
 						})
 					}

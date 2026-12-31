@@ -110,7 +110,7 @@ var settingLabels = map[string]string{
 	"watch.interval": "set.interval", "watch.job_timeout": "set.jobTimeout", "watch.max_retries": "set.retries", "watch.wait_for_checks": "set.ci",
 	"watch.owners": "repo.owners", "watch.include_forks": "repo.forks",
 	"watch.followup": "set.follow", "watch.limits.per_hour": "service.hourStarts", "watch.limits.per_day": "service.dayStarts",
-	"watch.limits.tokens_per_day": "field.tokens", "repo.tokens_per_day": "field.tokens", "repo.watch_mode": "repo.mode",
+	"watch.limits.tokens_per_day": "field.tokens", "repo.tokens_per_day": "field.tokens", "owner.tokens_per_day": "rule.ownerBudget", "repo.auto_review": "repo.autoReview", "owner.include_forks": "repo.forks", "repo.watch_mode": "repo.mode",
 	"name": "rule.name", "action": "rule.action", "auto_post": "field.auto", "repos": "rule.repos", "authors": "rule.authors", "who": "rule.who",
 }
 
@@ -225,15 +225,21 @@ func (a *App) settingOrigin(st store.EffectiveSetting) string {
 	case "identity_unknown", "reviewers_unknown", "role_unknown", "author_unknown", "who_unknown":
 		return a.T("common.unknown")
 	}
-	if strings.HasPrefix(st.Source, "routes[") {
-		var index int
-		if _, err := fmt.Sscanf(st.Source, "routes[%d]", &index); err == nil {
-			_, tail, _ := strings.Cut(st.Source, "]")
-			return fmt.Sprintf("%s %d%s", a.T("trial.rule"), index+1, tail)
-		}
-	}
-	if strings.HasPrefix(st.Source, "repos[") {
+	scope, i := indexedSource(st.Source)
+	switch scope {
+	case "routes":
+		_, tail, _ := strings.Cut(st.Source, "]")
+		return fmt.Sprintf("%s %d%s", a.T("trial.rule"), i+1, strings.TrimSuffix(tail, ".auto_post"))
+	case "repos":
 		return a.T("trial.repo")
+	case "owners":
+		if i < len(a.cfg.work.Owners) {
+			return a.Tf("rule.ownerSource", a.cfg.work.Owners[i].Name)
+		}
+	case "people":
+		if i < len(a.cfg.work.People) {
+			return "@" + a.cfg.work.People[i].Login
+		}
 	}
 	return st.Source
 }

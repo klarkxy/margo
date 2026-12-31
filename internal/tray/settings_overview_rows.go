@@ -67,6 +67,8 @@ func (a *App) settingsSummary(id string) string {
 		}
 		return a.ruleSummary(r)
 	case "models":
+		return a.Tf("scope.providerCount", len(cfg.Providers), len(cfg.Pools))
+	case "defaultModel":
 		return fallback(cfg.Model, a.T("overview.noModel"))
 	case "review":
 		defaults := store.DefaultConfig()

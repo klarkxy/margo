@@ -12,6 +12,11 @@ import (
 	"github.com/klarkxy/margo/internal/watch"
 )
 
+func (e *Engine) dailyTokenUsage(now time.Time, repo string) (globalUsed, repoUsed int64) {
+	b := e.dailyTokenBudget(now, repo)
+	return b.GlobalUsed, b.RepoUsed
+}
+
 func TestEngineTokenBudgetGlobalBlocksAndResetsAtMidnight(t *testing.T) {
 	h := newHarness(t)
 	h.cfg.Concurrency = 1
@@ -129,10 +134,70 @@ func TestEngineTokenBudgetRepoBlocksOnlyTargetRepo(t *testing.T) {
 	}
 }
 
+func TestEngineTokenBudgetSharedAcrossOwner(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Concurrency = 1
+	h.cfg.Watch.Debounce = "1ms"
+	h.cfg.Owners = []store.OwnerConfig{{Name: "Acme", TokensPerDay: 1000}}
+	h.watcher.results = []watch.Result{
+		{Me: "me", Outcome: &watch.PollOutcome{}, Repos: []watch.RepoPulls{
+			{Repo: "acme/a", Owner: "acme", RepoName: "a", Pulls: []gh.Pull{openPull(1, "me", "h1")}},
+			{Repo: "acme/b", Owner: "acme", RepoName: "b", Pulls: []gh.Pull{openPull(2, "me", "h2")}},
+			{Repo: "acme/c", Owner: "acme", RepoName: "c", Pulls: []gh.Pull{openPull(3, "me", "h3")}},
+			{Repo: "acmez/d", Owner: "acmez", RepoName: "d", Pulls: []gh.Pull{openPull(4, "me", "h4")}},
+		}},
+	}
+	h.start()
+	defer h.stop()
+	h.releasePoll()
+	h.advance(2 * time.Millisecond)
+	for _, repo := range []string{"a", "b", "d"} {
+		a := h.awaitStarted()
+		if a.PR.Repo != repo {
+			t.Fatalf("started %v, want repository %s", a.PR, repo)
+		}
+		h.finishAndWait(a.ID, ExecResult{
+			Draft: draftFor(a.PR.Owner, repo, a.PR.Number, a.Head),
+			Usage: &state.Usage{UncachedInput: 300, CacheRead: 100, Output: 100},
+		})
+	}
+	h.expectNoStart()
+	key := state.NewPRKey("acme", "c", 3)
+	_, midnight := policy.DayWindow(h.clock.Now())
+	var blocked *PRView
+	for _, pr := range h.engine.Snapshot().PRs {
+		if pr.Key == key {
+			blocked = pr
+		}
+	}
+	if blocked == nil || blocked.Action != policy.ActionWait || blocked.Reason != policy.ReasonTokenBudgetOwner || !blocked.At.Equal(midnight) {
+		t.Fatalf("expected owner wait until %v, got %+v", midnight, blocked)
+	}
+	s := h.engine.StatusSummary(h.clock.Now())
+	if s.DayTokens != 1500 || s.OwnerDayTokens["acme"] != 1000 || s.OwnerDayTokens["acmez"] != 500 {
+		t.Fatalf("incorrect owner attribution: %+v", s)
+	}
+	h.advance(midnight.Sub(h.clock.Now()) + time.Second)
+	a := h.awaitStarted()
+	if a.PR != key || a.Trigger != policy.TriggerWatch {
+		t.Fatalf("unexpected job after reset: %+v", a)
+	}
+	h.finishAndWait(a.ID, ExecResult{Draft: draftFor(key.Owner, key.Repo, key.Number, a.Head)})
+}
+
 func TestEngineTokenBudgetSurvivesRestartRecovery(t *testing.T) {
+	t.Run("global", func(t *testing.T) { checkRecoveredTokenBudget(t, policy.ReasonTokenBudgetGlobal) })
+	t.Run("owner", func(t *testing.T) { checkRecoveredTokenBudget(t, policy.ReasonTokenBudgetOwner) })
+}
+
+func checkRecoveredTokenBudget(t *testing.T, reason policy.Reason) {
 	h := newHarness(t)
 	h.cfg.Watch.Debounce = "1ms"
-	h.cfg.Watch.Limits.TokensPerDay = 1000
+	if reason == policy.ReasonTokenBudgetOwner {
+		h.cfg.Owners = []store.OwnerConfig{{Name: "O", TokensPerDay: 1000}}
+	} else {
+		h.cfg.Watch.Limits.TokensPerDay = 1000
+	}
 	now := h.clock.Now()
 
 	for _, seed := range []struct {
@@ -171,8 +236,8 @@ func TestEngineTokenBudgetSurvivesRestartRecovery(t *testing.T) {
 			pv = p
 		}
 	}
-	if pv == nil || pv.Action != policy.ActionWait || pv.Reason != policy.ReasonTokenBudgetGlobal {
-		t.Fatalf("recovered budget PR view = %+v, want wait/token_budget_global", pv)
+	if pv == nil || pv.Action != policy.ActionWait || pv.Reason != reason {
+		t.Fatalf("recovered budget PR view = %+v, want wait/%s", pv, reason)
 	}
 
 	if _, err := h.engine.Request(context.Background(), state.NewPRKey("o", "r", 1), state.ReviewParams{}, "test"); err != nil {
@@ -182,5 +247,8 @@ func TestEngineTokenBudgetSurvivesRestartRecovery(t *testing.T) {
 	if manual.Trigger != policy.TriggerManual {
 		t.Fatalf("trigger = %v, want manual", manual.Trigger)
 	}
-	h.finishAndWait(manual.ID, ExecResult{Draft: draftFor("o", "r", 1, "aaa111")})
+	h.finishAndWait(manual.ID, ExecResult{Draft: draftFor("o", "r", 1, "aaa111"), Usage: &state.Usage{Output: 25}})
+	if got := h.engine.StatusSummary(h.clock.Now()).OwnerDayTokens["o"]; got != 1025 {
+		t.Fatalf("owner usage after recovery and manual review = %d, want 1025", got)
+	}
 }

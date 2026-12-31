@@ -103,7 +103,7 @@ func TestDefaultModelSelectionAppliesWithoutSave(t *testing.T) {
 		t.Run(how, func(t *testing.T) {
 			f := sampleClient()
 			a, tt := newWindow(t, f)
-			a.jumpSettings("models")
+			a.jumpSettings("defaultModel")
 			syncFrame(a, tt)
 			settleFrames(tt)
 			label := a.T("field.model")
@@ -267,9 +267,9 @@ func TestQuotaAlertOpensLimitsWithOptionalAssistant(t *testing.T) {
 	if a.page != string(PageSettings) || !tt.HasText(a.T("field.tokens")) {
 		t.Fatal("quota alert did not open limit controls")
 	}
-	click(t, tt, a.T("set.openAssistant"))
-	if a.page != string(PageSettings) || !a.assistant.drawer || a.assistant.focus.Section != "limits" || a.assistant.input != a.T("asst.prefillLimits") {
-		t.Fatalf("quota alert did not open assistant with prefill: page=%s input=%q", a.page, a.assistant.input)
+	click(t, tt, a.T("nav.assistant"))
+	if a.page != string(PageAssistant) || a.assistant.focus.Section != "limits" || a.assistant.input != "" {
+		t.Fatalf("unexpected quota context or prefill: %+v input=%q", a.assistant.focus, a.assistant.input)
 	}
 }
 

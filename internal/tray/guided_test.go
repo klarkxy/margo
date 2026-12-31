@@ -123,39 +123,36 @@ func TestGuidedFocusIsExplicitAndPinned(t *testing.T) {
 	f := sampleGuidedClient()
 	a, tt := newWindow(t, f)
 	defer a.stopAssistantStream()
-	a.openAssistant(a.T("guide.explain"))
+	click(t, tt, a.T("nav.assistant"))
 	framesUntil(t, tt, func() bool { return a.assistant.loaded })
-	if !a.assistant.drawer || a.page != string(PagePRs) || a.assistant.focus.PR != "acme/web-app#4616" || a.assistant.focus.Attempt != "att-fail" || a.assistant.input != a.T("guide.explain") || len(f.assistant.Messages) != 0 {
+	if a.page != string(PageAssistant) || a.assistant.focus.PR != "acme/web-app#4616" || a.assistant.focus.Attempt != "att-fail" || a.assistant.input != "" || len(f.assistant.Messages) != 0 {
 		t.Fatal("context not pinned or sent without consent")
 	}
+	click(t, tt, a.T("guide.explain"))
 	click(t, tt, a.T("asst.send"))
 	framesUntil(t, tt, func() bool { return !a.isBusy("assistant.send") && len(a.assistant.snap.Messages) == 2 })
 	if !tt.HasText("Received: " + a.T("guide.explain")) {
-		t.Fatalf("response not shown in drawer: %q", tt.Texts())
-	}
-	click(t, tt, a.T("guide.full"))
-	if a.page != string(PageAssistant) || a.assistant.drawer || a.assistant.focus.PR != "acme/web-app#4616" {
-		t.Fatal("lost focus on expand")
+		t.Fatalf("response not shown: %q", tt.Texts())
 	}
 	click(t, tt, a.T("nav.usage"))
 	click(t, tt, a.T("usage.7d"))
-	click(t, tt, a.T("guide.inspectUsage"))
-	if a.assistant.focus.Window != "7d" || !a.assistant.drawer || a.assistant.input != a.T("guide.usagePrompt") {
-		t.Fatal("usage context")
+	click(t, tt, a.T("nav.assistant"))
+	if a.assistant.focus.Window != "7d" || a.assistant.input != "" || !tt.HasText("Received: "+a.T("guide.explain")) {
+		t.Fatal("lost usage context or previous conversation")
 	}
-	tt.Key(0, ui.KeyEscape)
+	click(t, tt, a.T("asst.placeholder"))
+	tt.Type("Explain this week")
 	tt.Frame()
-	if a.assistant.drawer {
-		t.Fatal("escape failed")
-	}
-	a.askAt(assistant.Focus{Area: "review", PR: "acme/app#2"}, "new question")
-	syncFrame(a, tt)
-	if a.assistant.suggestion == "" || a.assistant.focus.Window != "7d" {
+	click(t, tt, a.T("nav.prs"))
+	click(t, tt, a.T("nav.assistant"))
+	if a.assistant.input != "Explain this week" || a.assistant.focus.Window != "7d" || a.assistant.suggestion != "" {
 		t.Fatal("new PR retargeted unsent question")
 	}
-	click(t, tt, a.T("common.cancel"))
-	if a.assistant.input != a.T("guide.usagePrompt") || a.assistant.focus.Window != "7d" {
-		t.Fatal("lost original draft or focus")
+	click(t, tt, a.T("guide.clearFocus"))
+	click(t, tt, a.T("nav.settings"))
+	click(t, tt, a.T("nav.assistant"))
+	if a.assistant.input != "Explain this week" || a.draftRequest(a.assistant.input).Focus != nil || len(a.assistant.snap.Messages) != 2 {
+		t.Fatal("navigation restored removed context, lost text or sent a message")
 	}
 }
 
@@ -282,17 +279,16 @@ func TestWorkbenchShotsGuided(t *testing.T) {
 			shot("sources")
 			a.trial.open = false
 			syncFrame(a, tt)
-			a.openAssistant(a.T("guide.explain"))
+			click(t, tt, a.T("nav.assistant"))
 			framesUntil(t, tt, func() bool { return a.assistant.loaded })
-			shot("drawer")
+			shot("assistant-pr")
 			a.stopAssistantStream()
 			done()
 			f = sampleClient()
 			populateGuidedProposal(f)
 			a = newTestApp(f)
 			a.drain()
-			a.jumpSettings("schedule")
-			a.askAt(assistant.Focus{Area: "settings", Section: "schedule"}, "")
+			a.navigate(PageAssistant)
 			tt, done = newScopedTester(t, a.View, dim.w, dim.h, ui.TesterOptions{Dark: dark})
 			framesUntil(t, tt, func() bool { return a.assistant.snap.Proposal != nil })
 			shot("proposal")

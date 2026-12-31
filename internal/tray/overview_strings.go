@@ -9,9 +9,6 @@ func init() {
 		"overview.repoName":     {"选择或输入 owner/repo", "Select or enter owner/repo", "owner/repo を選択または入力"},
 		"overview.noReview":     {"没有规则会启动自动审查", "No rule starts an automatic review", "自動レビューを開始するルールがありません"},
 		"set.overview":          {"概览", "Overview", "概要"},
-		"overview.intent":       {"你想让 Margo 怎么审查？", "How should Margo review your PRs?", "希望するレビュー方法は？"},
-		"overview.input":        {"例如，只审查邀请我的 PR，先生成草稿", "Review only when requested and keep drafts local", "例　依頼された PR だけをレビューして下書きにする"},
-		"overview.ask":          {"与助手商量", "Ask Assistant", "相談する"},
 		"overview.plan":         {"请帮我设置自动审查，先逐项确认仓库、审查方式和发布权限。", "Help me set up automatic reviews. First ask which repositories, how to review and when to post.", "自動レビューを設定したいです。まず対象、レビュー方法、公開権限を順に確認してください。"},
 
 		"overview.watch": {"监控范围", "Watch scope", "監視範囲"},
@@ -34,8 +31,8 @@ func init() {
 		"overview.ci":    {"等待 CI", "Wait for CI", "CI 待ち"},
 
 		"overview.post": {"发布方式", "Publishing", "公開方法"},
-		"overview.auto": {"默认自动发布，按仓库和规则例外处理", "Auto-publish by default, subject to overrides", "原則自動公開、個別設定を優先"},
-		"overview.some": {"默认留草稿，部分仓库或规则允许自动发布", "Drafts by default, with auto-publish overrides", "原則下書き、一部は自動公開"},
+		"overview.auto": {"默认自动发布", "Auto-publish by default", "既定で自動公開"},
+		"overview.some": {"默认留草稿，部分范围允许自动发布", "Drafts by default, with auto-publish overrides", "原則下書き、一部は自動公開"},
 
 		"overview.limits": {"自动审查额度", "Review limits", "自動レビュー上限"},
 		"overview.quota":  {"每小时 %d 次，24 小时内 %d 次", "%d per hour, %d per 24 hours", "1 時間に %d 件、24 時間に %d 件"},
