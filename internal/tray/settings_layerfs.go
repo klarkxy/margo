@@ -29,7 +29,7 @@ var fsBackendOptions = []fsBackendOption{
 }
 
 func (a *App) fsBackendSummary(backend string) string {
-	effective := fallback(backend, "local")
+	effective := fallback(backend, store.DefaultFSBackend)
 	if _, ok := catalog["opt."+effective]; ok {
 		return a.T("opt." + effective)
 	}
@@ -38,9 +38,9 @@ func (a *App) fsBackendSummary(backend string) string {
 
 func (a *App) fsBackendField() {
 	fs := &a.cfg.work.FS
-	selected := bindValue(a, func() string { return fallback(fs.Backend, "local") })
+	selected := bindValue(a, func() string { return fallback(fs.Backend, store.DefaultFSBackend) })
 	pick := func() {
-		if next := selected.Peek(); next != fallback(fs.Backend, "local") {
+		if next := selected.Peek(); next != fallback(fs.Backend, store.DefaultFSBackend) {
 			a.changeSetting(func() { fs.Backend = next })
 		}
 	}
@@ -234,14 +234,16 @@ func (e *layerFSProgramEdit) fields(a *App) {
 
 func init() {
 	register(map[string]msg{
+		"pr.fsReused":              {"工作树已复用", "Reused worktree", "作業ツリー再利用"},
+		"pr.fsSummary":             {"文件系统 %s · 准备 %d ms · 读取 %d · 搜索 %d · 对象命中 %d/%d", "Filesystem %s · Setup %d ms · Reads %d · Searches %d · Blob hits %d/%d", "ファイルシステム %s · 準備 %d ms · 読取 %d · 検索 %d · オブジェクトヒット %d/%d"},
 		"set.fs.intro":             {"选择审查时读取仓库文件的方式。除 local 外，后端探测或运行时异常时会自动回退。", "Choose how Margo reads repository files during reviews. Non-local backends automatically fall back if probing or reading fails.", "レビュー時にリポジトリのファイルを読み取る方法を選びます。local 以外は検出や読み取りに失敗すると自動でフォールバックします。"},
-		"set.fs.localTitle":        {"本地（默认）", "Local (default)", "ローカル（既定）"},
-		"set.fs.localDesc":         {"本地工作区直接读取磁盘；提交区间、PR 与后台服务创建分离式 Git Worktree。无额外依赖，也是其他后端异常时的最终兜底。", "Reads the working tree directly for local reviews and creates detached Git worktrees for commit ranges, PRs, and service reviews. No extra dependencies; final fallback for other backends.", "ローカル作業ツリーはディスクを直接読み、コミット範囲・PR・サービスレビューでは分離 Git Worktree を作成します。追加依存なしで最終フォールバックとして機能します。"},
-		"set.fs.gitTreeTitle":      {"git-tree（零落盘 Git 对象）", "git-tree (zero-disk Git objects)", "git-tree（ディスク不要の Git オブジェクト）"},
+		"set.fs.localTitle":        {"本地", "Local", "ローカル"},
+		"set.fs.localDesc":         {"直接读取现有工作区。审查提交时复用独立的 Git 工作树。", "Read local changes in place. Reuse dedicated Git worktrees for committed revisions.", "ローカル変更を直接読み取り、コミットには専用の Git 作業ツリーを再利用します。"},
+		"set.fs.gitTreeTitle":      {"git-tree（默认）", "git-tree (default)", "git-tree（既定）"},
 		"set.fs.gitTreeDesc":       {"直接从 Git 对象库读取已提交文件树，不在磁盘创建分离式 Worktree，减少磁盘占用与 I/O；适用于提交区间、PR 与后台服务，异常时自动回退到本地。", "Reads committed file trees directly from the Git object database without creating detached worktrees on disk, reducing disk usage and I/O for commit ranges, PRs, and service reviews. Falls back to local on error.", "Git オブジェクト DB からコミット済みツリーを直接読み取り、ディスクに分離 Worktree を作らず I/O を抑えます。コミット範囲・PR・サービスレビュー向けで、障害時はローカルにフォールバックします。"},
 		"set.fs.layerfsTitle":      {"LayerFS（冻结快照）", "LayerFS (frozen snapshots)", "LayerFS（凍結スナップショット）"},
-		"set.fs.layerfsDesc":       {"使用 LayerFS v2 冻结快照进行审查，并支持将本地工作区改动投影到快照中防止审查中途漂移；Windows 默认通过 WSL2 调用，不可用时自动回退到 git-tree 或本地。", "Reviews against frozen LayerFS v2 snapshots and projects local working-tree edits into snapshots to avoid mid-review drift. Uses WSL2 by default on Windows and falls back to git-tree or local when unavailable.", "LayerFS v2 の凍結スナップショットでレビューし、ローカル作業ツリーの編集もスナップショットへ投影してレビュー中の変更ズレを防ぎます。Windows では既定で WSL2 経由で実行し、利用不可時は git-tree またはローカルにフォールバックします。"},
-		"set.backendHelp":          {"local：磁盘与分离式 Git Worktree（默认）；git-tree：直接读取 Git 对象库，不创建 Worktree；layerfs：使用 LayerFS v2 冻结快照（Windows 默认经 WSL2）。", "local: disk and detached Git worktrees (default); git-tree: read Git objects directly without worktrees; layerfs: frozen LayerFS v2 snapshots (WSL2 by default on Windows).", "local：ディスクと分離 Git Worktree（既定）、git-tree：Worktree を作らず Git オブジェクトを直接参照、layerfs：LayerFS v2 の凍結スナップショット（Windows は既定で WSL2）。"},
+		"set.fs.layerfsDesc":       {"已提交版本使用 LayerFS 快照，失败时依次尝试 git-tree 和本地。Windows 默认使用 WSL2。", "Use LayerFS snapshots for commits, then git-tree and local on failure. Windows uses WSL2 by default.", "コミットは LayerFS を使い、失敗時は git-tree、ローカルの順に試します。Windows では既定で WSL2 を使います。"},
+		"set.backendHelp":          {"默认直接读取 Git 对象。local 复用工作树，layerfs 使用快照。", "Read Git objects by default. Local reuses worktrees. LayerFS uses snapshots.", "既定は Git オブジェクト。local は作業ツリーを再利用し、layerfs はスナップショットを使います。"},
 		"set.layerfs.title":        {"LayerFS", "LayerFS", "LayerFS"},
 		"set.layerfs.root":         {"根目录", "Root directory", "ルートディレクトリ"},
 		"set.layerfs.rootHint":     {"使用 Windows 默认命令时，请填写 WSL 2 中 /mnt 之外的 Linux 绝对路径。", "With the default Windows command, use an absolute Linux path outside /mnt in WSL 2.", "Windows の既定コマンドでは、WSL 2 内の /mnt 配下を除く Linux の絶対パスを指定します。"},

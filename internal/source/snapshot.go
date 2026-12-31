@@ -45,6 +45,7 @@ type snapshotIndex struct {
 }
 
 type snapshotCache struct {
+	preferGitForAssets bool
 	snapshotClient
 	dir, project, indexPath string
 	sensitive               []string
@@ -215,7 +216,7 @@ func openSnapshotCache(parent, ctx context.Context, input *ReviewInput, cfg laye
 	return c, unlock, nil
 }
 
-func syncSnapshot(parent context.Context, input *ReviewInput, opts PROptions) (*layerfs.Snapshot, func(), error) {
+func syncSnapshot(parent context.Context, input *ReviewInput, opts PROptions) (_ *layerfs.Snapshot, _ func(), retErr error) {
 	syncTimeout := opts.LayerFS.SyncDuration()
 	strict := opts.FSBackend == "layerfs-strict"
 	ctx, cancel := context.WithTimeout(parent, syncTimeout)
@@ -225,6 +226,14 @@ func syncSnapshot(parent context.Context, input *ReviewInput, opts PROptions) (*
 		return nil, nil, err
 	}
 	defer unlock()
+	if !strict {
+		path := c.backoffPath(opts.LayerFS)
+		if cooling(path) {
+			return nil, nil, errCooling
+		}
+		defer func() { recordSyncResult(parent, path, retErr) }()
+		c.preferGitForAssets = true
+	}
 	baseStart := time.Now()
 	base, err := c.syncCommit(ctx, input.Base, "")
 	if err != nil {

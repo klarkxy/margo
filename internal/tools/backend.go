@@ -14,6 +14,7 @@ import (
 
 	"github.com/klarkxy/margo/internal/codefs"
 	"github.com/klarkxy/margo/internal/filepeek"
+	"github.com/klarkxy/margo/internal/perf"
 )
 
 type FileBlob = codefs.FileBlob
@@ -159,6 +160,9 @@ func (b *localBackend) preloadBaseInto(ctx context.Context, cache *fileReadCache
 }
 
 func (b *localBackend) ReadBase(ctx context.Context, rel string) (FileBlob, error) {
+	if stats := perf.FSFrom(ctx); stats != nil {
+		stats.Reads.Add(1)
+	}
 	if b.env.Base == "" {
 		return FileBlob{}, fmt.Errorf("no base version is available")
 	}
@@ -178,6 +182,9 @@ func (b *localBackend) ReadBase(ctx context.Context, rel string) (FileBlob, erro
 }
 
 func (b *localBackend) ReadHead(ctx context.Context, rel string) (FileBlob, error) {
+	if stats := perf.FSFrom(ctx); stats != nil {
+		stats.Reads.Add(1)
+	}
 	root, err := fileRoot(b.env.RepoDir)
 	if err != nil {
 		return FileBlob{}, err
@@ -230,6 +237,9 @@ func (b *localBackend) FindFiles(ctx context.Context, glob string) ([]string, er
 }
 
 func (b *localBackend) Grep(ctx context.Context, o GrepRequest) ([]GrepMatch, error) {
+	if stats := perf.FSFrom(ctx); stats != nil {
+		stats.Searches.Add(1)
+	}
 	args := []string{"-c", "core.quotePath=false", "-c", "color.ui=false", "-c", "color.grep=false", "grep", "--no-color", "-n", "-E"}
 	if o.IgnoreCase {
 		args = append(args, "-i")
@@ -324,6 +334,7 @@ func (b *localBackend) PeekFirstNonBlankLine(ctx context.Context, rel string, ba
 // gitTreeBackend reads committed head and base trees directly from Git object
 // storage without a checked-out worktree on disk.
 type gitTreeBackend struct {
+	checkout  CheckoutProvider
 	env       Env
 	headSHA   string
 	mu        sync.Mutex
@@ -376,7 +387,7 @@ func (b *gitTreeBackend) withSensitive(paths []string) codefs.Backend {
 	if slices.Equal(b.env.SensitivePaths, paths) {
 		return b
 	}
-	return NewGitTreeBackend(b.env.RepoDir, b.env.Base, b.headSHA, paths)
+	return WithCheckoutFallback(NewGitTreeBackend(b.env.RepoDir, b.env.Base, b.headSHA, paths), b.checkout)
 }
 
 func (b *gitTreeBackend) getPreloadedBase(rel string) (FileBlob, bool) {
@@ -430,7 +441,10 @@ func (b *gitTreeBackend) gitBlob(ctx context.Context, rev, rel string, isBase bo
 		}
 		return FileBlob{}, headNotFoundError{msg: fmt.Sprintf("read %s: %s", rel, os.ErrNotExist)}
 	}
-	data, err := b.env.git(ctx, b.env.RepoDir, "cat-file", "blob", files[0].oid)
+	data, err := b.env.readObject(ctx, files[0].oid)
+	if err != nil && !isBase {
+		data, err = b.recoverBlob(ctx, rel, files[0].oid, err)
+	}
 	if err != nil {
 		return FileBlob{}, err
 	}
@@ -442,6 +456,9 @@ func (b *gitTreeBackend) gitBlob(ctx context.Context, rev, rel string, isBase bo
 }
 
 func (b *gitTreeBackend) ReadHead(ctx context.Context, rel string) (FileBlob, error) {
+	if stats := perf.FSFrom(ctx); stats != nil {
+		stats.Reads.Add(1)
+	}
 	if _, err := b.env.cleanRel(rel); err != nil {
 		return FileBlob{}, err
 	}
@@ -457,6 +474,9 @@ func (b *gitTreeBackend) ReadHead(ctx context.Context, rel string) (FileBlob, er
 }
 
 func (b *gitTreeBackend) ReadBase(ctx context.Context, rel string) (FileBlob, error) {
+	if stats := perf.FSFrom(ctx); stats != nil {
+		stats.Reads.Add(1)
+	}
 	if b.env.Base == "" {
 		return FileBlob{}, fmt.Errorf("no base version is available")
 	}
@@ -481,6 +501,9 @@ func (b *gitTreeBackend) FindBaseFiles(ctx context.Context, glob string) ([]stri
 }
 
 func (b *gitTreeBackend) Grep(ctx context.Context, o GrepRequest) ([]GrepMatch, error) {
+	if stats := perf.FSFrom(ctx); stats != nil {
+		stats.Searches.Add(1)
+	}
 	if b.headSHA == "" {
 		return nil, fmt.Errorf("no head revision is available")
 	}
@@ -488,6 +511,9 @@ func (b *gitTreeBackend) Grep(ctx context.Context, o GrepRequest) ([]GrepMatch, 
 }
 
 func (b *gitTreeBackend) GrepBase(ctx context.Context, o GrepRequest) ([]GrepMatch, error) {
+	if stats := perf.FSFrom(ctx); stats != nil {
+		stats.Searches.Add(1)
+	}
 	if b.env.Base == "" {
 		return nil, fmt.Errorf("no base version is available")
 	}

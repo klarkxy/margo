@@ -523,6 +523,17 @@ func (a *App) attemptRow(d *prDetails, at *engine.AttemptView) {
 				// container so sibling action buttons preserve focus paths.
 				ui.Column().Style(s.Gap(sp2), fillW).Children(func() {
 					a.attemptCacheDetails(d, attempt)
+					if p := attempt.Perf; p != nil && p.FS != nil {
+						f := p.FS
+						label := f.Effective
+						if f.Fallback != "" {
+							label = f.Requested + " → " + label + " (" + f.Fallback + ")"
+						}
+						if f.Reused {
+							label += " · " + a.T("pr.fsReused")
+						}
+						muted(a.Tf("pr.fsSummary", label, f.PrepareMS, f.Reads, f.Searches, f.Hits, f.Hits+f.Misses)).Style(fillW).Selectable()
+					}
 				})
 				muted(strings.Join([]string{a.stage(string(attempt.Trigger)), shortHead(attempt.Head), attempt.ID}, "  ")).Style(fillW).Selectable()
 				if reason := a.failureText(attempt); reason != "" && reason != firstLine(attempt.Error) {
