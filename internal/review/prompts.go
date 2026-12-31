@@ -388,7 +388,7 @@ func renderPriorFindings(prior []source.PriorFinding, legacy bool) string {
 	var b strings.Builder
 	for _, item := range prior {
 		f := item.Finding
-		fmt.Fprintf(&b, "### %s\n[%s/%s] %s:%d-%d\nTitle: %s\nScenario: %s\nFix: %s\n", f.ID, f.Kind, f.Severity, f.Path, f.StartLine, f.EndLine, f.Title, f.Scenario, f.Fix)
+		fmt.Fprintf(&b, "### %s\n[%s/%s] %s:%d-%d\nTitle: %s\nScenario: %s\nReproduction: %s\n", f.ID, f.Kind, f.Severity, f.Path, f.StartLine, f.EndLine, f.Title, f.Scenario, f.Example)
 		for _, ref := range f.Evidence {
 			fmt.Fprintf(&b, "Evidence: %s:%d-%d %s\n", ref.Path, ref.StartLine, ref.EndLine, ref.Note)
 		}

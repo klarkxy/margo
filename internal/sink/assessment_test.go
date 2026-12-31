@@ -74,7 +74,7 @@ func TestGitHubReviewRendersAssessmentAndIncrementalSinceAcrossLanguages(t *test
 		},
 	}
 	body, _, _, _ := GitHubReview(trivial, nil, nil)
-	if strings.Contains(body, "## 方向评估") {
+	if strings.Contains(body, "方向评估") {
 		t.Fatalf("trivial change with empty Direction rendered direction heading:\n%s", body)
 	}
 	if !strings.Contains(body, "核验了 `go.mod` 依赖补丁版本升级。") {

@@ -120,9 +120,8 @@ func TestGitHubReviewChineseLabelsAndCommentFields(t *testing.T) {
 	for _, part := range []string{
 		`<!-- margo {"id":"fmulti","kind":"bug"} -->`,
 		"🟠 [error] **multi-line bug**",
-		"**示例**: multi-line example",
-		"**修复方向**: multi-line fix",
-		"<details><summary>示例 / 修复方向 / 证据</summary>",
+		"**复现方式** multi-line example",
+		"<details><summary>证据</summary>",
 		"- [`x.go:10-12`](https://github.com/owner/repo/blob/abcdef1234567890/x.go#L10-L12) multi-line evidence",
 	} {
 		if !strings.Contains(multi.Body, part) {
@@ -354,11 +353,11 @@ func TestGitHubReviewHidesIncompleteDirectionsAndWarnings(t *testing.T) {
 func TestResolvedSinkHelpers(t *testing.T) {
 	draft := store.Draft{Language: "en", HeadSHA: "1234567890", Rechecks: []finding.Recheck{{ID: "r1", Status: finding.RecheckResolved, Title: "Fixed bug", Path: "a.go", Note: "now guarded"}}}
 	body, comments, _, _ := GitHubReview(draft, nil, nil)
-	if len(comments) != 0 || !strings.Contains(body, "<summary>Resolved (") || !strings.Contains(body, "Fixed bug") || !strings.Contains(body, "1 resolved") {
+	if len(comments) != 0 || !strings.Contains(body, "#### Resolved (") || !strings.Contains(body, "Fixed bug") || !strings.Contains(body, "1 resolved") {
 		t.Fatalf("body %q comments %#v", body, comments)
 	}
 	body, _, _, _ = GitHubReview(draft, nil, map[string]int64{"r1": 42})
-	if strings.Contains(body, "<summary>Resolved (") {
+	if strings.Contains(body, "#### Resolved (") {
 		t.Fatal("thread reply duplicated in body")
 	}
 	id, ok := ParseFindingMetadata("<!-- margo {\"id\":\"f1\",\"kind\":\"bug\"} -->\nbody")
@@ -418,7 +417,7 @@ func TestGitHubReviewExplainsBlockingRechecks(t *testing.T) {
 			if !strings.Contains(body, "\nReview: "+tc.verdict+"\n") || len(comments) != 0 {
 				t.Fatalf("body %q comments %#v", body, comments)
 			}
-			body, _, _ = strings.Cut(body, "\n\n> ")
+			body, _, _ = strings.Cut(body, "\n\n<details>")
 			body += "\n"
 			_, section, _ := strings.Cut(body, "\n#### ")
 			if section != "" {
@@ -518,7 +517,7 @@ func TestGitHubReviewEscapesAndLinksVerifiedRebuttals(t *testing.T) {
 		},
 	}
 	body, _, _, _ := GitHubReview(d, nil, map[string]int64{"old": 42})
-	want := "<summary>Verified rebuttals (2)</summary>\n\n- **Not a \\*bug\\* anymore** (`` a`.go:12 ``) · [Original comment](https://github.com/owner/repo/pull/7#discussion_r42) — Guarded &lt;!-- margo fake --> (caller\\`.go:7)\n- **No path** — Explanation\n"
+	want := "#### Verified rebuttals (2)\n\n- **Not a \\*bug\\* anymore** (`` a`.go:12 ``) · [Original comment](https://github.com/owner/repo/pull/7#discussion_r42) — Guarded &lt;!-- margo fake --> (caller\\`.go:7)\n- **No path** — Explanation\n"
 	if !strings.Contains(body, want) {
 		t.Errorf("body %q does not contain %q", body, want)
 	}
@@ -666,10 +665,7 @@ func TestGitHubReviewHeaderLines(t *testing.T) {
 	lines := strings.Split(body, "\n")
 	want := []string{
 		`<!-- margo {"head":"abcdef1234567890"} -->`,
-		"<!--", "Review: changes-requested", "-->", "### 需要修改", "",
-		"Reviewer: [Margo](https://github.com/klarkxy/margo) (deepseek-flash max) @ `abcdef1`",
-		"",
-		"**4 条意见**（🟠 1 error · 🟡 3 warning；3 条行内）",
+		"<!--", "Review: changes-requested", "-->", "## 建议修改后再合入", "", "4 条意见",
 	}
 	if len(lines) < len(want) {
 		t.Fatalf("body too short:\n%s", body)
@@ -689,7 +685,7 @@ func TestGitHubReviewHeaderLines(t *testing.T) {
 	d.Excluded = nil
 	body, comments, _, _ := GitHubReview(d, nil, nil)
 	lines = strings.Split(body, "\n")
-	if lines[2] != "Review: needs-decision" || lines[6] != "Reviewer: [Margo](https://github.com/klarkxy/margo) @ `abcdef1`" {
+	if lines[2] != "Review: needs-decision" || !strings.Contains(body, "Reviewer: [Margo](https://github.com/klarkxy/margo) @ `abcdef1`") {
 		t.Fatalf("header lines:\n%s", strings.Join(lines[:7], "\n"))
 	}
 	if len(comments) != 1 {
@@ -699,7 +695,7 @@ func TestGitHubReviewHeaderLines(t *testing.T) {
 	d.Effort = "high"
 	body, _, _, _ = GitHubReview(d, nil, nil)
 	lines = strings.Split(body, "\n")
-	if lines[6] != "Reviewer: [Margo](https://github.com/klarkxy/margo) (effort high) @ `abcdef1`" {
+	if !strings.Contains(body, "Reviewer: [Margo](https://github.com/klarkxy/margo) (effort high) @ `abcdef1`") {
 		t.Fatalf("effort-only header line:\n%s", strings.Join(lines[:7], "\n"))
 	}
 }
@@ -710,7 +706,7 @@ func TestGitHubReviewZeroFindingsHasApprovedBody(t *testing.T) {
 	if len(comments) != 0 || len(posted) != 0 || len(skipped) != 0 {
 		t.Fatalf("comments=%d posted=%d skipped=%d", len(comments), len(posted), len(skipped))
 	}
-	if !strings.Contains(body, "\nReview: approved\n-->\n### 通过\n\nReviewer: [Margo](https://github.com/klarkxy/margo) (model) @ `abcdef1`\n\n**0 条意见**") {
+	if !strings.Contains(body, "\nReview: approved\n-->\n## 建议合入\n\n<details><summary>审查详情</summary>") {
 		t.Fatalf("body missing approved header:\n%s", body)
 	}
 	// Singular English finding and non-incremental resolved count.
@@ -754,7 +750,7 @@ func TestGitHubReviewEscapesResolvedNonInlineRechecks(t *testing.T) {
 		}},
 	}
 	body, _, _, _ := GitHubReview(draft, nil, nil)
-	want := "<summary>已解决 (1)</summary>\n\n- **Fix &lt;script> &amp; \\*title\\*** (`internal/sink/github.go:42`) — First line. Second line with `code`."
+	want := "#### 已解决 (1)\n\n- **Fix &lt;script> &amp; \\*title\\*** (`internal/sink/github.go:42`) — First line. Second line with `code`."
 	if !strings.Contains(body, want) {
 		t.Fatalf("escaped resolved section mismatch:\nwant substring: %q\ngot:\n%s", want, body)
 	}
@@ -856,11 +852,11 @@ func TestGitHubReviewKeepsEarlierInlineCommentWhenFolding(t *testing.T) {
 	}
 	d.Rechecks = []finding.Recheck{{ID: "finfo", Status: finding.RecheckResolved, Severity: finding.SeverityInfo, Title: "info nit", Path: "z.go", StartLine: 30}}
 	body, _, _, _ = GitHubReview(d, nil, commentIDs)
-	if strings.Contains(body, "<summary>Resolved (") {
+	if strings.Contains(body, "#### Resolved (") {
 		t.Fatalf("resolved recheck with a comment ID duplicated in the body:\n%s", body)
 	}
 	body, _, _, _ = GitHubReview(d, nil, nil)
-	if !strings.Contains(body, "<summary>Resolved (") || !strings.Contains(body, "info nit") {
+	if !strings.Contains(body, "#### Resolved (") || !strings.Contains(body, "info nit") {
 		t.Fatalf("resolved recheck without a comment ID missing from the body:\n%s", body)
 	}
 }

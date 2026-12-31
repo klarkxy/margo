@@ -22,6 +22,7 @@ import (
 )
 
 type reportLabels struct {
+	reproduction          string
 	example               string
 	fix                   string
 	evidence              string
@@ -60,6 +61,7 @@ func labelsFor(language string) reportLabels {
 	case "zh":
 		return reportLabels{
 			example:               "示例",
+			reproduction:          "复现方式",
 			fix:                   "修复方向",
 			evidence:              "证据",
 			directionAssessment:   "方向评估",
@@ -94,6 +96,7 @@ func labelsFor(language string) reportLabels {
 	case "ja":
 		return reportLabels{
 			example:               "例",
+			reproduction:          "再現手順",
 			fix:                   "修正方針",
 			evidence:              "根拠",
 			directionAssessment:   "方向評価",
@@ -128,6 +131,7 @@ func labelsFor(language string) reportLabels {
 	default:
 		return reportLabels{
 			example:               "Example",
+			reproduction:          "Reproduction",
 			fix:                   "Fix",
 			evidence:              "Evidence",
 			directionAssessment:   "Direction assessment",
@@ -1031,22 +1035,15 @@ func renderFinding(f finding.Finding, labels reportLabels, blobBase string, with
 	}
 	b.WriteString(strings.TrimSpace(f.Scenario))
 	b.WriteByte('\n')
-	if f.Example == "" && f.Fix == "" && len(f.Evidence) == 0 {
+	// Historical drafts can contain a proposed fix. Only publish the
+	// observation, reproduction and supporting evidence.
+	if example := strings.TrimSpace(f.Example); example != "" && example != strings.TrimSpace(f.Scenario) {
+		fmt.Fprintf(&b, "\n**%s** %s\n", labels.reproduction, example)
+	}
+	if len(f.Evidence) == 0 {
 		return strings.TrimSpace(b.String())
 	}
-	var titles []string
 	var details strings.Builder
-	if f.Example != "" {
-		titles = append(titles, labels.example)
-		fmt.Fprintf(&details, "**%s**: %s\n\n", labels.example, f.Example)
-	}
-	if f.Fix != "" {
-		titles = append(titles, labels.fix)
-		fmt.Fprintf(&details, "**%s**: %s\n\n", labels.fix, f.Fix)
-	}
-	if len(f.Evidence) > 0 {
-		titles = append(titles, labels.evidence)
-	}
 	for _, ev := range finding.DedupeEvidence(f.Evidence) {
 		details.WriteString("- ")
 		if location := githubLocationLink(blobBase, ev.Path, ev.StartLine, ev.EndLine); location != "" {
@@ -1057,7 +1054,11 @@ func renderFinding(f finding.Finding, labels reportLabels, blobBase string, with
 		details.WriteByte('\n')
 	}
 	b.WriteByte('\n')
-	b.WriteString(reviewDetails(strings.Join(titles, " / "), strings.TrimSpace(details.String())))
+	if withLocation {
+		fmt.Fprintf(&b, "**%s**\n\n%s", labels.evidence, strings.TrimSpace(details.String()))
+	} else {
+		b.WriteString(reviewDetails(labels.evidence, strings.TrimSpace(details.String())))
+	}
 	return b.String()
 }
 
@@ -1346,12 +1347,18 @@ func recheckHistory(d store.Draft, commentIDs map[string]int64, labels reportLab
 		if inline := resolvedCount - len(resolved); inline > 0 {
 			title += fmt.Sprintf(ReportLanguage(d.Language).Text(" · %d more in threads", " · 另有 %d 条见行内讨论", " · ほか %d 件はスレッド内"), inline)
 		}
-		sections = append(sections, reviewDetails(title, strings.Join(resolved, "\n")))
+		sections = append(sections, "#### "+title+"\n\n"+strings.Join(resolved, "\n"))
 	}
 	if len(rebutted) > 0 {
-		sections = append(sections, reviewDetails(fmt.Sprintf("%s (%d)", labels.rebutted, len(rebutted)), strings.Join(rebutted, "\n")))
+		sections = append(sections, fmt.Sprintf("#### %s (%d)\n\n%s", labels.rebutted, len(rebutted), strings.Join(rebutted, "\n")))
 	}
 	return sections
+}
+
+func reviewContext(l ReportLanguage, labels reportLabels, reviewer, summary string, history []string) string {
+	details := append([]string{reviewer, summary}, history...)
+	details = append(details, "> "+labels.disclaimer)
+	return reviewDetails(l.Text("Review details", "审查详情", "レビューの詳細"), strings.Join(details, "\n\n"))
 }
 
 func reviewDetails(title, content string) string {
@@ -1434,43 +1441,44 @@ func buildGitHubReview(d store.Draft, drop map[string]bool, commentIDs map[strin
 	}
 	verdict := Verdict(d, drop)
 	// Keep the machine-readable verdict on its own line, out of the rendered text.
-	display := language.verdict(verdict)
-	if display == verdict {
-		switch verdict {
-		case VerdictApproved:
-			display = "Approved"
-		case VerdictNeedsDecision:
-			display = "Decision needed"
-		case VerdictChangesRequested:
-			display = "Changes requested"
-		}
+	display := language.Text("Needs maintainer review before merging", "合入前需人工确认", "マージ前に要確認")
+	switch verdict {
+	case VerdictApproved:
+		display = language.Text("Ready to merge", "建议合入", "マージを推奨")
+	case VerdictChangesRequested:
+		display = language.Text("Changes needed before merging", "建议修改后再合入", "修正後のマージを推奨")
 	}
-	header := fmt.Sprintf("<!-- margo %s -->\n<!--\nReview: %s\n-->\n### %s\n\n%s", headMetadata(d.HeadSHA), verdict, display, reviewer)
-	sections := []string{header, summary}
+	var headline []string
+	if len(posted) > 0 {
+		format := labels.findingPlural
+		if len(posted) == 1 {
+			format = labels.findingSingular
+		}
+		headline = append(headline, fmt.Sprintf(format, len(posted)))
+	}
+	if pending > 0 {
+		headline = append(headline, fmt.Sprintf(language.Text("%d pending", "%d 条待处理", "要対応 %d 件"), pending))
+	}
+	if resolvedCount > 0 {
+		headline = append(headline, fmt.Sprintf(labels.resolvedCount, resolvedCount))
+	}
+	header := fmt.Sprintf("<!-- margo %s -->\n<!--\nReview: %s\n-->\n## %s", headMetadata(d.HeadSHA), verdict, display)
+	if len(headline) > 0 {
+		header += "\n\n" + strings.Join(headline, " · ")
+	}
+	sections := []string{header}
+	if verdict != VerdictApproved && (d.Coverage.IsIncomplete() || d.IsIncomplete()) {
+		sections = append(sections, language.Text("Review incomplete. Some changes or previous findings remain unverified.", "审查未完成，部分改动或历史意见尚未核实。", "レビュー未完了。一部の変更または過去の指摘は未確認です。"))
+	}
 	if verdict != VerdictApproved && d.Assessment != nil && (d.Assessment.Verdict == finding.AssessmentNeedsDecision || d.Assessment.Verdict == finding.AssessmentChangesRequested) {
-		// The prompt asks for the decision first. Older drafts may only have a summary.
 		lead, rest, _ := strings.Cut(assessmentDirection, "\n")
-		if lead != "" {
+		if lead != "" && !strings.HasPrefix(lead, "- ") {
 			sections = append(sections, lead)
 			assessmentDirection = strings.TrimSpace(rest)
-		} else if assessmentSummary != "" {
-			sections = append(sections, assessmentSummary)
-			assessmentSummary = ""
 		}
 	}
 	if blockers != "" {
 		sections = append(sections, blockers)
-	}
-	var index []string
-	for _, f := range posted {
-		// Off-diff findings already have a visible title in the body.
-		if f.Severity.Canonical() == finding.SeverityInfo || (!postableInline(f) && !belowInlineThreshold(f, threshold)) {
-			continue
-		}
-		index = append(index, strings.TrimSpace(fmt.Sprintf("- %s %s %s", severityLight(f.Severity), escapeRecheckText(f.Title), githubLocationLink(blobBase, f.Path, f.StartLine, f.EndLine))))
-	}
-	if len(index) > 0 {
-		sections = append(sections, strings.Join(index, "\n"))
 	}
 	beforeFindings := len(sections)
 	if len(nonInline) > 0 {
@@ -1491,21 +1499,17 @@ func buildGitHubReview(d store.Draft, drop map[string]bool, commentIDs map[strin
 		}
 		sections = append(sections, reviewDetails(fmt.Sprintf(title, len(folded)), strings.Join(parts, "\n\n---\n\n")))
 	}
-	afterFindings := len(sections)
-	sections = append(sections, recheckHistory(d, commentIDs, labels, resolvedCount)...)
-	if assessmentDirection != "" {
-		if assessmentSummary != "" {
-			assessmentSummary += "\n\n"
-		}
-		assessmentSummary += "#### " + labels.directionAssessment + "\n\n" + assessmentDirection
-	}
+	history := recheckHistory(d, commentIDs, labels, resolvedCount)
 	if assessmentSummary != "" {
-		sections = append(sections, reviewDetails(language.Text("Review context", "审查详情", "レビューの詳細"), assessmentSummary))
+		history = append(history, assessmentSummary)
 	}
-	footer := "> " + labels.disclaimer
-	body = strings.Join(append(sections, footer), "\n\n") + "\n"
+	if assessmentDirection != "" {
+		history = append(history, "#### "+labels.directionAssessment+"\n\n"+assessmentDirection)
+	}
+	context := reviewContext(language, labels, reviewer, summary, history)
+	body = strings.Join(append(sections, context), "\n\n") + "\n"
 	if threshold == store.InlineMinSeverityNone && len(folded) > 0 && utf8.RuneCountInString(body) > summaryOnlyBudget {
-		body = compactSummary(header, summary, folded, labels, language, blobBase, sections[2:beforeFindings], sections[afterFindings:])
+		body = compactSummary(header, summary, folded, labels, language, blobBase, sections[1:beforeFindings], history, reviewer)
 	}
 	return body, items, posted, skipped
 }

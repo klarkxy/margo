@@ -51,12 +51,12 @@ func TestReviewLayout(t *testing.T) {
 		}}
 	body, _, _, _ := GitHubReview(d, nil, map[string]int64{"b": 42})
 	visible := visibleReview(t, body)
-	for _, want := range []string{"2 条已解决", "已解决 (1)", "审查详情", labelsFor("zh").disclaimer} {
+	for _, want := range []string{"2 条已解决", "审查详情"} {
 		if !strings.Contains(visible, want) {
 			t.Fatalf("missing %q: %s", want, visible)
 		}
 	}
-	for _, hidden := range []string{"Review:", "旧问题", "设计说明", "审查范围", "localhost"} {
+	for _, hidden := range []string{"Reviewer:", labelsFor("zh").disclaimer, "Review:", "旧问题", "设计说明", "审查范围", "localhost"} {
 		if strings.Contains(visible, hidden) {
 			t.Fatalf("unexpected %q: %s", hidden, visible)
 		}
@@ -64,7 +64,7 @@ func TestReviewLayout(t *testing.T) {
 	if strings.Contains(body, "原线程问题") || !strings.Contains(body, "`http://localhost:8080`") {
 		t.Fatal(body)
 	}
-	if v, ok := ParseReviewVerdict(body, d.HeadSHA); !ok || v != VerdictApproved || strings.Count(visible, "通过") != 1 {
+	if v, ok := ParseReviewVerdict(body, d.HeadSHA); !ok || v != VerdictApproved || !strings.HasPrefix(strings.TrimSpace(visible), "建议合入") {
 		t.Fatal(body)
 	}
 
@@ -76,22 +76,28 @@ func TestReviewLayout(t *testing.T) {
 	}
 }
 
-func TestActionableTitlesSurviveFolding(t *testing.T) {
+func TestFindingAppearsOnceWithReproduction(t *testing.T) {
 	for _, mode := range []string{store.InlineMinSeverityCritical, store.InlineMinSeverityNone, store.InlineMinSeverityWarning} {
 		d := foldedDraft("en")
 		d.InlineMinSeverity = mode
-		d.Assessment = &finding.Assessment{Verdict: finding.AssessmentNeedsDecision, Direction: "Confirm the fallback.\n- Alternative design.", Summary: "Full scope."}
-		body, _, _, _ := GitHubReview(d, nil, nil)
+		d.Findings = d.Findings[:1]
+		d.Findings[0].Example = "Request page two."
+		d.Findings[0].Fix = "Legacy repair suggestion"
+		d.Assessment = &finding.Assessment{Verdict: finding.AssessmentNeedsDecision, Direction: "Confirm the fallback.\n- Background.", Summary: "Full scope."}
+		body, comments, _, _ := GitHubReview(d, nil, nil)
 		visible := visibleReview(t, body)
-		for _, s := range []string{"Confirm the fallback.", "high bug", "x.go:10", "low bug"} {
-			if !strings.Contains(visible, s) {
-				t.Fatalf("%s missing %q in %s", mode, s, visible)
-			}
+		if !strings.HasPrefix(strings.TrimSpace(visible), "Changes needed before merging") || !strings.Contains(visible, "Confirm the fallback.") || strings.Contains(visible, "Full scope.") {
+			t.Fatal(visible)
 		}
-		for _, s := range []string{"Alternative design.", "Full scope.", "info nit"} {
-			if strings.Contains(visible, s) || !strings.Contains(body, s) {
-				t.Fatalf("%s expected %q folded in %s", mode, s, body)
-			}
+		combined := body
+		for _, c := range comments {
+			combined += c.Body
+		}
+		if strings.Count(combined, "high bug") != 1 || strings.Count(combined, "Request page two.") != 1 || strings.Contains(combined, "Legacy repair") {
+			t.Fatal(combined)
+		}
+		if mode == store.InlineMinSeverityWarning && (len(comments) != 1 || !strings.Contains(visibleReview(t, comments[0].Body), "Request page two.")) {
+			t.Fatal(comments)
 		}
 	}
 }
@@ -102,10 +108,25 @@ func TestCompactReviewKeepsHistoryAfterCurrentFindings(t *testing.T) {
 	d.Findings[0].Scenario = strings.Repeat("x", summaryOnlyBudget)
 	d.Rechecks = []finding.Recheck{{ID: "old", Status: finding.RecheckResolved, Title: "Previous issue"}}
 	body, _, _, _ := GitHubReview(d, nil, nil)
-	if len(ParseBodyFindingIDs(body)) != len(d.Findings) || strings.Count(body, "<details>") != strings.Count(body, "</details>") || !strings.Contains(body, "Previous issue") || strings.Index(body, "Previous issue") < strings.Index(body, "info nit") || !strings.HasSuffix(body, labelsFor("en").disclaimer+"\n") {
+	if len(ParseBodyFindingIDs(body)) != len(d.Findings) || strings.Count(body, "<details>") != strings.Count(body, "</details>") || !strings.Contains(body, "Previous issue") || strings.Index(body, "Previous issue") < strings.Index(body, "info nit") || !strings.HasSuffix(body, labelsFor("en").disclaimer+"\n\n</details>\n") {
 		t.Fatal("compact review lost findings, history ordering or footer")
 	}
-	if visible := visibleReview(t, body); !strings.Contains(visible, "high bug") || strings.Contains(visible, "Previous issue") {
+	if visible := visibleReview(t, body); !strings.Contains(visible, "Changes needed before merging") || strings.Contains(visible, "Previous issue") {
 		t.Fatal(visible)
+	}
+}
+
+func TestIncompleteReviewPreservesMergeRecommendation(t *testing.T) {
+	d := store.Draft{Language: "zh", HeadSHA: "12345678", Coverage: &store.CoverageSummary{Status: store.CoveragePartial}}
+	for _, tc := range []struct{ title, verdict string }{
+		{"合入前需人工确认", VerdictNeedsDecision},
+		{"建议修改后再合入", VerdictChangesRequested},
+	} {
+		body, _, _, _ := GitHubReview(d, nil, nil)
+		visible := strings.TrimSpace(visibleReview(t, body))
+		if v, ok := ParseReviewVerdict(body, d.HeadSHA); !ok || v != tc.verdict || !strings.HasPrefix(visible, tc.title) || !strings.Contains(visible, "审查未完成") {
+			t.Fatal(body)
+		}
+		d.Findings = foldedDraft("zh").Findings[:1]
 	}
 }

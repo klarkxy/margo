@@ -133,7 +133,7 @@ A `too_large` attempt ID stays ineligible for `margo jobs retry` after a new com
 
 `--max-lines unlimited`, `--max-lines default` and `--max-lines 0` all clear the repository override so the repository follows the global `max_lines`; none of them exempts the repository from a global limit. With a global limit of 100 and a repository override of 5000, clearing the override brings that repository back to 100, and `margo config explain --repo` reports `source=config`.
 
-The review opens with the verdict and any outstanding decisions. Warning and higher severity findings keep a visible title and source location even when their details are folded. Resolved items, verified rebuttals and background are collapsed. Resolutions posted as replies stay in their original threads and count toward the total.
+The merge recommendation appears first. Each finding describes the trigger, actual behavior and available reproduction steps in its inline thread or the review body. Review details contain the model, commit, counts and resolution history. Resolutions in existing threads count toward the total.
 
 Set `inline_min_severity` to `none` to put all publishable findings, including critical ones, in a single review body per run. No inline threads are created for `/margo recheck`.
 

@@ -208,7 +208,7 @@ func TestFoldedFindingsRecheckAndResolution(t *testing.T) {
 				t.Fatal(err)
 			}
 			body, comments = reviewPayload(t, ts)
-			if len(comments) != 0 || !strings.Contains(body, "<summary>Resolved (") || !strings.Contains(body, "bug title") || strings.Contains(body, "#discussion_r") {
+			if len(comments) != 0 || !strings.Contains(body, "#### Resolved (") || !strings.Contains(body, "bug title") || strings.Contains(body, "#discussion_r") {
 				t.Fatalf("resolved folded finding posted: comments=%d body:\n%s", len(comments), body)
 			}
 			ts.mu.Lock()

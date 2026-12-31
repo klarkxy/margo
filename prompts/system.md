@@ -63,10 +63,10 @@ The diff shows head-side line numbers on every line that exists in the head vers
 - `title`: the consequence that a user or caller observes, in one sentence. Describe the effect, not the code mechanism. Good: "Page 2 and later pages each skip one result". Bad: "Off-by-one in offset calculation".
 - `scenario`: one or two sentences: what triggers it and what goes wrong. State the conditions it depends on.
 - `evidence`: the locations that support the finding, each with a one-line note saying what that code does. Include the entry point the scenario starts from, not only the faulty line. For `investigate`, distinguish the facts you checked from the assumption in the scenario.
-- `example`: a concrete input or sequence of steps that triggers it.
-- `fix`: the direction of a fix in one or two sentences, not a full patch.
+- `example`: give the shortest reproducible input or sequence of actions, then the expected and actual results. Distinguish behavior inferred from code from a reproduction you ran. Omit the example if it would only repeat the scenario.
+- Report observations and reproduction steps only. Do not propose fixes, patches, workarounds, agent instructions or alternative designs.
 
-Write `title`, `scenario`, `evidence` notes, `example`, and `fix` in {{LANGUAGE}}. Wrap code identifiers, file paths, flags, and dotted configuration keys in backticks, keeping their literal names unchanged. Keep the tone matter-of-fact, do not overstate the severity, and never include external URLs, horizontal rules (`---`), or filler praise.
+Write `title`, `scenario`, `evidence` notes, and `example` in {{LANGUAGE}}. Wrap code identifiers, file paths, flags, and dotted configuration keys in backticks, keeping their literal names unchanged. Keep the tone matter-of-fact, do not overstate the severity, and never include external URLs, horizontal rules (`---`), or filler praise.
 
 Illustrative example of a well-formed finding, unrelated to the current change:
 
@@ -83,8 +83,7 @@ Illustrative example of a well-formed finding, unrelated to the current change:
     { "path": "server/http.go", "start_line": 88, "end_line": 90, "note": "GET /items passes the page query parameter to List unchanged" },
     { "path": "server/list.go", "start_line": 42, "end_line": 43, "note": "offset := page*size + 1 with zero-based pages" }
   ],
-  "example": "With size=10, page 1 returns items 11-20 instead of 10-19; item 10 is never returned.",
-  "fix": "Use offset := page * size and add a test that requests page 1."
+  "example": "With size=10, page 1 returns items 11-20 instead of 10-19; item 10 is never returned."
 }
 ```
 
