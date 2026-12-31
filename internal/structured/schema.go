@@ -3,7 +3,9 @@ package structured
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -20,7 +22,24 @@ func Validate(data json.RawMessage, schema json.RawMessage) error {
 	return validateValue(value, s, "$")
 }
 
-func validateValue(value any, schema any, path string) error {
+// ValidationError exposes the schema path separately from the diagnostic.
+// Property names come from the schema, never from untrusted extra fields.
+type ValidationError struct {
+	Path string
+	Err  error
+}
+
+func (e *ValidationError) Error() string { return e.Err.Error() }
+func (e *ValidationError) Unwrap() error { return e.Err }
+
+func validateValue(value any, schema any, path string) (err error) {
+	defer func() {
+		if err != nil {
+			if _, wrapped := err.(*ValidationError); !wrapped {
+				err = &ValidationError{Path: path, Err: err}
+			}
+		}
+	}()
 	m, ok := schema.(map[string]any)
 	if !ok {
 		return nil
@@ -46,11 +65,12 @@ func validateValue(value any, schema any, path string) error {
 			}
 			for _, req := range stringSlice(m["required"]) {
 				if _, ok := obj[req]; !ok {
-					return fmt.Errorf("%s.%s is required", path, req)
+					return &ValidationError{Path: path + "." + req, Err: fmt.Errorf("%s.%s is required", path, req)}
 				}
 			}
 			if props, ok := m["properties"].(map[string]any); ok {
-				for key, sub := range props {
+				for _, key := range slices.Sorted(maps.Keys(props)) {
+					sub := props[key]
 					if v, ok := obj[key]; ok {
 						if err := validateValue(v, sub, path+"."+key); err != nil {
 							return err

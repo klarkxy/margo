@@ -171,10 +171,14 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 	cfg := e.cfg
 	execCtx := review.WithPoolLane(e.readContext(attemptCtx), lane)
 	execCtx = review.WithEndpointAuth(execCtx, func(name string, success bool) {
-		e.recordEndpointAuth(breakerKeyFor(cfg, name), success)
+		if e.breakers.RecordAuthForPR(breakerKeyFor(cfg, name), success, e.clock.Now(), attempt.PR.String()) {
+			e.send(func() { e.decideAndDispatch(nil) })
+		}
 	})
 	execCtx = review.WithEndpointLimit(execCtx, func(name string, err error) {
-		e.recordEndpointLimit(breakerKeyFor(cfg, name), err)
+		if e.breakers.RecordLimitForPR(breakerKeyFor(cfg, name), err, e.clock.Now(), attempt.PR.String()) {
+			e.send(func() { e.decideAndDispatch(nil) })
+		}
 	})
 	execCtx = review.WithEndpointProbe(execCtx, e.newEndpointProbeController(cfg, attempt.ID, initialLease))
 	if target != nil {
@@ -485,7 +489,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		breakerChanged = true
 	}
 	if len(failures) == 0 && (outcome == state.OutcomeFailed || outcome == state.OutcomeTimedOut) {
-		e.breakers.RecordError(endpoint, result.Err, errClass, now)
+		e.breakers.RecordErrorForPR(endpoint, result.Err, errClass, now, key.String())
 	}
 	if outcome == state.OutcomeSucceeded && !result.SkippedNoOp && failures[endpoint] == nil && (result.Draft == nil || !result.Draft.HasReviewFailures()) {
 		if e.breakers.RecordReviewSuccessForGeneration(endpoint, ra.admissionGen(endpoint), now) {
@@ -494,7 +498,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	}
 	for name, cause := range failures {
 		before := e.breakers.OpenUntil(name, now)
-		e.breakers.RecordError(name, cause, policy.ClassifyError(cause), now)
+		e.breakers.RecordErrorForPR(name, cause, policy.ClassifyError(cause), now, key.String())
 		if !e.breakers.OpenUntil(name, now).Equal(before) {
 			breakerChanged = true
 		}

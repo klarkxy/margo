@@ -736,7 +736,7 @@ func SurveyTask(input *source.ReviewInput, language string) string {
 		snap := newChecklistSnapshot(context.Background(), input, false, DefaultChecklistByteCap)
 		checklists = snap.RenderSurveySection(reviewedPaths(input))
 	}
-	return surveyTask(renderChangeHints(input), checklists, store.TurnLimits{})
+	return surveyTask(renderChangeHints(input), checklists, store.TurnLimits{}, input)
 }
 
 func surveyTaskForOpts(common CommonPrompts, opts Options, snap *checklistSnapshot) string {
@@ -748,14 +748,15 @@ func surveyTaskForOpts(common CommonPrompts, opts Options, snap *checklistSnapsh
 		}
 		checklists = snap.RenderSurveySection(reviewedPaths(opts.Input))
 	}
-	return surveyTask(hints, checklists, opts.SurveyTurns)
+	return surveyTask(hints, checklists, opts.SurveyTurns, opts.Input)
 }
 
-func surveyTask(hints, checklistsSection string, turns store.TurnLimits) string {
-	turns = turns.Resolved()
+func surveyTask(hints, checklistsSection string, turns store.TurnLimits, input *source.ReviewInput) string {
+	turns, scope := surveyGuidance(input, turns)
 	return collapseBlankLines(render(template("task-survey.md"), map[string]string{
 		"CHANGE_HINTS":           hints,
 		"CHECKLISTS_SECTION":     checklistsSection,
+		"SURVEY_SCOPE":           scope,
 		"SURVEY_MAX_TURNS":       fmt.Sprint(turns.Max),
 		"SURVEY_FIRST_REMINDER":  fmt.Sprint(turns.FirstReminder),
 		"SURVEY_SECOND_REMINDER": fmt.Sprint(turns.SecondReminder),
@@ -867,7 +868,16 @@ func otherDirections(directions []Direction, index int) string {
 		if i+1 == index {
 			continue
 		}
-		lines = append(lines, fmt.Sprintf("%d. Other direction: %s", i+1, d.Name))
+		label := fmt.Sprintf("%d. Other direction: %s", i+1, d.Name)
+		// Signal shared responsibility without leaking another reviewer's
+		// questions or unrelated file scope into this task.
+		if index > 0 && index <= len(directions) {
+			own := directions[index-1].Files
+			if len(own) == 0 || len(d.Files) == 0 || slices.ContainsFunc(d.Files, func(path string) bool { return slices.Contains(own, path) }) {
+				label += " (overlapping file scope, verify only your own failure path)"
+			}
+		}
+		lines = append(lines, label)
 	}
 	if len(lines) == 0 {
 		return ""

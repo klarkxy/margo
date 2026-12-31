@@ -133,13 +133,17 @@ A `too_large` attempt ID stays ineligible for `margo jobs retry` after a new com
 
 `--max-lines unlimited`, `--max-lines default` and `--max-lines 0` all clear the repository override so the repository follows the global `max_lines`; none of them exempts the repository from a global limit. With a global limit of 100 and a repository override of 5000, clearing the override brings that repository back to 100, and `margo config explain --repo` reports `source=config`.
 
-`inline_min_severity` sets the lowest severity that still gets an inline review comment: `critical`, `error`, `warning` or `info`. The default is `warning`, so `info` findings go into a collapsible `<details>` block in the review summary instead of inline comments and notifications; `info` restores the previous behavior where every finding is an inline comment. Set it globally in `config.json` or per repository in `repos[]`; the repository value overrides the global one, and `margo config explain --repo` reports the value and its source. The verdict still counts every finding, while local drafts, the tray detail view and `margo drafts preview` mark findings that will be folded. A published review keeps the threshold that was active when it was posted, so changing the setting later leaves existing history and reconciliation previews unchanged.
+Set `inline_min_severity` to `none` to put all publishable findings, including critical ones, in a single review body per run. No inline threads are created for `/margo recheck`.
+
+`inline_min_severity` sets the lowest severity that still gets an inline review comment: `critical`, `error`, `warning`, `info` or `none`. The default is `warning`, so `info` findings go into a collapsible `<details>` block in the review summary instead of inline comments and notifications; `info` restores the previous behavior where every finding is an inline comment. Set it globally in `config.json` or per repository in `repos[]`; the repository value overrides the global one, and `margo config explain --repo` reports the value and its source. The verdict still counts every finding, while local drafts, the tray detail view and `margo drafts preview` mark findings that will be folded. A published review keeps the threshold that was active when it was posted, so changing the setting later leaves existing history and reconciliation previews unchanged.
 
 In **Settings**, expand **Publishing** to set **Minimum inline severity**. To override it for one repository, select the repository in **Repositories** and expand **Model and review options**. Selecting a threshold applies it automatically.
 
 ```sh
 # Fold warning and info findings for one noisy repository
 margo repos set my-org/service --inline-min-severity error
+
+margo repos set my-org/service --inline-min-severity none
 
 # Clear the repository override so it follows the global value again
 margo repos set my-org/service --inline-min-severity default
@@ -158,6 +162,8 @@ For large reviews, Margo checks whether a single planner turn reused at least 80
 
 For each agent, `metrics.json` records `prompt_reuse` for completed model turns with reported input usage. Each bucket contains `input` (including cache writes) and `cache_read`. `first` is the first turn. For adjacent measured turns, `prior_sized` covers the smaller of their two input sizes and `growth` covers any increase. Cache reads count toward the earlier portion first. The size comparison cannot prove identical content. `unpaired` covers a resumed turn or a gap in usage data. Use `usage.json` for billed totals including failed requests.
 
+For planners, `agents[].planner_outputs` records each tool-free reply in order. It shows acceptance, local normalization, the failing schema field or other rejection category without storing response text. Tool calls do not count as rejected plans.
+
 Planner and direction tasks can refer to change hints and matching checklists already present in the inherited survey. Different or missing instructions are included in full.
 
 ## Review scope and planning
@@ -166,7 +172,7 @@ Margo counts added and deleted lines together. It excludes files over 3,000 chan
 
 After a rebase, a new or changed size exclusion prevents Margo from skipping the review as unchanged. An identical excluded patch alone does not trigger a review. On either a regular push or a rebase, Margo runs a full review if a file that the last published review excluded for size now fits. An incremental review can cover a small edit while the full PR patch still exceeds the limit. Margo tracks the pending patch across published drafts, Git renames and temporary exclusions such as a generated-file label. The next eligible review includes the entire patch. If an older draft lacks reliable coverage information, Margo reviews the full PR to establish coverage. Incremental reviews resume after that review is published.
 
-The survey asks for a handoff after turn 10 and a tool-free summary after turn 15. Its 20-turn limit includes the answer and any correction. These settings apply across all change sizes and intensities. In the tray, expand **Advanced** in **Settings** to adjust these values. You can also set `"survey_turns": {"first_reminder": 10, "second_reminder": 15, "max": 20}` at the top level of the config file. Omitted or zero fields use defaults. Setting only the maximum schedules reminders near half and three quarters of the limit. The first reminder must precede the second, and the second must come at least three turns before the limit. The minimum limit is five. The final two turns are reserved for tool-free responses. Time or context limits can end the survey earlier.
+With all survey turn settings blank or zero, Margo asks for a handoff and then a tool-free summary after turns 2 and 5 for small changes, 4 and 8 for medium, 6 and 11 for large, and 10 and 15 for xlarge. The 20-turn ceiling includes the answer and corrections. Setting any positive survey turn value selects a fixed schedule for all change sizes. In the tray, expand **Advanced** in **Settings** to adjust these values. You can also set `"survey_turns": {"first_reminder": 10, "second_reminder": 15, "max": 20}` at the top level of the config file. Omitted or zero fields use defaults. Setting only the maximum schedules reminders near half and three quarters of the limit. The first reminder must precede the second, and the second must come at least three turns before the limit. The minimum limit is five. The final two turns are reserved for tool-free responses. Time or context limits can end the survey earlier.
 
 Each reviewer gets a progress reminder after turn 10 and every 5 turns thereafter. These reminders leave tools available. There is no reviewer turn limit. Set the first turn and interval under **Advanced** in **Settings** or in the top-level `"reviewer_turns": {"first_reminder": 10, "interval": 5}` configuration. Omit a field or use zero for its default. Each direction resumes its own turn count from checkpoints. Time, context and cancellation safeguards still apply.
 

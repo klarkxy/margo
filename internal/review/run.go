@@ -1477,19 +1477,7 @@ func directionsFinishFor(reasoningFirst bool, logger agent.Logger) func(string) 
 }
 
 func directionsFinishForBudget(reasoningFirst bool, budget reviewScaleBudget, reviewed []*diff.File, logger agent.Logger) func(string) (json.RawMessage, error) {
-	base := jsonFinish(directionsSchemaFor(reasoningFirst), logger)
-	return func(text string) (json.RawMessage, error) {
-		raw, err := base(text)
-		if err != nil {
-			return raw, err
-		}
-		directions, _, err := decodeDirectionsPlan(raw)
-		if err != nil {
-			return raw, err
-		}
-		_, err = checkedDirections(budget, directions, reviewed)
-		return raw, err
-	}
+	return plannerValidator(reasoningFirst, budget, reviewed, logger, nil)
 }
 
 func decodeDirections(raw json.RawMessage) ([]Direction, error) {
@@ -1515,7 +1503,7 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 	report = AgentReport{Name: "survey", Kind: "survey"}
 	model := optsMetricsModel(opts)
 	effort := opts.stageEffort(opts.Effort, stageSurvey)
-	turns := opts.SurveyTurns.Resolved()
+	turns, _ := surveyGuidance(opts.Input, opts.SurveyTurns)
 	obs := opts.metrics.AgentObserver(AgentMeta{
 		Name:   "survey",
 		Kind:   "survey",
@@ -1632,7 +1620,7 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 	obs.SetModel(model, effort, false)
 	plannerEndpoint := opts.checkpointEndpoint()
 	liveWorker.SlotAcquired(plannerEndpoint, false)
-	validate := directionsFinishForBudget(opts.Experiments.ReasoningFirst, scaleBudget, reviewed, logger)
+	validate := plannerValidator(opts.Experiments.ReasoningFirst, scaleBudget, reviewed, logger, obs)
 	var invalidOutput bool
 	onPlannerEvent := func(ev agent.LiveEvent) {
 		// A later provider error must not inherit an earlier format failure.
@@ -1919,7 +1907,8 @@ func runDirectionReviewersWithCheckpoint(
 					return
 				}
 				var timing workerTurnTiming
-				slot, found, res, attemptErr, retrySpill, handled := func() (agentSlot, []finding.Candidate, agent.Result, error, bool, bool) {
+				var tripped bool
+				slot, found, res, attemptErr, retrySpill, handled := func() (selected agentSlot, candidates []finding.Candidate, result agent.Result, attemptFailure error, spillAgain, done bool) {
 					// Acquire prefillGate AFTER launchGate and BEFORE WorkerPool slot so
 					// waiting large prefillers never hold WorkerPool capacity.
 					releasePrefill := noopPrefillRelease
@@ -1954,6 +1943,17 @@ func runDirectionReviewersWithCheckpoint(
 						return agentSlot{}, nil, agent.Result{}, nil, false, true
 					}
 					defer slot.release()
+					// Publish the result before releasing capacity to a queued sibling.
+					defer func() {
+						if done || spillAgain {
+							return
+						}
+						if attemptFailure == nil {
+							opts.passTracker.recordSuccess(selected.Name)
+						} else {
+							tripped = opts.passTracker.recordFailure(selected.Name, name, attemptFailure)
+						}
+					}()
 					if trippedErr := opts.passTracker.trippedError(slot.Name); trippedErr != nil {
 						if slot.spilled && !opts.passTracker.isTripped(opts.checkpointEndpoint()) {
 							// Only the spilled overflow endpoint tripped while queued;
@@ -2087,7 +2087,6 @@ func runDirectionReviewersWithCheckpoint(
 					continue
 				}
 				if attemptErr == nil {
-					opts.passTracker.recordSuccess(slot.Name)
 					for j := range found {
 						found[j].Group = k
 					}
@@ -2099,7 +2098,6 @@ func runDirectionReviewersWithCheckpoint(
 					return
 				}
 
-				tripped := opts.passTracker.recordFailure(slot.Name, name, attemptErr)
 				delay, retry := shouldRetryWorkerInPass(ctx, opts, slot, attemptErr, res.Stats, attempt+1)
 				stoppedByProgress := retryProgress.recordAttempt(attemptErr, timing.advanced)
 				retryErr = slot.wrap(attemptErr)

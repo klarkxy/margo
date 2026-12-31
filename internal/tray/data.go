@@ -31,6 +31,7 @@ type Snapshot struct {
 	Online         bool
 	Err            error // why the service is unreachable, when offline
 	FetchedAt      time.Time
+	removalSeq     uint64
 
 	Status api.Status
 
@@ -142,6 +143,7 @@ func (a *App) Refresh(ctx context.Context) ([]Event, error) {
 	hints := a.hints
 	reload := a.reload
 	a.reload = reloadFlags{}
+	removalSeq := a.removalSeq
 	prev := a.last
 	a.mu.Unlock()
 
@@ -151,6 +153,7 @@ func (a *App) Refresh(ctx context.Context) ([]Event, error) {
 	next := *prev
 	now := time.Now()
 	next.FetchedAt = now
+	next.removalSeq = removalSeq
 
 	statusCtx, cancelStatus := context.WithTimeout(ctx, refreshTimeout)
 	status, err := a.client.Status(statusCtx)
@@ -175,6 +178,7 @@ func (a *App) Refresh(ctx context.Context) ([]Event, error) {
 		prev = &Snapshot{generation: prev.generation, accountEpoch: prev.accountEpoch, authSequence: prev.authSequence, accountPending: true}
 		next = *prev
 		next.FetchedAt = now
+		next.removalSeq = removalSeq
 	}
 	next.Online, next.Err = true, nil
 	if !prev.Online {

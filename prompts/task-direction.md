@@ -9,7 +9,7 @@ Focus: {{DIRECTION_FOCUS}}
 
 {{OTHER_DIRECTIONS}}
 {{CHECKLISTS_SECTION}}
-Report a problem outside your direction if you come across it, but do not go looking for it.
+Use sibling scopes to avoid duplicating their investigations. A shared file can serve different checks. Follow any caller or dependency needed to verify your own risk. Report a problem outside your direction if you come across it, but do not go looking for it.
 
 Do not repeatedly search minified or generated bundles to reconstruct behavior. Check the source, its callers or a relevant test. If those cannot establish the claim, state the uncertainty or drop the claim.
 

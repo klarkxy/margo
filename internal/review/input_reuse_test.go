@@ -60,7 +60,7 @@ func TestReuseOnlyChecklistFromInheritedSurveyTask(t *testing.T) {
 
 func TestPlannerHintsRequireVerbatimTaskMatch(t *testing.T) {
 	hints := strings.Repeat("Coordinated symbol changes.\n", 16)
-	history := syntheticSurveyHistory(CommonPrompts{}, surveyTask(hints, "", store.TurnLimits{Max: 16}), "ready")
+	history := syntheticSurveyHistory(CommonPrompts{}, surveyTask(hints, "", store.TurnLimits{Max: 16}, nil), "ready")
 	if short := plannerHints(hints, history); len(short) >= len(hints) || !strings.Contains(short, "survey task") {
 		t.Fatal(short)
 	}

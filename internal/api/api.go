@@ -441,6 +441,7 @@ func NewServer(b Backend) *Handler {
 		if !snap.BreakerOpenUntil.IsZero() && snap.BreakerOpenUntil.After(now) {
 			until := snap.BreakerOpenUntil
 			status.BreakerOpenUntil = &until
+			status.BreakerDetails = snap.BreakerDetails
 		}
 		// Startup recovery runs before the actor can serve requests.
 		counts := map[string]int{}
