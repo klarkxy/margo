@@ -54,7 +54,7 @@ func TestFSConfig(t *testing.T) {
 		}
 	}
 	check(map[string]string{
-		"fs.backend":              "local",
+		"fs.backend":              "git-tree",
 		"fs.layerfs.command":      "layerfs",
 		"fs.layerfs.args":         "(none)",
 		"fs.layerfs.root":         "(default)",

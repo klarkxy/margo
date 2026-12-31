@@ -104,10 +104,10 @@ func TestDoctorFS(t *testing.T) {
 		backend string
 		want    string
 	}{
-		{"", "fs: local (default, system filesystem)"},
-		{"local", "fs: local (default, system filesystem)"},
-		{"git-tree", "fs: git-tree (zero-disk git object tree, fallback to local)"},
-		{"layerfs", "fs: layerfs unavailable (falling back to local)"},
+		{"", "fs: git-tree (Git object tree, fallback to local)"},
+		{"local", "fs: local (system filesystem)"},
+		{"git-tree", "fs: git-tree (Git object tree, fallback to local)"},
+		{"layerfs", "fs: layerfs unavailable (falling back to git-tree or local)"},
 	} {
 		cfg.FS.Backend = tc.backend
 		if err := store.SaveConfig(cfg); err != nil {

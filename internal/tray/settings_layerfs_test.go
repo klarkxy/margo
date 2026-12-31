@@ -87,8 +87,8 @@ func TestFSBackendCardsSelectAndDescribeAllBackends(t *testing.T) {
 			defer a.stopAssistantStream()
 			settleFrames(tt)
 
-			if a.settingsSummary("fs") != a.T("opt.local") {
-				t.Fatalf("default fs summary = %q, want %q", a.settingsSummary("fs"), a.T("opt.local"))
+			if a.settingsSummary("fs") != a.T("opt.git-tree") {
+				t.Fatalf("default fs summary = %q, want %q", a.settingsSummary("fs"), a.T("opt.git-tree"))
 			}
 			for _, opt := range fsBackendOptions {
 				if !tt.HasText(a.T(opt.title)) || !tt.HasText(a.T(opt.desc)) {
@@ -96,20 +96,20 @@ func TestFSBackendCardsSelectAndDescribeAllBackends(t *testing.T) {
 				}
 			}
 			if tt.HasText(a.T("set.layerfs.edit")) {
-				t.Fatal("LayerFS options should stay hidden on default local backend")
+				t.Fatal("LayerFS options should stay hidden on default git-tree backend")
 			}
 
-			// Clicking the already-selected default local option must not dirty or save config.
-			click(t, tt, a.T("set.fs.localTitle"))
-			if a.cfg.dirty() || f.called("save config") {
-				t.Fatal("clicking already-selected local backend triggered a write")
-			}
-
-			// Selecting git-tree saves immediately and keeps LayerFS fields hidden.
+			// Clicking the already-selected default git-tree option must not dirty or save config.
 			click(t, tt, a.T("set.fs.gitTreeTitle"))
+			if a.cfg.dirty() || f.called("save config") {
+				t.Fatal("clicking already-selected git-tree backend triggered a write")
+			}
+
+			// Selecting local saves immediately and keeps LayerFS fields hidden.
+			click(t, tt, a.T("set.fs.localTitle"))
 			waitForApplied(t, a, tt)
-			if a.cfg.base.FS.Backend != "git-tree" || a.settingsSummary("fs") != a.T("opt.git-tree") || tt.HasText(a.T("set.layerfs.edit")) {
-				t.Fatalf("git-tree selection failed: backend=%q summary=%q", a.cfg.base.FS.Backend, a.settingsSummary("fs"))
+			if a.cfg.base.FS.Backend != "local" || a.settingsSummary("fs") != a.T("opt.local") || tt.HasText(a.T("set.layerfs.edit")) {
+				t.Fatalf("local selection failed: backend=%q summary=%q", a.cfg.base.FS.Backend, a.settingsSummary("fs"))
 			}
 
 			// Selecting LayerFS saves immediately and reveals LayerFS fields.
@@ -138,14 +138,14 @@ func TestFSBackendCardsSelectAndDescribeAllBackends(t *testing.T) {
 		tt := openTester(t, a.View, 1180, 900, ui.TesterOptions{})
 		defer a.stopAssistantStream()
 		settleFrames(tt)
-		if err := tt.Focus(a.T("set.fs.localTitle")); err != nil {
+		if err := tt.Focus(a.T("set.fs.gitTreeTitle")); err != nil {
 			t.Fatal(err)
 		}
-		tt.Key(0, ui.KeyDown)
+		tt.Key(0, ui.KeyUp)
 		tt.Frame()
 		waitForApplied(t, a, tt)
-		if a.cfg.base.FS.Backend != "git-tree" {
-			t.Fatalf("Down arrow inside backend RadioGroup = %q, want git-tree", a.cfg.base.FS.Backend)
+		if a.cfg.base.FS.Backend != "local" {
+			t.Fatalf("Up arrow inside backend RadioGroup = %q, want local", a.cfg.base.FS.Backend)
 		}
 	})
 }

@@ -216,7 +216,8 @@ func TestPrepareWorktreeDoesNotReadUntrackedSymlinks(t *testing.T) {
 	}
 }
 
-func TestPrepareRangeUsesDetachedWorktreeAndCleansUp(t *testing.T) {
+func TestPrepareRangeReusesDetachedWorktree(t *testing.T) {
+	store.IsolateUserDirsForTest(t)
 	dir := initRepo(t)
 	writeFile(t, dir, "a.txt", "one\n")
 	runGit(t, dir, "add", ".")
@@ -231,7 +232,7 @@ func TestPrepareRangeUsesDetachedWorktreeAndCleansUp(t *testing.T) {
 	writeFile(t, dir, "a.txt", "one\ntwo\n")
 	runGit(t, dir, "add", ".")
 	runGit(t, dir, "commit", "-m", "head")
-	input, cleanup, err := Prepare(context.Background(), Options{RepoDir: dir, Base: base, Head: "HEAD"})
+	input, cleanup, err := Prepare(context.Background(), Options{RepoDir: dir, Base: base, Head: "HEAD", FSBackend: "local"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -246,8 +247,8 @@ func TestPrepareRangeUsesDetachedWorktreeAndCleansUp(t *testing.T) {
 	}
 	worktree := input.RepoDir
 	cleanup()
-	if _, err := os.Stat(worktree); !os.IsNotExist(err) {
-		t.Fatalf("temporary worktree was not removed: %v", err)
+	if _, err := os.Stat(worktree); err != nil {
+		t.Fatalf("managed worktree not retained: %v", err)
 	}
 }
 
@@ -464,9 +465,10 @@ func prFixture(t *testing.T) (clone, base, head string) {
 }
 
 func TestPreparePRFetchesPullRefAndUsesRangeWorktree(t *testing.T) {
+	store.IsolateUserDirsForTest(t)
 	clone, base, head := prFixture(t)
 	pr := &PRRef{Owner: "o", Repo: "r", Number: 1, Title: "title", Body: "body", Author: "alice"}
-	input, cleanup, err := PreparePR(context.Background(), PROptions{RepoDir: clone, Remote: "origin", PR: pr, HeadSHA: head, BaseSHA: base})
+	input, cleanup, err := PreparePR(context.Background(), PROptions{RepoDir: clone, Remote: "origin", PR: pr, HeadSHA: head, BaseSHA: base, FSBackend: "local"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -488,8 +490,8 @@ func TestPreparePRFetchesPullRefAndUsesRangeWorktree(t *testing.T) {
 	}
 	worktree := input.RepoDir
 	cleanup()
-	if _, err := os.Stat(worktree); !os.IsNotExist(err) {
-		t.Fatalf("temporary worktree was not removed: %v", err)
+	if _, err := os.Stat(worktree); err != nil {
+		t.Fatalf("managed worktree not retained: %v", err)
 	}
 }
 
@@ -1137,7 +1139,7 @@ func TestPrepareRangeWithHeadIgnoresWorkingTreeChanges(t *testing.T) {
 	writeFile(t, dir, "a.txt", "one\ntwo\nunstaged\n")
 	writeFile(t, dir, "new.txt", "untracked\n")
 
-	input, cleanup, err := Prepare(context.Background(), Options{RepoDir: dir, Base: base, Head: "HEAD"})
+	input, cleanup, err := Prepare(context.Background(), Options{RepoDir: dir, Base: base, Head: "HEAD", FSBackend: "local"})
 	if err != nil {
 		t.Fatal(err)
 	}

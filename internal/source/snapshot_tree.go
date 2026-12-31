@@ -126,6 +126,9 @@ func (c *snapshotCache) importTree(ctx context.Context, ancestor, sha, branch st
 	if err != nil || len(changes) == 0 {
 		return err
 	}
+	if c.preferGitForAssets && tooManyAssets(changes) {
+		return errAssetImport
+	}
 	var ids bytes.Buffer
 	for _, ch := range changes {
 		if ch.oid != "" {
