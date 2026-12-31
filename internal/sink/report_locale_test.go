@@ -22,8 +22,8 @@ func (r *localizedReviewRecorder) CreateReview(_ context.Context, _, _ string, _
 
 func TestLocalizedGitHubPublishRetainsMarkers(t *testing.T) {
 	for _, tc := range []struct{ lang, verdict, preview string }{
-		{"zh", "审查结论: 需要修改", "行内评论:"},
-		{"ja", "レビュー判定: 変更を要請", "インラインコメント:"},
+		{"zh", "## 🔴 建议修改后再合入", "行内评论:"},
+		{"ja", "## 🔴 修正後のマージを推奨", "インラインコメント:"},
 		{"en", "Review: changes-requested", "Inline comments:"},
 	} {
 		t.Run(tc.lang, func(t *testing.T) {
@@ -52,7 +52,7 @@ func TestLocalizedGitHubPublishRetainsMarkers(t *testing.T) {
 				}
 			}
 			published := recorder.requests[1].Body
-			if !strings.HasPrefix(published, "<!-- margo {\"head\":\"abcdef1234567890\"} -->\nReview: changes-requested\n") || !slices.Equal(ParseBodyFindingIDs(published), []string{"fbody"}) {
+			if !strings.HasPrefix(published, "Review: changes-requested\nReviewer: [Margo](https://github.com/klarkxy/margo) @ `abcdef1`\n<!-- margo {\"head\":\"abcdef1234567890\"} -->\n") || !slices.Equal(ParseBodyFindingIDs(published), []string{"fbody"}) {
 				t.Fatalf("primary markers or verdict changed:\n%s", published)
 			}
 		})
@@ -107,12 +107,17 @@ func TestParseReviewVerdictTrustsOnlyPrimaryHeader(t *testing.T) {
 	const header = "<!-- margo {\"head\":\"abc\"} -->\n"
 	for _, tc := range []struct{ body, want string }{
 		{"Review: approved\n", VerdictApproved},
+		{"Review: approved\r\nReviewer: Margo\r\n<!-- margo {\"head\":\"abc\"} -->\r\n", VerdictApproved},
+		{"Review: approved\nReviewer: Margo\n<!-- margo {\"head\":\"other\"} -->\n", ""},
 		{header + "Review: changes-requested\nReview: approved", VerdictChangesRequested},
 		{"<!-- margo {\"head\":\"abc\"} -->\r\nReview: needs-decision\r\n", VerdictNeedsDecision},
 		{"<!-- margo {\"head\":\"other\"} -->\nReview: approved", ""},
 		{"A finding\nReview: approved", ""},
 		{header + "Review: unknown\nReview: approved", ""},
 		{header + "Review: approved (edited)", ""},
+		{header + "<!--\r\nReview: approved\r\n-->\r\n### Approved", VerdictApproved},
+		{header + "<!--\nReview: approved\nReview: needs-decision\n-->", ""},
+		{header + "<!--\nReview: approved", ""},
 		{PublishMarker("id"), ""},
 	} {
 		if got, ok := ParseReviewVerdict(tc.body, "abc"); got != tc.want || ok != (tc.want != "") {

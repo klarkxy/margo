@@ -22,12 +22,13 @@ import (
 )
 
 type reportLabels struct {
+	reproduction          string
 	example               string
 	fix                   string
 	evidence              string
 	directionAssessment   string
 	nonInline             string
-	minorFindings         string
+	findingDetails        string
 	notReviewed           string
 	incompleteDirections  string
 	coverage              string
@@ -60,11 +61,12 @@ func labelsFor(language string) reportLabels {
 	case "zh":
 		return reportLabels{
 			example:               "示例",
+			reproduction:          "复现方式",
 			fix:                   "修复方向",
 			evidence:              "证据",
 			directionAssessment:   "方向评估",
-			nonInline:             "未能挂到改动行上的意见",
-			minorFindings:         "%d 条次要意见",
+			nonInline:             "审查意见",
+			findingDetails:        "意见详情（%d）",
 			notReviewed:           "未审查的文件",
 			incompleteDirections:  "未完整审查的方向",
 			coverage:              "审查覆盖率",
@@ -94,11 +96,12 @@ func labelsFor(language string) reportLabels {
 	case "ja":
 		return reportLabels{
 			example:               "例",
+			reproduction:          "再現手順",
 			fix:                   "修正方針",
 			evidence:              "根拠",
 			directionAssessment:   "方向評価",
-			nonInline:             "変更行に紐づけできなかった指摘",
-			minorFindings:         "%d 件の軽微な指摘",
+			nonInline:             "レビュー指摘",
+			findingDetails:        "指摘の詳細（%d）",
 			notReviewed:           "未レビューのファイル",
 			incompleteDirections:  "未完了のレビュー方向",
 			coverage:              "レビューカバレッジ",
@@ -128,11 +131,12 @@ func labelsFor(language string) reportLabels {
 	default:
 		return reportLabels{
 			example:               "Example",
+			reproduction:          "Reproduction",
 			fix:                   "Fix",
 			evidence:              "Evidence",
 			directionAssessment:   "Direction assessment",
-			nonInline:             "Findings not attachable to changed lines",
-			minorFindings:         "%d minor findings",
+			nonInline:             "Review findings",
+			findingDetails:        "Finding details (%d)",
 			notReviewed:           "Files not reviewed",
 			incompleteDirections:  "Incomplete directions",
 			coverage:              "Coverage",
@@ -1031,23 +1035,30 @@ func renderFinding(f finding.Finding, labels reportLabels, blobBase string, with
 	}
 	b.WriteString(strings.TrimSpace(f.Scenario))
 	b.WriteByte('\n')
-	if f.Example != "" {
-		fmt.Fprintf(&b, "\n**%s**: %s\n", labels.example, f.Example)
+	// Historical drafts can contain a proposed fix. Only publish the
+	// observation, reproduction and supporting evidence.
+	if example := strings.TrimSpace(f.Example); example != "" && example != strings.TrimSpace(f.Scenario) {
+		fmt.Fprintf(&b, "\n**%s** %s\n", labels.reproduction, example)
 	}
-	if f.Fix != "" {
-		fmt.Fprintf(&b, "\n**%s**: %s\n", labels.fix, f.Fix)
+	if len(f.Evidence) == 0 {
+		return strings.TrimSpace(b.String())
 	}
-	fmt.Fprintf(&b, "\n<details><summary>%s</summary>\n\n", labels.evidence)
+	var details strings.Builder
 	for _, ev := range finding.DedupeEvidence(f.Evidence) {
-		b.WriteString("- ")
+		details.WriteString("- ")
 		if location := githubLocationLink(blobBase, ev.Path, ev.StartLine, ev.EndLine); location != "" {
-			b.WriteString(location)
-			b.WriteByte(' ')
+			details.WriteString(location)
+			details.WriteByte(' ')
 		}
-		b.WriteString(ev.Note)
-		b.WriteByte('\n')
+		details.WriteString(ev.Note)
+		details.WriteByte('\n')
 	}
-	b.WriteString("</details>")
+	b.WriteByte('\n')
+	if withLocation {
+		fmt.Fprintf(&b, "**%s**\n\n%s", labels.evidence, strings.TrimSpace(details.String()))
+	} else {
+		b.WriteString(reviewDetails(labels.evidence, strings.TrimSpace(details.String())))
+	}
 	return b.String()
 }
 
@@ -1155,7 +1166,33 @@ func codeSpan(text string) string {
 var recheckTextEscapes = strings.NewReplacer("\\", "\\\\", "`", "\\`", "<", "&lt;", "&", "&amp;", "*", "\\*", "_", "\\_", "[", "\\[", "]", "\\]", "~", "\\~")
 
 func escapeRecheckText(text string) string {
-	return recheckTextEscapes.Replace(strings.Join(strings.Fields(text), " "))
+	// Keep balanced inline code, but never let a recheck inject HTML or
+	// metadata. Escape unmatched delimiters as ordinary text.
+	text = strings.Join(strings.Fields(text), " ")
+	var out strings.Builder
+	for {
+		before, rest, ok := strings.Cut(text, "`")
+		out.WriteString(recheckTextEscapes.Replace(before))
+		if !ok {
+			break
+		}
+		ticks := 1 + len(rest) - len(strings.TrimLeft(rest, "`"))
+		rest = rest[ticks-1:]
+		end := findExactBacktickFence(rest, ticks)
+		if end < 0 {
+			out.WriteString(strings.Repeat("\\`", ticks))
+			text = rest
+			continue
+		}
+		code := rest[:end]
+		if strings.Contains(code, "<") {
+			out.WriteString(recheckTextEscapes.Replace(code))
+		} else {
+			out.WriteString(codeSpan(code))
+		}
+		text = rest[end+ticks:]
+	}
+	return out.String()
 }
 
 func recheckPRURL(d store.Draft) string {
@@ -1183,19 +1220,21 @@ func writeRecheckDetails(b *strings.Builder, recheck finding.Recheck, commentID 
 	}
 }
 
-func renderRecheckBlockers(d store.Draft, commentIDs map[string]int64, labels reportLabels) string {
+func renderRecheckBlockers(d store.Draft, commentIDs map[string]int64, labels reportLabels) (string, int) {
 	if d.Posted != nil && strings.EqualFold(strings.TrimSpace(d.Posted.Verdict), VerdictApproved) {
-		return ""
+		return "", 0
 	}
 	prURL := recheckPRURL(d)
 	var b strings.Builder
+	count := 0
 	for _, recheck := range d.Rechecks {
 		if !recheckBlocksApproval(recheck) {
 			continue
 		}
 		if b.Len() == 0 {
-			fmt.Fprintf(&b, "## %s\n", labels.recheckBlockers)
+			fmt.Fprintf(&b, "#### %s\n", labels.recheckBlockers)
 		}
+		count++
 		status := labels.recheckOpen
 		if recheck.Status == finding.RecheckUnclear {
 			status = labels.recheckUnclear
@@ -1203,7 +1242,7 @@ func renderRecheckBlockers(d store.Draft, commentIDs map[string]int64, labels re
 		fmt.Fprintf(&b, "\n- %s **%s:** %s", severityLight(recheck.Severity), status, escapeRecheckText(recheck.Title))
 		writeRecheckDetails(&b, recheck, commentIDs[recheck.ID], prURL, labels)
 	}
-	return b.String()
+	return b.String(), count
 }
 
 func formatGitHubCoverageLine(cov *store.CoverageSummary, labels reportLabels, l ReportLanguage) string {
@@ -1230,23 +1269,31 @@ func severityBreakdown(findings []finding.Finding) string {
 	return strings.Join(parts, " · ")
 }
 
-func reviewSummaryLine(d store.Draft, posted []finding.Finding, inlineCount, resolvedCount int, labels reportLabels) string {
+func reviewSummaryLine(d store.Draft, posted []finding.Finding, inlineCount, resolvedCount, pending int, labels reportLabels) string {
 	countFormat := labels.findingPlural
 	if len(posted) == 1 {
 		countFormat = labels.findingSingular
 	}
 	headline := fmt.Sprintf("**"+countFormat+"**", len(posted))
 	details := make([]string, 0, 4)
+	if pending > 0 {
+		count := fmt.Sprintf(ReportLanguage(d.Language).Text("%d pending", "%d 条待处理", "要対応 %d 件"), pending)
+		if len(posted) == 0 {
+			headline = "**" + count + "**"
+		} else {
+			details = append(details, count)
+		}
+	}
 	if since := strings.TrimSpace(d.Since); since != "" {
 		details = append(details, fmt.Sprintf(labels.incrementalSince, shortSHA(since)))
 	}
 	if breakdown := severityBreakdown(posted); breakdown != "" {
 		details = append(details, breakdown)
 	}
-	if len(posted) > 0 {
+	if inlineCount > 0 {
 		details = append(details, fmt.Sprintf(labels.inlineCount, inlineCount))
 	}
-	if strings.TrimSpace(d.Since) != "" || resolvedCount > 0 {
+	if resolvedCount > 0 {
 		details = append(details, fmt.Sprintf(labels.resolvedCount, resolvedCount))
 	}
 	if len(details) == 0 {
@@ -1268,6 +1315,86 @@ func GitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 		comments[i] = item.comment
 	}
 	return body, comments, posted, skipped
+}
+
+func recheckHistory(d store.Draft, commentIDs map[string]int64, labels reportLabels, resolvedCount int) []string {
+	var sections []string
+	var resolved, rebutted []string
+	prURL := recheckPRURL(d)
+	for _, r := range d.Rechecks {
+		if r.ExecutionFailed {
+			continue
+		}
+
+		if r.Status == finding.RecheckResolved {
+			if commentIDs[r.ID] != 0 {
+				continue
+			}
+		} else if r.Status != finding.RecheckRebutted {
+			continue
+		}
+		var entry strings.Builder
+		fmt.Fprintf(&entry, "- **%s**", escapeRecheckText(r.Title))
+		writeRecheckDetails(&entry, r, commentIDs[r.ID], prURL, labels)
+		if r.Status == finding.RecheckResolved {
+			resolved = append(resolved, entry.String())
+		} else {
+			rebutted = append(rebutted, entry.String())
+		}
+	}
+	if len(resolved) > 0 {
+		title := fmt.Sprintf("%s (%d)", labels.resolved, len(resolved))
+		if inline := resolvedCount - len(resolved); inline > 0 {
+			title += fmt.Sprintf(ReportLanguage(d.Language).Text(" · %d more in threads", " · 另有 %d 条见行内讨论", " · ほか %d 件はスレッド内"), inline)
+		}
+		sections = append(sections, "#### "+title+"\n\n"+strings.Join(resolved, "\n"))
+	}
+	if len(rebutted) > 0 {
+		sections = append(sections, fmt.Sprintf("#### %s (%d)\n\n%s", labels.rebutted, len(rebutted), strings.Join(rebutted, "\n")))
+	}
+	return sections
+}
+
+func reviewContext(l ReportLanguage, labels reportLabels, summary string, history []string) string {
+	details := append([]string{summary}, history...)
+	details = append(details, "> "+labels.disclaimer)
+	return reviewDetails(l.Text("Review details", "审查详情", "レビューの詳細"), strings.Join(details, "\n\n"))
+}
+
+func reviewDetails(title, content string) string {
+	return "<details><summary>" + title + "</summary>\n\n" + content + "\n\n</details>"
+}
+
+// A scope limit can prevent a complete review even on drafts without coverage metadata.
+func reviewHasGaps(d store.Draft) bool {
+	if d.Coverage.IsIncomplete() || d.IsIncomplete() {
+		return true
+	}
+	for _, item := range d.Excluded {
+		if item.Reason.BlocksApproval() {
+			return true
+		}
+	}
+	return d.Assessment == nil && len(d.Findings) == 0 && len(d.Rechecks) == 0 && hasSensitiveExclusion(d.Excluded)
+}
+
+// Only the heading has five states. Receipts, automation and labels keep the
+// original verdict. A confirmed blocker takes precedence over missing coverage.
+func mergeRecommendation(l ReportLanguage, verdict string, hasFindings, incomplete bool) string {
+	switch verdict {
+	case VerdictChangesRequested:
+		return "🔴 " + l.Text("Changes needed before merging", "建议修改后再合入", "修正後のマージを推奨")
+	case VerdictApproved:
+		if hasFindings {
+			return "🟢 " + l.Text("Ready to merge with non-blocking comments", "建议合入，附有意见", "マージを推奨（指摘あり）")
+		}
+		return "🟢 " + l.Text("Ready to merge", "建议合入", "マージを推奨")
+	case VerdictNeedsDecision:
+		if !incomplete {
+			return "🟡 " + l.Text("Needs confirmation before merging", "合入前需确认", "マージ前に要確認")
+		}
+	}
+	return "⚪ " + l.Text("Unable to assess yet", "暂无法判断", "現時点では判断できません")
 }
 
 func buildGitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int64) (body string, items []inlineCommentItem, posted, skipped []finding.Finding) {
@@ -1325,7 +1452,8 @@ func buildGitHubReview(d store.Draft, drop map[string]bool, commentIDs map[strin
 			resolvedCount++
 		}
 	}
-	summary := reviewSummaryLine(d, posted, inlineCount, resolvedCount, labels)
+	blockers, pending := renderRecheckBlockers(d, commentIDs, labels)
+	summary := reviewSummaryLine(d, posted, inlineCount, resolvedCount, pending, labels)
 	reviewer := "Reviewer: [Margo](" + margoRepoURL + ")"
 	// Provider and group names belong to routing, not public attribution.
 	selection := strings.TrimRight(strings.TrimSpace(d.Model), "/")
@@ -1344,33 +1472,54 @@ func buildGitHubReview(d store.Draft, drop map[string]bool, commentIDs map[strin
 		assessmentDirection = SanitizeAssessmentDirection(d.Assessment.Direction)
 	}
 	verdict := Verdict(d, drop)
-	// Retain the invisible head marker for incremental rechecks, the public
-	// verdict + Margo reviewer attribution header, and the disclaimer; never
-	// expose internal routing prefixes, coverage stats, unreviewed files, or
-	// incomplete directions.
-	header := fmt.Sprintf("<!-- margo %s -->\nReview: %s\n%s\n\n> %s", headMetadata(d.HeadSHA), verdict, reviewer, labels.disclaimer)
-	sections := []string{header, summary}
-	if displayVerdict := language.verdict(verdict); displayVerdict != verdict {
-		sections = append(sections, fmt.Sprintf("%s: %s", language.Text("Review verdict", "审查结论", "レビュー判定"), displayVerdict))
+	// Keep the localized heading independent from the automation verdict.
+	incomplete := reviewHasGaps(d)
+	display := mergeRecommendation(language, verdict, len(posted) > 0, incomplete)
+	var headline []string
+	if len(posted) > 0 {
+		format := labels.findingPlural
+		if len(posted) == 1 {
+			format = labels.findingSingular
+		}
+		headline = append(headline, fmt.Sprintf(format, len(posted)))
 	}
-	if assessmentSummary != "" {
-		sections = append(sections, assessmentSummary)
+	if pending > 0 {
+		headline = append(headline, fmt.Sprintf(language.Text("%d pending", "%d 条待处理", "要対応 %d 件"), pending))
 	}
-	if assessmentDirection != "" {
-		sections = append(sections, "## "+labels.directionAssessment+"\n\n"+assessmentDirection)
+	if resolvedCount > 0 {
+		headline = append(headline, fmt.Sprintf(labels.resolvedCount, resolvedCount))
 	}
-	if blockers := renderRecheckBlockers(d, commentIDs, labels); blockers != "" {
+	// Label workflows strip HTML comments before reading the first two lines.
+	header := fmt.Sprintf("Review: %s\n%s\n<!-- margo %s -->\n\n## %s", verdict, reviewer, headMetadata(d.HeadSHA), display)
+	if len(headline) > 0 {
+		header += "\n\n" + strings.Join(headline, " · ")
+	}
+	sections := []string{header}
+	if verdict != VerdictApproved && incomplete {
+		sections = append(sections, language.Text("Review incomplete. Some changes or previous findings remain unverified.", "审查未完成，部分改动或历史意见尚未核实。", "レビュー未完了。一部の変更または過去の指摘は未確認です。"))
+	}
+	if verdict != VerdictApproved && d.Assessment != nil && (d.Assessment.Verdict == finding.AssessmentNeedsDecision || d.Assessment.Verdict == finding.AssessmentChangesRequested) {
+		// Older drafts may begin with rationale or comparison bullets.
+		// Promote a question or an explicit confirmation request, never
+		// an arbitrary first sentence from a prior approved assessment.
+		if lead, rest := decisionLead(assessmentDirection); lead != "" {
+			sections = append(sections, lead)
+			assessmentDirection = rest
+		}
+	}
+	if blockers != "" {
 		sections = append(sections, blockers)
 	}
+	beforeFindings := len(sections)
 	if len(nonInline) > 0 {
 		parts := make([]string, 0, len(nonInline))
 		for _, f := range nonInline {
 			parts = append(parts, renderGitHubFinding(f, labels, blobBase))
 		}
-		sections = append(sections, "## "+labels.nonInline+"\n\n"+strings.Join(parts, "\n\n---\n\n"))
+		sections = append(sections, "#### "+labels.nonInline+"\n\n"+strings.Join(parts, "\n\n---\n\n"))
 	}
 	if len(folded) > 0 {
-		title := labels.minorFindings
+		title := labels.findingDetails
 		if threshold == store.InlineMinSeverityNone {
 			title = language.Text("%d review findings", "%d 条审查意见", "%d 件のレビュー指摘")
 		}
@@ -1378,39 +1527,24 @@ func buildGitHubReview(d store.Draft, drop map[string]bool, commentIDs map[strin
 		for _, f := range folded {
 			parts = append(parts, renderFinding(f, labels, blobBase, true))
 		}
-		sections = append(sections, fmt.Sprintf("<details><summary>%s</summary>\n\n%s\n\n</details>", fmt.Sprintf(title, len(folded)), strings.Join(parts, "\n\n---\n\n")))
+		sections = append(sections, reviewDetails(fmt.Sprintf(title, len(folded)), strings.Join(parts, "\n\n---\n\n")))
 	}
-	var resolvedBody strings.Builder
-	var rebuttedBody strings.Builder
-	prURL := recheckPRURL(d)
-	for _, recheck := range d.Rechecks {
-		if recheck.ExecutionFailed {
-			continue
+	history := recheckHistory(d, commentIDs, labels, resolvedCount)
+	recheckSections := len(history)
+	if assessmentSummary != "" {
+		history = append(history, assessmentSummary)
+	}
+	if assessmentDirection != "" {
+		history = append(history, "#### "+labels.directionAssessment+"\n\n"+assessmentDirection)
+	}
+	context := reviewContext(language, labels, summary, history)
+	body = strings.Join(append(sections, context), "\n\n") + "\n"
+	if threshold == store.InlineMinSeverityNone && utf8.RuneCountInString(body) > summaryOnlyBudget {
+		actions := sections[1:beforeFindings]
+		if blockers != "" {
+			actions = actions[:len(actions)-1]
 		}
-		if recheck.Status == finding.RecheckResolved && commentIDs[recheck.ID] == 0 {
-			if resolvedBody.Len() == 0 {
-				fmt.Fprintf(&resolvedBody, "## %s\n", labels.resolved)
-			}
-			fmt.Fprintf(&resolvedBody, "\n- **%s**", escapeRecheckText(recheck.Title))
-			writeRecheckDetails(&resolvedBody, recheck, 0, prURL, labels)
-		}
-		if recheck.Status == finding.RecheckRebutted {
-			if rebuttedBody.Len() == 0 {
-				fmt.Fprintf(&rebuttedBody, "## %s\n", labels.rebutted)
-			}
-			fmt.Fprintf(&rebuttedBody, "\n- **%s**", escapeRecheckText(recheck.Title))
-			writeRecheckDetails(&rebuttedBody, recheck, commentIDs[recheck.ID], prURL, labels)
-		}
-	}
-	if resolvedBody.Len() > 0 {
-		sections = append(sections, resolvedBody.String())
-	}
-	if rebuttedBody.Len() > 0 {
-		sections = append(sections, rebuttedBody.String())
-	}
-	body = strings.Join(sections, "\n\n") + "\n"
-	if threshold == store.InlineMinSeverityNone && len(folded) > 0 && utf8.RuneCountInString(body) > summaryOnlyBudget {
-		body = compactSummary(header, summary, folded, labels, language, blobBase, sections[2:])
+		body = compactSummary(header, summary, folded, labels, language, blobBase, actions, history[recheckSections:], d, commentIDs, resolvedCount)
 	}
 	return body, items, posted, skipped
 }
@@ -1766,7 +1900,10 @@ func PublishGitHubReview(ctx context.Context, client GitHubReviewCreator, opts P
 	}
 
 	initialBody, items, posted, skipped := buildGitHubReview(opts.Draft, opts.Drop, opts.CommentIDs)
-	if inlineThreshold(opts.Draft) == store.InlineMinSeverityNone && len(posted) > 0 && ReviewBody(initialBody, opts.BodySuffix) != strings.TrimSpace(initialBody) {
+	if inlineThreshold(opts.Draft) == store.InlineMinSeverityNone && ReviewBody(initialBody, opts.BodySuffix) != strings.TrimSpace(initialBody) {
+		if len(posted) == 0 {
+			return PublishResult{}, &gh.ReviewNotSentError{Err: fmt.Errorf("summary exceeds the GitHub review limit even after compaction; shorten the recheck history or review context")}
+		}
 		return PublishResult{}, &gh.ReviewNotSentError{Err: fmt.Errorf("summary exceeds the GitHub review limit even after compaction; reduce the selected findings")}
 	}
 	result := PublishResult{

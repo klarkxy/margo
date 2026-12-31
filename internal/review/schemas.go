@@ -42,8 +42,7 @@ const findingsItemsJSON = `{
               }
             }
           },
-          "example": { "type": "string" },
-          "fix": { "type": "string" }
+          "example": { "type": "string" }
         }
       }
     }`

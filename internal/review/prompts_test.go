@@ -578,7 +578,7 @@ func TestInternalReasoningAndHandoffsDefaultToEnglish(t *testing.T) {
 			if !strings.Contains(common.System, "Always do your internal thinking, reasoning, and intermediate handoffs in English, regardless of the final output language.") {
 				t.Fatalf("system prompt missing English internal reasoning instruction:\n%s", common.System)
 			}
-			if !strings.Contains(common.System, "Write `title`, `scenario`, `evidence` notes, `example`, and `fix` in "+tc.wantName+".") {
+			if !strings.Contains(common.System, "Write `title`, `scenario`, `evidence` notes, and `example` in "+tc.wantName+".") {
 				t.Fatalf("system prompt lost localized finding language %q:\n%s", tc.wantName, common.System)
 			}
 

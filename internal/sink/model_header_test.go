@@ -20,7 +20,7 @@ func TestGitHubReviewCompactAttribution(t *testing.T) {
 		d := store.Draft{HeadSHA: "6fc2327abcdef", Model: tc.model, Effort: tc.effort}
 		body, _, _, _ := GitHubReview(d, nil, nil)
 		want := "Reviewer: [Margo](https://github.com/klarkxy/margo) (" + tc.want + ") @ `6fc2327`"
-		if got := strings.Split(body, "\n")[2]; got != want {
+		if got := body; !strings.Contains(got, want) {
 			t.Errorf("reviewer line for %q = %q, want %q", tc.model, got, want)
 		}
 	}

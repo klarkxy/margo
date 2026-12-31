@@ -164,7 +164,7 @@ func TestPublishGitHubReviewQuarantinesSingle422AndKeepsExactPrimarySummary(t *t
 			t.Fatalf("unexpected quarantine outcome: posted=%d quarantined=%#v", len(res.PostedComments), res.Quarantined)
 		}
 		lastReq := (*recorded)[len(*recorded)-1]
-		if !strings.Contains(lastReq.Body, "## Findings not attachable to changed lines") || !strings.Contains(lastReq.Body, "Finding 001") {
+		if !strings.Contains(lastReq.Body, "#### Review findings") || !strings.Contains(lastReq.Body, "Finding 001") {
 			t.Fatalf("primary body missing degraded finding:\n%s", lastReq.Body)
 		}
 		if !strings.Contains(lastReq.Body, "**8 findings**") || !strings.Contains(lastReq.Body, "7 inline)") {
@@ -427,7 +427,7 @@ func TestPublishGitHubReviewQuarantinesSingle422AndKeepsExactPrimarySummary(t *t
 				len(res.Reviews), len(res.PostedComments), len(res.Quarantined))
 		}
 		lastReq := (*recorded)[len(*recorded)-1]
-		if !strings.Contains(lastReq.Body, "**3 findings**") || !strings.Contains(lastReq.Body, "0 inline)") || strings.Contains(lastReq.Body, "/margo recheck") {
+		if !strings.Contains(lastReq.Body, "**3 findings**") || strings.Contains(lastReq.Body, "0 inline)") || strings.Contains(lastReq.Body, "/margo recheck") {
 			t.Fatalf("body-only fallback has inconsistent summary/recheck hint:\n%s", lastReq.Body)
 		}
 		for _, title := range []string{"Finding 001", "Finding 002", "Finding 003"} {
@@ -511,7 +511,7 @@ func TestPostedQuarantinedExcludedFromPreviewAndInlineChecks(t *testing.T) {
 	if InlineFinding(d, d.Findings[0]) {
 		t.Fatal("InlineFinding should return false for persisted quarantined finding")
 	}
-	if !strings.Contains(body, "**3 findings**") || !strings.Contains(body, "1 inline)") || !strings.Contains(body, "## Findings not attachable to changed lines") {
+	if !strings.Contains(body, "**3 findings**") || !strings.Contains(body, "1 inline)") || !strings.Contains(body, "#### Review findings") {
 		t.Fatalf("body did not reflect persisted quarantine:\n%s", body)
 	}
 	preview := DraftPreview(d, map[string]bool{"fdropped": true}, nil)

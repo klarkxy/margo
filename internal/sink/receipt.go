@@ -11,12 +11,26 @@ func PublishMarker(id string) string { return "<!-- margo-publish:" + id + " -->
 func PublishPartMarker(id string) string { return "<!-- margo-publish:" + id + ":part -->" }
 
 // ParseReviewVerdict reads only the fixed header of an already verified
-// primary review. Legacy bodies can start directly with the verdict line.
+// primary review. Older reviews put the head marker before the verdict.
 // Text in findings, translations and quoted comments is never authoritative.
 func ParseReviewVerdict(body, head string) (string, bool) {
 	line, rest, _ := strings.Cut(body, "\n")
-	if strings.TrimSuffix(line, "\r") == "<!-- margo "+headMetadata(head)+" -->" {
-		line, _, _ = strings.Cut(rest, "\n")
+	marker := "<!-- margo " + headMetadata(head) + " -->"
+	if strings.HasPrefix(line, "Review: ") {
+		reviewer, tail, _ := strings.Cut(rest, "\n")
+		third, _, _ := strings.Cut(tail, "\n")
+		if strings.HasPrefix(reviewer, "Reviewer: ") && strings.HasPrefix(third, "<!-- margo ") && strings.TrimSuffix(third, "\r") != marker {
+			return "", false
+		}
+	} else if strings.TrimSuffix(line, "\r") == marker {
+		line, rest, _ = strings.Cut(rest, "\n")
+		if strings.TrimSuffix(line, "\r") == "<!--" {
+			line, rest, _ = strings.Cut(rest, "\n")
+			end, _, _ := strings.Cut(rest, "\n")
+			if strings.TrimSuffix(end, "\r") != "-->" {
+				return "", false
+			}
+		}
 	}
 	verdict, ok := strings.CutPrefix(strings.TrimSuffix(line, "\r"), "Review: ")
 	if !ok {

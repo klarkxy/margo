@@ -44,7 +44,7 @@ func TestPostSnapshotsInlineMinSeverity(t *testing.T) {
 				t.Fatal(err)
 			}
 			body, comments := reviewPayload(t, ts)
-			if len(comments) != 1 || !strings.Contains(body, "1 minor findings") {
+			if len(comments) != 1 || !strings.Contains(body, "Finding details (1)") {
 				t.Fatalf("comments=%d body:\n%s", len(comments), body)
 			}
 			loaded, err := db.LoadDraft(d.ID)
@@ -59,7 +59,7 @@ func TestPostSnapshotsInlineMinSeverity(t *testing.T) {
 				t.Fatalf("published draft followed live config: %q", got)
 			}
 			preview, err := PreviewDraft(db, loaded, nil)
-			if err != nil || !strings.Contains(preview, "1 minor findings") {
+			if err != nil || !strings.Contains(preview, "Finding details (1)") {
 				t.Fatalf("published preview changed after config edit: %v\n%s", err, preview)
 			}
 		})
@@ -91,7 +91,7 @@ func TestPendingIntentKeepsInlineMinSeveritySnapshotAcrossReconcile(t *testing.T
 			}
 			deps.Config.Repos = []store.RepoConfig{{Name: "o/r", InlineMinSeverity: store.InlineMinSeverityInfo}}
 			preview, err := PreviewDraft(db, pending, nil)
-			if err != nil || !strings.Contains(preview, "2 minor findings") {
+			if err != nil || !strings.Contains(preview, "Finding details (2)") {
 				t.Fatalf("pending preview did not keep snapshot: %v\n%s", err, preview)
 			}
 			result, err := Reconcile(ctx, deps, d.ID, pending.PublishIntent.ID)
@@ -106,7 +106,7 @@ func TestPendingIntentKeepsInlineMinSeveritySnapshotAcrossReconcile(t *testing.T
 				t.Fatalf("reconciled snapshot = %q, want error", loaded.Posted.InlineMinSeverity)
 			}
 			review, err := PreviewDraftReview(db, loaded, nil)
-			if err != nil || !strings.Contains(review.Body, "2 minor findings") || len(review.Comments) != 1 {
+			if err != nil || !strings.Contains(review.Body, "Finding details (2)") || len(review.Comments) != 1 {
 				t.Fatalf("reconciled review: %#v, %v", review, err)
 			}
 			if _, posts := ts.counts(); posts != 1 {
@@ -173,7 +173,7 @@ func TestFoldedFindingsRecheckAndResolution(t *testing.T) {
 				t.Fatal(err)
 			}
 			body, comments := reviewPayload(t, ts)
-			if len(comments) != 0 || !strings.Contains(body, "1 minor findings") {
+			if len(comments) != 0 || !strings.Contains(body, "Finding details (1)") {
 				t.Fatalf("comments=%d body:\n%s", len(comments), body)
 			}
 			rows, err := db.PRFindings("o/r", 7)
@@ -208,7 +208,7 @@ func TestFoldedFindingsRecheckAndResolution(t *testing.T) {
 				t.Fatal(err)
 			}
 			body, comments = reviewPayload(t, ts)
-			if len(comments) != 0 || !strings.Contains(body, "## Resolved") || !strings.Contains(body, "bug title") || strings.Contains(body, "#discussion_r") {
+			if len(comments) != 0 || !strings.Contains(body, "#### Resolved (") || !strings.Contains(body, "bug title") || strings.Contains(body, "#discussion_r") {
 				t.Fatalf("resolved folded finding posted: comments=%d body:\n%s", len(comments), body)
 			}
 			ts.mu.Lock()
