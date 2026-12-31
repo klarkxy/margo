@@ -29,7 +29,6 @@ func (a *App) disclosureSignal(open *bool) *ui.Signal[bool] {
 	ui.Watch(sig.Get, func(v, prev bool) {
 		if v != prev && *open != v {
 			*open = v
-			a.bump()
 		}
 	})
 	return sig
@@ -47,6 +46,8 @@ func (a *App) loadTimeline(d *prDetails, key state.PRKey, before string) {
 	d.timelineErr = nil
 	if before == "" {
 		d.cache.entries = nil
+		d.cache.summaryRev++
+		d.cache.attemptRev++
 	}
 	var page api.Timeline
 	legacy := !a.snap.Status.Workbench
@@ -77,6 +78,7 @@ func (a *App) loadTimeline(d *prDetails, key state.PRKey, before string) {
 				d.timeline.Before = page.Before
 			}
 		}
+		d.timelineRev++
 	})
 }
 
@@ -116,6 +118,7 @@ func (a *App) loadDraft(d *prDetails) {
 				}
 			}
 		}
+		d.draftRev++
 	})
 }
 
@@ -155,6 +158,452 @@ func (a *App) details(it PRItem) *prDetails {
 	return p
 }
 
+type prDetailState struct {
+	ok      bool
+	removed bool
+	it      PRItem
+	detail  *prDetails
+}
+
+type prHeaderKey struct {
+	ok               bool
+	removed          bool
+	removedAt        int64
+	detail           *prDetails
+	title            string
+	author           string
+	head             string
+	url              string
+	hasOpenURL       bool
+	kind             prKind
+	attention        attnReason
+	reason           string
+	historical       bool
+	publishing       bool
+	hasRequest       bool
+	requestID        string
+	runningID        string
+	runningTokens    int64
+	lastID           string
+	failureID        string
+	statusLabel      string
+	statusTone       tone
+	statusText       string
+	pubStatus        string
+	pubReason        string
+	pubRetryAt       int64
+	pubRecon         bool
+	manualOnly       bool
+	draftID          string
+	draftStatus      string
+	draftHead        string
+	draftPost        bool
+	draftIntent      string
+	draftHasInt      bool
+	draftPart        bool
+	draftRecheck     int
+	draftTakeOver    bool
+	draftTakeSup     bool
+	draftPostedID    int64
+	draftPostedURL   string
+	draftPubErr      string
+	draftPubWarn     string
+	draftRev         uint64
+	timelineRev      uint64
+	timelineErr      bool
+	loading          bool
+	cacheSummaryRev  uint64
+	cacheUnsupported bool
+	online           bool
+	workbench        bool
+	workbenchCur     bool
+	accountPend      bool
+	identity         string
+	rulePreviews     bool
+	cfgLoaded        bool
+	cfgReady         bool
+	repeatCount      int
+	repeatTimeout    bool
+	modelFail        bool
+	isTimeout        bool
+	receiptOK        bool
+	receiptID        string
+	receiptHead      string
+	receiptIdent     string
+	receiptRevID     int64
+	receiptURL       string
+	receiptErr       string
+	receiptWarn      string
+}
+
+type prLiveKey struct {
+	detail    *prDetails
+	running   bool
+	recent    bool
+	attemptID string
+	liveRow   string
+	digest    uint64
+}
+
+type prConclusionKey struct {
+	detail           *prDetails
+	draftID          string
+	fetching         bool
+	hasErr           bool
+	head             string
+	draftRev         uint64
+	hasSummary       bool
+	summaryID        string
+	summaryStatus    string
+	summaryPosting   bool
+	summaryHasIntent bool
+	summaryCanTake   bool
+	summaryTakeSup   bool
+	publishing       bool
+	deferred         bool
+}
+
+type prTimelineKey struct {
+	detail          *prDetails
+	loading         bool
+	hasErr          bool
+	timelineRev     uint64
+	attemptCacheRev uint64
+	draftID         string
+	hasOpenPath     bool
+	online          bool
+	waitReason      string
+	localDay        int
+}
+
+func localDayKey(t time.Time) int {
+	y, m, d := t.Local().Date()
+	return y*10000 + int(m)*100 + d
+}
+
+func (a *App) headerKey(st prDetailState) prHeaderKey {
+	if !st.ok {
+		return prHeaderKey{}
+	}
+	it, d := st.it, st.detail
+	k := prHeaderKey{
+		ok:         true,
+		removed:    st.removed,
+		detail:     d,
+		title:      it.Title,
+		author:     it.Author,
+		head:       it.View.Head,
+		url:        it.URL,
+		hasOpenURL: a.OpenURL != nil,
+		kind:       it.Kind,
+		attention:  it.Attention,
+		reason:     it.Reason,
+		historical: it.Historical,
+		publishing: it.View.Publishing,
+	}
+	if st.removed {
+		if mark, ok := a.snap.removed[it.Key]; ok && !mark.At.IsZero() {
+			k.removedAt = mark.At.UnixNano()
+		}
+		if it.Kind != "" {
+			k.statusLabel, k.statusText = a.rowStatus(it)
+			_, k.statusTone = a.itemStatusChip(it)
+		}
+		return k
+	}
+	if it.View.Request != nil {
+		k.hasRequest = true
+		k.requestID = it.View.Request.ID
+	}
+	if it.View.Running != nil {
+		k.runningID = it.View.Running.ID
+		if it.View.Running.Usage != nil {
+			k.runningTokens = it.View.Running.Usage.Total()
+		}
+	}
+	if it.View.Last != nil {
+		k.lastID = it.View.Last.ID
+	}
+	if fail := it.failureAttempt(); fail != nil {
+		k.failureID = fail.ID
+		k.modelFail = modelFailure(fail)
+	}
+	k.isTimeout = isTimeout(it)
+	k.statusLabel, k.statusTone = a.itemStatusChip(it)
+	if it.Kind == kindDone && it.Draft != nil && it.Draft.Status == store.DraftPosted {
+		k.statusLabel = a.postedLabel(it.Draft)
+		if it.Draft.PostedPartial {
+			k.statusTone = toneWarning
+		}
+	}
+	k.statusText = a.reason(it)
+	pub := draftPublication(it, d)
+	k.pubStatus = pub.Status
+	k.pubReason = pub.Reason
+	if !pub.RetryAt.IsZero() {
+		k.pubRetryAt = pub.RetryAt.UnixNano()
+	}
+	k.pubRecon = pub.Reconcile
+	k.manualOnly = manualDraftOnly(it, d)
+	if ds := it.Draft; ds != nil {
+		k.draftID = ds.ID
+		k.draftStatus = ds.Status
+		k.draftHead = ds.HeadSHA
+		k.draftPost = ds.Posting
+		k.draftIntent = ds.PublishIntentID
+		k.draftHasInt = ds.HasPublishIntent
+		k.draftPart = ds.PostedPartial
+		k.draftRecheck = ds.PendingRecheckCount
+		k.draftTakeOver = ds.CanTakeOver
+		k.draftTakeSup = ds.TakeoverSupported
+		k.draftPostedID = ds.PostedReviewID
+		k.draftPostedURL = ds.PostedHTMLURL
+		k.draftPubErr = ds.PublishError
+		if len(ds.PublishWarnings) > 0 {
+			k.draftPubWarn = strings.Join(ds.PublishWarnings, "\x00")
+		}
+	}
+	if d != nil {
+		k.draftRev = d.draftRev
+		k.timelineRev = d.timelineRev
+		k.timelineErr = d.timelineErr != nil
+		k.loading = d.loading
+		k.cacheSummaryRev = d.cache.summaryRev
+		k.cacheUnsupported = d.cache.unsupported
+		k.repeatCount, k.repeatTimeout = a.repeatedReview(it, d)
+	}
+	k.online = a.snap.Online
+	k.workbench = a.snap.Status.Workbench
+	k.workbenchCur = a.snap.workbenchCurrent()
+	k.accountPend = a.snap.accountPending
+	k.identity = a.identity()
+	k.rulePreviews = a.snap.Status.RulePreviews
+	k.cfgLoaded = a.cfg.loaded
+	k.cfgReady = a.configReady()
+	if r, ok := a.prs.receipts[it.Key]; ok {
+		k.receiptOK = true
+		k.receiptID = r.id
+		k.receiptHead = r.head
+		k.receiptIdent = r.identity
+		k.receiptRevID = r.result.ReviewID
+		k.receiptURL = r.result.HTMLURL
+		if r.err != nil {
+			k.receiptErr = errText(r.err)
+		}
+		if len(r.result.Warnings) > 0 {
+			k.receiptWarn = strings.Join(r.result.Warnings, "\x00")
+		}
+	}
+	return k
+}
+
+type fnvHash uint64
+
+func newFNV() fnvHash { return 14695981039346656037 }
+
+func (h *fnvHash) writeByte(b byte) {
+	*h ^= fnvHash(b)
+	*h *= 1099511628211
+}
+
+func (h *fnvHash) writeUint64(v uint64) {
+	for range 8 {
+		h.writeByte(byte(v))
+		v >>= 8
+	}
+}
+
+func (h *fnvHash) writeString(str string) {
+	h.writeUint64(uint64(len(str)))
+	for i := range len(str) {
+		h.writeByte(str[i])
+	}
+}
+
+func (h *fnvHash) writeBool(v bool) {
+	if v {
+		h.writeByte(1)
+	} else {
+		h.writeByte(0)
+	}
+}
+
+func (a *App) liveKey(st prDetailState) prLiveKey {
+	if !st.ok || st.removed || st.detail == nil {
+		return prLiveKey{}
+	}
+	it, d := st.it, st.detail
+	var (
+		running   bool
+		recent    bool
+		attemptID string
+		plan      []review.LiveDirection
+		workers   []review.LiveWorker
+		at        *engine.AttemptView
+	)
+	now := a.nowTime()
+	if it.Kind == kindRunning {
+		running = true
+		at = it.View.Running
+		if at != nil {
+			attemptID = at.ID
+			workers = a.attemptWorkers(it.Key, at.ID)
+			plan = a.attemptPlan(it.Key, at.ID)
+		}
+	} else if last := it.View.Last; last != nil && last.ID != "" && !last.FinishedAt.IsZero() && now.Sub(last.FinishedAt) <= 90*time.Second {
+		workers = a.attemptWorkers(it.Key, last.ID)
+		if len(workers) > 0 {
+			recent = true
+			attemptID = last.ID
+		}
+	}
+	if !running && !recent {
+		return prLiveKey{}
+	}
+	h := newFNV()
+	h.writeBool(a.snap.Online)
+	h.writeBool(a.snap.LiveLoaded)
+	h.writeBool(a.snap.LiveErr != nil)
+	h.writeBool(a.snap.accountPending)
+	for _, group := range []string{"stream.queued-", "stream.finished-", "stream.earlier-"} {
+		if open := d.opened[group+attemptID]; open != nil {
+			h.writeBool(*open)
+		} else {
+			h.writeBool(false)
+		}
+	}
+	if at != nil {
+		h.writeString(at.Stage)
+		h.writeString(at.Model)
+		if !at.StartedAt.IsZero() && !at.StartedAt.After(now) {
+			h.writeUint64(uint64(now.Sub(at.StartedAt) / time.Second))
+			if at.StageAt.After(at.StartedAt) && !at.StageAt.After(now) {
+				h.writeUint64(uint64(now.Sub(at.StageAt) / time.Second))
+			}
+		}
+		if at.Usage != nil {
+			h.writeUint64(uint64(at.Usage.Total()))
+		}
+	}
+	h.writeUint64(uint64(len(plan)))
+	for _, dir := range plan {
+		h.writeString(dir.WorkerName)
+		h.writeUint64(dir.PassID)
+		h.writeString(dir.Label)
+		h.writeString(dir.State)
+		h.writeString(dir.Focus)
+		h.writeUint64(uint64(len(dir.Questions)))
+		for _, q := range dir.Questions {
+			h.writeString(q)
+		}
+		h.writeUint64(uint64(len(dir.Files)))
+		for _, f := range dir.Files {
+			h.writeString(f)
+		}
+	}
+	h.writeUint64(uint64(len(workers)))
+	for _, w := range workers {
+		h.writeString(w.ID)
+		h.writeString(w.AttemptID)
+		h.writeUint64(w.PassID)
+		h.writeString(w.Kind)
+		h.writeString(w.Name)
+		h.writeString(w.Label)
+		h.writeString(string(w.State))
+		h.writeUint64(uint64(w.Turn))
+		h.writeString(w.Model)
+		h.writeString(w.HomeModel)
+		h.writeString(w.Error)
+		h.writeString(w.LastActivity)
+		h.writeUint64(uint64(len(w.ActiveTools)))
+		for _, tool := range w.ActiveTools {
+			h.writeString(tool)
+		}
+		if !w.StartedAt.IsZero() {
+			h.writeUint64(uint64(w.StartedAt.UnixNano()))
+		}
+		if !w.UpdatedAt.IsZero() {
+			h.writeUint64(uint64(w.UpdatedAt.UnixNano()))
+			if d.liveRow != "" {
+				h.writeString(a.relTime(w.UpdatedAt))
+				h.writeString(a.fmtClock(w.UpdatedAt))
+			}
+		}
+		if w.Usage != nil {
+			h.writeUint64(uint64(w.Usage.UncachedInput))
+			h.writeUint64(uint64(w.Usage.CacheRead))
+			h.writeUint64(uint64(w.Usage.CacheWrite))
+			h.writeUint64(uint64(w.Usage.Output))
+			h.writeUint64(uint64(w.Usage.Reasoning))
+		}
+	}
+	return prLiveKey{
+		detail:    d,
+		running:   running,
+		recent:    recent,
+		attemptID: attemptID,
+		liveRow:   d.liveRow,
+		digest:    uint64(h),
+	}
+}
+
+func (a *App) conclusionKey(st prDetailState) prConclusionKey {
+	if !st.ok || st.removed || st.detail == nil || st.detail.draftID == "" {
+		return prConclusionKey{}
+	}
+	it, d := st.it, st.detail
+	k := prConclusionKey{
+		detail:     d,
+		draftID:    d.draftID,
+		fetching:   d.fetching,
+		hasErr:     d.draftErr != nil,
+		head:       it.View.Head,
+		draftRev:   d.draftRev,
+		publishing: it.View.Publishing,
+		deferred:   draftPublication(it, d).Status == engine.PublicationDeferred,
+	}
+	if ds := it.Draft; ds != nil {
+		k.hasSummary = true
+		k.summaryID = ds.ID
+		k.summaryStatus = ds.Status
+		k.summaryPosting = ds.Posting
+		k.summaryHasIntent = ds.HasPublishIntent
+		k.summaryCanTake = ds.CanTakeOver
+		k.summaryTakeSup = ds.TakeoverSupported
+	}
+	return k
+}
+
+func (a *App) timelineKey(st prDetailState) prTimelineKey {
+	if !st.ok || st.removed || st.detail == nil {
+		return prTimelineKey{}
+	}
+	it, d := st.it, st.detail
+	var waitReason string
+	for _, ev := range d.timeline.Events {
+		if ev.Attempt == nil && ev.Publication == nil && ev.Kind == "wait" {
+			waitReason = a.reason(it)
+			break
+		}
+	}
+	var localDay int
+	if len(d.timeline.Events) > 0 {
+		localDay = localDayKey(a.nowTime())
+	}
+	return prTimelineKey{
+		detail:          d,
+		loading:         d.loading,
+		hasErr:          d.timelineErr != nil,
+		timelineRev:     d.timelineRev,
+		attemptCacheRev: d.cache.attemptRev,
+		draftID:         d.draftID,
+		hasOpenPath:     a.OpenPath != nil,
+		online:          a.snap.Online,
+		waitReason:      waitReason,
+		localDay:        localDay,
+	}
+}
+
 func (a *App) prDetail(key string) {
 	size := ui.Current().Size()
 	ui.Effect(func() {
@@ -163,12 +612,25 @@ func (a *App) prDetail(key string) {
 		if it, ok := a.selectedPR(); ok && it.Key == key && !a.snap.isRemoved(it) {
 			if it.Kind == kindRunning && it.View.Running != nil && it.View.Running.ID != "" {
 				needLive = true
-			} else if last := it.View.Last; last != nil && last.ID != "" && !last.FinishedAt.IsZero() && time.Since(last.FinishedAt) <= 90*time.Second {
+			} else if last := it.View.Last; last != nil && last.ID != "" && !last.FinishedAt.IsZero() && a.nowTime().Sub(last.FinishedAt) <= 90*time.Second {
 				needLive = true
 			}
 		}
 		a.setHint(func(h *fetchHints) { h.live = needLive })
 	})
+
+	stateMemo := ui.NewMemoFunc(func() prDetailState {
+		a.watch()
+		it, ok := a.selectedPR()
+		if !ok || it.Key != key {
+			return prDetailState{}
+		}
+		if a.snap.isRemoved(it) {
+			a.prs.detail = nil
+			return prDetailState{ok: true, removed: true, it: it}
+		}
+		return prDetailState{ok: true, it: it, detail: a.details(it)}
+	}, func(_, _ prDetailState) bool { return false })
 
 	layout.ScrollArea(func() {
 		ui.Column().Style(fillW, s.Gap(sp2), s.Dynamic(func() s.Attr {
@@ -179,12 +641,17 @@ func (a *App) prDetail(key string) {
 			}
 			return s.Padding(sp5, pad)
 		})).Children(func() {
-			ui.Dynamic(func() {
-				a.watch()
-				it, ok := a.selectedPR()
-				if !ok || it.Key != key {
+			ui.DynamicOn(func() prHeaderKey {
+				return a.headerKey(stateMemo.Get())
+			}, func(k prHeaderKey) {
+				if !k.ok {
 					return
 				}
+				st := stateMemo.Peek()
+				if !st.ok {
+					return
+				}
+				it, d := st.it, st.detail
 				title := it.Title
 				if title == "" {
 					title = prID(it.View.Key)
@@ -198,12 +665,10 @@ func (a *App) prDetail(key string) {
 					ref += " · " + shortHead(it.View.Head)
 				}
 				muted(ref).Style(fillW).Selectable()
-				if a.snap.isRemoved(it) {
-					a.prs.detail = nil
+				if st.removed {
 					a.removedDetail(it)
 					return
 				}
-				d := a.details(it)
 				ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Center), s.Margin(sp2, 0, sp1, 0)).Children(func() {
 					label, statusTone := a.itemStatusChip(it)
 					if it.Kind == kindDone && it.Draft != nil && it.Draft.Status == store.DraftPosted {
@@ -220,19 +685,54 @@ func (a *App) prDetail(key string) {
 				a.prActions(it, d)
 				a.prCacheSummary(it, d)
 				a.showReceipt(it)
+			})
+
+			ui.DynamicOn(func() prLiveKey {
+				return a.liveKey(stateMemo.Get())
+			}, func(k prLiveKey) {
+				if !k.running && !k.recent {
+					return
+				}
+				st := stateMemo.Peek()
+				if !st.ok || st.removed || st.detail == nil {
+					return
+				}
+				it, d := st.it, st.detail
 				if it.Kind == kindRunning {
 					a.liveReview(it, d)
-				} else if last := it.View.Last; last != nil && last.ID != "" && !last.FinishedAt.IsZero() && time.Since(last.FinishedAt) <= 90*time.Second {
+				} else if last := it.View.Last; last != nil && last.ID != "" && !last.FinishedAt.IsZero() && a.nowTime().Sub(last.FinishedAt) <= 90*time.Second {
 					if workers := a.attemptWorkers(it.Key, last.ID); len(workers) > 0 {
 						a.collapsible("recent", a.T("stream.recent"), d.expanded("recent"), func() {
 							a.directionRows(d, last.ID, nil, workers, false)
 						})
 					}
 				}
-				if d.draftID != "" {
-					a.conclusion(d, it)
+			})
+
+			ui.DynamicOn(func() prConclusionKey {
+				return a.conclusionKey(stateMemo.Get())
+			}, func(k prConclusionKey) {
+				if k.draftID == "" {
+					return
 				}
-				a.timeline(d, it)
+				st := stateMemo.Peek()
+				if !st.ok || st.removed || st.detail == nil || st.detail.draftID == "" {
+					return
+				}
+				a.conclusion(st.detail, st.it)
+			})
+
+			ui.DynamicOn(func() prTimelineKey {
+				return a.timelineKey(stateMemo.Get())
+			}, func(k prTimelineKey) {
+				if k.detail == nil {
+					return
+				}
+				st := stateMemo.Peek()
+				if !st.ok || st.removed || st.detail == nil {
+					return
+				}
+				a.timeline(st.detail, st.it)
 			})
 		})
 	}).Key("detail-" + key).Style(fillStyle)
@@ -262,7 +762,7 @@ func (a *App) liveReview(it PRItem, d *prDetails) {
 	if at.Usage != nil && at.Usage.Total() > 0 {
 		tokens = at.Usage.Total()
 	}
-	now := time.Now()
+	now := a.nowTime()
 	ui.Row().Style(fillW, s.Wrap(true), s.Align(s.Center), s.Gap(sp3), s.Margin(sp3, 0, sp1, 0)).Children(func() {
 		ui.Text(a.T("pr.live")).Style(s.FontSize(fsSection), s.FontWeight(s.Semibold))
 		switch {
@@ -315,6 +815,7 @@ func (a *App) conclusion(d *prDetails, it PRItem) {
 	if d.draftErr != nil {
 		banner(toneWarning, firstLine(errText(d.draftErr)), a.T("common.retry"), func() {
 			a.loadDraft(d)
+			a.bump()
 		})
 		return
 	}
@@ -331,7 +832,7 @@ func (a *App) conclusion(d *prDetails, it PRItem) {
 		ui.Text(a.Tf("delivery.assessment", a.stage(draft.Assessment.Verdict))).Style(fillW, s.FontWeight(s.Semibold))
 	}
 	if draft.Assessment != nil && draft.Assessment.Summary != "" {
-		renderMD(draft.Assessment.Summary)
+		a.renderDetailMD(draft.Assessment.Summary)
 	}
 	if len(draft.ReviewDirections) > 0 {
 		dirs := slices.Clone(draft.ReviewDirections)
@@ -391,7 +892,7 @@ func (a *App) conclusion(d *prDetails, it PRItem) {
 					muted(fmt.Sprintf("%s:%d", f.Path, f.StartLine)).Style(fillW).Selectable()
 					for _, body := range []string{f.Scenario, f.Example, f.Fix} {
 						if body != "" {
-							renderMD(body)
+							a.renderDetailMD(body)
 						}
 					}
 					ui.Row().Style(fillW, s.Align(s.Center), s.Wrap(true), s.Gap(sp2)).Children(func() {
@@ -415,6 +916,13 @@ func severityTone(severity string) tone {
 	return toneNeutral
 }
 
+func (a *App) renderDetailMD(text string) {
+	if a.prs.onRenderMD != nil {
+		a.prs.onRenderMD(text)
+	}
+	renderMD(text)
+}
+
 func renderMD(text string) {
 	// GitHub text remains inert; external navigation has its own explicit button.
 	markdown.View(text, &markdown.Options{OnLink: func(string) bool { return true }}).Style(fillW)
@@ -427,8 +935,10 @@ func (a *App) timeline(d *prDetails, it PRItem) {
 			// Re-probe the cache endpoint on explicit refresh in case a
 			// transient identity-check 404 marked it unsupported.
 			d.cache.unsupported = false
+			d.cache.summaryRev++
 			a.loadTimeline(d, it.View.Key, "")
 			a.loadDraft(d)
+			a.bump()
 		}).Disabled(func() bool {
 			a.watch()
 			return d.loading || !a.snap.Online
@@ -449,7 +959,7 @@ func (a *App) timeline(d *prDetails, it PRItem) {
 				a.attemptRow(d, e.Attempt)
 			case e.Publication != nil:
 				pub := e.Publication
-				ui.Text(fmtClock(e.At) + "    " + a.T("pr.publish") + " · " + a.stage(pub.Status)).Style(s.FontWeight(s.Semibold))
+				ui.Text(a.fmtClock(e.At) + "    " + a.T("pr.publish") + " · " + a.stage(pub.Status)).Style(s.FontWeight(s.Semibold))
 				if plan := a.publicationPlan(*pub); plan != "" {
 					muted(plan).Style(fillW).Selectable()
 				}
@@ -460,9 +970,9 @@ func (a *App) timeline(d *prDetails, it PRItem) {
 					muted(warning)
 				}
 			case e.Kind == "wait":
-				muted(fmtClock(e.At) + "  " + a.T("pr.next") + " · " + a.reason(it))
+				muted(a.fmtClock(e.At) + "  " + a.T("pr.next") + " · " + a.reason(it))
 			case e.Kind == "request":
-				muted(fmtClock(e.At) + "  " + a.T("pr.manual"))
+				muted(a.fmtClock(e.At) + "  " + a.T("pr.manual"))
 			}
 		})
 	}
@@ -472,6 +982,7 @@ func (a *App) timeline(d *prDetails, it PRItem) {
 		before := d.timeline.Before
 		actionButton(a.T("pr.history"), func() {
 			a.loadTimeline(d, it.View.Key, before)
+			a.bump()
 		})
 	}
 }
@@ -491,7 +1002,7 @@ func (a *App) attemptRow(d *prDetails, at *engine.AttemptView) {
 		t = toneInfo
 	}
 	usage := d.attemptCache(at)
-	label := strings.Join([]string{fmtClock(at.StartedAt), a.stage(outcome), a.cacheHit(usage)}, " · ")
+	label := strings.Join([]string{a.fmtClock(at.StartedAt), a.stage(outcome), a.cacheHit(usage)}, " · ")
 	var values []string
 	if at.Model != "" {
 		values = append(values, at.Model)

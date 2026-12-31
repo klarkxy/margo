@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/ELY-Open-Source/CrychicUI/input"
 	s "github.com/egoist/mygo/style"
@@ -387,8 +386,8 @@ func (a *App) prReason(it PRItem, includeTime bool) string {
 	if rule := it.View.MatchedRuleName; rule != "" {
 		r += " · " + rule
 	}
-	if cur := it.View.Current; includeTime && cur != nil && cur.NextAt.After(time.Now()) {
-		r = strings.TrimSpace(r + "  " + a.Tf("queue.next", fmtClock(cur.NextAt)))
+	if cur := it.View.Current; includeTime && cur != nil && cur.NextAt.After(a.nowTime()) {
+		r = strings.TrimSpace(r + "  " + a.Tf("queue.next", a.fmtClock(cur.NextAt)))
 	}
 	return strings.TrimSpace(r)
 }

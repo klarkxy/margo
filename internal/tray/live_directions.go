@@ -179,9 +179,20 @@ func (app *App) directionRows(d *prDetails, attempt string, plan []review.LiveDi
 			}
 		}
 		if len(rows) > 0 {
-			app.collapsible(key, app.Tf(name, len(rows)), open, func() {
-				ui.Column().Style(fillW).Children(func() { draw(rows, key) })
+			sig := app.disclosureSignal(open)
+			ready := false
+			ui.Watch(sig.Get, func(v, prev bool) {
+				if !ready {
+					ready = true
+					return
+				}
+				if v != prev {
+					app.bump()
+				}
 			})
+			ui.Collapsible(app.Tf(name, len(rows)), sig, func() {
+				ui.Column().Style(fillW).Children(func() { draw(rows, key) })
+			}).Key(key).Style(fillW)
 		}
 	}
 	ui.Column().Style(fillW).Children(func() {
@@ -265,7 +276,7 @@ func (app *App) directionDetails(pr string, r liveRow) {
 				model := fallback(w.Model, w.HomeModel)
 				muted(model).TruncateMiddle().TooltipTruncated().Style(grow1, s.SingleLine(true)).Selectable()
 				if !w.UpdatedAt.IsZero() {
-					muted(app.relTime(w.UpdatedAt)).Tooltip(app.Tf("pr.updated", fmtClock(w.UpdatedAt))).Style(s.NoShrink(true))
+					muted(app.relTime(w.UpdatedAt)).Tooltip(app.Tf("pr.updated", app.fmtClock(w.UpdatedAt))).Style(s.NoShrink(true))
 				}
 				actionButton(app.T("stream.view"), func() { app.openWorkerStream(pr, w) }).
 					Label(app.Tf("stream.openWorker", app.workerLabel(w))).Disabled(func() bool {

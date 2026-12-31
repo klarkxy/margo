@@ -147,6 +147,7 @@ type App struct {
 	inBuild     bool
 	targetEpoch uint64
 	frameHints  fetchHints
+	now         func() time.Time // optional clock override for tests
 
 	snap      *Snapshot
 	page      string

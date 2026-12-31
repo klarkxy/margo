@@ -33,6 +33,7 @@ type prsPage struct {
 	batchIndex       *batchIndexState
 	dialog           reviewDialog
 	removal          removalDialog
+	onRenderMD       func(string)
 }
 
 type prDetails struct {
@@ -40,6 +41,7 @@ type prDetails struct {
 
 	key, head, draftID, account, signature string
 	revision                               uint64
+	draftRev, timelineRev                  uint64
 	timeline                               api.Timeline
 	timelineErr, draftErr                  error
 	loading, fetching                      bool
