@@ -1499,10 +1499,12 @@ func buildGitHubReview(d store.Draft, drop map[string]bool, commentIDs map[strin
 		sections = append(sections, language.Text("Review incomplete. Some changes or previous findings remain unverified.", "审查未完成，部分改动或历史意见尚未核实。", "レビュー未完了。一部の変更または過去の指摘は未確認です。"))
 	}
 	if verdict != VerdictApproved && d.Assessment != nil && (d.Assessment.Verdict == finding.AssessmentNeedsDecision || d.Assessment.Verdict == finding.AssessmentChangesRequested) {
-		lead, rest, _ := strings.Cut(assessmentDirection, "\n")
-		if lead != "" && !strings.HasPrefix(lead, "- ") {
+		// Older drafts may begin with rationale or comparison bullets.
+		// Promote a question or an explicit confirmation request, never
+		// an arbitrary first sentence from a prior approved assessment.
+		if lead, rest := decisionLead(assessmentDirection); lead != "" {
 			sections = append(sections, lead)
-			assessmentDirection = strings.TrimSpace(rest)
+			assessmentDirection = rest
 		}
 	}
 	if blockers != "" {
@@ -1528,6 +1530,7 @@ func buildGitHubReview(d store.Draft, drop map[string]bool, commentIDs map[strin
 		sections = append(sections, reviewDetails(fmt.Sprintf(title, len(folded)), strings.Join(parts, "\n\n---\n\n")))
 	}
 	history := recheckHistory(d, commentIDs, labels, resolvedCount)
+	recheckSections := len(history)
 	if assessmentSummary != "" {
 		history = append(history, assessmentSummary)
 	}
@@ -1536,8 +1539,8 @@ func buildGitHubReview(d store.Draft, drop map[string]bool, commentIDs map[strin
 	}
 	context := reviewContext(language, labels, summary, history)
 	body = strings.Join(append(sections, context), "\n\n") + "\n"
-	if threshold == store.InlineMinSeverityNone && len(folded) > 0 && utf8.RuneCountInString(body) > summaryOnlyBudget {
-		body = compactSummary(header, summary, folded, labels, language, blobBase, sections[1:beforeFindings], history)
+	if threshold == store.InlineMinSeverityNone && utf8.RuneCountInString(body) > summaryOnlyBudget {
+		body = compactSummary(header, summary, folded, labels, language, blobBase, sections[1:beforeFindings], history[:recheckSections], history[recheckSections:])
 	}
 	return body, items, posted, skipped
 }
@@ -1893,7 +1896,7 @@ func PublishGitHubReview(ctx context.Context, client GitHubReviewCreator, opts P
 	}
 
 	initialBody, items, posted, skipped := buildGitHubReview(opts.Draft, opts.Drop, opts.CommentIDs)
-	if inlineThreshold(opts.Draft) == store.InlineMinSeverityNone && len(posted) > 0 && ReviewBody(initialBody, opts.BodySuffix) != strings.TrimSpace(initialBody) {
+	if inlineThreshold(opts.Draft) == store.InlineMinSeverityNone && ReviewBody(initialBody, opts.BodySuffix) != strings.TrimSpace(initialBody) {
 		return PublishResult{}, &gh.ReviewNotSentError{Err: fmt.Errorf("summary exceeds the GitHub review limit even after compaction; reduce the selected findings")}
 	}
 	result := PublishResult{

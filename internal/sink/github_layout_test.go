@@ -1,6 +1,7 @@
 package sink
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -160,5 +161,49 @@ func TestMergeRecommendationMapping(t *testing.T) {
 				t.Fatal(body)
 			}
 		})
+	}
+}
+func TestLargeReviewRetainsPendingAndResolvedRows(t *testing.T) {
+	d := foldedDraft("en")
+	d.InlineMinSeverity = store.InlineMinSeverityNone
+	f := d.Findings[0]
+	d.Findings = nil
+	for i := range 150 {
+		f.ID = fmt.Sprintf("f%d", i)
+		f.Scenario = strings.Repeat("long", 500)
+		f.Title = strings.Repeat("x", 100)
+		d.Findings = append(d.Findings, f)
+	}
+	for i := range 160 {
+		status := finding.RecheckOpen
+		if i >= 80 {
+			status = finding.RecheckResolved
+		}
+		d.Rechecks = append(d.Rechecks, finding.Recheck{ID: fmt.Sprintf("r%d", i), Title: fmt.Sprintf("row-%03d", i), Severity: finding.SeverityError, Status: status, Note: strings.Repeat("文", 500)})
+	}
+	body, _, _, _ := GitHubReview(d, nil, nil)
+	if len([]rune(body)) > summaryOnlyBudget || len(ParseBodyFindingIDs(body)) != 150 || strings.Count(body, "row-") != 160 || strings.Count(body, "<details>") != strings.Count(body, "</details>") {
+		t.Fatalf("size %d, IDs %d, rechecks %d", len([]rune(body)), len(ParseBodyFindingIDs(body)), strings.Count(body, "row-"))
+	}
+	if got, ok := ParseReviewVerdict(body, d.HeadSHA); !ok || got != VerdictChangesRequested {
+		t.Fatal("automation header changed")
+	}
+}
+func TestDecisionLeadKeepsRationaleInHistory(t *testing.T) {
+	d := store.Draft{Language: "zh", Assessment: &finding.Assessment{Verdict: finding.AssessmentNeedsDecision, Direction: "历史背景。\n- 比较方案？\n是否保留原有行为？"}}
+	body, _, _, _ := GitHubReview(d, nil, nil)
+	visible := visibleReview(t, body)
+	if !strings.Contains(visible, "是否保留原有行为？") || strings.Contains(visible, "历史背景") || strings.Contains(visible, "比较方案") || !strings.Contains(body, "历史背景") {
+		t.Fatal(body)
+	}
+}
+func TestSummaryOnlyRechecksWithoutFindings(t *testing.T) {
+	d := store.Draft{Language: "en", HeadSHA: "abc", InlineMinSeverity: store.InlineMinSeverityNone}
+	for i := range 100 {
+		d.Rechecks = append(d.Rechecks, finding.Recheck{Status: finding.RecheckOpen, Severity: finding.SeverityError, Title: fmt.Sprintf("pending-%d", i), Note: strings.Repeat("x", 900)})
+	}
+	body, _, _, _ := GitHubReview(d, nil, nil)
+	if len([]rune(body)) > summaryOnlyBudget || strings.Count(body, "pending-") != 100 || strings.Contains(body, "0 review findings") {
+		t.Fatal("lost pending rows or emitted an empty disclosure")
 	}
 }
