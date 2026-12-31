@@ -99,7 +99,6 @@ func (a *App) usageView() {
 				return a.Tf("usage.updated", fmtClock(a.snap.metricsAt))
 			})
 		})
-		a.askButton(a.T("guide.inspectUsage"), func() { a.openAssistant(a.T("guide.usagePrompt")) })
 		actionButton(a.T("service.limits"), func() {
 			a.jumpLimits()
 		}).Disabled(func() bool {

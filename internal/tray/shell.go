@@ -81,6 +81,8 @@ func (a *App) shell() {
 						a.historyView()
 					case PageRepos:
 						a.reposView()
+					case PageRules:
+						a.rulesPage()
 					case PageUsage:
 						a.usageView()
 					case PageSettings:
@@ -95,7 +97,6 @@ func (a *App) shell() {
 	})
 	a.workerStreamDialog()
 	a.trialDialog()
-	a.assistantDrawer()
 }
 
 func (a *App) brand() {
@@ -142,11 +143,16 @@ func (a *App) navigation() {
 		})
 		ui.SidebarItem(string(PageHistory), historyIcon, a.T("nav.history"))
 		ui.SidebarItem(string(PageRepos), repoIcon, a.T("nav.repos"))
+		ui.SidebarItem(string(PageRules), rulesIcon, a.T("nav.rules"))
 		ui.SidebarItem(string(PageUsage), usageIcon, a.T("nav.usage"))
 		ui.SidebarItem(string(PageSettings), settingsIcon, a.T("nav.settings"))
 	}).Style(fillW, growV, s.Background(s.Transparent)).Label("Margo").OnChange(func() {
 		chosen := navSel.Peek()
-		if a.setupNeeded() {
+		setup := a.setupNeeded()
+		if Page(chosen) == PageAssistant {
+			a.captureAssistantFocus(setup)
+		}
+		if setup {
 			a.setup.force = false
 			a.setSetupHidden(true)
 		}
@@ -556,6 +562,15 @@ func (a *App) jumpRepos(filter int) {
 }
 
 func (a *App) jumpSettings(id string) {
+	// Older links to the settings accordion still point to these sections.
+	switch id {
+	case "watch":
+		a.jumpRepos(repoFilterAll)
+		return
+	case "rules":
+		a.jumpRules(rulesList)
+		return
+	}
 	a.leaveSetup()
 	a.navigate(PageSettings)
 	a.settings.jump = id

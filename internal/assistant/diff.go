@@ -27,6 +27,7 @@ func affectsScope(base, next store.Config) bool {
 	return !slices.Equal(base.Watch.Owners, next.Watch.Owners) ||
 		base.Watch.IncludeForks != next.Watch.IncludeForks ||
 		base.Watch.AutoPost != next.Watch.AutoPost ||
+		!reflect.DeepEqual(base.Owners, next.Owners) ||
 		!reflect.DeepEqual(base.Repos, next.Repos) ||
 		!reflect.DeepEqual(store.EffectiveRoutes(base), store.EffectiveRoutes(next)) ||
 		store.AutoPostMayExpand(base, next)
@@ -66,7 +67,7 @@ func diffConfigs(a, b store.Config) []FieldChange {
 			}
 			return
 		}
-		if path == "routes" || path == "people" {
+		if path == "routes" || path == "people" || path == "owners" {
 			left, _ := before.([]any)
 			right, _ := after.([]any)
 			for i := 0; i < max(len(left), len(right)); i++ {

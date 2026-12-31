@@ -402,8 +402,14 @@ func TestRecheckInbox(t *testing.T) {
 			e.settings.TokensPerDay = 1
 			e.tokenSpends = []tokenSpend{{at: now, repo: "o/r", tokens: 1}}
 		}},
-		{policy.ReasonTokenBudgetRepo, func() {
+		{policy.ReasonTokenBudgetOwner, func() {
 			e.settings.TokensPerDay = 0
+			e.cfg.Owners = []store.OwnerConfig{{Name: "O", TokensPerDay: 1}}
+			e.tokenSpends = []tokenSpend{{at: now, repo: "o/sibling", tokens: 1}}
+		}},
+		{policy.ReasonTokenBudgetRepo, func() {
+			e.cfg.Owners = nil
+			e.tokenSpends = []tokenSpend{{at: now, repo: "o/r", tokens: 1}}
 			e.cfg.Repos = []store.RepoConfig{{Name: "o/r", Watch: true, TokensPerDay: 1}}
 		}},
 		{policy.ReasonNotWatched, func() { e.discovery.inventory.Repos[0].InScope = false }},

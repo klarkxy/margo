@@ -163,6 +163,8 @@ func TestServeStatusPrintsDailyTokenBudgetAndRepoBreakdown(t *testing.T) {
 			"watch":{
 				"hour":1,"hour_limit":3,"day":4,"day_limit":20,
 				"day_tokens":1500000,"day_token_limit":5000000,
+				"owner_day_tokens":{"a":500000},
+				"owner_day_token_limits":{"z":2000000,"a":750000},
 				"repo_day_tokens":{"z/repo":1000000,"a/repo":500000}
 			}
 		}`, api.APIVersion, state.FormatVersion))
@@ -173,7 +175,9 @@ func TestServeStatusPrintsDailyTokenBudgetAndRepoBreakdown(t *testing.T) {
 		wantBlock := "Watch quota: 1/3 this hour, 4/20 today\n" +
 			"Token budget (today): 1.5M / 5M\n" +
 			"  a/repo: 500K\n" +
-			"  z/repo: 1M\n"
+			"  z/repo: 1M\n" +
+			"Owner budget (today) a: 500K / 750K\n" +
+			"Owner budget (today) z: 0 / 2M\n"
 		if !strings.Contains(stdout.String(), wantBlock) {
 			t.Fatalf("serve status output = %q, want block %q", stdout.String(), wantBlock)
 		}

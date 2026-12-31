@@ -213,7 +213,7 @@ func requestMaxLines(cfg store.Config, a Attempt) int {
 		!(a.Trigger == policy.TriggerManual && (a.ExpectedHead != "" || a.cliRetry)) {
 		return 0
 	}
-	return store.MaxLinesFor(cfg, store.FindRepo(cfg, a.PR.FullName()))
+	return store.MaxLinesFor(cfg, store.EffectiveRepo(cfg, a.PR.FullName()))
 }
 
 func (x RunnerExecutor) githubClient() *gh.Client {

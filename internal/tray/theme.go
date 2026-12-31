@@ -84,7 +84,6 @@ var (
 
 // Adaptive tokens for semantic colors outside ui.Theme.
 var (
-	colDrawerShade = s.LightDark(lightPalette.Text.Alpha(0.23), darkPalette.Bg.Alpha(0.58))
 	colSidebar     = s.LightDark(lightPalette.Sidebar, darkPalette.Sidebar)
 	colDivider     = s.LightDark(lightPalette.Divider, darkPalette.Divider)
 	colFaint       = s.LightDark(lightPalette.Faint, darkPalette.Faint)

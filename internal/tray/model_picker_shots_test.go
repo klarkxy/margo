@@ -51,6 +51,9 @@ func TestWorkbenchShotsModelPicker(t *testing.T) {
 				settleFrames(tt)
 				if lang == "zh" {
 					shot("overview")
+					a.jumpSettings("defaultModel")
+					syncFrame(a, tt)
+					settleFrames(tt)
 					click(t, tt, a.T("field.model"))
 					shot("picker")
 					tt.Key(0, ui.KeyEscape)

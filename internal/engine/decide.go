@@ -30,6 +30,7 @@ func (e *Engine) reloadConfig() {
 	// Dispatch callbacks and published snapshots retain this list across
 	// reloads, even when the loader reuses its backing array.
 	cfg.Providers = slices.Clone(cfg.Providers)
+	cfg.Owners = store.CloneOwners(cfg.Owners)
 	changed := !e.haveConfig || !reflect.DeepEqual(cfg, e.cfg)
 	if changed {
 		tuning := hadConfig && samePendingReviewPolicy(previous, cfg)
@@ -123,24 +124,41 @@ func (e *Engine) recordTokenSpend(at time.Time, repo string, usage *state.Usage,
 	})
 }
 
-func (e *Engine) dailyTokenUsage(now time.Time, repo string) (globalUsed, repoUsed int64) {
+func (e *Engine) dailyTokenBudget(now time.Time, repo string) policy.TokenBudget {
+	var budget policy.TokenBudget
+	if owner := store.FindOwner(e.cfg, repo); owner != nil {
+		budget.OwnerLimit = owner.TokensPerDay
+	}
+	if rc := store.FindRepo(e.cfg, repo); rc != nil {
+		budget.RepoLimit = rc.TokensPerDay
+	}
 	dayStart, nextDay := policy.DayWindow(now)
 	repoKey := store.RepoKey(repo)
+	owner, _, _ := strings.Cut(repoKey, "/")
+	prefix := owner + "/"
 	for _, s := range e.tokenSpends {
 		if s.at.Before(dayStart) || !s.at.Before(nextDay) {
 			continue
 		}
-		globalUsed += s.tokens
-		if repoKey != "" && s.repo == repoKey {
-			repoUsed += s.tokens
+		budget.GlobalUsed += s.tokens
+		if strings.HasPrefix(s.repo, prefix) {
+			budget.OwnerUsed += s.tokens
+			if s.repo == repoKey {
+				budget.RepoUsed += s.tokens
+			}
 		}
 	}
-	return globalUsed, repoUsed
+	return budget
 }
 
 func (e *Engine) hasAnyTokenBudget() bool {
 	if e.settings.TokensPerDay > 0 {
 		return true
+	}
+	for _, owner := range e.cfg.Owners {
+		if owner.TokensPerDay > 0 {
+			return true
+		}
 	}
 	for _, r := range e.cfg.Repos {
 		if r.TokensPerDay > 0 {
@@ -191,17 +209,12 @@ func (e *Engine) input(pr *prState, now time.Time) policy.Input {
 	if e.discovery.awaitingCoverage && scope.AutoHoldReason == "" {
 		scope.AutoHoldReason = "scan_unverified"
 	}
-	var repoLimit int64
-	if repoCfg := store.FindRepo(e.cfg, pr.key.FullName()); repoCfg != nil {
-		repoLimit = repoCfg.TokensPerDay
-	}
-	globalUsed, repoUsed := e.dailyTokenUsage(now, pr.key.FullName())
 	in := policy.Input{
 		RecheckRetryCI:      e.preflightClient() != nil,
 		VerificationPending: pr.verificationPending,
 		Now:                 now,
 		Settings:            e.settings,
-		Routes:              store.EffectiveRoutes(e.cfg),
+		Routes:              store.EffectiveRoutesFor(e.cfg, pr.key.FullName()),
 		RepoName:            pr.key.FullName(),
 		AutoPost:            e.effectiveAutoPostForPR(pr),
 		Me:                  e.me,
@@ -220,11 +233,7 @@ func (e *Engine) input(pr *prState, now time.Time) policy.Input {
 		Request:          e.book.Request(pr.key),
 		WatchStarts:      watchStarts,
 		BreakerOpenUntil: e.breakerOpenUntilForSelection(e.targetSelectionForPR(pr), now),
-		TokenBudget: policy.TokenBudget{
-			GlobalUsed: globalUsed,
-			RepoUsed:   repoUsed,
-			RepoLimit:  repoLimit,
-		},
+		TokenBudget:      e.dailyTokenBudget(now, pr.key.FullName()),
 	}
 	return in
 }

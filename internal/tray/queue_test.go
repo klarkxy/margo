@@ -465,6 +465,7 @@ func TestQueueLegacyWorkbenchClassifications(t *testing.T) {
 		{policy.ReasonQuotaHour, "skipped", "blocked", kindQueued, attnBlocked},
 		{policy.ReasonQuotaDay, "skipped", "blocked", kindQueued, attnBlocked},
 		{policy.ReasonTokenBudgetRepo, "skipped", "blocked", kindQueued, attnBlocked},
+		{policy.ReasonTokenBudgetOwner, "skipped", "blocked", kindQueued, attnBlocked},
 		{policy.ReasonTokenBudgetGlobal, "skipped", "blocked", kindQueued, attnBlocked},
 		{policy.ReasonRuleSkip, "skipped", "blocked", kindSkipped, attnNone},
 		{"future_reason", "skipped", "blocked", kindSkipped, attnBlocked},

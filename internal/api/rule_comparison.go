@@ -100,7 +100,8 @@ func ruleEffect(cfg store.Config, sample RuleExample, snap *engine.Snapshot, ove
 	// log or provider settings to this panel.
 	eff = slices.DeleteFunc(eff, func(st store.EffectiveSetting) bool {
 		switch st.Key {
-		case "model", "effort", "plan", "timeout", "idle_timeout", "max_lines", "language", "intensity", "inline_min_severity", "watch.job_timeout", "repo.watch_mode", "repo.tokens_per_day":
+		case "model", "effort", "plan", "timeout", "idle_timeout", "max_lines", "language", "intensity", "inline_min_severity", "watch.job_timeout", "repo.watch_mode", "repo.tokens_per_day",
+			"owner.tokens_per_day", "owner.include_forks", "repo.auto_review":
 			return false
 		}
 		return !strings.HasPrefix(st.Key, "review.")
@@ -125,7 +126,7 @@ func markUnknownOverrides(cfg store.Config, scope store.ExplainScope, hasTimeout
 		RequestedReviewers: scope.RequestedReviewers,
 		HasPostedDraft:     scope.HasPostedDraft,
 	}
-	routes := store.EffectiveRoutes(cfg)
+	routes := store.EffectiveRoutesFor(cfg, scope.RepoName)
 	type fieldCheck struct {
 		key      string
 		stopAtOp bool

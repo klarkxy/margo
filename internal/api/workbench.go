@@ -55,7 +55,7 @@ func (r ReviewState) NeedsDecision(v engine.PRView) bool {
 	}
 	if r.Attention == "blocked" {
 		switch policy.Reason(reason) {
-		case policy.ReasonQuotaHour, policy.ReasonQuotaDay, policy.ReasonTokenBudgetGlobal, policy.ReasonTokenBudgetRepo:
+		case policy.ReasonQuotaHour, policy.ReasonQuotaDay, policy.ReasonTokenBudgetGlobal, policy.ReasonTokenBudgetOwner, policy.ReasonTokenBudgetRepo:
 			return false
 		}
 	}
@@ -110,7 +110,7 @@ func DescribePull(v engine.PRView, d *store.DraftSummary) ReviewState {
 	case st == "verify" || v.VerificationPending:
 		r.State, r.Attention = "queued", "verify"
 	case v.Reason == policy.ReasonQuotaHour || v.Reason == policy.ReasonQuotaDay ||
-		v.Reason == policy.ReasonTokenBudgetGlobal || v.Reason == policy.ReasonTokenBudgetRepo:
+		v.Reason == policy.ReasonTokenBudgetGlobal || v.Reason == policy.ReasonTokenBudgetOwner || v.Reason == policy.ReasonTokenBudgetRepo:
 		// Budget waits remain eligible for automatic admission when the
 		// window rolls over. NeedsDecision checks for a scheduled recheck.
 		r.State, r.Attention = "queued", "blocked"

@@ -30,7 +30,7 @@ func runReposIO(args []string, stdout, stderr io.Writer) int {
 	case "list", "ls":
 		return runReposList(args[1:], stdout, stderr)
 	case "set":
-		return runReposSet(args[1:], stdout, stderr)
+		return runScopedSet("repos", args[1:], stdout, stderr)
 	case "clear":
 		return runReposClear(args[1:], stdout, stderr)
 	default:
@@ -89,52 +89,64 @@ func runReposList(args []string, stdout, stderr io.Writer) int {
 				watchMode = "unconfigured"
 			}
 		}
-		parts := []string{"watch=" + watchMode}
-		if r.Model != "" {
-			parts = append(parts, "model="+r.Model)
-		}
-		if r.Effort != "" {
-			parts = append(parts, "effort="+r.Effort)
-		}
-		if r.Intensity != "" {
-			parts = append(parts, "intensity="+r.Intensity)
-		}
-		if r.Plan != "" {
-			parts = append(parts, "plan="+r.Plan)
-		}
-		if r.Timeout != "" {
-			parts = append(parts, "timeout="+r.Timeout)
-		}
-		if r.IdleTimeout != "" {
-			parts = append(parts, "idle_timeout="+r.IdleTimeout)
-		}
-		if r.Language != "" {
-			parts = append(parts, "language="+r.Language)
-		}
-		if r.TokensPerDay > 0 {
-			parts = append(parts, "tokens_per_day="+store.FormatTokenCount(r.TokensPerDay))
-		}
-		if r.MaxLines > 0 {
-			parts = append(parts, "max_lines="+strconv.Itoa(r.MaxLines))
-		}
-		if r.InlineMinSeverity != "" {
-			parts = append(parts, "inline_min_severity="+r.InlineMinSeverity)
-		}
-		if r.AutoPost != nil {
-			parts = append(parts, fmt.Sprintf("auto_post=%t", *r.AutoPost))
-		}
-		if len(r.GeneratedGlobs) > 0 {
-			parts = append(parts, "generated_globs="+strings.Join(r.GeneratedGlobs, ","))
-		}
-		fmt.Fprintf(stdout, "%-24s  %s\n", label, strings.Join(parts, "  "))
+		writeScopeRow(stdout, label, r, []string{"watch=" + watchMode})
 	}
 	return 0
 }
 
-func runReposSet(args []string, stdout, stderr io.Writer) int {
-	fs := flag.NewFlagSet("repos set", flag.ContinueOnError)
+func writeScopeRow(stdout io.Writer, label string, r store.RepoConfig, parts []string) {
+	if r.Model != "" {
+		parts = append(parts, "model="+r.Model)
+	}
+	if r.Effort != "" {
+		parts = append(parts, "effort="+r.Effort)
+	}
+	if r.Intensity != "" {
+		parts = append(parts, "intensity="+r.Intensity)
+	}
+	if r.Plan != "" {
+		parts = append(parts, "plan="+r.Plan)
+	}
+	if r.Timeout != "" {
+		parts = append(parts, "timeout="+r.Timeout)
+	}
+	if r.IdleTimeout != "" {
+		parts = append(parts, "idle_timeout="+r.IdleTimeout)
+	}
+	if r.Language != "" {
+		parts = append(parts, "language="+r.Language)
+	}
+	if r.TokensPerDay > 0 {
+		parts = append(parts, "tokens_per_day="+store.FormatTokenCount(r.TokensPerDay))
+	}
+	if r.MaxLines > 0 {
+		parts = append(parts, "max_lines="+strconv.Itoa(r.MaxLines))
+	}
+	if r.InlineMinSeverity != "" {
+		parts = append(parts, "inline_min_severity="+r.InlineMinSeverity)
+	}
+	if r.AutoReview != nil {
+		parts = append(parts, fmt.Sprintf("auto_review=%t", *r.AutoReview))
+	}
+	if r.AutoPost != nil {
+		parts = append(parts, fmt.Sprintf("auto_post=%t", *r.AutoPost))
+	}
+	if len(r.GeneratedGlobs) > 0 {
+		parts = append(parts, "generated_globs="+strings.Join(r.GeneratedGlobs, ","))
+	}
+	fmt.Fprintf(stdout, "%-24s  %s\n", label, strings.Join(parts, "  "))
+}
+
+func runScopedSet(command string, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet(command+" set", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	watchFlag := fs.String("watch", "", "watch mode: include or exclude")
+	var watchFlag, includeForks *string
+	if command == "owners" {
+		includeForks = fs.String("include-forks", "", "discover forks for this owner: on, off, or inherit")
+	} else {
+		watchFlag = fs.String("watch", "", "watch mode: include or exclude")
+	}
+	autoReview := fs.String("auto-review", "", "automatic review fallback after explicit rules: true/on, false/off, or default/inherit")
 	modelFlag := fs.String("model", "", "model ID, @pool, or default to clear")
 	effortFlag := fs.String("effort", "", "reasoning effort: low, medium, high, or default to clear")
 	intensityFlag := fs.String("intensity", "", "review intensity: light, medium, heavy, or default to clear")
@@ -144,26 +156,14 @@ func runReposSet(args []string, stdout, stderr io.Writer) int {
 	languageFlag := fs.String("language", "", "review language: zh, en, ja, or default to clear")
 	tokensPerDayFlag := fs.String("tokens-per-day", "", "daily token budget (e.g. 500k, 2M, 0, unlimited, default)")
 	autoPostFlag := fs.String("auto-post", "", "auto-post policy: true/on, false/off, or default/inherit")
-	maxLinesFlag := fs.String("max-lines", "", "review-scope line limit for automatic reviews (N), or unlimited/default to clear the override and follow the global limit")
+	maxLinesFlag := fs.String("max-lines", "", "review-scope line limit for automatic reviews (N), or unlimited/default to clear the override and follow the global limit unless an owner limit applies")
 	inlineMinSeverityFlag := fs.String("inline-min-severity", "", "lowest severity that still gets an inline review comment: critical, error, warning, info, or default to clear the override")
 	fs.Usage = func() {
-		fmt.Fprintln(fs.Output(), "usage: margo repos set <owner/repo|path> [--watch MODE] [--model ID] [--effort LEVEL] [--intensity LEVEL] [--plan MODE] [--timeout DUR] [--idle-timeout DUR] [--language LANG] [--tokens-per-day N|unlimited] [--max-lines N|unlimited] [--inline-min-severity LEVEL|default] [--auto-post true|false|default]")
+		fmt.Fprintf(fs.Output(), "usage: margo %s set %s\n", command, helpPages[fs.Name()].args)
 		fs.PrintDefaults()
 	}
-	valueFlags := map[string]bool{
-		"watch":               true,
-		"model":               true,
-		"effort":              true,
-		"intensity":           true,
-		"plan":                true,
-		"timeout":             true,
-		"idle-timeout":        true,
-		"language":            true,
-		"tokens-per-day":      true,
-		"max-lines":           true,
-		"inline-min-severity": true,
-		"auto-post":           true,
-	}
+	valueFlags := map[string]bool{}
+	fs.VisitAll(func(f *flag.Flag) { valueFlags[f.Name] = true })
 	if err := parseCLIFlags(fs, interspersedFlagArgs(args, valueFlags)); err != nil {
 		return flagExitCode(err)
 	}
@@ -186,12 +186,32 @@ func runReposSet(args []string, stdout, stderr io.Writer) int {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	target, err := resolveReposSetTarget(ctx, &cfg, fs.Arg(0))
-	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return 2
+	var entry *store.RepoConfig
+	var owner *store.OwnerConfig
+	var label string
+	if command == "owners" {
+		name := strings.TrimSpace(fs.Arg(0))
+		if !store.ValidOwner(name) {
+			fmt.Fprintf(stderr, "invalid GitHub user or organization %q\n", name)
+			return 2
+		}
+		owner = store.FindOwner(cfg, name)
+		if owner == nil {
+			cfg.Owners = append(cfg.Owners, store.OwnerConfig{Name: name})
+			owner = &cfg.Owners[len(cfg.Owners)-1]
+		}
+		fields := ownerFields(*owner)
+		entry = &fields
+		label = "owner " + owner.Name
+	} else {
+		target, err := resolveReposSetTarget(ctx, &cfg, fs.Arg(0))
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 2
+		}
+		entry = &cfg.Repos[target.index]
+		label = target.label
 	}
-	entry := &cfg.Repos[target.index]
 
 	if visited["watch"] {
 		mode := strings.ToLower(strings.TrimSpace(*watchFlag))
@@ -294,7 +314,7 @@ func runReposSet(args []string, stdout, stderr io.Writer) int {
 		if v == "" || strings.EqualFold(v, "unlimited") || strings.EqualFold(v, "default") {
 			entry.MaxLines = 0
 		} else if n, err := strconv.Atoi(v); err != nil || n < 0 {
-			fmt.Fprintf(stderr, "invalid --max-lines %q (use a non-negative integer, or unlimited to clear the override and follow the global limit)\n", *maxLinesFlag)
+			fmt.Fprintf(stderr, "invalid --max-lines %q (use a non-negative integer, or unlimited to clear the override and follow the global limit unless an owner limit applies)\n", *maxLinesFlag)
 			return 2
 		} else {
 			entry.MaxLines = n
@@ -312,23 +332,23 @@ func runReposSet(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	if visited["auto-post"] {
-		v := strings.ToLower(strings.TrimSpace(*autoPostFlag))
-		switch v {
-		case "", "default", "inherit":
-			entry.AutoPost = nil
-		case "true", "on":
-			b := true
-			entry.AutoPost = &b
-		case "false", "off":
-			b := false
-			entry.AutoPost = &b
-		default:
-			fmt.Fprintf(stderr, "invalid --auto-post %q (must be true, false, on, off, default, or inherit)\n", *autoPostFlag)
-			return 2
-		}
+		entry.AutoPost, err = parsePolicy("auto-post", *autoPostFlag)
 	}
-	if strings.TrimSpace(entry.Name) == "" && (entry.TokensPerDay > 0 || entry.AutoPost != nil) {
-		fmt.Fprintln(stderr, "tokens_per_day and auto_post require a GitHub owner/repo name")
+	if err == nil && visited["auto-review"] {
+		entry.AutoReview, err = parsePolicy("auto-review", *autoReview)
+	}
+	if err == nil && visited["include-forks"] {
+		owner.IncludeForks, err = parsePolicy("include-forks", *includeForks)
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 2
+	}
+	if owner != nil {
+		setOwnerFields(owner, *entry)
+	}
+	if strings.TrimSpace(entry.Name) == "" && (entry.TokensPerDay > 0 || entry.AutoPost != nil || entry.AutoReview != nil) {
+		fmt.Fprintln(stderr, "tokens_per_day, auto_review and auto_post require a GitHub owner/repo name")
 		return 2
 	}
 
@@ -343,7 +363,11 @@ func runReposSet(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		configPath = "config.json"
 	}
-	fmt.Fprintf(stdout, "repository settings saved: %s (in %s)\n", target.label, configPath)
+	kind := "repository"
+	if owner != nil {
+		kind = "owner"
+	}
+	fmt.Fprintf(stdout, "%s settings saved: %s (in %s)\n", kind, label, configPath)
 	return 0
 }
 
@@ -381,6 +405,7 @@ func runReposClear(args []string, stdout, stderr io.Writer) int {
 	entry.TokensPerDay = 0
 	entry.MaxLines = 0
 	entry.InlineMinSeverity = ""
+	entry.AutoReview = nil
 	entry.AutoPost = nil
 	entry.GeneratedGlobs = nil
 

@@ -15,14 +15,14 @@ var helpGroups = []struct {
 }{
 	{helpText{"Run reviews", "发起审查", "レビューを実行"}, "review pr"},
 	{helpText{"Manage attempts and drafts", "管理任务和草稿", "試行と下書きを管理"}, "jobs drafts post discard"},
-	{helpText{"Set up reviews", "配置审查", "レビューを設定"}, "github providers models pools repos config"},
+	{helpText{"Set up reviews", "配置审查", "レビューを設定"}, "github providers models pools owners repos config"},
 	{helpText{"Operate and diagnose", "服务运维和诊断", "運用と診断"}, "gui serve version doctor state-import"},
 }
 
 var helpSubcommands = map[string]string{
 	"jobs": "wait retry", "drafts": "preview", "serve": "status stop restart",
 	"github": "status login import use logout accept", "providers": "list add remove set-key clear-key test",
-	"pools": "list add remove", "repos": "list set clear", "config": "path validate explain migrate limits",
+	"pools": "list add remove", "owners": "list set clear", "repos": "list set clear", "config": "path validate explain migrate limits",
 }
 
 var (
@@ -111,7 +111,11 @@ func printCommandHelp(w io.Writer, lang helpLanguage, path string, fs *flag.Flag
 				}
 				spec += " " + metavar
 			}
-			localized, ok := helpFlagText[path+"/"+f.Name]
+			flagPath := path
+			if path == "owners set" {
+				flagPath = "repos set"
+			}
+			localized, ok := helpFlagText[flagPath+"/"+f.Name]
 			if !ok {
 				localized = helpFlagText[f.Name]
 			}
@@ -182,7 +186,7 @@ func parseCLIFlags(fs *flag.FlagSet, args []string) error {
 // are also handled here so their overview is distinct from explicit subhelp.
 func overviewHasNoFlags(path string) bool {
 	switch path {
-	case "github", "pools", "providers", "repos", "config", "config path", "gui", "serve", "serve status", "serve stop", "serve restart", "version", "providers clear-key", "jobs discard":
+	case "github", "pools", "providers", "owners", "repos", "config", "config path", "gui", "serve", "serve status", "serve stop", "serve restart", "version", "providers clear-key", "jobs discard":
 		return true
 	}
 	return false
@@ -300,7 +304,7 @@ var helpMetavar = map[string]string{
 	"fs":       "BACKEND", "base": "REV", "head": "REV", "layerfs-project": "STORE/PROJECT", "layerfs-branch": "BRANCH", "layerfs-root": "DIR",
 	"model": "ID", "set": "ID", "effort": "LEVEL", "timeout": "DURATION", "idle-timeout": "DURATION", "plan": "MODE", "intensity": "LEVEL",
 	"drop": "ID[,ID...]", "preset": "NAME", "url": "URL", "protocol": "PROTO", "key-env": "ENV", "provider": "NAME", "filter": "TEXT", "strategy": "STRATEGY",
-	"watch": "MODE", "language": "LANG", "auto-post": "POLICY", "max-lines": "N|unlimited", "inline-min-severity": "LEVEL|default", "repo": "REPO", "path": "DIR", "author": "LOGIN", "me": "LOGIN", "role": "ROLE", "tokens-per-day": "BUDGET", "db": "PATH", "out": "DIR", "per-hour": "N", "per-day": "N", "max-concurrency": "N",
+	"watch": "MODE", "language": "LANG", "include-forks": "POLICY", "auto-review": "POLICY", "auto-post": "POLICY", "max-lines": "N|unlimited", "inline-min-severity": "LEVEL|default", "repo": "REPO", "path": "DIR", "author": "LOGIN", "me": "LOGIN", "role": "ROLE", "tokens-per-day": "BUDGET", "db": "PATH", "out": "DIR", "per-hour": "N", "per-day": "N", "max-concurrency": "N",
 }
 
 var helpFlagText = map[string]helpText{
@@ -363,8 +367,10 @@ var helpFlagText = map[string]helpText{
 	"language":                 {"", "审查语言：zh、en、ja；用 default 清除覆盖。", "レビュー言語: zh、en、ja。default で上書きを解除します。"},
 	"tokens-per-day":           {"", "每日 token 预算（如 500k、2M、0、unlimited）。", "一日のトークン予算（例: 500k、2M、0、unlimited）。"},
 	"repos set/tokens-per-day": {"", "每日 token 预算（如 500k、2M、0、unlimited、default）。", "一日のトークン予算（例: 500k、2M、0、unlimited、default）。"},
+	"auto-review":              {"", "明确规则未决定时是否自动审查，可选 on、off 或 inherit。", "明示的なルールで決まらない場合の自動レビュー。on、off、inherit を指定します。"},
+	"include-forks":            {"", "自动发现是否包含 Fork，可选 on、off 或 inherit。", "フォークを自動検出するかを on、off、inherit で指定します。"},
 	"auto-post":                {"", "自动发布策略：true/on、false/off 或 default/inherit。", "自動公開の方針: true/on、false/off、default/inherit。"},
-	"max-lines":                {"", "自动审查行数上限；用 unlimited 或 default 清除覆盖，沿用全局限制。", "自動レビューの対象行数の上限。unlimited または default で上書きを解除し、全体の上限に従います。"},
+	"max-lines":                {"", "自动审查行数上限；用 unlimited 或 default 清除覆盖，继承上层限制。", "自動レビューの対象行数の上限。unlimited または default で上書きを解除し、上位の上限を継承します。"},
 	"inline-min-severity":      {"", "生成行内评论的最低级别：critical、error、warning、info；用 default 清除覆盖。", "行内コメントを付ける最低重大度: critical、error、warning、info。default で上書きを解除します。"},
 	"repo":                     {"", "仓库名称，格式为 owner/repo。", "owner/repo 形式のリポジトリ名。"},
 	"path":                     {"", "本地仓库目录。", "ローカルリポジトリのディレクトリ。"},
@@ -601,6 +607,27 @@ var helpPages = map[string]helpPage{
 		summary:  helpText{"List available models or configure model settings.", "列出可用模型，或调整模型设置。", "利用可能なモデルの一覧を表示するか、モデル設定を変更します。"},
 		examples: []string{"margo models --provider openai --json", "margo models --set openai/gpt-4.1-mini"},
 	},
+	"owners": {
+		args:     "[subcommand]",
+		summary:  helpText{"Manage defaults for repositories owned by a GitHub user or organization.", "管理 GitHub 用户或组织名下仓库的默认设置。", "GitHub ユーザーまたは組織が所有するリポジトリの既定値を管理します。"},
+		examples: []string{"margo owners list --json", "margo help owners set"},
+	},
+	"owners list": {
+		args: "[options]", aliases: "ls",
+		summary:  helpText{"List owner overrides.", "列出用户或组织的覆盖设置。", "所有者ごとの上書き設定を一覧表示します。"},
+		examples: []string{"margo owners list --json"},
+	},
+	"owners set": {
+		args:     "<owner> <setting>...",
+		summary:  helpText{"Set owner defaults without changing watch.owners.", "设置用户或组织的默认值，保留 watch.owners 监控名单。", "watch.owners を変更せずに所有者の既定値を設定します。"},
+		examples: []string{"margo owners set acme --auto-review on --auto-post off", "margo owners set acme --include-forks inherit"},
+		note:     helpText{"The daily budget is shared by all repositories under this owner.", "每日预算由该用户或组织名下的所有仓库共享。", "一日の予算はこの所有者の全リポジトリで共有します。"},
+	},
+	"owners clear": {
+		args:     "<owner>",
+		summary:  helpText{"Clear owner overrides and keep discovery and repository entries.", "清除用户或组织的覆盖设置，保留监控名单和仓库配置。", "所有者の上書き設定を解除し、監視リストとリポジトリ設定を維持します。"},
+		examples: []string{"margo owners clear acme"},
+	},
 	"repos": {
 		args:     "[subcommand]",
 		summary:  helpText{"Manage per-repository review and watch settings.", "管理各仓库的审查和监控设置。", "リポジトリごとのレビューと監視設定を管理します。"},
@@ -640,6 +667,7 @@ var helpPages = map[string]helpPage{
 		args:     "[options]",
 		summary:  helpText{"Explain which review settings apply to a given context.", "说明在指定场景下哪些审查设置会生效。", "指定した条件で適用されるレビュー設定とその根拠を表示します。"},
 		examples: []string{"margo config explain --repo owner/repo --author octocat --json"},
+		note:     helpText{"Use --repo to inspect inherited owner defaults and --author for the PR author.", "用 --repo 查看仓库继承的所有者设置，用 --author 指定 PR 作者。", "--repo で所有者から継承した設定を確認し、--author で PR 作成者を指定します。"},
 	},
 	"config migrate": {
 		args:     "[options]",

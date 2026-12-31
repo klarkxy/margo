@@ -92,6 +92,20 @@ func ResolveRunFor(cfg Config, scope RunScope) (ResolvedRun, error) {
 			repoName = strings.TrimSpace(repo.Name)
 		}
 	}
+	repo = rawReviewRepo(cfg, repo, repoName)
+	owner, ownerIndex := ownerForRepo(cfg, repoName)
+	ownerLabel := ""
+	if owner != nil {
+		ownerLabel = ownerSource(owner, ownerIndex)
+		if repo == nil {
+			repo = &RepoConfig{Name: repoName}
+		}
+	}
+	if repo != nil && (scope.Repo == nil || scope.Repo.ownerMerged || scope.RepoIndex >= 0) {
+		if ids := RepoIndices(cfg, repoName); len(ids) == 1 {
+			scope.RepoIndex = ids[0]
+		}
+	}
 	author := strings.TrimSpace(scope.Author)
 	if author == "" && person != nil {
 		author = strings.TrimSpace(person.Login)
@@ -151,6 +165,11 @@ func ResolveRunFor(cfg Config, scope RunScope) (ResolvedRun, error) {
 		settings.ModelSource = repoRunLabel
 		settings.ModelExplain = repoExplainLabel
 		settings.ModelExplicit = repo.Model
+	case owner != nil && owner.Model != "":
+		settings.Model = owner.Model
+		settings.ModelSource = "owner " + owner.Name
+		settings.ModelExplain = ownerLabel
+		settings.ModelExplicit = owner.Model
 	case person != nil && person.Model != "":
 		settings.Model = person.Model
 		settings.ModelSource = personRunLabel
@@ -183,6 +202,8 @@ func ResolveRunFor(cfg Config, scope RunScope) (ResolvedRun, error) {
 		settings.Effort, settings.EffortSource, settings.EffortExplicit = routeEffort, routeEffortExplain, routeEffort
 	case repo != nil && repo.Effort != "":
 		settings.Effort, settings.EffortSource, settings.EffortExplicit = repo.Effort, repoExplainLabel, repo.Effort
+	case owner != nil && owner.Effort != "":
+		settings.Effort, settings.EffortSource, settings.EffortExplicit = owner.Effort, ownerLabel, owner.Effort
 	case person != nil && person.Effort != "":
 		settings.Effort, settings.EffortSource, settings.EffortExplicit = person.Effort, personExplainLabel, person.Effort
 	case poolEffort != "":
@@ -203,6 +224,8 @@ func ResolveRunFor(cfg Config, scope RunScope) (ResolvedRun, error) {
 		settings.Plan, settings.PlanSource, settings.PlanExplicit = routePlan, routePlanExplain, routePlan
 	case repo != nil && repo.Plan != "":
 		settings.Plan, settings.PlanSource, settings.PlanExplicit = repo.Plan, repoExplainLabel, repo.Plan
+	case owner != nil && owner.Plan != "":
+		settings.Plan, settings.PlanSource, settings.PlanExplicit = owner.Plan, ownerLabel, owner.Plan
 	case cfg.Plan != "":
 		settings.Plan, settings.PlanSource, settings.PlanExplicit = cfg.Plan, "config", cfg.Plan
 	default:
@@ -216,6 +239,8 @@ func ResolveRunFor(cfg Config, scope RunScope) (ResolvedRun, error) {
 		settings.Intensity, settings.IntensitySource, settings.IntensityExplicit = routeIntensity, routeIntensityExplain, routeIntensity
 	case repo != nil && repo.Intensity != "":
 		settings.Intensity, settings.IntensitySource, settings.IntensityExplicit = repo.Intensity, repoExplainLabel, repo.Intensity
+	case owner != nil && owner.Intensity != "":
+		settings.Intensity, settings.IntensitySource, settings.IntensityExplicit = owner.Intensity, ownerLabel, owner.Intensity
 	case cfg.Intensity != "":
 		settings.Intensity, settings.IntensitySource, settings.IntensityExplicit = cfg.Intensity, "config", cfg.Intensity
 	default:
@@ -240,6 +265,12 @@ func ResolveRunFor(cfg Config, scope RunScope) (ResolvedRun, error) {
 		idleField = poolSource + ".idle_timeout"
 		settings.IdleSource = poolSource
 		settings.IdleExplicit = poolIdle
+	}
+	if owner != nil && owner.IdleTimeout != "" {
+		idleValue = owner.IdleTimeout
+		idleField = ownerLabel + ".idle_timeout"
+		settings.IdleSource = ownerLabel
+		settings.IdleExplicit = owner.IdleTimeout
 	}
 	if repo != nil && repo.IdleTimeout != "" {
 		idleValue = repo.IdleTimeout
@@ -271,6 +302,11 @@ func ResolveRunFor(cfg Config, scope RunScope) (ResolvedRun, error) {
 		timeoutField = repoRunLabel + ".timeout"
 		settings.TimeoutSource = repoExplainLabel
 		settings.TimeoutExplicit = repo.Timeout
+	case owner != nil && owner.Timeout != "":
+		timeoutValue = owner.Timeout
+		timeoutField = "owner " + owner.Name + ".timeout"
+		settings.TimeoutSource = ownerLabel
+		settings.TimeoutExplicit = owner.Timeout
 	case cfg.Timeout != "":
 		timeoutValue = cfg.Timeout
 		settings.TimeoutSource = "config"
@@ -288,6 +324,8 @@ func ResolveRunFor(cfg Config, scope RunScope) (ResolvedRun, error) {
 	switch {
 	case repo != nil && repo.Language != "":
 		settings.Language, settings.LanguageSource, settings.LanguageExplicit = repo.Language, repoExplainLabel, repo.Language
+	case owner != nil && owner.Language != "":
+		settings.Language, settings.LanguageSource, settings.LanguageExplicit = owner.Language, ownerLabel, owner.Language
 	case cfg.Language != "":
 		settings.Language, settings.LanguageSource, settings.LanguageExplicit = cfg.Language, "config", cfg.Language
 	default:
@@ -313,6 +351,11 @@ func maxLinesLayers(cfg Config, repo *RepoConfig, repoExplainLabel string) []max
 	var layers []maxLinesLayer
 	if repo != nil && repo.MaxLines > 0 {
 		layers = append(layers, maxLinesLayer{repo.MaxLines, repoExplainLabel, strconv.Itoa(repo.MaxLines)})
+	}
+	if repo != nil {
+		if o, i := ownerForRepo(cfg, repo.Name); o != nil && o.MaxLines > 0 {
+			layers = append(layers, maxLinesLayer{o.MaxLines, ownerSource(o, i), strconv.Itoa(o.MaxLines)})
+		}
 	}
 	if cfg.MaxLines > 0 {
 		layers = append(layers, maxLinesLayer{cfg.MaxLines, "config", strconv.Itoa(cfg.MaxLines)})

@@ -68,6 +68,8 @@ func runCommand(args []string) int {
 		return runPools(args[1:])
 	case "models":
 		return runModels(args[1:])
+	case "owners":
+		return runOwnersIO(args[1:], os.Stdout, os.Stderr)
 	case "repos":
 		return runRepos(args[1:])
 	case "doctor":

@@ -311,7 +311,7 @@ func RouteExplainLabel(index int, route RouteConfig) string {
 }
 
 func MatchRoutes(cfg Config, ctx RouteContext) []MatchedRoute {
-	routes := EffectiveRoutes(cfg)
+	routes := EffectiveRoutesFor(cfg, ctx.RepoName)
 	if len(routes) == 0 {
 		return nil
 	}

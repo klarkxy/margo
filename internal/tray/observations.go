@@ -224,7 +224,6 @@ func (a *App) usageObservations() {
 						if o.Timeouts > 0 {
 							actionButton(a.T("field.timeout"), func() { a.jumpSettings("review") })
 						}
-						a.askButton(a.T("guide.reduce"), func() { a.openAssistant(a.T("guide.reduce")) })
 					})
 				})
 			})

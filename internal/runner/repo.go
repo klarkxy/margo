@@ -71,7 +71,7 @@ func MatchingRemote(ctx context.Context, dir, owner, repo string) (string, error
 }
 
 func FindRepoEntryByName(cfg store.Config, owner, repo string) *store.RepoConfig {
-	return store.FindRepo(cfg, owner+"/"+repo)
+	return store.EffectiveRepo(cfg, owner+"/"+repo)
 }
 
 var repoCloneURL = func(owner, repo string) string {

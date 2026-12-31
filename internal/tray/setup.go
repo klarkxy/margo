@@ -3,7 +3,6 @@ package tray
 import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
-	"github.com/klarkxy/margo/internal/assistant"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -85,14 +84,7 @@ func (a *App) finishSetup() {
 }
 
 func (a *App) openSetupDestination() {
-	if a.snap.Status.AssistantDrafts && a.modelReady() && a.setupSteps()[0] {
-		a.jumpSettings("overview")
-		if a.assistant.input == "" && a.snap.Status.Assistant {
-			a.askAt(assistant.Focus{Area: "setup"}, "")
-		}
-	} else {
-		a.jumpRepos(repoFilterAll)
-	}
+	a.jumpRepos(repoFilterAll)
 }
 
 func (a *App) setupView() {
@@ -157,11 +149,10 @@ func (a *App) setupView() {
 					// Mount the same editors as Settings. Setup is an alternative
 					// host, never a second copy of the form or its bindings.
 					for _, group := range groups {
-						if group.id == key {
+						if group.id == key || key == "models" && group.id == "defaultModel" {
 							for _, field := range group.fields {
 								ui.Column().Key(key + "-" + field.keys).Style(fillW).Children(field.view)
 							}
-							break
 						}
 					}
 				})
@@ -204,7 +195,7 @@ func init() {
 		"setup.welcome":  {"开始使用 Margo", "Set up Margo", "Margo の初期設定"},
 		"setup.github":   {"连接 GitHub 账号", "Connect GitHub", "GitHub に接続"},
 		"setup.models":   {"配置网关与默认模型", "Set up provider & default model", "プロバイダーと既定モデルを設定"},
-		"setup.nextHint": {"在「设置」选择监控范围、试算规则，也可以请助手帮你配置。", "Choose repositories and preview rules in Settings, or ask the assistant for help.", "「設定」で監視範囲やルールを確認できます。アシスタントにも相談できます。"},
+		"setup.nextHint": {"接下来，在「仓库」选择要监控的用户、组织或仓库。", "Next, choose users, organizations or repositories to watch in Repositories.", "次に「リポジトリ」で監視するユーザー、組織、リポジトリを選択します。"},
 		"setup.later":    {"稍后设置", "Set up later", "後で設定"},
 		"setup.skip":     {"跳过", "Skip", "スキップ"},
 		"setup.continue": {"继续设置", "Continue setup", "設定を続ける"},

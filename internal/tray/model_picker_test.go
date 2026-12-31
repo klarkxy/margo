@@ -23,8 +23,13 @@ func modelTestClient() *fakeClient {
 
 func modelWindow(t *testing.T, f *fakeClient) (*App, *ui.Tester) {
 	t.Helper()
+	return modelSectionWindow(t, f, "models")
+}
+
+func modelSectionWindow(t *testing.T, f *fakeClient, section string) (*App, *ui.Tester) {
+	t.Helper()
 	a, tt := newWindow(t, f)
-	a.jumpSettings("models")
+	a.jumpSettings(section)
 	syncFrame(a, tt)
 	settleFrames(tt)
 	return a, tt
@@ -64,7 +69,7 @@ func TestModelPickerDirectInput(t *testing.T) {
 		t.Run(tc.input, func(t *testing.T) {
 			f := modelTestClient()
 			f.config.Config.Pools["broken"] = store.PoolConfig{Models: []string{"unknown/id"}}
-			a, tt := modelWindow(t, f)
+			a, tt := modelSectionWindow(t, f, "defaultModel")
 			no := false
 			a.models.catalog = map[string][]llm.ProviderModel{"gateway": {{ID: "unsupported", ToolCall: &no}}}
 			click(t, tt, a.T("field.model"))
@@ -174,7 +179,7 @@ func TestModelPickerInterruptions(t *testing.T) {
 	for _, mode := range []string{"escape", "hidden", "tray", "reload", "external", "conflict", "reconnect", "account"} {
 		t.Run(mode, func(t *testing.T) {
 			f := modelTestClient()
-			a, tt := modelWindow(t, f)
+			a, tt := modelSectionWindow(t, f, "defaultModel")
 			click(t, tt, a.T("field.model"))
 			tt.Type("partial")
 			tt.Frame()
@@ -193,7 +198,7 @@ func TestModelPickerInterruptions(t *testing.T) {
 			case "reload":
 				a.jumpSettings("overview")
 				syncFrame(a, tt)
-				a.jumpSettings("models")
+				a.jumpSettings("defaultModel")
 			case "external":
 				f.config.Revision = "external"
 				if _, err := a.Refresh(t.Context()); err != nil {
@@ -324,6 +329,9 @@ func TestModelProviderSelectionAndProbe(t *testing.T) {
 	if !slices.Contains(a.modelOptions(true), "gateway/org/untagged") || a.cfg.dirty() || f.called("save config") {
 		t.Fatal("probe must only add a suggestion")
 	}
+	a.jumpSettings("defaultModel")
+	syncFrame(a, tt)
+	settleFrames(tt)
 	click(t, tt, a.T("field.model"))
 	click(t, tt, "gateway/org/untagged")
 	waitForApplied(t, a, tt)
@@ -464,7 +472,7 @@ func TestModelOptionsPreserveEscapedAtPrefixedConcreteModel(t *testing.T) {
 
 func TestModelPickerPreservesTypingAcrossUnrelatedSave(t *testing.T) {
 	f := modelTestClient()
-	a, tt := modelWindow(t, f)
+	a, tt := modelSectionWindow(t, f, "defaultModel")
 	c := &orderedConfigClient{fakeClient: f, start: make(chan store.Config, 2), release: make(chan struct{})}
 	a.client = c
 	a.changeSetting(func() { a.cfg.work.Timeout = "14m" })

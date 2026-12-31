@@ -10,12 +10,52 @@ import (
 	"github.com/klarkxy/margo/internal/assistant"
 )
 
+func TestAssistantSidebarSetup(t *testing.T) {
+	a, tt := newWindow(t, sampleClient())
+	defer a.stopAssistantStream()
+	a.setup.force = true
+	syncFrame(a, tt)
+	click(t, tt, a.T("nav.assistant"))
+	if a.assistant.focus.Area != "setup" || a.assistant.input != "" || !tt.HasText(a.T("guide.setup")) {
+		t.Fatalf("unexpected setup context: %+v", a.assistant.focus)
+	}
+	click(t, tt, a.T("guide.setup"))
+	a.finishSetup()
+	syncFrame(a, tt)
+	if Page(a.page) != PageRepos || a.assistant.input != a.T("overview.plan") || a.isBusy("assistant.send") {
+		t.Fatal("setup completion should open repository management and leave the draft alone")
+	}
+}
+
+func TestAssistantSidebarScopes(t *testing.T) {
+	a := newTestApp(sampleClient())
+	showSampleHistory(a)
+	h := &a.prs.history
+	at := h.attempts[1]
+	h.selected = at.ID
+	if got := a.currentFocus(); got != (assistant.Focus{Area: "history", PR: at.PR, Head: at.Head, Attempt: at.ID}) {
+		t.Fatalf("wrong historical attempt: %+v", got)
+	}
+	a.navigate(PageRepos)
+	a.repos.selected = "acme"
+	if got := a.currentFocus(); got != (assistant.Focus{Area: "repositories", Section: "acme"}) {
+		t.Fatalf("owner was confused with a repository: %+v", got)
+	}
+	for tab, section := range map[rulesTab]string{rulesList: "", rulesAuthors: "authors", rulesTrial: "trial"} {
+		a.jumpRules(tab)
+		if got := a.currentFocus(); got != (assistant.Focus{Area: "rules", Section: section}) {
+			t.Fatalf("wrong rules context: %+v", got)
+		}
+	}
+}
+
 func TestAssistantSendConfirmAndClear(t *testing.T) {
 	f := sampleClient()
 	a, tt := newWindow(t, f)
 	defer a.stopAssistantStream()
 
 	click(t, tt, a.T("nav.assistant"))
+	click(t, tt, a.T("guide.clearFocus"))
 	if !tt.HasText(a.T("asst.welcomeTitle")) || !tt.HasText(a.T("asst.prompt1")) {
 		t.Fatalf("assistant empty state missing: %q", tt.Texts())
 	}

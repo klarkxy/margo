@@ -70,12 +70,7 @@ func (a *App) trialDialog() {
 						ghostButton(a.T("common.close"), func() { t.open = false; a.bump() })
 						switch t.mode {
 						case trialInspect:
-							if t.key != "" {
-								a.askButton(a.T("repo.askAssistant"), func() {
-									t.open = false
-									a.askAt(assistant.Focus{Area: "review", PR: t.key, Head: t.head}, a.T("guide.effect"))
-								})
-							}
+							// Inspection is read-only.
 						case trialOnce:
 							primaryButton(a.T("trial.checkRetry"), func() { a.acceptTrial(t) }).Disabled(!a.trialActionReady(t))
 						default:
@@ -208,8 +203,8 @@ func (a *App) trialResults(t *reviewTrial) {
 			if settingOf(r.After, "review.decision").Value == "unknown" {
 				ui.Text(a.T("trial.unknown")).Style(fillW, s.TextColor(s.Palette.Warning))
 			}
-			if i == 0 && t.mode == trialInspect {
-				a.collapsible("effective-details", a.T("trial.sources"), &t.expanded, func() { a.ruleResults(r.After) })
+			if t.mode == trialInspect && i < len(t.expanded) {
+				a.collapsible("effective-details-"+r.Ref, a.T("trial.sources"), &t.expanded[i], func() { a.ruleResults(r.After, r.Ref, t) })
 			}
 		})
 	}

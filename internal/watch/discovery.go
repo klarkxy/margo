@@ -188,7 +188,7 @@ func (w *Watcher) refreshDiscoveredRepos(ctx context.Context, cfg store.Config, 
 						outcome.Summary.FailureKind = "open_pulls"
 					}
 				} else {
-					err = w.recordOwnerVisibility(check, owner, repos, byOwner[key], wasAuthoritative, cfg.Watch.IncludeForks)
+					err = w.recordOwnerVisibility(check, owner, repos, byOwner[key], wasAuthoritative, IncludeForks(cfg, owner))
 					if err != nil {
 						row.Persistence = "failed"
 						if outcome != nil {
@@ -213,7 +213,7 @@ func (w *Watcher) refreshDiscoveredRepos(ctx context.Context, cfg store.Config, 
 					}
 				}
 				for _, repo := range repos {
-					if (cfg.Watch.IncludeForks || !repo.Fork) && !repo.Archived && !repo.Disabled {
+					if (IncludeForks(cfg, owner) || !repo.Fork) && !repo.Archived && !repo.Disabled {
 						w.discovery.confirmed[store.RepoKey(repo.FullName)] = true
 					}
 				}
