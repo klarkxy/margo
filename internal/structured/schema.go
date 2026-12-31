@@ -3,7 +3,9 @@ package structured
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -67,7 +69,8 @@ func validateValue(value any, schema any, path string) (err error) {
 				}
 			}
 			if props, ok := m["properties"].(map[string]any); ok {
-				for key, sub := range props {
+				for _, key := range slices.Sorted(maps.Keys(props)) {
+					sub := props[key]
 					if v, ok := obj[key]; ok {
 						if err := validateValue(v, sub, path+"."+key); err != nil {
 							return err

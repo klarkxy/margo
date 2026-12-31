@@ -870,10 +870,10 @@ func otherDirections(directions []Direction, index int) string {
 		label := fmt.Sprintf("%d. Other direction: %s", i+1, d.Name)
 		// Signal shared responsibility without leaking another reviewer's
 		// questions or unrelated file scope into this task.
-		for _, path := range d.Files {
-			if slices.Contains(directions[index-1].Files, path) {
+		if index > 0 && index <= len(directions) {
+			own := directions[index-1].Files
+			if len(own) == 0 || len(d.Files) == 0 || slices.ContainsFunc(d.Files, func(path string) bool { return slices.Contains(own, path) }) {
 				label += " (overlapping file scope, verify only your own failure path)"
-				break
 			}
 		}
 		lines = append(lines, label)

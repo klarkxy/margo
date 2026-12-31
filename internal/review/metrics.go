@@ -993,7 +993,7 @@ func estimateSurveyWasteTokens(msgs []llm.Message) int {
 					}
 				case "read_file", "read_base_file":
 					callTokens := estimateToolUseTokens(tu) + estimateToolResultTokens(tr)
-					if rec.DedupHit {
+					if rec.WholeReceipt {
 						waste += callTokens
 					} else if !rec.Outline && rec.ReadPath != "" && rec.ReadStart > 0 && rec.ReadEnd >= rec.ReadStart {
 						readWindows = append(readWindows, surveyReadWindow{
@@ -1006,7 +1006,7 @@ func estimateSurveyWasteTokens(msgs []llm.Message) int {
 				case "read_files":
 					for _, item := range rec.BatchReads {
 						secTokens := (item.ResultBytes + 3) / 4
-						if item.IsError || item.DedupHit {
+						if item.IsError || item.WholeReceipt {
 							waste += secTokens
 						} else if !item.Outline && item.Path != "" && item.Start > 0 && item.End >= item.Start {
 							readWindows = append(readWindows, surveyReadWindow{

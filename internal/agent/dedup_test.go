@@ -451,7 +451,10 @@ func TestDedupDiffFoldedSegmentsAndSameRunFoldedRead(t *testing.T) {
 	if !IsDedupReceipt(out[0].ToolResult.Content) || !IsDedupReceipt(out[1].ToolResult.Content) {
 		t.Fatalf("non-diff segments did not dedup: c1=%q c2=%q", out[0].ToolResult.Content, out[1].ToolResult.Content)
 	}
-	for _, p := range out[2:] {
+	if !IsDedupReceipt(out[3].ToolResult.Content) {
+		t.Fatal("repeat of collapsed folded read did not reuse the full range")
+	}
+	for _, p := range out[2:3] {
 		content := p.ToolResult.Content
 		if IsDedupReceipt(content) || strings.Count(content, dedupReceiptPrefix) != 2 || !strings.Contains(content, "[Same as diff: head lines 21-35]") {
 			t.Fatalf("lost folded range or visible segment receipts: %q", content)

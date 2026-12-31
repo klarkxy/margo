@@ -33,7 +33,7 @@ func TestFoldedOverlapPreservesChangesAndRebases(t *testing.T) {
 	survey := msgs(call, body)
 	windows := collectContextReads(survey)
 	fresh := strings.Replace(body, "   60  xxx", "   60  NEW", 1)
-	result, _ := dedupSingleSectionWithFold("read_file", path, false, fresh, windows, true)
+	result, prior := dedupSingleSectionWithFold("read_file", path, false, fresh, windows, true)
 	if !strings.Contains(result, "   60  NEW") || !strings.Contains(result, marker) || strings.Count(result, dedupReceiptPrefix) != 3 || len(result) >= len(fresh) {
 		t.Fatalf("unsafe result: %s", result)
 	}
@@ -43,9 +43,15 @@ func TestFoldedOverlapPreservesChangesAndRebases(t *testing.T) {
 	if len(sections) != 3 || sections[0].Last != 30 || sections[1].First != 41 || sections[1].Last != 59 || sections[2].First != 61 {
 		t.Fatalf("bad receipt spans: %+v", sections)
 	}
-	tail := msgs(&nextCall, result)
+	again, _ := dedupSingleSectionWithFold("read_file", path, false, fresh, prior, true)
+	if !IsDedupReceipt(again) {
+		t.Fatal("identical folded read not deduplicated")
+	}
+	repeat := nextCall
+	repeat.ID = "repeat"
+	tail := append(msgs(&nextCall, result), msgs(&repeat, again)...)
 	rec := ExtractToolCallRecords([]*llm.ToolUse{&nextCall}, tail[1].Parts, nil)
-	if len(rec) != 1 || !rec[0].DedupHit {
+	if len(rec) != 1 || !rec[0].DedupHit || rec[0].WholeReceipt {
 		t.Fatal("inline dedup missing from metrics")
 	}
 	old := TurnCheckpoint{BaseHistoryLen: len(survey), Messages: append(survey, tail...)}
@@ -57,5 +63,11 @@ func TestFoldedOverlapPreservesChangesAndRebases(t *testing.T) {
 		if got, _ := dedupSingleSectionWithFold("read_file", path, false, invalid, windows, true); got != invalid {
 			t.Fatal("deduped unverified read")
 		}
+	}
+}
+
+func TestReadReceiptRequiresSpan(t *testing.T) {
+	if containsReadReceipt("code\n" + dedupReceiptPrefix + " arbitrary text") {
+		t.Fatal("literal receipt prefix counted as a hit")
 	}
 }

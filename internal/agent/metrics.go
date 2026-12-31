@@ -29,6 +29,7 @@ type ReadRecord struct {
 	IsError      bool
 	RangeSwapped bool
 	DedupHit     bool
+	WholeReceipt bool
 	ResultBytes  int
 }
 
@@ -40,6 +41,7 @@ type ToolCallRecord struct {
 	IsError      bool
 	Duration     time.Duration
 	DedupHit     bool // Whole-result or inline read receipt.
+	WholeReceipt bool
 	ResultBytes  int
 	ZeroMatch    bool   // grep content/files/count with 0 hits
 	ReadPath     string // extracted from read_file/read_base_file/read_files args
@@ -138,7 +140,17 @@ func IsDedupReceipt(content string) bool {
 }
 
 func containsReadReceipt(s string) bool {
-	return IsDedupReceipt(s) || strings.Contains(s, "\n"+dedupReceiptPrefix)
+	if IsDedupReceipt(s) {
+		return true
+	}
+	for line := range strings.Lines(s) {
+		if strings.HasPrefix(line, dedupReceiptPrefix) {
+			if _, _, ok := parseDedupReceiptSpan(line); ok {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // IsZeroMatchGrepResult reports whether a non-error grep tool output represents
@@ -256,6 +268,7 @@ func populateSingleReadRecord(rec *ToolCallRecord, rawArgs json.RawMessage, cont
 	}
 	if !isError && containsReadReceipt(content) {
 		rec.DedupHit = true
+		rec.WholeReceipt = IsDedupReceipt(content)
 	}
 	if rec.ReadPath == "" && !isError {
 		if prefix, _, _, _, ok := parseMetricsReadHeader(content); ok {
@@ -292,6 +305,7 @@ func populateBatchReadRecord(rec *ToolCallRecord, rawArgs json.RawMessage, conte
 			IsError:      itemErr,
 			RangeSwapped: swapped,
 			DedupHit:     dedup,
+			WholeReceipt: dedup && IsDedupReceipt(sec),
 			ResultBytes:  len(sec),
 		}
 		applyReadSpan(&rr.Start, &rr.End, &rr.FullFile, item.StartLine, item.EndLine, sec, itemErr)
