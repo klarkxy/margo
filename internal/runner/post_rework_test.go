@@ -1331,7 +1331,7 @@ func TestPost422InlineFallbackToReviewBody(t *testing.T) {
 		if len(postPayloads[0].Comments) != 1 || len(postPayloads[1].Comments) != 0 {
 			t.Fatalf("expected 1 inline comment then 0, got %d then %d", len(postPayloads[0].Comments), len(postPayloads[1].Comments))
 		}
-		if !strings.Contains(postPayloads[1].Body, "Findings not attachable to changed lines") || !strings.Contains(postPayloads[1].Body, draft.Findings[0].Title) {
+		if !strings.Contains(postPayloads[1].Body, "Review findings") || !strings.Contains(postPayloads[1].Body, draft.Findings[0].Title) {
 			t.Fatalf("fallback body missing folded finding: %s", postPayloads[1].Body)
 		}
 		if len(deletedPending) != 1 {

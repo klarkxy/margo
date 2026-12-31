@@ -59,7 +59,7 @@ func TestGitHubReviewInlineMinSeverityErrorFoldsWarningAndInfo(t *testing.T) {
 	}
 	for _, part := range []string{
 		"**5 findings** (🟠 1 error · 🟡 2 warning · 🔵 2 info; 1 inline)",
-		"<details><summary>4 minor findings</summary>",
+		"<details><summary>Finding details (4)</summary>",
 		`<!-- margo {"id":"finfobody","kind":"security"} -->`,
 		`<!-- margo {"id":"finfo","kind":"bug"} -->`,
 		`<!-- margo {"id":"fbodylow","kind":"bug"} -->`,
@@ -83,7 +83,7 @@ func TestGitHubReviewInlineMinSeverityInfoKeepsAllInline(t *testing.T) {
 	if len(comments) != 3 || len(posted) != 5 || len(skipped) != 0 {
 		t.Fatalf("comments=%d posted=%d skipped=%d", len(comments), len(posted), len(skipped))
 	}
-	if strings.Contains(body, "minor findings") {
+	if strings.Contains(body, "Finding details") {
 		t.Fatalf("info threshold folded findings:\n%s", body)
 	}
 	titles := map[string]bool{}
@@ -110,9 +110,9 @@ func TestGitHubReviewInlineMinSeverityInfoKeepsAllInline(t *testing.T) {
 
 func TestGitHubReviewInlineMinSeverityTitlesPerLanguage(t *testing.T) {
 	for language, want := range map[string]string{
-		"zh": "<details><summary>4 条次要意见</summary>",
-		"ja": "<details><summary>4 件の軽微な指摘</summary>",
-		"en": "<details><summary>4 minor findings</summary>",
+		"zh": "<details><summary>意见详情（4）</summary>",
+		"ja": "<details><summary>指摘の詳細（4）</summary>",
+		"en": "<details><summary>Finding details (4)</summary>",
 	} {
 		d := foldedDraft(language)
 		d.InlineMinSeverity = store.InlineMinSeverityError

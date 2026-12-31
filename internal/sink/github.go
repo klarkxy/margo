@@ -27,7 +27,7 @@ type reportLabels struct {
 	evidence              string
 	directionAssessment   string
 	nonInline             string
-	minorFindings         string
+	findingDetails        string
 	notReviewed           string
 	incompleteDirections  string
 	coverage              string
@@ -63,8 +63,8 @@ func labelsFor(language string) reportLabels {
 			fix:                   "修复方向",
 			evidence:              "证据",
 			directionAssessment:   "方向评估",
-			nonInline:             "未能挂到改动行上的意见",
-			minorFindings:         "%d 条次要意见",
+			nonInline:             "审查意见",
+			findingDetails:        "意见详情（%d）",
 			notReviewed:           "未审查的文件",
 			incompleteDirections:  "未完整审查的方向",
 			coverage:              "审查覆盖率",
@@ -97,8 +97,8 @@ func labelsFor(language string) reportLabels {
 			fix:                   "修正方針",
 			evidence:              "根拠",
 			directionAssessment:   "方向評価",
-			nonInline:             "変更行に紐づけできなかった指摘",
-			minorFindings:         "%d 件の軽微な指摘",
+			nonInline:             "レビュー指摘",
+			findingDetails:        "指摘の詳細（%d）",
 			notReviewed:           "未レビューのファイル",
 			incompleteDirections:  "未完了のレビュー方向",
 			coverage:              "レビューカバレッジ",
@@ -131,8 +131,8 @@ func labelsFor(language string) reportLabels {
 			fix:                   "Fix",
 			evidence:              "Evidence",
 			directionAssessment:   "Direction assessment",
-			nonInline:             "Findings not attachable to changed lines",
-			minorFindings:         "%d minor findings",
+			nonInline:             "Review findings",
+			findingDetails:        "Finding details (%d)",
 			notReviewed:           "Files not reviewed",
 			incompleteDirections:  "Incomplete directions",
 			coverage:              "Coverage",
@@ -1031,23 +1031,33 @@ func renderFinding(f finding.Finding, labels reportLabels, blobBase string, with
 	}
 	b.WriteString(strings.TrimSpace(f.Scenario))
 	b.WriteByte('\n')
+	if f.Example == "" && f.Fix == "" && len(f.Evidence) == 0 {
+		return strings.TrimSpace(b.String())
+	}
+	var titles []string
+	var details strings.Builder
 	if f.Example != "" {
-		fmt.Fprintf(&b, "\n**%s**: %s\n", labels.example, f.Example)
+		titles = append(titles, labels.example)
+		fmt.Fprintf(&details, "**%s**: %s\n\n", labels.example, f.Example)
 	}
 	if f.Fix != "" {
-		fmt.Fprintf(&b, "\n**%s**: %s\n", labels.fix, f.Fix)
+		titles = append(titles, labels.fix)
+		fmt.Fprintf(&details, "**%s**: %s\n\n", labels.fix, f.Fix)
 	}
-	fmt.Fprintf(&b, "\n<details><summary>%s</summary>\n\n", labels.evidence)
+	if len(f.Evidence) > 0 {
+		titles = append(titles, labels.evidence)
+	}
 	for _, ev := range finding.DedupeEvidence(f.Evidence) {
-		b.WriteString("- ")
+		details.WriteString("- ")
 		if location := githubLocationLink(blobBase, ev.Path, ev.StartLine, ev.EndLine); location != "" {
-			b.WriteString(location)
-			b.WriteByte(' ')
+			details.WriteString(location)
+			details.WriteByte(' ')
 		}
-		b.WriteString(ev.Note)
-		b.WriteByte('\n')
+		details.WriteString(ev.Note)
+		details.WriteByte('\n')
 	}
-	b.WriteString("</details>")
+	b.WriteByte('\n')
+	b.WriteString(reviewDetails(strings.Join(titles, " / "), strings.TrimSpace(details.String())))
 	return b.String()
 }
 
@@ -1155,7 +1165,33 @@ func codeSpan(text string) string {
 var recheckTextEscapes = strings.NewReplacer("\\", "\\\\", "`", "\\`", "<", "&lt;", "&", "&amp;", "*", "\\*", "_", "\\_", "[", "\\[", "]", "\\]", "~", "\\~")
 
 func escapeRecheckText(text string) string {
-	return recheckTextEscapes.Replace(strings.Join(strings.Fields(text), " "))
+	// Keep balanced inline code, but never let a recheck inject HTML or
+	// metadata. Escape unmatched delimiters as ordinary text.
+	text = strings.Join(strings.Fields(text), " ")
+	var out strings.Builder
+	for {
+		before, rest, ok := strings.Cut(text, "`")
+		out.WriteString(recheckTextEscapes.Replace(before))
+		if !ok {
+			break
+		}
+		ticks := 1 + len(rest) - len(strings.TrimLeft(rest, "`"))
+		rest = rest[ticks-1:]
+		end := findExactBacktickFence(rest, ticks)
+		if end < 0 {
+			out.WriteString(strings.Repeat("\\`", ticks))
+			text = rest
+			continue
+		}
+		code := rest[:end]
+		if strings.Contains(code, "<") {
+			out.WriteString(recheckTextEscapes.Replace(code))
+		} else {
+			out.WriteString(codeSpan(code))
+		}
+		text = rest[end+ticks:]
+	}
+	return out.String()
 }
 
 func recheckPRURL(d store.Draft) string {
@@ -1183,19 +1219,21 @@ func writeRecheckDetails(b *strings.Builder, recheck finding.Recheck, commentID 
 	}
 }
 
-func renderRecheckBlockers(d store.Draft, commentIDs map[string]int64, labels reportLabels) string {
+func renderRecheckBlockers(d store.Draft, commentIDs map[string]int64, labels reportLabels) (string, int) {
 	if d.Posted != nil && strings.EqualFold(strings.TrimSpace(d.Posted.Verdict), VerdictApproved) {
-		return ""
+		return "", 0
 	}
 	prURL := recheckPRURL(d)
 	var b strings.Builder
+	count := 0
 	for _, recheck := range d.Rechecks {
 		if !recheckBlocksApproval(recheck) {
 			continue
 		}
 		if b.Len() == 0 {
-			fmt.Fprintf(&b, "## %s\n", labels.recheckBlockers)
+			fmt.Fprintf(&b, "#### %s\n", labels.recheckBlockers)
 		}
+		count++
 		status := labels.recheckOpen
 		if recheck.Status == finding.RecheckUnclear {
 			status = labels.recheckUnclear
@@ -1203,7 +1241,7 @@ func renderRecheckBlockers(d store.Draft, commentIDs map[string]int64, labels re
 		fmt.Fprintf(&b, "\n- %s **%s:** %s", severityLight(recheck.Severity), status, escapeRecheckText(recheck.Title))
 		writeRecheckDetails(&b, recheck, commentIDs[recheck.ID], prURL, labels)
 	}
-	return b.String()
+	return b.String(), count
 }
 
 func formatGitHubCoverageLine(cov *store.CoverageSummary, labels reportLabels, l ReportLanguage) string {
@@ -1230,23 +1268,31 @@ func severityBreakdown(findings []finding.Finding) string {
 	return strings.Join(parts, " · ")
 }
 
-func reviewSummaryLine(d store.Draft, posted []finding.Finding, inlineCount, resolvedCount int, labels reportLabels) string {
+func reviewSummaryLine(d store.Draft, posted []finding.Finding, inlineCount, resolvedCount, pending int, labels reportLabels) string {
 	countFormat := labels.findingPlural
 	if len(posted) == 1 {
 		countFormat = labels.findingSingular
 	}
 	headline := fmt.Sprintf("**"+countFormat+"**", len(posted))
 	details := make([]string, 0, 4)
+	if pending > 0 {
+		count := fmt.Sprintf(ReportLanguage(d.Language).Text("%d pending", "%d 条待处理", "要対応 %d 件"), pending)
+		if len(posted) == 0 {
+			headline = "**" + count + "**"
+		} else {
+			details = append(details, count)
+		}
+	}
 	if since := strings.TrimSpace(d.Since); since != "" {
 		details = append(details, fmt.Sprintf(labels.incrementalSince, shortSHA(since)))
 	}
 	if breakdown := severityBreakdown(posted); breakdown != "" {
 		details = append(details, breakdown)
 	}
-	if len(posted) > 0 {
+	if inlineCount > 0 {
 		details = append(details, fmt.Sprintf(labels.inlineCount, inlineCount))
 	}
-	if strings.TrimSpace(d.Since) != "" || resolvedCount > 0 {
+	if resolvedCount > 0 {
 		details = append(details, fmt.Sprintf(labels.resolvedCount, resolvedCount))
 	}
 	if len(details) == 0 {
@@ -1268,6 +1314,48 @@ func GitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 		comments[i] = item.comment
 	}
 	return body, comments, posted, skipped
+}
+
+func recheckHistory(d store.Draft, commentIDs map[string]int64, labels reportLabels, resolvedCount int) []string {
+	var sections []string
+	var resolved, rebutted []string
+	prURL := recheckPRURL(d)
+	for _, r := range d.Rechecks {
+		if r.ExecutionFailed {
+			continue
+		}
+
+		if r.Status == finding.RecheckResolved {
+			if commentIDs[r.ID] != 0 {
+				continue
+			}
+		} else if r.Status != finding.RecheckRebutted {
+			continue
+		}
+		var entry strings.Builder
+		fmt.Fprintf(&entry, "- **%s**", escapeRecheckText(r.Title))
+		writeRecheckDetails(&entry, r, commentIDs[r.ID], prURL, labels)
+		if r.Status == finding.RecheckResolved {
+			resolved = append(resolved, entry.String())
+		} else {
+			rebutted = append(rebutted, entry.String())
+		}
+	}
+	if len(resolved) > 0 {
+		title := fmt.Sprintf("%s (%d)", labels.resolved, len(resolved))
+		if inline := resolvedCount - len(resolved); inline > 0 {
+			title += fmt.Sprintf(ReportLanguage(d.Language).Text(" · %d more in threads", " · 另有 %d 条见行内讨论", " · ほか %d 件はスレッド内"), inline)
+		}
+		sections = append(sections, reviewDetails(title, strings.Join(resolved, "\n")))
+	}
+	if len(rebutted) > 0 {
+		sections = append(sections, reviewDetails(fmt.Sprintf("%s (%d)", labels.rebutted, len(rebutted)), strings.Join(rebutted, "\n")))
+	}
+	return sections
+}
+
+func reviewDetails(title, content string) string {
+	return "<details><summary>" + title + "</summary>\n\n" + content + "\n\n</details>"
 }
 
 func buildGitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int64) (body string, items []inlineCommentItem, posted, skipped []finding.Finding) {
@@ -1325,7 +1413,8 @@ func buildGitHubReview(d store.Draft, drop map[string]bool, commentIDs map[strin
 			resolvedCount++
 		}
 	}
-	summary := reviewSummaryLine(d, posted, inlineCount, resolvedCount, labels)
+	blockers, pending := renderRecheckBlockers(d, commentIDs, labels)
+	summary := reviewSummaryLine(d, posted, inlineCount, resolvedCount, pending, labels)
 	reviewer := "Reviewer: [Margo](" + margoRepoURL + ")"
 	// Provider and group names belong to routing, not public attribution.
 	selection := strings.TrimRight(strings.TrimSpace(d.Model), "/")
@@ -1344,33 +1433,55 @@ func buildGitHubReview(d store.Draft, drop map[string]bool, commentIDs map[strin
 		assessmentDirection = SanitizeAssessmentDirection(d.Assessment.Direction)
 	}
 	verdict := Verdict(d, drop)
-	// Retain the invisible head marker for incremental rechecks, the public
-	// verdict + Margo reviewer attribution header, and the disclaimer; never
-	// expose internal routing prefixes, coverage stats, unreviewed files, or
-	// incomplete directions.
-	header := fmt.Sprintf("<!-- margo %s -->\nReview: %s\n%s\n\n> %s", headMetadata(d.HeadSHA), verdict, reviewer, labels.disclaimer)
+	// Keep the machine-readable verdict on its own line, out of the rendered text.
+	display := language.verdict(verdict)
+	if display == verdict {
+		switch verdict {
+		case VerdictApproved:
+			display = "Approved"
+		case VerdictNeedsDecision:
+			display = "Decision needed"
+		case VerdictChangesRequested:
+			display = "Changes requested"
+		}
+	}
+	header := fmt.Sprintf("<!-- margo %s -->\n<!--\nReview: %s\n-->\n### %s\n\n%s", headMetadata(d.HeadSHA), verdict, display, reviewer)
 	sections := []string{header, summary}
-	if displayVerdict := language.verdict(verdict); displayVerdict != verdict {
-		sections = append(sections, fmt.Sprintf("%s: %s", language.Text("Review verdict", "审查结论", "レビュー判定"), displayVerdict))
+	if verdict != VerdictApproved && d.Assessment != nil && (d.Assessment.Verdict == finding.AssessmentNeedsDecision || d.Assessment.Verdict == finding.AssessmentChangesRequested) {
+		// The prompt asks for the decision first. Older drafts may only have a summary.
+		lead, rest, _ := strings.Cut(assessmentDirection, "\n")
+		if lead != "" {
+			sections = append(sections, lead)
+			assessmentDirection = strings.TrimSpace(rest)
+		} else if assessmentSummary != "" {
+			sections = append(sections, assessmentSummary)
+			assessmentSummary = ""
+		}
 	}
-	if assessmentSummary != "" {
-		sections = append(sections, assessmentSummary)
-	}
-	if assessmentDirection != "" {
-		sections = append(sections, "## "+labels.directionAssessment+"\n\n"+assessmentDirection)
-	}
-	if blockers := renderRecheckBlockers(d, commentIDs, labels); blockers != "" {
+	if blockers != "" {
 		sections = append(sections, blockers)
 	}
+	var index []string
+	for _, f := range posted {
+		// Off-diff findings already have a visible title in the body.
+		if f.Severity.Canonical() == finding.SeverityInfo || (!postableInline(f) && !belowInlineThreshold(f, threshold)) {
+			continue
+		}
+		index = append(index, strings.TrimSpace(fmt.Sprintf("- %s %s %s", severityLight(f.Severity), escapeRecheckText(f.Title), githubLocationLink(blobBase, f.Path, f.StartLine, f.EndLine))))
+	}
+	if len(index) > 0 {
+		sections = append(sections, strings.Join(index, "\n"))
+	}
+	beforeFindings := len(sections)
 	if len(nonInline) > 0 {
 		parts := make([]string, 0, len(nonInline))
 		for _, f := range nonInline {
 			parts = append(parts, renderGitHubFinding(f, labels, blobBase))
 		}
-		sections = append(sections, "## "+labels.nonInline+"\n\n"+strings.Join(parts, "\n\n---\n\n"))
+		sections = append(sections, "#### "+labels.nonInline+"\n\n"+strings.Join(parts, "\n\n---\n\n"))
 	}
 	if len(folded) > 0 {
-		title := labels.minorFindings
+		title := labels.findingDetails
 		if threshold == store.InlineMinSeverityNone {
 			title = language.Text("%d review findings", "%d 条审查意见", "%d 件のレビュー指摘")
 		}
@@ -1378,39 +1489,23 @@ func buildGitHubReview(d store.Draft, drop map[string]bool, commentIDs map[strin
 		for _, f := range folded {
 			parts = append(parts, renderFinding(f, labels, blobBase, true))
 		}
-		sections = append(sections, fmt.Sprintf("<details><summary>%s</summary>\n\n%s\n\n</details>", fmt.Sprintf(title, len(folded)), strings.Join(parts, "\n\n---\n\n")))
+		sections = append(sections, reviewDetails(fmt.Sprintf(title, len(folded)), strings.Join(parts, "\n\n---\n\n")))
 	}
-	var resolvedBody strings.Builder
-	var rebuttedBody strings.Builder
-	prURL := recheckPRURL(d)
-	for _, recheck := range d.Rechecks {
-		if recheck.ExecutionFailed {
-			continue
+	afterFindings := len(sections)
+	sections = append(sections, recheckHistory(d, commentIDs, labels, resolvedCount)...)
+	if assessmentDirection != "" {
+		if assessmentSummary != "" {
+			assessmentSummary += "\n\n"
 		}
-		if recheck.Status == finding.RecheckResolved && commentIDs[recheck.ID] == 0 {
-			if resolvedBody.Len() == 0 {
-				fmt.Fprintf(&resolvedBody, "## %s\n", labels.resolved)
-			}
-			fmt.Fprintf(&resolvedBody, "\n- **%s**", escapeRecheckText(recheck.Title))
-			writeRecheckDetails(&resolvedBody, recheck, 0, prURL, labels)
-		}
-		if recheck.Status == finding.RecheckRebutted {
-			if rebuttedBody.Len() == 0 {
-				fmt.Fprintf(&rebuttedBody, "## %s\n", labels.rebutted)
-			}
-			fmt.Fprintf(&rebuttedBody, "\n- **%s**", escapeRecheckText(recheck.Title))
-			writeRecheckDetails(&rebuttedBody, recheck, commentIDs[recheck.ID], prURL, labels)
-		}
+		assessmentSummary += "#### " + labels.directionAssessment + "\n\n" + assessmentDirection
 	}
-	if resolvedBody.Len() > 0 {
-		sections = append(sections, resolvedBody.String())
+	if assessmentSummary != "" {
+		sections = append(sections, reviewDetails(language.Text("Review context", "审查详情", "レビューの詳細"), assessmentSummary))
 	}
-	if rebuttedBody.Len() > 0 {
-		sections = append(sections, rebuttedBody.String())
-	}
-	body = strings.Join(sections, "\n\n") + "\n"
+	footer := "> " + labels.disclaimer
+	body = strings.Join(append(sections, footer), "\n\n") + "\n"
 	if threshold == store.InlineMinSeverityNone && len(folded) > 0 && utf8.RuneCountInString(body) > summaryOnlyBudget {
-		body = compactSummary(header, summary, folded, labels, language, blobBase, sections[2:])
+		body = compactSummary(header, summary, folded, labels, language, blobBase, sections[2:beforeFindings], sections[afterFindings:])
 	}
 	return body, items, posted, skipped
 }

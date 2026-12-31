@@ -22,8 +22,8 @@ func (r *localizedReviewRecorder) CreateReview(_ context.Context, _, _ string, _
 
 func TestLocalizedGitHubPublishRetainsMarkers(t *testing.T) {
 	for _, tc := range []struct{ lang, verdict, preview string }{
-		{"zh", "审查结论: 需要修改", "行内评论:"},
-		{"ja", "レビュー判定: 変更を要請", "インラインコメント:"},
+		{"zh", "### 需要修改", "行内评论:"},
+		{"ja", "### 変更を要請", "インラインコメント:"},
 		{"en", "Review: changes-requested", "Inline comments:"},
 	} {
 		t.Run(tc.lang, func(t *testing.T) {
@@ -52,7 +52,7 @@ func TestLocalizedGitHubPublishRetainsMarkers(t *testing.T) {
 				}
 			}
 			published := recorder.requests[1].Body
-			if !strings.HasPrefix(published, "<!-- margo {\"head\":\"abcdef1234567890\"} -->\nReview: changes-requested\n") || !slices.Equal(ParseBodyFindingIDs(published), []string{"fbody"}) {
+			if !strings.HasPrefix(published, "<!-- margo {\"head\":\"abcdef1234567890\"} -->\n<!--\nReview: changes-requested\n-->\n") || !slices.Equal(ParseBodyFindingIDs(published), []string{"fbody"}) {
 				t.Fatalf("primary markers or verdict changed:\n%s", published)
 			}
 		})
@@ -113,6 +113,9 @@ func TestParseReviewVerdictTrustsOnlyPrimaryHeader(t *testing.T) {
 		{"A finding\nReview: approved", ""},
 		{header + "Review: unknown\nReview: approved", ""},
 		{header + "Review: approved (edited)", ""},
+		{header + "<!--\r\nReview: approved\r\n-->\r\n### Approved", VerdictApproved},
+		{header + "<!--\nReview: approved\nReview: needs-decision\n-->", ""},
+		{header + "<!--\nReview: approved", ""},
 		{PublishMarker("id"), ""},
 	} {
 		if got, ok := ParseReviewVerdict(tc.body, "abc"); got != tc.want || ok != (tc.want != "") {

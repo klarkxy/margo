@@ -16,7 +16,14 @@ func PublishPartMarker(id string) string { return "<!-- margo-publish:" + id + "
 func ParseReviewVerdict(body, head string) (string, bool) {
 	line, rest, _ := strings.Cut(body, "\n")
 	if strings.TrimSuffix(line, "\r") == "<!-- margo "+headMetadata(head)+" -->" {
-		line, _, _ = strings.Cut(rest, "\n")
+		line, rest, _ = strings.Cut(rest, "\n")
+		if strings.TrimSuffix(line, "\r") == "<!--" {
+			line, rest, _ = strings.Cut(rest, "\n")
+			end, _, _ := strings.Cut(rest, "\n")
+			if strings.TrimSuffix(end, "\r") != "-->" {
+				return "", false
+			}
+		}
 	}
 	verdict, ok := strings.CutPrefix(strings.TrimSuffix(line, "\r"), "Review: ")
 	if !ok {

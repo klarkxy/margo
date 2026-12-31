@@ -133,6 +133,8 @@ margo config explain --repo my-org/service
 
 `--max-lines unlimited`、`--max-lines default` 与 `--max-lines 0` 都是清除单仓覆盖、让该仓库跟随全局 `max_lines`，都不是让该仓库豁免全局上限。全局为 100、单仓覆盖为 5000 时，清除覆盖后该仓库回到 100，`margo config explain --repo` 显示 `source=config`。
 
+审查开头显示结论和待处理事项。即使详情折叠，警告及以上级别的问题仍会显示标题和源码位置。已解决的问题、已核实的反驳和审查背景默认折叠。已有行内讨论的问题在原讨论中回复解决情况，计入已解决总数。
+
 将 `inline_min_severity` 设为 `none` 时，每次审查只发布一条总结，包含严重问题在内的所有可发布意见都会收入正文。由于没有新建行内线程，这些意见无法通过 `/margo recheck` 单独复核。
 
 `inline_min_severity` 设置仍会发行内评论的最低严重程度，取值为 `critical`、`error`、`warning`、`info` 或 `none`，默认 `warning`：低于门槛的 `info` 意见不再产生行内评论和通知，而是统一放进评审总结里的 `<details>` 折叠区块；设为 `info` 可恢复所有意见都发行内评论的行为。可在 `config.json` 中全局设置，也可在 `repos[]` 为单个仓库覆盖，仓库级覆盖全局，`margo config explain --repo` 会显示生效值及其来源。评审结论仍会计入全部意见；本地草稿、托盘详情和 `margo drafts preview` 会标明哪些意见将放入折叠区块。已发布的审查会保留发布当时生效的门槛，之后修改配置不会改变历史记录的展示与对账预览。

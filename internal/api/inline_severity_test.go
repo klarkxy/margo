@@ -50,7 +50,7 @@ func TestDraftPreviewFollowsLiveInlineMinSeverity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(globalPreview, "1 minor findings") || strings.Contains(globalPreview, "\nz.go:30\n<!-- margo") {
+	if !strings.Contains(globalPreview, "Finding details (1)") || strings.Contains(globalPreview, "\nz.go:30\n<!-- margo") {
 		t.Fatalf("global default preview:\n%s", globalPreview)
 	}
 	globalReview, err := client.DraftReview(ctx, drafts["inline-global"].ID, nil)
@@ -61,7 +61,7 @@ func TestDraftPreviewFollowsLiveInlineMinSeverity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(repoPreview, "2 minor findings") || !strings.Contains(repoPreview, "low bug") {
+	if !strings.Contains(repoPreview, "Finding details (2)") || !strings.Contains(repoPreview, "low bug") {
 		t.Fatalf("repo medium preview:\n%s", repoPreview)
 	}
 	repoReview, err := client.DraftReview(ctx, drafts["inline-repo"].ID, nil)
@@ -72,7 +72,7 @@ func TestDraftPreviewFollowsLiveInlineMinSeverity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(infoPreview, "minor findings") || !strings.Contains(infoPreview, "\nz.go:30\n<!-- margo") {
+	if strings.Contains(infoPreview, "Finding details") || !strings.Contains(infoPreview, "\nz.go:30\n<!-- margo") {
 		t.Fatalf("repo info preview:\n%s", infoPreview)
 	}
 	infoReview, err := client.DraftReview(ctx, drafts["inline-info"].ID, nil)
@@ -107,28 +107,28 @@ func TestDraftPreviewKeepsPublishedInlineMinSeveritySnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(preview, "2 minor findings") {
+	if !strings.Contains(preview, "Finding details (2)") {
 		t.Fatalf("published snapshot overridden by live config:\n%s", preview)
 	}
 	_, preview, err = client.DraftPreview(ctx, legacy.ID, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(preview, "minor findings") {
+	if strings.Contains(preview, "Finding details") {
 		t.Fatalf("legacy published record without snapshot should render as info:\n%s", preview)
 	}
 	_, preview, err = client.DraftPreview(ctx, pending.ID, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(preview, "minor findings") {
+	if strings.Contains(preview, "Finding details") {
 		t.Fatalf("legacy pending intent without snapshot should render as info:\n%s", preview)
 	}
 	_, preview, err = client.DraftPreview(ctx, pendingSnapshot.ID, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(preview, "2 minor findings") {
+	if !strings.Contains(preview, "Finding details (2)") {
 		t.Fatalf("pending intent snapshot overridden by live config:\n%s", preview)
 	}
 }

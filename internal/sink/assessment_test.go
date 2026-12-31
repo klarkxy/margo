@@ -16,18 +16,18 @@ func TestGitHubReviewRendersAssessmentAndIncrementalSinceAcrossLanguages(t *test
 	}{
 		{
 			lang:        "zh",
-			wantSince:   "**0 条意见**（增量复核自 `1234567`；0 条已解决）",
-			wantHeading: "## 方向评估",
+			wantSince:   "**0 条意见**（增量复核自 `1234567`）",
+			wantHeading: "#### 方向评估",
 		},
 		{
 			lang:        "en",
-			wantSince:   "**0 findings** (incremental since `1234567`; 0 resolved)",
-			wantHeading: "## Direction assessment",
+			wantSince:   "**0 findings** (incremental since `1234567`)",
+			wantHeading: "#### Direction assessment",
 		},
 		{
 			lang:        "ja",
-			wantSince:   "**0 件の指摘**（`1234567` からの差分；0 件解決済み）",
-			wantHeading: "## 方向評価",
+			wantSince:   "**0 件の指摘**（`1234567` からの差分）",
+			wantHeading: "#### 方向評価",
 		},
 	}
 	for _, tc := range tests {
