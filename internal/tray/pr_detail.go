@@ -273,6 +273,12 @@ type prTimelineKey struct {
 	hasOpenPath     bool
 	online          bool
 	waitReason      string
+	localDay        int
+}
+
+func localDayKey(t time.Time) int {
+	y, m, d := t.Local().Date()
+	return y*10000 + int(m)*100 + d
 }
 
 func (a *App) headerKey(st prDetailState) prHeaderKey {
@@ -518,8 +524,9 @@ func (a *App) liveKey(st prDetailState) prLiveKey {
 		}
 		if !w.UpdatedAt.IsZero() {
 			h.writeUint64(uint64(w.UpdatedAt.UnixNano()))
-			if recent && d.liveRow != "" {
+			if d.liveRow != "" {
 				h.writeString(a.relTime(w.UpdatedAt))
+				h.writeString(a.fmtClock(w.UpdatedAt))
 			}
 		}
 		if w.Usage != nil {
@@ -579,6 +586,10 @@ func (a *App) timelineKey(st prDetailState) prTimelineKey {
 			break
 		}
 	}
+	var localDay int
+	if len(d.timeline.Events) > 0 {
+		localDay = localDayKey(a.nowTime())
+	}
 	return prTimelineKey{
 		detail:          d,
 		loading:         d.loading,
@@ -589,6 +600,7 @@ func (a *App) timelineKey(st prDetailState) prTimelineKey {
 		hasOpenPath:     a.OpenPath != nil,
 		online:          a.snap.Online,
 		waitReason:      waitReason,
+		localDay:        localDay,
 	}
 }
 
@@ -963,7 +975,7 @@ func (a *App) timeline(d *prDetails, it PRItem) {
 				a.attemptRow(d, e.Attempt)
 			case e.Publication != nil:
 				pub := e.Publication
-				ui.Text(fmtClock(e.At) + "    " + a.T("pr.publish") + " · " + a.stage(pub.Status)).Style(s.FontWeight(s.Semibold))
+				ui.Text(a.fmtClock(e.At) + "    " + a.T("pr.publish") + " · " + a.stage(pub.Status)).Style(s.FontWeight(s.Semibold))
 				if plan := a.publicationPlan(*pub); plan != "" {
 					muted(plan).Style(fillW).Selectable()
 				}
@@ -974,9 +986,9 @@ func (a *App) timeline(d *prDetails, it PRItem) {
 					muted(warning)
 				}
 			case e.Kind == "wait":
-				muted(fmtClock(e.At) + "  " + a.T("pr.next") + " · " + a.reason(it))
+				muted(a.fmtClock(e.At) + "  " + a.T("pr.next") + " · " + a.reason(it))
 			case e.Kind == "request":
-				muted(fmtClock(e.At) + "  " + a.T("pr.manual"))
+				muted(a.fmtClock(e.At) + "  " + a.T("pr.manual"))
 			}
 		})
 	}
@@ -1006,7 +1018,7 @@ func (a *App) attemptRow(d *prDetails, at *engine.AttemptView) {
 		t = toneInfo
 	}
 	usage := d.attemptCache(at)
-	label := strings.Join([]string{fmtClock(at.StartedAt), a.stage(outcome), a.cacheHit(usage)}, " · ")
+	label := strings.Join([]string{a.fmtClock(at.StartedAt), a.stage(outcome), a.cacheHit(usage)}, " · ")
 	var values []string
 	if at.Model != "" {
 		values = append(values, at.Model)

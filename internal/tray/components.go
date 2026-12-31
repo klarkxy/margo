@@ -377,15 +377,23 @@ func (a *App) relTime(t time.Time) string {
 
 // fmtClock renders a time of day, with the date when it is not today.
 func fmtClock(t time.Time) string {
+	return fmtClockAt(t, time.Now())
+}
+
+func fmtClockAt(t, now time.Time) string {
 	if t.IsZero() {
 		return ""
 	}
 	l := t.Local()
-	ny, nm, nd := time.Now().Date()
+	ny, nm, nd := now.Local().Date()
 	if y, m, d := l.Date(); y == ny && m == nm && d == nd {
 		return l.Format("15:04")
 	}
 	return l.Format("01-02 15:04")
+}
+
+func (a *App) fmtClock(t time.Time) string {
+	return fmtClockAt(t, a.nowTime())
 }
 
 // fmtTokens renders a token count compactly: 950, 12.3K, 5.36M, 1.20B.

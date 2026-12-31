@@ -276,7 +276,7 @@ func (app *App) directionDetails(pr string, r liveRow) {
 				model := fallback(w.Model, w.HomeModel)
 				muted(model).TruncateMiddle().TooltipTruncated().Style(grow1, s.SingleLine(true)).Selectable()
 				if !w.UpdatedAt.IsZero() {
-					muted(app.relTime(w.UpdatedAt)).Tooltip(app.Tf("pr.updated", fmtClock(w.UpdatedAt))).Style(s.NoShrink(true))
+					muted(app.relTime(w.UpdatedAt)).Tooltip(app.Tf("pr.updated", app.fmtClock(w.UpdatedAt))).Style(s.NoShrink(true))
 				}
 				actionButton(app.T("stream.view"), func() { app.openWorkerStream(pr, w) }).
 					Label(app.Tf("stream.openWorker", app.workerLabel(w))).Disabled(func() bool {

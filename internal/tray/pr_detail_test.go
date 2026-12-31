@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -448,6 +449,200 @@ func TestPRDetailKeySensitivity(t *testing.T) {
 		t.Fatalf("expected collapsed recent liveKey to stay stable when relTime advances: before=%+v after=%+v",
 			kCollapsed0, kCollapsedAfter)
 	}
+
+	// Running worker rows with zero or future StartedAt must still refresh
+	// relTime(UpdatedAt) when expanded and stay stable when collapsed.
+	for _, tc := range []struct {
+		name      string
+		startedAt func(now time.Time) time.Time
+	}{
+		{name: "zero StartedAt", startedAt: func(time.Time) time.Time { return time.Time{} }},
+		{name: "future StartedAt", startedAt: func(now time.Time) time.Time { return now.Add(5 * time.Minute) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cur = time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+			a.snap.Live.Workers = []review.LiveWorker{{
+				ID:        "w-run",
+				AttemptID: "att-run-clock",
+				PR:        "example/chat#7",
+				State:     review.WorkerThinking,
+				UpdatedAt: cur.Add(-30 * time.Second),
+			}}
+			runSt := prDetailState{
+				ok: true,
+				it: PRItem{
+					Key:  "example/chat#7",
+					Kind: kindRunning,
+					View: engine.PRView{
+						Running: &engine.AttemptView{
+							ID:        "att-run-clock",
+							Stage:     "thinking",
+							Model:     "model-a",
+							StartedAt: tc.startedAt(cur),
+						},
+					},
+				},
+				detail: d,
+			}
+			d.liveRow = ""
+			kRunCollapsed0 := a.liveKey(runSt)
+			d.liveRow = "worker-att-run-clock-w-run"
+			kRunExpanded0 := a.liveKey(runSt)
+			if !kRunExpanded0.running {
+				t.Fatalf("expected running liveKey to be active: %+v", kRunExpanded0)
+			}
+
+			// Same relTime bucket (30s -> 40s, still "justNow") stays stable.
+			cur = cur.Add(10 * time.Second)
+			if got := a.liveKey(runSt); got != kRunExpanded0 {
+				t.Fatalf("expected expanded running liveKey to stay stable within same relTime bucket: before=%+v after=%+v",
+					kRunExpanded0, got)
+			}
+
+			// Crossing the 1-minute boundary (40s -> 70s, "justNow" -> "1m") with
+			// d.liveRow and worker data fixed must invalidate the digest.
+			cur = cur.Add(30 * time.Second)
+			kRunExpandedNext := a.liveKey(runSt)
+			if !kRunExpandedNext.running || kRunExpandedNext.liveRow != kRunExpanded0.liveRow || kRunExpandedNext.digest == kRunExpanded0.digest {
+				t.Fatalf("expected expanded running liveKey digest to change when relTime advances: before=%+v after=%+v",
+					kRunExpanded0, kRunExpandedNext)
+			}
+
+			// Collapsed running worker row stays stable across the same clock shift.
+			d.liveRow = ""
+			if got := a.liveKey(runSt); got != kRunCollapsed0 {
+				t.Fatalf("expected collapsed running liveKey to stay stable when relTime advances: before=%+v after=%+v",
+					kRunCollapsed0, got)
+			}
+		})
+	}
+
+	// Timeline key must stay stable within the same local day and invalidate
+	// when the clock crosses local midnight (since fmtClock switches format).
+	cur = time.Date(2026, 12, 30, 23, 50, 0, 0, time.Local)
+	d.timeline = api.Timeline{
+		Events: []api.TimelineEvent{{
+			At:   cur.Add(-5 * time.Minute),
+			Kind: "request",
+		}},
+	}
+	tBeforeMidnight := a.timelineKey(st)
+	cur = time.Date(2026, 12, 30, 23, 59, 0, 0, time.Local)
+	if got := a.timelineKey(st); got != tBeforeMidnight {
+		t.Fatalf("expected timelineKey to stay stable within same local day: before=%+v after=%+v",
+			tBeforeMidnight, got)
+	}
+	cur = time.Date(2026, 12, 31, 0, 1, 0, 0, time.Local)
+	if got := a.timelineKey(st); got == tBeforeMidnight {
+		t.Fatalf("expected timelineKey to change across local midnight: before=%+v after=%+v",
+			tBeforeMidnight, got)
+	}
+}
+
+func TestPRDetailClockUpdatesRunningWorkerAndTimelineMidnight(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		startedAt func(now time.Time) time.Time
+	}{
+		{name: "zero StartedAt", startedAt: func(time.Time) time.Time { return time.Time{} }},
+		{name: "future StartedAt", startedAt: func(now time.Time) time.Time { return now.Add(5 * time.Minute) }},
+	} {
+		t.Run("running worker "+tc.name, func(t *testing.T) {
+			cur := time.Date(2026, 12, 30, 12, 0, 0, 0, time.Local)
+			a, tt := newWindow(t, sampleClient())
+			a.now = func() time.Time { return cur }
+			showSampleDirections(a)
+
+			s := a.snap
+			for i := range s.Items {
+				if s.Items[i].Key == sampleStreamPR && s.Items[i].View.Running != nil {
+					s.Items[i].View.Running.StartedAt = tc.startedAt(cur)
+					s.Items[i].View.Running.StageAt = time.Time{}
+				}
+			}
+			s.Live.PRs[0].Directions = nil
+			s.Live.Workers = []review.LiveWorker{{
+				PR:        sampleStreamPR,
+				AttemptID: "att-run",
+				ID:        "w-clock",
+				Name:      "w-clock",
+				Kind:      "reviewer",
+				Label:     "Clock Check Worker",
+				State:     review.WorkerThinking,
+				Model:     "example/review",
+				Turn:      2,
+				UpdatedAt: cur.Add(-30 * time.Second),
+			}}
+			a.snap = s
+			syncFrame(a, tt)
+			settleFrames(tt)
+
+			click(t, tt, "Clock Check Worker")
+			settleFrames(tt)
+			if a.prs.detail == nil || a.prs.detail.liveRow == "" {
+				t.Fatalf("expected worker row to be expanded, detail=%+v", a.prs.detail)
+			}
+			fixedRow := a.prs.detail.liveRow
+			if !tt.HasText(a.T("time.justNow")) {
+				t.Fatalf("expected initial relTime %q in expanded worker row: %q", a.T("time.justNow"), tt.Texts())
+			}
+
+			// Advance only the injected clock with liveRow and worker data held fixed.
+			cur = cur.Add(40 * time.Second)
+			syncFrame(a, tt)
+			settleFrames(tt)
+
+			if a.prs.detail.liveRow != fixedRow {
+				t.Fatalf("expected liveRow to remain %q, got %q", fixedRow, a.prs.detail.liveRow)
+			}
+			want := a.Tf("time.minutes", 1)
+			if !tt.HasText(want) || tt.HasText(a.T("time.justNow")) {
+				t.Fatalf("expected expanded running worker row to update to %q after clock advance: %q", want, tt.Texts())
+			}
+		})
+	}
+
+	t.Run("timeline across local midnight", func(t *testing.T) {
+		eventAt := time.Date(2026, 12, 30, 23, 50, 0, 0, time.Local)
+		cur := time.Date(2026, 12, 30, 23, 55, 0, 0, time.Local)
+		f := sampleClient()
+		f.attempts["example/chat#7"] = []engine.AttemptView{{
+			ID:         "att-midnight",
+			Head:       "abc12345",
+			Model:      "example/review",
+			Trigger:    policy.TriggerWatch,
+			Outcome:    state.OutcomeSucceeded,
+			StartedAt:  eventAt,
+			FinishedAt: eventAt.Add(20 * time.Second),
+		}}
+		a, tt := newWindow(t, f)
+		a.now = func() time.Time { return cur }
+		a.openPR("example/chat", 7)
+
+		sameDay := eventAt.Format("15:04") + " · " + a.stage(state.OutcomeSucceeded) + " · " + a.cacheHit(api.PRCacheDetail{})
+		nextDay := eventAt.Format("01-02 15:04") + " · " + a.stage(state.OutcomeSucceeded) + " · " + a.cacheHit(api.PRCacheDetail{})
+		framesUntil(t, tt, func() bool { return tt.HasText(sameDay) })
+		settleFrames(tt)
+		if tt.HasText(nextDay) {
+			t.Fatalf("unexpected date prefix before local midnight: %q", tt.Texts())
+		}
+
+		// Still same local day: format stays HH:MM.
+		cur = time.Date(2026, 12, 30, 23, 59, 0, 0, time.Local)
+		syncFrame(a, tt)
+		settleFrames(tt)
+		if !slices.Contains(tt.Texts(), sameDay) || slices.Contains(tt.Texts(), nextDay) {
+			t.Fatalf("expected timeline to keep same-day format %q before midnight: %q", sameDay, tt.Texts())
+		}
+
+		// Cross local midnight with timeline data held fixed: format switches to MM-DD HH:MM.
+		cur = time.Date(2026, 12, 31, 0, 5, 0, 0, time.Local)
+		syncFrame(a, tt)
+		settleFrames(tt)
+		if !slices.Contains(tt.Texts(), nextDay) || slices.Contains(tt.Texts(), sameDay) {
+			t.Fatalf("expected timeline to update to cross-day format %q after local midnight: %q", nextDay, tt.Texts())
+		}
+	})
 }
 
 func TestLiveDirectionsExpandedGroupRebuildSkipsRedundantBump(t *testing.T) {
