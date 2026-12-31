@@ -968,7 +968,17 @@ func dedupSingleSectionWithFold(toolName, rawPath string, outline bool, body str
 				}
 			}
 		}
-		return body, append(prior, extractReadWindows(toolName, rawPath, false, body, allowFolded)...)
+		windows := extractReadWindows(toolName, rawPath, false, body, allowFolded)
+		if collapsed, ok := collapseFoldedSegments(toolName, rawPath, body, windows, prior); ok {
+			next := append(prior, extractReadWindows(toolName, rawPath, false, collapsed, false)...)
+			// Retain the original only for exact same-run comparison. It must
+			// never supply numbered lines for a different read.
+			if allowFolded && len(windows) > 0 && windows[len(windows)-1].folded {
+				next = append(next, windows[len(windows)-1])
+			}
+			return collapsed, next
+		}
+		return body, append(prior, windows...)
 	}
 	w, ok := extractReadWindow(toolName, rawPath, false, body)
 	if !ok {

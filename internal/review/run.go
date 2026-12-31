@@ -1477,19 +1477,7 @@ func directionsFinishFor(reasoningFirst bool, logger agent.Logger) func(string) 
 }
 
 func directionsFinishForBudget(reasoningFirst bool, budget reviewScaleBudget, reviewed []*diff.File, logger agent.Logger) func(string) (json.RawMessage, error) {
-	base := jsonFinish(directionsSchemaFor(reasoningFirst), logger)
-	return func(text string) (json.RawMessage, error) {
-		raw, err := base(text)
-		if err != nil {
-			return raw, err
-		}
-		directions, _, err := decodeDirectionsPlan(raw)
-		if err != nil {
-			return raw, err
-		}
-		_, err = checkedDirections(budget, directions, reviewed)
-		return raw, err
-	}
+	return plannerValidator(reasoningFirst, budget, reviewed, logger, nil)
 }
 
 func decodeDirections(raw json.RawMessage) ([]Direction, error) {
@@ -1515,7 +1503,7 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 	report = AgentReport{Name: "survey", Kind: "survey"}
 	model := optsMetricsModel(opts)
 	effort := opts.stageEffort(opts.Effort, stageSurvey)
-	turns := opts.SurveyTurns.Resolved()
+	turns, _ := surveyGuidance(opts.Input, opts.SurveyTurns)
 	obs := opts.metrics.AgentObserver(AgentMeta{
 		Name:   "survey",
 		Kind:   "survey",
@@ -1632,7 +1620,7 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 	obs.SetModel(model, effort, false)
 	plannerEndpoint := opts.checkpointEndpoint()
 	liveWorker.SlotAcquired(plannerEndpoint, false)
-	validate := directionsFinishForBudget(opts.Experiments.ReasoningFirst, scaleBudget, reviewed, logger)
+	validate := plannerValidator(opts.Experiments.ReasoningFirst, scaleBudget, reviewed, logger, obs)
 	var invalidOutput bool
 	onPlannerEvent := func(ev agent.LiveEvent) {
 		// A later provider error must not inherit an earlier format failure.

@@ -65,6 +65,27 @@ func (b reviewScaleBudget) DirectionOutputBudget() int {
 	return min(64_000, b.SoftOutputTokenLimit)
 }
 
+// Only the soft reminders and writing target vary with change size. Preserve
+// explicit schedules, the hard ceiling and the reserved completion turns.
+func surveyGuidance(input *source.ReviewInput, configured store.TurnLimits) (store.TurnLimits, string) {
+	turns := configured.Resolved()
+	var first, second, bullets int
+	switch reviewScaleBudgetFor(input, "").Tier {
+	case "small":
+		first, second, bullets = 2, 5, 4
+	case "medium":
+		first, second, bullets = 4, 8, 7
+	case "large":
+		first, second, bullets = 6, 11, 10
+	default:
+		first, second, bullets = turns.FirstReminder, turns.SecondReminder, 14
+	}
+	if configured == (store.TurnLimits{}) && input != nil && input.Diff != nil {
+		turns.FirstReminder, turns.SecondReminder = first, second
+	}
+	return turns, fmt.Sprintf("Target about %d short bullets across the summary. Expand only for essential evidence.", bullets)
+}
+
 func diffScaleMetrics(input *source.ReviewInput) (reviewedFiles int, changedLines int) {
 	if input == nil || input.Diff == nil {
 		return 0, 0

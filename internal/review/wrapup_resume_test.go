@@ -167,7 +167,7 @@ func TestDirectionCanceledRetryKeepsBilledBudget(t *testing.T) {
 }
 
 func TestSurveyWrapUpResumesWithoutDuplicateTurnHint(t *testing.T) {
-	opts := Options{Input: makeDiffInput(t, 1, 20), Model: "home", Plan: "survey", Checkpoints: NewCheckpointStore(t.TempDir())}
+	opts := Options{Input: makeDiffInput(t, 1, 20), SurveyTurns: store.TurnLimits{Max: 20}, Model: "home", Plan: "survey", Checkpoints: NewCheckpointStore(t.TempDir())}
 	var steps [][]llm.Event
 	for i := range 10 {
 		steps = append(steps, wrapUpRead(string(rune('a'+i)), llm.Usage{Output: 5}))

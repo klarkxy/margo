@@ -145,10 +145,12 @@ func (r *receiptHistory) restoreInline(tool, path, section string) (string, bool
 		return "", false
 	}
 	var out strings.Builder
+	var expanded strings.Builder
 	changed := false
 	for line := range strings.Lines(section) {
 		first, last, isMarker := parseInlineDedupLine(line, prefix)
 		if !isMarker {
+			expanded.WriteString(line)
 			out.WriteString(line)
 			continue
 		}
@@ -156,6 +158,7 @@ func (r *receiptHistory) restoreInline(tool, path, section string) (string, bool
 		if !ok {
 			return "", false
 		}
+		expanded.WriteString(oldLines)
 		if curLines, ok := extractRangeLinesFromWindows(r.after, tool, prefix, total, first, last); ok && curLines == oldLines {
 			out.WriteString(line)
 			continue
@@ -169,6 +172,18 @@ func (r *receiptHistory) restoreInline(tool, path, section string) (string, bool
 	}
 	r.before = append(r.before, extractReadWindows(tool, path, false, section, true)...)
 	r.after = append(r.after, extractReadWindows(tool, path, false, final, true)...)
+	// Both histories can reconstruct this folded read. Preserve its identity
+	// for a following whole-range receipt without indexing hidden lines.
+	if strings.Contains(section, "\n[Same as diff:") {
+		for _, w := range extractReadWindows(tool, path, false, expanded.String(), true) {
+			if w.folded {
+				r.before = append(r.before, w)
+				if final == section || strings.Contains(final, "\n"+dedupReceiptPrefix) {
+					r.after = append(r.after, w)
+				}
+			}
+		}
+	}
 	return final, true
 }
 
