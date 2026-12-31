@@ -30,6 +30,7 @@ func TestWorkbenchShotsInlineSettings(t *testing.T) {
 		}{{"zh", 1164, 721}, {"en", 800, 560}, {"ja", 800, 560}} {
 			t.Run(theme+"-"+tc.lang, func(t *testing.T) {
 				f := sampleClient()
+				f.config.Config.InlineMinSeverity = store.InlineMinSeverityNone
 				f.config.Config.Watch.MaxJobs = 2
 				f.config.Config.Routes = append(f.config.Config.Routes, store.DefaultRoutes()...)
 				a := newTestApp(f)
@@ -52,14 +53,16 @@ func TestWorkbenchShotsInlineSettings(t *testing.T) {
 				switch tc.lang {
 				case "zh":
 					shot("summary")
-					click(t, tt, a.T("overview.watch"))
-					click(t, tt, a.T("overview.which"))
-					shot("scope-rules")
+					a.jumpWatchSettings("Acme")
+					syncFrame(a, tt)
+					settleFrames(tt)
+					shot("owner")
+					jump("rules")
+					shot("rules")
 					click(t, tt, a.T("rule.add"))
 					shot("rule-editor")
 					click(t, tt, a.T("common.cancel"))
-					click(t, tt, a.T("overview.which"))
-					click(t, tt, a.T("overview.watch"))
+					jump("overview")
 					click(t, tt, a.T("overview.review"))
 					click(t, tt, a.T("overview.when"))
 					shot("review-schedule")
@@ -71,6 +74,9 @@ func TestWorkbenchShotsInlineSettings(t *testing.T) {
 					jump("models")
 					shot("model")
 					jump("post")
+					if !tt.HasText(a.T("field.summaryOnly")) {
+						t.Fatalf("summary-only setting missing: %v", tt.Texts())
+					}
 					shot("post")
 					jump("github")
 					shot("github")
@@ -81,16 +87,19 @@ func TestWorkbenchShotsInlineSettings(t *testing.T) {
 					settleFrames(tt)
 					click(t, tt, "Acme/Web-App")
 					shot("repo-detail")
-					click(t, tt, a.T("rule.test"))
+					a.jumpRules(rulesTrial)
+					syncFrame(a, tt)
+					settleFrames(tt)
 					shot("repo-test")
 				case "ja":
 					jump("watch")
 					shot("scope")
-					click(t, tt, a.T("overview.repoName"))
+					click(t, tt, a.T("repo.add"))
+					focusSetting(t, tt, a.T("repo.target"))
 					tt.Type("org/unlisted")
-					tt.Key(0, ui.KeyTab)
 					tt.Frame()
 					shot("manual-scope")
+					click(t, tt, a.T("common.cancel"))
 					jump("rules")
 					shot("rules")
 					jump("limits")

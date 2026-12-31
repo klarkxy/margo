@@ -83,6 +83,7 @@ func (a *App) advanceFormRevisions(prevRev string, prevBase, next store.Config, 
 	}
 	if p := &a.repos; p.editorRev == prevRev &&
 		reflect.DeepEqual(prevBase.Repos, next.Repos) &&
+		reflect.DeepEqual(prevBase.Owners, next.Owners) &&
 		slices.Equal(prevBase.Watch.Owners, next.Watch.Owners) &&
 		prevBase.Watch.IncludeForks == next.Watch.IncludeForks {
 		p.editorRev = nextRev
@@ -112,6 +113,7 @@ func (a *App) resetEditors() {
 func affectsScope(base, next store.Config) bool {
 	return !slices.Equal(base.Watch.Owners, next.Watch.Owners) || base.Watch.IncludeForks != next.Watch.IncludeForks ||
 		base.Watch.AutoPost != next.Watch.AutoPost || !reflect.DeepEqual(base.Repos, next.Repos) ||
+		!reflect.DeepEqual(base.Owners, next.Owners) ||
 		!reflect.DeepEqual(store.EffectiveRoutes(base), store.EffectiveRoutes(next)) || store.AutoPostMayExpand(base, next)
 }
 
@@ -191,6 +193,7 @@ func restoreScope(dst *store.Config, src store.Config) {
 	dst.Watch.Authors = saved.Watch.Authors
 	dst.Watch.Who = saved.Watch.Who
 	dst.Repos = saved.Repos
+	dst.Owners = saved.Owners
 	dst.Routes = saved.Routes
 }
 

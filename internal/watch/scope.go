@@ -26,6 +26,14 @@ type ScopeResolver struct {
 	owners map[string]bool
 }
 
+// IncludeForks applies to discovery only. Explicit repository choices still win.
+func IncludeForks(cfg store.Config, owner string) bool {
+	if o := store.FindOwner(cfg, owner); o != nil && o.IncludeForks != nil {
+		return *o.IncludeForks
+	}
+	return cfg.Watch.IncludeForks
+}
+
 func NewScopeResolver(cfg store.Config) ScopeResolver {
 	r := ScopeResolver{cfg: cfg, index: store.RepoIndex(cfg), owners: map[string]bool{}}
 	for _, o := range WatchedOwners(cfg) {
@@ -65,7 +73,7 @@ func (r ScopeResolver) Resolve(name string, f RepoFacts) ScopeDecision {
 		d.ScopeReason = "disabled"
 	case f.Listed && f.Archived:
 		d.ScopeReason = "archived"
-	case f.Listed && f.Fork && !r.cfg.Watch.IncludeForks:
+	case f.Listed && f.Fork && !IncludeForks(r.cfg, owner):
 		d.ScopeReason = "fork"
 	case f.Listed:
 		d.ScopeReason = "owner"

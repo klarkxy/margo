@@ -11,6 +11,7 @@ import (
 	"github.com/klarkxy/margo/internal/agent"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/perf"
 )
 
 const (
@@ -25,6 +26,7 @@ const (
 // RunMetricsInit supplies immutable run-level context when creating a
 // MetricsCollector.
 type RunMetricsInit struct {
+	FS            *perf.FSStats
 	Mode          string
 	DiffBytes     int
 	ReviewedLines int
@@ -70,6 +72,7 @@ type AgentMetrics struct {
 	Turn1CacheHitRate    float64     `json:"turn1_cache_hit_rate"`
 	Turn1UsageMissing    bool        `json:"turn1_usage_missing,omitempty"`
 	PromptReuse          PromptReuse `json:"prompt_reuse,omitzero"`
+	PlannerOutputs       []string    `json:"planner_outputs,omitempty"`
 	CacheDrops           []CacheDrop `json:"cache_drops,omitempty"`
 	WireSystemToolsHash  string      `json:"wire_system_tools_hash,omitempty"`
 	WireSharedPrefixHash string      `json:"wire_shared_prefix_hash,omitempty"`
@@ -116,6 +119,7 @@ type DirectionMetrics struct {
 
 // RunMetrics is the compact telemetry artifact written to metrics.json.
 type RunMetrics struct {
+	FS                    *perf.Filesystem   `json:"fs,omitempty"`
 	SchemaVersion         string             `json:"schema_version"`
 	Mode                  string             `json:"mode"`
 	DiffBytes             int                `json:"diff_bytes"`
@@ -274,6 +278,7 @@ func (c *MetricsCollector) Finalize(totalWall time.Duration) RunMetrics {
 	}
 
 	out := RunMetrics{
+		FS:                   c.init.FS.Snapshot(),
 		SchemaVersion:        MetricsSchemaVersion,
 		Mode:                 c.init.Mode,
 		DiffBytes:            c.init.DiffBytes,
@@ -418,6 +423,7 @@ type AgentMetricsCollector struct {
 	turn1CacheHitRate float64
 	turn1UsageMissing bool
 	promptReuse       promptReuseTracker
+	plannerOutputs    []string
 	cacheDrops        []CacheDrop
 	stream            agent.StreamMetrics
 
@@ -534,6 +540,9 @@ func (a *AgentMetricsCollector) OnTurn(ev agent.TurnEvent) {
 	defer a.mu.Unlock()
 
 	a.turns++
+	if a.meta.Kind == "planner" && ev.FinalIssue != "" {
+		a.plannerOutputs = append(a.plannerOutputs, ev.FinalIssue)
+	}
 	turnNum := ev.Turn
 	if turnNum <= 0 {
 		turnNum = a.turns
@@ -789,6 +798,7 @@ func (a *AgentMetricsCollector) snapshot() agentSnapshot {
 			Turn1CacheHitRate:    a.turn1CacheHitRate,
 			Turn1UsageMissing:    a.turn1UsageMissing,
 			PromptReuse:          a.promptReuse.metrics,
+			PlannerOutputs:       append([]string(nil), a.plannerOutputs...),
 			CacheDrops:           drops,
 			WireSystemToolsHash:  wireSysToolsHash,
 			WireSharedPrefixHash: wireSharedPrefixHash,
@@ -987,7 +997,7 @@ func estimateSurveyWasteTokens(msgs []llm.Message) int {
 					}
 				case "read_file", "read_base_file":
 					callTokens := estimateToolUseTokens(tu) + estimateToolResultTokens(tr)
-					if rec.DedupHit {
+					if rec.WholeReceipt {
 						waste += callTokens
 					} else if !rec.Outline && rec.ReadPath != "" && rec.ReadStart > 0 && rec.ReadEnd >= rec.ReadStart {
 						readWindows = append(readWindows, surveyReadWindow{
@@ -1000,7 +1010,7 @@ func estimateSurveyWasteTokens(msgs []llm.Message) int {
 				case "read_files":
 					for _, item := range rec.BatchReads {
 						secTokens := (item.ResultBytes + 3) / 4
-						if item.IsError || item.DedupHit {
+						if item.IsError || item.WholeReceipt {
 							waste += secTokens
 						} else if !item.Outline && item.Path != "" && item.Start > 0 && item.End >= item.Start {
 							readWindows = append(readWindows, surveyReadWindow{

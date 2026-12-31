@@ -1066,17 +1066,17 @@ func postableInline(f finding.Finding) bool {
 // comment for this draft. Findings below it are folded into the review summary.
 func inlineThreshold(d store.Draft) finding.Severity {
 	threshold := finding.Severity(d.RenderedInlineMinSeverity())
-	if !threshold.Canonical().Valid() {
+	if threshold != store.InlineMinSeverityNone && !threshold.Canonical().Valid() {
 		return finding.SeverityWarning
 	}
 	return threshold
 }
 
-// belowInlineThreshold reports a finding whose severity is known and lower
-// than the threshold. An unclassified severity keeps its inline comment so a
+// Summary-only mode folds every finding. Otherwise only known severities lower
+// than the threshold are folded. Unclassified findings stay inline so a
 // missing severity never hides a finding.
 func belowInlineThreshold(f finding.Finding, threshold finding.Severity) bool {
-	return f.Severity.Below(threshold)
+	return threshold == store.InlineMinSeverityNone || f.Severity.Below(threshold)
 }
 
 // inlineComment reports whether this review sends the finding as an inline comment.
@@ -1092,15 +1092,14 @@ func InlineFinding(d store.Draft, f finding.Finding) bool {
 	return inlineComment(f, inlineThreshold(d))
 }
 
-// foldedBefore reports a finding an earlier review already posted inline and
-// that this review would only fold. Announcing it again would duplicate the
-// earlier comment and overwrite the comment ID the ledger tracks it by.
+// Summary-only reviews include prior roots in the body. Other thresholds
+// suppress duplicate announcements of previously posted inline comments.
 func foldedBefore(f finding.Finding, commentIDs map[string]int64, threshold finding.Severity) bool {
-	return commentIDs[f.ID] != 0 && belowInlineThreshold(f, threshold)
+	return threshold != store.InlineMinSeverityNone && commentIDs[f.ID] != 0 && belowInlineThreshold(f, threshold)
 }
 
 // PreviouslyPosted returns the IDs that would be folded into this review
-// but already have a root comment, independently of the user's selection.
+// but already have a root comment. Summary-only reviews return no exclusions.
 func PreviouslyPosted(d store.Draft, commentIDs map[string]int64) []string {
 	threshold := inlineThreshold(d)
 	var ids []string
@@ -1371,11 +1370,15 @@ func buildGitHubReview(d store.Draft, drop map[string]bool, commentIDs map[strin
 		sections = append(sections, "## "+labels.nonInline+"\n\n"+strings.Join(parts, "\n\n---\n\n"))
 	}
 	if len(folded) > 0 {
+		title := labels.minorFindings
+		if threshold == store.InlineMinSeverityNone {
+			title = language.Text("%d review findings", "%d 条审查意见", "%d 件のレビュー指摘")
+		}
 		parts := make([]string, 0, len(folded))
 		for _, f := range folded {
 			parts = append(parts, renderFinding(f, labels, blobBase, true))
 		}
-		sections = append(sections, fmt.Sprintf("<details><summary>%s</summary>\n\n%s\n\n</details>", fmt.Sprintf(labels.minorFindings, len(folded)), strings.Join(parts, "\n\n---\n\n")))
+		sections = append(sections, fmt.Sprintf("<details><summary>%s</summary>\n\n%s\n\n</details>", fmt.Sprintf(title, len(folded)), strings.Join(parts, "\n\n---\n\n")))
 	}
 	var resolvedBody strings.Builder
 	var rebuttedBody strings.Builder
@@ -1406,6 +1409,9 @@ func buildGitHubReview(d store.Draft, drop map[string]bool, commentIDs map[strin
 		sections = append(sections, rebuttedBody.String())
 	}
 	body = strings.Join(sections, "\n\n") + "\n"
+	if threshold == store.InlineMinSeverityNone && len(folded) > 0 && utf8.RuneCountInString(body) > summaryOnlyBudget {
+		body = compactSummary(header, summary, folded, labels, language, blobBase, sections[2:])
+	}
 	return body, items, posted, skipped
 }
 
@@ -1760,6 +1766,9 @@ func PublishGitHubReview(ctx context.Context, client GitHubReviewCreator, opts P
 	}
 
 	initialBody, items, posted, skipped := buildGitHubReview(opts.Draft, opts.Drop, opts.CommentIDs)
+	if inlineThreshold(opts.Draft) == store.InlineMinSeverityNone && len(posted) > 0 && ReviewBody(initialBody, opts.BodySuffix) != strings.TrimSpace(initialBody) {
+		return PublishResult{}, &gh.ReviewNotSentError{Err: fmt.Errorf("summary exceeds the GitHub review limit even after compaction; reduce the selected findings")}
+	}
 	result := PublishResult{
 		Skipped: skipped,
 	}

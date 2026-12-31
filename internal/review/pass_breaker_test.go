@@ -363,7 +363,8 @@ func TestPassTrackerQueuedWorkerOnTrippedOverflowDoesNotBlameHome(t *testing.T) 
 		if !strings.Contains(lastText(req), "review direction 1") {
 			return false
 		}
-		if !yield(llm.Event{Kind: llm.EventTextDelta, Text: ""}, nil) {
+		// Empty deltas are keepalives and cannot open the launch gate.
+		if !yield(llm.Event{Kind: llm.EventTextDelta, Text: "{"}, nil) {
 			return true
 		}
 		select {
@@ -372,7 +373,7 @@ func TestPassTrackerQueuedWorkerOnTrippedOverflowDoesNotBlameHome(t *testing.T) 
 			yield(llm.Event{}, ctx.Err())
 			return true
 		}
-		for _, ev := range terminalEvents("", `{"findings":[]}`) {
+		for _, ev := range terminalEvents("", `"findings":[]}`) {
 			if !yield(ev, nil) {
 				return true
 			}

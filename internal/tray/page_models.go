@@ -51,6 +51,7 @@ func poolReferenced(cfg store.Config, name string) bool {
 		}
 	}
 	return match(cfg.Model) || slices.ContainsFunc(cfg.Repos, func(r store.RepoConfig) bool { return match(r.Model) }) ||
+		slices.ContainsFunc(cfg.Owners, func(o store.OwnerConfig) bool { return match(o.Model) }) ||
 		slices.ContainsFunc(cfg.Routes, func(r store.RouteConfig) bool { return match(r.Model) }) ||
 		slices.ContainsFunc(cfg.People, func(p store.PersonConfig) bool { return match(p.Model) })
 }

@@ -897,22 +897,6 @@ func (a *App) conclusion(d *prDetails, it PRItem) {
 					}
 					ui.Row().Style(fillW, s.Align(s.Center), s.Wrap(true), s.Gap(sp2)).Children(func() {
 						a.findingChoice(it, d, f)
-						if f.ID != "" && it.Draft != nil && it.Draft.ID == d.draft.ID {
-							ui.Spacer()
-							a.askButton(a.T("guide.askFinding"), func() {
-								cur := it
-								if latest, ok := a.selectedPR(); ok && latest.Key == it.Key {
-									cur = latest
-								}
-								focus := reviewFocus(cur)
-								if d.draft.HeadSHA != "" && !strings.EqualFold(d.draft.HeadSHA, focus.Head) {
-									focus.Head = d.draft.HeadSHA
-									focus.Attempt = ""
-								}
-								focus.Finding = f.ID
-								a.askAt(focus, a.T("guide.findingPrompt"))
-							})
-						}
 					})
 				})
 			}
@@ -1038,6 +1022,21 @@ func (a *App) attemptRow(d *prDetails, at *engine.AttemptView) {
 				// container so sibling action buttons preserve focus paths.
 				ui.Column().Style(s.Gap(sp2), fillW).Children(func() {
 					a.attemptCacheDetails(d, attempt)
+					if p := attempt.Perf; p != nil && p.FS != nil {
+						f := p.FS
+						label := a.fsBackendSummary(f.Effective)
+						if f.Fallback != "" {
+							reason := f.Fallback
+							if _, ok := catalog["pr.fsFallback."+reason]; ok {
+								reason = a.T("pr.fsFallback." + reason)
+							}
+							label = a.fsBackendSummary(f.Requested) + " → " + label + " (" + reason + ")"
+						}
+						if f.Reused {
+							label += " · " + a.T("pr.fsReused")
+						}
+						muted(a.Tf("pr.fsSummary", label, f.PrepareMS, f.Reads, f.Searches, f.Hits, f.Hits+f.Misses)).Style(fillW).Selectable()
+					}
 				})
 				muted(strings.Join([]string{a.stage(string(attempt.Trigger)), shortHead(attempt.Head), attempt.ID}, "  ")).Style(fillW).Selectable()
 				if reason := a.failureText(attempt); reason != "" && reason != firstLine(attempt.Error) {

@@ -81,6 +81,8 @@ func (a *App) shell() {
 						a.historyView()
 					case PageRepos:
 						a.reposView()
+					case PageRules:
+						a.rulesPage()
 					case PageUsage:
 						a.usageView()
 					case PageSettings:
@@ -95,7 +97,7 @@ func (a *App) shell() {
 	})
 	a.workerStreamDialog()
 	a.trialDialog()
-	a.assistantDrawer()
+	a.breakerDialog()
 }
 
 func (a *App) brand() {
@@ -142,11 +144,16 @@ func (a *App) navigation() {
 		})
 		ui.SidebarItem(string(PageHistory), historyIcon, a.T("nav.history"))
 		ui.SidebarItem(string(PageRepos), repoIcon, a.T("nav.repos"))
+		ui.SidebarItem(string(PageRules), rulesIcon, a.T("nav.rules"))
 		ui.SidebarItem(string(PageUsage), usageIcon, a.T("nav.usage"))
 		ui.SidebarItem(string(PageSettings), settingsIcon, a.T("nav.settings"))
 	}).Style(fillW, growV, s.Background(s.Transparent)).Label("Margo").OnChange(func() {
 		chosen := navSel.Peek()
-		if a.setupNeeded() {
+		setup := a.setupNeeded()
+		if Page(chosen) == PageAssistant {
+			a.captureAssistantFocus(setup)
+		}
+		if setup {
 			a.setup.force = false
 			a.setSetupHidden(true)
 		}
@@ -493,7 +500,10 @@ func (a *App) collectAlerts() []alert {
 				continue
 			}
 			al.text = a.Tf("alert.breaker", fmtClock(*issue.Until))
-			al.run = func() { a.jumpSettings("models") }
+			al.action = a.T("breaker.view")
+			al.run = func() {
+				a.breakerView = breakerView{open: true, details: a.snap.Status.BreakerDetails}
+			}
 		case "tokens", "dayQuota", "hourQuota":
 			al.text, al.action, al.run = a.T("alert."+issue.Code), a.T("alert.adjust"), a.jumpLimits
 		default:
@@ -556,6 +566,15 @@ func (a *App) jumpRepos(filter int) {
 }
 
 func (a *App) jumpSettings(id string) {
+	// Older links to the settings accordion still point to these sections.
+	switch id {
+	case "watch":
+		a.jumpRepos(repoFilterAll)
+		return
+	case "rules":
+		a.jumpRules(rulesList)
+		return
+	}
 	a.leaveSetup()
 	a.navigate(PageSettings)
 	a.settings.jump = id
@@ -601,7 +620,7 @@ func init() {
 		"alert.rateLimitedUntil": {"GitHub API 已限流，%s 恢复。", "GitHub API is rate limited until %s.", "GitHub API のレート制限中です（%s に解除）。"},
 		"alert.scanFailed":       {"%d 个账号或仓库读取失败。", "%d owners or repositories failed to load.", "%d 件のアカウントまたはリポジトリを読み込めませんでした。"},
 		"alert.github":           {"GitHub 凭据不可用：%s", "GitHub credentials unavailable: %s", "GitHub の認証情報を使えません: %s"},
-		"alert.breaker":          {"模型连续失败，自动审查暂停到 %s。", "Repeated model failures; automatic reviews pause until %s.", "モデルの失敗が続いたため、%s まで自動レビューを停止します。"},
+		"alert.breaker":          {"默认模型暂不可用，相关自动审查暂停到 %s。", "Default model unavailable. Affected reviews paused until %s.", "既定モデルを利用できないため、関連する自動レビューを %s まで停止します。"},
 		"alert.tokens":           {"今日 Token 预算已用完，新的自动审查已暂停。", "Today's token budget is used up; new automatic reviews are paused.", "本日のトークン予算を使い切ったため、新しい自動レビューを停止しています。"},
 		"alert.dayQuota":         {"近 24 小时自动审查次数已达上限。", "The 24-hour automatic review limit is reached.", "24 時間の自動レビュー上限に達しました。"},
 		"alert.hourQuota":        {"近 1 小时自动审查次数已达上限。", "The hourly automatic review limit is reached.", "1 時間の自動レビュー上限に達しました。"},

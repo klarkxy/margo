@@ -19,7 +19,7 @@ func init() {
 		"trial.invalid":     {"请输入正数时长，例如 15m 或 1h。", "Enter a positive duration such as 15m or 1h.", "15m や 1h など正の時間を入力してください。"},
 		"trial.unavailable": {"缺少作者或规则信息，无法试算。", "Missing author or rule information.", "作成者またはルールの情報が不足しています。"},
 		"trial.stale":       {"PR、账号或设置已变化，请关闭后重新预览。", "PR, account or settings changed. Reopen the preview.", "PR、アカウントまたは設定が変わりました。再度開いてください。"},
-		"trial.empty":       {"暂无可试算的 PR。可在仓库规则中指定仓库和作者。", "No known PRs. Test a repository and author in Review rules.", "対象の PR がありません。ルール画面でリポジトリと作成者を指定できます。"},
+		"trial.empty":       {"暂无可试算的 PR。可在审查规则的试算页指定仓库和作者。", "No known PRs. Test a repository and author in Review rules.", "対象の PR がありません。ルール画面でリポジトリと作成者を指定できます。"},
 		"trial.checkRetry":  {"核对重试参数", "Review retry options", "再試行の設定を確認"},
 		"trial.duration":    {"例如 15m", "e.g. 15m", "例 15m"},
 		"trial.calculate":   {"试算", "Preview", "試算"},

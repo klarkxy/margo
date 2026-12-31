@@ -139,11 +139,10 @@ var (
 )
 
 func resolveReviewFSBackend(flagBackend, configBackend, base, head string) string {
-	defaultBackend := "local"
-	if strings.TrimSpace(base) != "" && strings.TrimSpace(head) != "" {
-		defaultBackend = "git-tree"
+	if strings.TrimSpace(head) == "" {
+		return cmp.Or(flagBackend, "local")
 	}
-	return cmp.Or(flagBackend, configBackend, defaultBackend)
+	return cmp.Or(flagBackend, configBackend, store.DefaultFSBackend)
 }
 
 func hasPartialErrorWarning(warnings []string, errText string) bool {
@@ -301,7 +300,8 @@ func runReview(args []string) int {
 	opts.Base, opts.Head = *base, *head
 	opts.FSBackend = resolveReviewFSBackend(*backend, cfg.FS.Backend, opts.Base, opts.Head)
 	opts.LayerFS = cfg.FS.LayerFS
-	opts.GeneratedGlobs = store.GeneratedGlobsFor(cfg, scope.Repo)
+	// A local checkout can inherit owner exclusions without a repos[] entry.
+	opts.GeneratedGlobs = store.GeneratedGlobsFor(cfg, store.EffectiveRepo(cfg, scope.RepoName))
 	input, cleanup, err := prepareLocalSource(ctx, opts)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)

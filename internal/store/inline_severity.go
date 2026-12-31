@@ -7,6 +7,7 @@ import (
 )
 
 const (
+	InlineMinSeverityNone     = "none"
 	InlineMinSeverityCritical = string(finding.SeverityCritical)
 	InlineMinSeverityError    = string(finding.SeverityError)
 	InlineMinSeverityWarning  = string(finding.SeverityWarning)
@@ -14,9 +15,9 @@ const (
 	DefaultInlineMinSeverity  = InlineMinSeverityWarning
 )
 
-// ValidInlineMinSeverity reports whether value names a canonical severity level.
+// ValidInlineMinSeverity reports whether value selects summary-only publishing or a canonical severity level.
 func ValidInlineMinSeverity(value string) bool {
-	return finding.Severity(value).Valid()
+	return value == InlineMinSeverityNone || finding.Severity(value).Valid()
 }
 
 func normalizeLegacyInlineMinSeverity(value string) string {
@@ -46,6 +47,11 @@ func inlineMinSeverityLayers(cfg Config, repo *RepoConfig, repoExplainLabel stri
 	if repo != nil && repo.InlineMinSeverity != "" {
 		layers = append(layers, inlineMinSeverityLayer{repo.InlineMinSeverity, repoExplainLabel, repo.InlineMinSeverity})
 	}
+	if repo != nil {
+		if o, i := ownerForRepo(cfg, repo.Name); o != nil && o.InlineMinSeverity != "" {
+			layers = append(layers, inlineMinSeverityLayer{o.InlineMinSeverity, ownerSource(o, i), o.InlineMinSeverity})
+		}
+	}
 	if cfg.InlineMinSeverity != "" {
 		layers = append(layers, inlineMinSeverityLayer{cfg.InlineMinSeverity, "config", cfg.InlineMinSeverity})
 	}
@@ -62,7 +68,7 @@ func resolveInlineMinSeverity(cfg Config, repo *RepoConfig, repoExplainLabel str
 }
 
 // InlineMinSeverityFor returns the lowest severity that still earns an inline
-// review comment for a repository.
+// review comment for a repository, or none for a summary-only review.
 func InlineMinSeverityFor(cfg Config, repo *RepoConfig) string {
 	value, _, _ := resolveInlineMinSeverity(cfg, repo, "")
 	return value
@@ -83,7 +89,7 @@ func DraftInlineMinSeverity(d Draft, cfg Config) string {
 	if value := normalizeLegacyInlineMinSeverity(d.InlineMinSeverity); ValidInlineMinSeverity(value) {
 		return value
 	}
-	return InlineMinSeverityFor(cfg, FindRepo(cfg, d.Owner+"/"+d.Repo))
+	return InlineMinSeverityFor(cfg, EffectiveRepo(cfg, d.Owner+"/"+d.Repo))
 }
 
 // RenderedInlineMinSeverity is the threshold sink rendering uses for d. Open
@@ -128,7 +134,7 @@ func snapshotSeverityValue(value string) string {
 
 func validateInlineMinSeverity(value, field string) error {
 	if value != "" && !ValidInlineMinSeverity(value) {
-		return fmt.Errorf("%s: invalid inline_min_severity %q (must be %s, %s, %s, or %s)", field, value, InlineMinSeverityCritical, InlineMinSeverityError, InlineMinSeverityWarning, InlineMinSeverityInfo)
+		return fmt.Errorf("%s: invalid inline_min_severity %q (must be %s, %s, %s, %s, or %s)", field, value, InlineMinSeverityNone, InlineMinSeverityCritical, InlineMinSeverityError, InlineMinSeverityWarning, InlineMinSeverityInfo)
 	}
 	return nil
 }

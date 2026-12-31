@@ -508,7 +508,7 @@ func sampleClient() *fakeClient {
 	poll := ago(40 * time.Second)
 	f.status = api.Status{
 		Workbench: true, Assistant: true, AssistantDrafts: true, TargetedActions: true, RulePreviews: true,
-		Version: "v0.9.0", APIVersion: 3, Language: "zh-CN", Readiness: api.DaemonReady,
+		Version: "v0.9.0", APIVersion: api.APIVersion, Language: "zh-CN", Readiness: api.DaemonReady,
 		InventoryVersion: "inv-1", Concurrency: 10, Running: 2,
 		Health: &api.DaemonHealth{Readiness: api.DaemonReady, LastSuccessfulPollAt: &poll},
 	}

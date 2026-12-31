@@ -1601,6 +1601,7 @@ func TestStatusReportsDailyTokenUsageAndConfigPersistsRepoSettings(t *testing.T)
 		NoAutoStart: true,
 		Config: func(c *store.Config) {
 			c.Watch.Limits.TokensPerDay = 2_000_000
+			c.Owners = []store.OwnerConfig{{Name: "O", TokensPerDay: 5000}}
 			c.Repos = []store.RepoConfig{{Name: "o/r1", Watch: true}, {Name: "o/r2", Watch: true}}
 		},
 	}, stubRepoInfo{})
@@ -1644,6 +1645,9 @@ func TestStatusReportsDailyTokenUsageAndConfigPersistsRepoSettings(t *testing.T)
 	}
 	if st.Watch.DayTokens != 2100 || st.Watch.DayTokenLimit != 2_000_000 {
 		t.Fatalf("watch token status = %+v, want day_tokens=2100 limit=2000000", st.Watch)
+	}
+	if st.Watch.OwnerDayTokens["o"] != 2100 || st.Watch.OwnerDayTokenLimits["o"] != 5000 {
+		t.Fatalf("owner usage = %v, limits = %v", st.Watch.OwnerDayTokens, st.Watch.OwnerDayTokenLimits)
 	}
 	if st.Watch.RepoDayTokens["o/r1"] != 1700 || st.Watch.RepoDayTokens["o/r2"] != 400 || len(st.Watch.RepoDayTokens) != 2 {
 		t.Fatalf("repo_day_tokens = %v, want o/r1=1700 o/r2=400", st.Watch.RepoDayTokens)

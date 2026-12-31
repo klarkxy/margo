@@ -31,6 +31,23 @@ func TestWorkbenchShots(t *testing.T) {
 		lang    string
 		prepare func(*App)
 	}{
+		{"breaker", PagePRs, "zh", func(a *App) {
+			now := time.Now()
+			until := now.Add(5 * time.Minute)
+			a.snap.Status.Alerts = []api.Alert{{Code: "breaker_open", Until: &until}}
+			a.snap.Status.BreakerDetails = []policy.BreakerDetail{
+				{Model: "gateway/model-a", Until: until, BreakerCause: policy.BreakerCause{At: now, Reason: "provider_stream_breaker", Drops: 2, Idle: 2 * time.Minute, PR: "example/core#414"}},
+				{Model: "gateway/model-b", Until: now.Add(time.Hour), BreakerCause: policy.BreakerCause{At: now, Reason: "provider_quota", HTTPStatus: 403, PR: "example/chat#7"}},
+			}
+			for _, al := range a.collectAlerts() {
+				if al.action == a.T("breaker.view") {
+					al.run()
+				}
+			}
+			if !a.breakerView.open || len(a.breakerView.details) != 2 {
+				t.Fatal("missing breaker details")
+			}
+		}},
 		{"draft", PagePRs, "en", func(a *App) { a.openPR("example/chat", 7) }},
 		{"history-small", PageHistory, "zh", showSampleHistory},
 		{"manual", PagePRs, "ja", func(a *App) { a.prs.manual.open = true }},
@@ -138,9 +155,27 @@ func TestWorkbenchShots(t *testing.T) {
 		{"assistant-chat-small", PageAssistant, "zh", populateSampleAssistantChat},
 		{"repo-detail", PageRepos, "zh", func(a *App) { a.repos.selected = "Acme/Web-App" }},
 		{"repo-expanded", PageRepos, "en", func(a *App) { a.repos.selected, a.repos.reviewOpen = "Acme/Web-App", true }},
-		{"rules", PageRepos, "zh", func(a *App) { a.repos.tab = 1 }},
-		{"edit-rule", PageSettings, "en", func(a *App) { a.settings.jump = "rules"; a.editRule(0) }},
-		{"discover", PageSettings, "ja", func(a *App) { a.settings.jump = "watch" }},
+		{"rules", PageRules, "zh", func(a *App) {}},
+		{"rule-authors", PageRules, "zh", func(a *App) {
+			a.rulesTab = rulesAuthors
+			a.cfg.work.People = []store.PersonConfig{{Login: "reviewer", Model: "@daily", Effort: "high"}}
+			a.cfg.base = cloneConfig(a.cfg.work)
+		}},
+		{"rule-trial", PageRules, "zh", func(a *App) {
+			a.rulesTab = rulesTrial
+			cfg := cloneConfig(a.cfg.work)
+			cfg.Owners = []store.OwnerConfig{{Name: "acme", Timeout: "15m"}}
+			a.cfg.work, a.cfg.base = cloneConfig(cfg), cloneConfig(cfg)
+			e := &a.repos.rule
+			e.ref, e.author, e.resultConfig = "acme/web-app", "reviewer", &cfg
+			e.result = []store.EffectiveSetting{
+				{Key: "model", Value: "@daily", Source: "repos[0] (Acme/Web-App)"},
+				{Key: "timeout", Value: "15m", Source: "owners[0] (acme)"},
+				{Key: "language", Value: "zh", Source: "config"},
+			}
+		}},
+		{"edit-rule", PageRules, "en", func(a *App) { a.editRule(0) }},
+		{"discover", PageRepos, "ja", func(a *App) { a.jumpWatchSettings("Acme") }},
 		{"settings-review", PageSettings, "zh", func(a *App) { a.settings.jump = "review" }},
 		{"settings-reviewer", PageSettings, "zh", func(a *App) { a.settings.search = "方向审查" }},
 		{"settings-limits", PageSettings, "ja", func(a *App) { a.settings.jump = "limits" }},
@@ -158,7 +193,7 @@ func TestWorkbenchShots(t *testing.T) {
 			a.snap.Items = rows
 		}},
 		{"settings-overview-en", PageSettings, "en", func(a *App) {}},
-		{"setup-plan", PageSettings, "zh", func(a *App) { a.askAt(assistant.Focus{Area: "setup"}, "") }},
+		{"assistant-repository", PageAssistant, "zh", func(a *App) { a.assistant.focus = assistant.Focus{Area: "repositories", Repo: "example/core"} }},
 		{"usage-details", PageUsage, "zh", func(a *App) {
 			a.usage.insights = true
 			a.snap.Metrics.Observations = api.ReviewObservations{ReportedFailures: 12, FailedTokens: 26400000, Timeouts: 5, Repeated: []api.RepeatedReview{{PR: "acme/web-app#4616", Head: "aaa111", Tokens: 6284000, Reviews: 2, Failed: 2, Reported: 2}}}
@@ -217,6 +252,13 @@ func TestWorkbenchShots(t *testing.T) {
 						name += "-dark"
 					}
 					writePNG(t, filepath.Join(dir, name+".png"), tt)
+				}
+				if tc.name == "breaker" {
+					_ = tt.Click(a.Tf("breaker.pr", "example/core#414"))
+					settleFrames(tt)
+					if a.breakerView.open || a.prs.selected != prKey("example/core", 414) {
+						t.Error("failed to open triggering PR")
+					}
 				}
 				done()
 			}

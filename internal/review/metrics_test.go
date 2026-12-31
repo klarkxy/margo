@@ -768,3 +768,13 @@ func TestCacheDropWireFingerprintTelemetryDistinguishesUpstreamFromLocalDrift(t 
 		t.Fatalf("metrics.json leaked raw prompt or cache key: %s", string(raw))
 	}
 }
+
+func TestPartialReceiptIsNotAWholeWastedRead(t *testing.T) {
+	msgs := []llm.Message{
+		{Role: "assistant", Parts: []llm.Part{{Kind: llm.PartToolUse, ToolUse: &llm.ToolUse{ID: "r1", Name: "read_file", Args: json.RawMessage(`{"path":"x.go","start_line":1,"end_line":8}`)}}}},
+		{Role: "user", Parts: []llm.Part{{Kind: llm.PartToolResult, ToolResult: &llm.ToolResult{ToolUseID: "r1", Content: "x.go (lines 1-8 of 8)\n[Unchanged in context: x.go lines 1-7 (of 8) already shown above]\n    8  new content\n"}}}},
+	}
+	if got := estimateSurveyWasteTokens(msgs); got != 0 {
+		t.Fatalf("partial read counted as %d wasted tokens", got)
+	}
+}

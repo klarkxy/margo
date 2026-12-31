@@ -15,6 +15,7 @@ import (
 type jobKey struct{}
 
 type Job struct {
+	FS           *FSStats
 	subprocs     atomic.Int64
 	subprocCPU   atomic.Int64
 	active       atomic.Int64

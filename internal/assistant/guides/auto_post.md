@@ -19,7 +19,8 @@ Even when effective `auto_post` is `true`, drafts stay local if:
 - **Resolved thread (`/margo recheck`)**: reply stays local; Margo never automatically reopens or closes GitHub threads.
 
 ## Inline Severity Folding
-- `inline_min_severity` (`critical`, `error`, `warning`, `info`; default `warning`) sets the lowest severity posted as inline comments. Lower severities (e.g. `info`) fold into a collapsible `<details>` block in the summary body while still counting in the verdict.
+- Set `inline_min_severity` to `none` to publish one review per run with all publishable findings in the body and no inline threads. This leaves no new threads for `/margo recheck`.
+- `inline_min_severity` (`critical`, `error`, `warning`, `info`, `none`; default `warning`) sets the lowest severity posted as inline comments. Lower severities (e.g. `info`) fold into a collapsible `<details>` block in the summary body while still counting in the verdict.
 
 ## Confirmation Gates and Emergency Stop
 - Enabling or expanding `auto_post` scope (including adding `watch.owners`, enabling `watch.include_forks`, or adding `watch_mode: include` repos while `watch.auto_post` is enabled) triggers scope preview and explicit confirmation.

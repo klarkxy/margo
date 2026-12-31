@@ -9,6 +9,7 @@ import (
 
 	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/state"
+	"github.com/klarkxy/margo/internal/store"
 )
 
 func (e *Engine) publishSnapshot(readiness string) {
@@ -61,14 +62,28 @@ func (e *Engine) publishSnapshot(readiness string) {
 	concurrency := e.concurrency()
 	snap := &Snapshot{
 		Watch: e.inventorySnapshot(views), config: e.cfg, openPRs: openPRs,
-		Version:          prevVersion + 1,
-		Readiness:        readiness,
-		Paused:           e.paused,
-		Me:               e.me,
-		Concurrency:      concurrency,
-		Running:          e.runningCount(),
-		BreakerOpenUntil: e.breakerOpenUntilForSelection(e.cfg.Model, e.clock.Now()),
-		PRs:              views,
+		Version:     prevVersion + 1,
+		Readiness:   readiness,
+		Paused:      e.paused,
+		Me:          e.me,
+		Concurrency: concurrency,
+		Running:     e.runningCount(),
+		PRs:         views,
+	}
+	models, _, _, err := store.ExpandModelCandidates(e.cfg, e.cfg.Model)
+	if err != nil || len(models) == 0 {
+		models = []string{e.cfg.Model}
+	}
+	keysForModel := make([]string, len(models))
+	for i, model := range models {
+		keysForModel[i] = breakerKeyFor(e.cfg, model)
+	}
+	snap.BreakerDetails = e.breakers.CandidateDetails(keysForModel, e.clock.Now())
+	for i, d := range snap.BreakerDetails {
+		snap.BreakerDetails[i].Model = models[i]
+		if snap.BreakerOpenUntil.IsZero() || d.Until.Before(snap.BreakerOpenUntil) {
+			snap.BreakerOpenUntil = d.Until
+		}
 	}
 	if len(e.deferred) > 0 && (previous == nil || previous.Me != snap.Me || prevReadiness != readiness) {
 		e.draftMetaRev.Add(1)
@@ -552,6 +567,15 @@ func (e *Engine) statusSummary(now time.Time) StatusSummary {
 	dayStart, nextDay := policy.DayWindow(now)
 	var dayTokens int64
 	var repoDayTokens map[string]int64
+	var ownerDayTokens, ownerDayTokenLimits map[string]int64
+	for _, owner := range e.cfg.Owners {
+		if owner.TokensPerDay > 0 {
+			if ownerDayTokenLimits == nil {
+				ownerDayTokenLimits = make(map[string]int64)
+			}
+			ownerDayTokenLimits[store.RepoKey(owner.Name)] = owner.TokensPerDay
+		}
+	}
 	if len(e.metricByDay) > 0 {
 		tokenStartDay := unixDay(dayStart)
 		tokenEndDay := unixDay(nextDay)
@@ -570,8 +594,10 @@ func (e *Engine) statusSummary(now time.Time) StatusSummary {
 					if k, err := state.ParsePRKey(view.PR); err == nil {
 						if repoDayTokens == nil {
 							repoDayTokens = make(map[string]int64)
+							ownerDayTokens = make(map[string]int64)
 						}
 						repoDayTokens[k.FullName()] += tok
+						ownerDayTokens[k.Owner] += tok
 					}
 				}
 			}
@@ -590,12 +616,14 @@ func (e *Engine) statusSummary(now time.Time) StatusSummary {
 	}
 
 	return StatusSummary{
-		Attempts:      counts,
-		Publish:       publish,
-		WatchHour:     watchHour,
-		WatchDay:      watchDay,
-		DayTokens:     dayTokens,
-		RepoDayTokens: repoDayTokens,
+		Attempts:            counts,
+		Publish:             publish,
+		WatchHour:           watchHour,
+		WatchDay:            watchDay,
+		DayTokens:           dayTokens,
+		RepoDayTokens:       repoDayTokens,
+		OwnerDayTokens:      ownerDayTokens,
+		OwnerDayTokenLimits: ownerDayTokenLimits,
 	}
 }
 

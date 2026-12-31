@@ -323,7 +323,7 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 			add(key, value, "config", value)
 		}
 	}
-	addFS("fs.backend", cfg.FS.Backend, "local")
+	addFS("fs.backend", cfg.FS.Backend, DefaultFSBackend)
 	addFS("fs.layerfs.command", cfg.FS.LayerFS.Command, "layerfs")
 	if len(cfg.FS.LayerFS.Args) == 0 {
 		add("fs.layerfs.args", "(none)", "default", "")
@@ -353,23 +353,29 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 	}
 	add("conservative_filter", cfVal, cfSrc, cfExplicit)
 
-	globs := GeneratedGlobsFor(cfg, scope.Repo)
+	rawRepo := rawReviewRepo(cfg, scope.Repo, repoName)
+	globRepo := rawRepo
+	if globRepo == nil && repoName != "" {
+		globRepo = &RepoConfig{Name: repoName}
+	}
+	globs := GeneratedGlobsFor(cfg, globRepo)
 	globsVal := "(none)"
 	globsSrc := "default"
 	globsExplicit := ""
 	if len(globs) > 0 {
 		globsVal = strings.Join(globs, ", ")
 		globsExplicit = globsVal
-		hasGlobal := len(GeneratedGlobsFor(cfg, nil)) > 0
-		hasRepo := scope.Repo != nil && len(GeneratedGlobsFor(Config{}, scope.Repo)) > 0
-		switch {
-		case hasGlobal && hasRepo:
-			globsSrc = "config+repo"
-		case hasRepo:
-			globsSrc = "repo"
-		default:
-			globsSrc = "config"
+		var sources []string
+		if len(GeneratedGlobsFor(cfg, nil)) > 0 {
+			sources = append(sources, "config")
 		}
+		if o, _ := ownerForRepo(cfg, repoName); o != nil && len(o.GeneratedGlobs) > 0 {
+			sources = append(sources, "owner")
+		}
+		if len(GeneratedGlobsFor(Config{}, rawRepo)) > 0 {
+			sources = append(sources, "repo")
+		}
+		globsSrc = strings.Join(sources, "+")
 	}
 	add("generated_globs", globsVal, globsSrc, globsExplicit)
 
@@ -401,7 +407,7 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 			RequestedReviewers: scope.RequestedReviewers,
 			HasPostedDraft:     scope.HasPostedDraft,
 		}
-		routes := EffectiveRoutes(cfg)
+		routes := EffectiveRoutesFor(cfg, repoName)
 		hasRuleAutoPost := slices.ContainsFunc(routes, func(r RouteConfig) bool { return r.AutoPost != nil })
 		unknownCode, unknownNote := explainMissingRuleInput(routes, routeCtx)
 		if unknownCode != "" {
@@ -420,6 +426,11 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 			undecidedSource := ""
 			switch decision.State {
 			case RuleEvalMatched:
+				if enabled, src := scopedAutoReview(cfg, repoName); enabled != nil && decision.Index == len(routes)-1 {
+					add("review.decision", decision.Action, src, strconv.FormatBool(*enabled))
+					add("review.rule", "(none)", src, "")
+					break
+				}
 				reason := "rule_review"
 				if decision.Action == RouteActionSkip {
 					reason = "rule_skip"
@@ -507,16 +518,25 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 		} else {
 			add("repo.tokens_per_day", "unlimited", "default", "")
 		}
-		if len(ids) == 1 && cfg.Repos[ids[0]].AutoPost != nil {
-			v := strconv.FormatBool(*cfg.Repos[ids[0]].AutoPost)
-			add("repo.auto_post", v, fmt.Sprintf("repos[%d].auto_post", ids[0]), v)
-		} else {
-			src := "default"
-			if cfg.Watch.AutoPost {
-				src = "watch.auto_post"
-			}
-			add("repo.auto_post", strconv.FormatBool(cfg.Watch.AutoPost), src, "")
+		o, oi := ownerForRepo(cfg, repoName)
+		if o != nil && o.TokensPerDay > 0 {
+			v := strconv.FormatInt(o.TokensPerDay, 10)
+			add("owner.tokens_per_day", v, fmt.Sprintf("owners[%d].tokens_per_day", oi), v)
 		}
+		if o != nil && o.IncludeForks != nil {
+			v := strconv.FormatBool(*o.IncludeForks)
+			add("owner.include_forks", v, fmt.Sprintf("owners[%d].include_forks", oi), v)
+		}
+		if enabled, src := scopedAutoReview(cfg, repoName); enabled != nil {
+			v := strconv.FormatBool(*enabled)
+			add("repo.auto_review", v, src, v)
+		}
+		post, src := cfg.repoAutoPost(repoName)
+		explicit := ""
+		if src != "watch.auto_post" && src != "default" {
+			explicit = strconv.FormatBool(post)
+		}
+		add("repo.auto_post", strconv.FormatBool(post), src, explicit)
 	}
 	if cfg.Watch.Who != "" {
 		wadd("watch.who", watch.Who, true, cfg.Watch.Who)

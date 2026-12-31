@@ -441,6 +441,7 @@ func NewServer(b Backend) *Handler {
 		if !snap.BreakerOpenUntil.IsZero() && snap.BreakerOpenUntil.After(now) {
 			until := snap.BreakerOpenUntil
 			status.BreakerOpenUntil = &until
+			status.BreakerDetails = snap.BreakerDetails
 		}
 		// Startup recovery runs before the actor can serve requests.
 		counts := map[string]int{}
@@ -460,6 +461,8 @@ func NewServer(b Backend) *Handler {
 			watchDay = summary.WatchDay
 			dayTokens = summary.DayTokens
 			repoDayTokens = summary.RepoDayTokens
+			status.Watch.OwnerDayTokens = summary.OwnerDayTokens
+			status.Watch.OwnerDayTokenLimits = summary.OwnerDayTokenLimits
 		}
 		ready := 0
 		for _, pv := range snap.PRs {

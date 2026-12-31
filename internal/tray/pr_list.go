@@ -196,15 +196,6 @@ func (a *App) prList() {
 			})
 		})
 
-		ui.Show(func() bool {
-			a.watch()
-			return p.filter == prFilterAttention && p.query == "" && p.scope == "" && p.wait == "" && a.snap.Online && (a.assistantHasPendingConfirm() || a.assistant.snap.Proposal != nil || a.snap.Status.AssistantPending)
-		}, func() {
-			ui.Row().Style(fillW, s.Padding(0, sp3, sp2, sp3)).Children(func() {
-				actionButton(a.T("guide.pendingHere"), func() { a.navigate(PageAssistant) }).Style(fillW)
-			})
-		})
-
 		a.listTools(listMemo)
 
 		ui.Show(func() bool {
@@ -594,6 +585,7 @@ func init() {
 		"why.quota_day":            {"今日额度已用完", "Daily limit reached", "本日の上限に到達"},
 		"why.token_budget_global":  {"已达每日 Token 预算", "Daily token limit reached", "一日のトークン上限に到達"},
 		"why.token_budget_repo":    {"已达仓库 Token 预算", "Repository token limit reached", "リポジトリのトークン上限に到達"},
+		"why.token_budget_owner":   {"已达用户或组织共享 Token 预算", "Owner token limit reached", "所有者の共有トークン上限に到達"},
 		"why.debounce":             {"等待推送稳定", "Waiting after push", "プッシュ後の待機"},
 		"why.manual_request":       {"手动请求", "Manual request", "手動リクエスト"},
 		"why.access_blocked":       {"检查仓库访问权限", "Check repository permissions", "リポジトリの権限を確認"},

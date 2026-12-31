@@ -264,15 +264,15 @@ func TestRepositorySummaryAndAssistantHandoff(t *testing.T) {
 	defer a.stopAssistantStream()
 	click(t, tt, a.T("nav.repos"))
 	click(t, tt, "Acme/Web-App")
-	if !tt.HasText(a.T("repo.mode")) || !tt.HasText(a.T("repo.adjustOne")) {
+	if !tt.HasText(a.T("repo.mode")) {
 		t.Fatalf("missing repo detail: %q", tt.Texts())
 	}
 	if a.cfg.dirty() || tt.HasExactText(a.T("repo.owners")) || tt.HasExactText(a.T("repo.forks")) {
 		t.Fatal("opening a repository changed the draft or mounted the scope editor")
 	}
-	click(t, tt, a.T("repo.adjustOne"))
-	if a.page != string(PageRepos) || !a.assistant.drawer || a.assistant.focus.Repo != "Acme/Web-App" || !strings.Contains(a.assistant.input, "Acme/Web-App") {
-		t.Fatalf("adjust button did not hand off to assistant: page=%s input=%q", a.page, a.assistant.input)
+	click(t, tt, a.T("nav.assistant"))
+	if a.page != string(PageAssistant) || a.assistant.focus.Repo != "Acme/Web-App" || a.assistant.input != "" {
+		t.Fatalf("unexpected repository context or prefill: %+v input=%q", a.assistant.focus, a.assistant.input)
 	}
 	if f.called("save config") {
 		t.Fatal("repository handoff made unexpected service write")
@@ -291,16 +291,17 @@ func TestRepositoryAndRuleInteraction(t *testing.T) {
 	if app.page != string(PagePRs) || app.prs.scope != "" || app.prs.filter != prFilterAll || !strings.EqualFold(app.prs.query, "acme/web-app#") {
 		t.Fatalf("lost repository filter or kept an old queue filter: %s %s", app.prs.scope, app.prs.query)
 	}
-	click(t, tester, app.T("nav.repos"))
+	click(t, tester, app.T("nav.rules"))
 	click(t, tester, app.T("rule.test"))
 	if !tester.HasExactText(app.T("rule.run")) || tester.HasExactText(app.T("rule.add")) || tester.HasExactText(app.T("rule.addPerson")) {
 		t.Fatal("repository rule testing must remain separate from editing")
 	}
-	click(t, tester, app.T("repo.rules"))
+	click(t, tester, app.T("rule.people"))
 	settleFrames(tester)
-	if app.page != string(PageSettings) || !app.settings.expanded["rules"] || !tester.HasExactText(app.T("rule.addPerson")) {
-		t.Fatal("rules link did not open the shared settings row")
+	if app.page != string(PageRules) || app.rulesTab != rulesAuthors || !tester.HasExactText(app.T("rule.addPerson")) {
+		t.Fatal("authors tab did not open the author list")
 	}
+	click(t, tester, app.T("rule.list"))
 	click(t, tester, app.T("rule.add"))
 	if !app.repos.rule.edit {
 		t.Fatal("no rule editor")
@@ -520,7 +521,7 @@ func TestOnboardingAndCredentials(t *testing.T) {
 	f.config.Config.Watch.Owners = nil
 	f.providers = nil
 	a, tt := newWindow(t, f)
-	if !tt.HasText(a.T("setup.welcome")) {
+	if !tt.HasText(a.T("setup.welcome")) || !tt.HasText(a.T("overview.modelOrPool")) || !tt.HasText(a.T("model.providers")) {
 		t.Fatal(tt.Texts())
 	}
 	click(t, tt, a.T("gh.token"))

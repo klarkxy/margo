@@ -28,6 +28,13 @@ func TestReposSetInlineMinSeverity(t *testing.T) {
 	}
 	stdout.Reset()
 	stderr.Reset()
+	if code := runReposIO([]string{"set", "owner/repo", "--inline-min-severity", "none"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("summary only exit %d: %s", code, stderr.String())
+	}
+	cfg, err = store.LoadConfig()
+	if err != nil || store.InlineMinSeverityFor(cfg, store.FindRepo(cfg, "owner/repo")) != "none" {
+		t.Fatalf("summary only override not saved: %v, %v", cfg.Repos, err)
+	}
 	if code := runReposIO([]string{"set", "owner/repo", "--inline-min-severity", "default"}, &stdout, &stderr); code != 0 {
 		t.Fatalf("repos set --inline-min-severity default exit %d: %s", code, stderr.String())
 	}

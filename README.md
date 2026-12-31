@@ -81,11 +81,13 @@ Put the built binary on `PATH` (or invoke `./margo` / `.\margo.exe`). Run `margo
 
 ## Desktop review window (optional)
 
-`margo-tray` connects to the service through the local HTTP API. Use the same build for both. In **PR reviews**, handle pending decisions and preview the GitHub review before posting. **Repositories** shows the current watch status, lets you request a scan and holds per-repository review overrides. **Usage** shows trends. The CLI and automation work independently.
+Local API 4 requires upgrading the `margo serve` daemon and `margo-tray` together using the same build. In **PR reviews**, handle pending decisions and preview the GitHub review before posting. **Repositories** shows the current watch status, lets you request a scan and holds per-repository review overrides. **Usage** shows trends. The CLI and automation work independently.
 
-In **Settings**, expand **Watch scope** for owner discovery and individual repository monitoring, and **Which PRs** for rules and author settings. Discovery excludes forks unless you enable `watch.include_forks`. You can open several rows at once. Edits apply automatically when you finish a field or confirm a dialog. Assistant proposals stay in preview until you select **Apply changes**.
+Open **Settings** for global defaults. Manage providers and pools under **Global settings → Models and providers**. Use **Global settings → Models and providers → Per-model settings** for one model’s limits. In **Repositories → Add monitoring**, enter an owner for discovery or a single repository. Select the owner or repository to edit its overrides. Forks are excluded by default.
 
-The switch in **Publishing** changes only the default. Explicit repository and rule overrides still apply. To turn off automatic posting everywhere and clear all opt-ins, choose **Stop all now**. Expanding automatic posting requires a verified GitHub account and your confirmation.
+Use **Review rules** for ordered rules, **Review rules → PR authors** for author defaults and **Review rules → Test rules** to check a PR. For model and effort, a run override wins, then a matching rule, repository, owner, PR author and global default, in that order. Open **Assistant** from the sidebar. Proposals take effect only after **Apply changes**.
+
+The switch in **Publishing** changes only the default. Explicit owner, repository and rule overrides still apply. To turn off automatic posting everywhere and clear all opt-ins, choose **Stop all now**. Expanding automatic posting requires a verified GitHub account and your confirmation.
 
 On Linux, the desktop app needs a graphical session and GTK 3; for a tray icon, install an AppIndicator library such as `libayatana-appindicator3-1` on Debian/Ubuntu. Run the build commands below from a Margo source checkout root (if you installed the CLI via `go install`, run `git clone https://github.com/klarkxy/margo.git && cd margo` first):
 

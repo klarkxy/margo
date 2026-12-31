@@ -16,7 +16,7 @@ import (
 )
 
 type settingsPage struct {
-	intent, example            string
+	example                    string
 	section                    int // Assistant context, independent of which rows are open.
 	jump, search               string
 	expanded                   map[string]bool
@@ -46,7 +46,7 @@ func (a *App) settingsView() {
 			if a.snap.ConfigErr != nil {
 				message = firstLine(errText(a.snap.ConfigErr))
 			}
-			emptyState(a.T("nav.settings"), message)
+			emptyState(a.T("scope.global"), message)
 		})
 	}, func() {
 		a.settingsLoadedView()
@@ -94,26 +94,18 @@ func (a *App) settingsLoadedView() {
 
 	searchSig := bindSignal(a, &state.search)
 	size := ui.Current().Size()
-	pageHeader(a.T("nav.settings"), func() {
+	pageHeader(a.T("scope.global"), func() {
 		input.SearchInput(searchSig, input.SearchInputOptions{
 			Placeholder: a.T("set.search"),
 		}).Style(s.Width(func() s.Length { return s.Px(min(260, size.Get().Width*.26)) })).OnChange(func() {
 			state.search = searchSig.Peek()
 			a.bump()
 		})
-		ui.Show(func() bool {
-			a.watch()
-			return a.snap.Status.Assistant && a.snap.Status.AssistantDrafts &&
-				(state.section != 0 || state.search != "" || !a.modelReady())
-		}, func() {
-			actionButton(a.T("set.openAssistant"), func() {
-				prefill := ""
-				if state.section >= 0 && state.section < len(groups) && groups[state.section].id == "limits" {
-					prefill = a.T("asst.prefillLimits")
-				}
-				a.openAssistant(prefill)
-			}).Disabled(func() bool { a.watch(); return !a.snap.Online })
-		})
+	})
+
+	ui.Row().Style(fillW, s.Padding(0, sp5, sp2, sp5), s.Align(s.Center), s.Gap(sp2)).Children(func() {
+		muted(a.T("scope.hint")).Style(grow1)
+		ghostButton(a.T("scope.manage"), func() { a.jumpRepos(repoFilterAll) })
 	})
 
 	var previousQuery string
@@ -138,7 +130,6 @@ func (a *App) settingsLoadedView() {
 	})
 	a.accountDialogs()
 	a.modelDialogs()
-	a.ruleDialogs()
 }
 
 func (a *App) sections() []settingsSection {
@@ -163,33 +154,34 @@ func (a *App) sections() []settingsSection {
 		key, _, _ := strings.Cut(keys, " ")
 		return settingsField{keys, func() { optInt(a, key, a.T(key), "", "", v, def) }}
 	}
+	surveyDefault := func(n int) string {
+		if n == 0 {
+			return a.T("set.surveyAuto")
+		}
+		return strconv.Itoa(n)
+	}
 	surveyFirst := settingsField{"set.surveyFirst survey_turns.first_reminder", func() {
 		ui.DynamicOn(func() int {
 			a.watch()
+			if cfg.SurveyTurns == (store.TurnLimits{}) {
+				return 0
+			}
 			return (store.TurnLimits{Max: cfg.SurveyTurns.Max, SecondReminder: cfg.SurveyTurns.SecondReminder}).Resolved().FirstReminder
-		}, func(n int) { number("set.surveyFirst", &cfg.SurveyTurns.FirstReminder, strconv.Itoa(n)).view() })
+		}, func(n int) { number("set.surveyFirst", &cfg.SurveyTurns.FirstReminder, surveyDefault(n)).view() })
 	}}
 	surveySecond := settingsField{"set.surveySecond survey_turns.second_reminder", func() {
 		ui.DynamicOn(func() int {
 			a.watch()
+			if cfg.SurveyTurns == (store.TurnLimits{}) {
+				return 0
+			}
 			return (store.TurnLimits{Max: cfg.SurveyTurns.Max}).Resolved().SecondReminder
-		}, func(n int) { number("set.surveySecond", &cfg.SurveyTurns.SecondReminder, strconv.Itoa(n)).view() })
+		}, func(n int) { number("set.surveySecond", &cfg.SurveyTurns.SecondReminder, surveyDefault(n)).view() })
 	}}
 	return []settingsSection{
 		{id: "overview"}, // Root for setup and assistant deep links.
-		{id: "watch", title: "overview.watch", fields: []settingsField{
-			{"repo.scope repo.owners repo.forks repo.auto watch.owners watch.include_forks", func() { a.discoveryFields(&w.Owners, &w.IncludeForks) }},
-			{"repo.add repo.mode repo.follow repo.always repo.excluded overview.repoName repos[].name repos[].watch_mode", a.settingsWatchRepos},
-		}},
-		{id: "rules", title: "overview.which", fields: []settingsField{
-			{"repo.rules rule.ordered rule.add rule.preview rule.name rule.repos rule.authors rule.who rule.action routes", a.settingsRules},
-			{"repo.rules rule.people rule.addPerson rule.author people", a.peopleEditor},
-		}},
-		{id: "models", title: "overview.model", fields: []settingsField{
+		{id: "defaultModel", title: "overview.model", fields: []settingsField{
 			{"set.defaultModel field.model overview.modelOrPool", func() { a.modelField("settings.model", a.T("overview.modelOrPool"), &cfg.Model, "") }},
-			{"model.providers model.new model.name model.key model.url model.env model.protocol model.test model.fetch providers base_url api_key_env", func() { a.providersView() }},
-			{"model.pools model.newPool model.strategy model.overflow model.members pools", func() { a.poolsView() }},
-			{"model.individual model.concurrency models model.contextWindow model.maxOutput context_window max_output max_concurrency", func() { a.individualView() }},
 		}},
 		{id: "review", title: "overview.review", fields: []settingsField{
 			{"field.effort", func() { effortField(a, &cfg.Effort, "") }},
@@ -202,6 +194,12 @@ func (a *App) sections() []settingsSection {
 			}},
 		}},
 		{id: "schedule", title: "overview.when", fields: []settingsField{
+			{"repo.forks watch.include_forks", func() {
+				forks := bindSignal(a, &w.IncludeForks)
+				cuiChoice.Check(a.T("repo.forks"), forks).
+					Disabled(func() bool { a.watch(); return !a.snap.Status.Workbench }).
+					OnChange(func() { a.changeSetting(func() { w.IncludeForks = forks.Peek() }) })
+			}},
 			duration("set.interval watch.interval", &w.Interval, compactDuration(watch.Interval)),
 			duration("set.debounce watch.debounce", &w.Debounce, compactDuration(watch.Debounce)),
 			number("set.concurrent concurrency", &cfg.Concurrency, strconv.Itoa(defaults.Concurrency)),
@@ -221,6 +219,11 @@ func (a *App) sections() []settingsSection {
 			label("set.decision labels.needs_decision", &cfg.Labels.NeedsDecision),
 			label("set.reReview labels.re_review", &cfg.Labels.ReReview),
 			label("set.reviewer labels.reviewer", &cfg.Labels.Reviewer),
+		}},
+		{id: "models", title: "scope.providers", fields: []settingsField{
+			{"model.providers model.new model.name model.key model.url model.env model.protocol model.test model.fetch providers base_url api_key_env", func() { a.providersView() }},
+			{"model.pools model.newPool model.strategy model.overflow model.members pools", func() { a.poolsView() }},
+			{"model.individual model.concurrency models model.contextWindow model.maxOutput context_window max_output max_concurrency", func() { a.individualView() }},
 		}},
 		{id: "limits", title: "overview.limits", fields: []settingsField{
 			{"service.hourStarts watch.limits.per_hour", func() {
@@ -389,6 +392,7 @@ func (a *App) autoPostField() {
 			}).Disabled(func() bool { a.watch(); return !a.configReady() }).Tooltip(a.T("set.stopAutoHelp"))
 		})
 	})
+	a.scopeOverrides(true)
 }
 
 func (a *App) about() {
@@ -435,6 +439,7 @@ func (a *App) about() {
 func init() {
 	register(map[string]msg{
 		"set.searchHint":       {"试试模型、并发或语言，也可以清空搜索。", "Try model, concurrency or language, or clear the search.", "モデル、同時実行、言語を検索するか、検索を解除してください。"},
+		"set.surveyAuto":       {"按规模", "By size", "規模別"},
 		"set.surveyFirst":      {"调查首次提醒轮次", "First survey reminder (turn)", "調査の初回通知ターン"},
 		"set.surveySecond":     {"调查二次提醒轮次", "Second survey reminder (turn)", "調査の再通知ターン"},
 		"set.surveyMax":        {"调查轮数上限", "Maximum survey turns", "調査の最大ターン数"},
@@ -443,7 +448,7 @@ func init() {
 		"set.reviewerInterval": {"方向审查提醒间隔（轮）", "Reviewer interval (turns)", "方向別の通知間隔（ターン）"},
 		"set.reviewerInvalid":  {"首次提醒轮次和提醒间隔不能为负数。", "The first turn and interval must be nonnegative.", "初回通知と間隔には0以上の値を指定してください。"},
 
-		"set.turnsHint": {"调查受轮数上限约束；各审查方向独立计数，提醒后仍可使用工具且轮数不限。留空使用默认值。", "Survey stops at its turn limit; each reviewer gets recurring reminders with no turn limit. Leave fields blank for defaults.", "調査は最大ターン数で終了します。方向別レビューは定期的に通知し、ターン数を制限しません。空欄では既定値を使います。"},
+		"set.turnsHint": {"调查三项留空时按变更规模提醒，默认上限 20 轮。填写任一项即固定节奏。各审查方向独立提醒，不限轮次。", "Leave all three survey fields blank for reminders by change size and a 20-turn limit. Any positive value sets a fixed schedule. Reviewers have recurring reminders and no turn limit.", "調査の3項目を空欄にすると変更規模別に通知し、上限は20ターンです。正の値を指定すると通知のタイミングが固定されます。方向別レビューは定期通知のみで上限はありません。"},
 
 		"set.limitsDesc": {"进度条显示服务当前用量和生效中的上限。", "Bars show current usage and active limits.", "バーは現在の使用量と適用中の上限を示します。"},
 
@@ -487,14 +492,12 @@ func init() {
 		"set.debugRuns":    {"调试记录上限", "Debug run limit", "デバッグ記録の上限"},
 		"set.backend":      {"文件系统后端", "File system", "ファイルシステム"},
 		"set.autoHelp":     {"开启默认自动发布需确认。关闭后，未单独设置的 PR 只生成草稿。", "Enabling auto-publish by default requires confirmation. When off, reviews without overrides stay in drafts.", "既定の自動公開を有効にするには確認が必要です。オフにすると個別設定のないレビューは下書きになります。"},
-		"set.defaultScope": {"仅更改默认值，保留仓库和规则的单独设置。", "Changes the default and keeps repository and rule overrides.", "既定値のみ変更し、リポジトリやルールの個別設定は維持します。"},
-		"set.stopAutoHelp": {"立即关闭默认、仓库和规则中的所有自动发布。", "Immediately stop auto-publishing everywhere, including repository and rule overrides.", "既定値、リポジトリ、ルールの自動公開をすべて直ちに停止します。"},
+		"set.defaultScope": {"仅更改默认值，保留所有单独设置。", "Existing overrides are preserved.", "個別設定は維持されます。"},
+		"set.stopAutoHelp": {"立即关闭所有层级的自动发布，包括用户、组织、仓库和规则。", "Stop auto-publishing everywhere, including owner, repository and rule overrides.", "所有者、リポジトリ、ルールを含むすべての自動公開を直ちに停止します。"},
 		"set.stopAuto":     {"立即全部停用", "Stop all now", "今すぐ全停止"},
 		"set.configPath":   {"配置文件", "Configuration file", "設定ファイル"},
 		"set.logs":         {"打开日志目录", "Open logs", "ログを開く"},
 		"set.copy":         {"复制诊断信息", "Copy diagnostics", "診断情報をコピー"},
 		"set.setup":        {"启动引导", "Setup", "初期設定"},
-
-		"set.openAssistant": {"打开 Margo 助手", "Open Margo Assistant", "Margo アシスタントを開く"},
 	})
 }

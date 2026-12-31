@@ -1029,8 +1029,13 @@ func upsertFindingEntry(doc *PRDoc, entry store.PRFinding, updatedAtMs, reviewID
 		}
 		row.Finding = entry.Finding
 		row.Status = entry.Status
+		// A body-only mention of an existing thread keeps the original
+		// publishing draft as its recheck owner.
+		sameRoot := entry.CommentID > 0 && row.CommentID == entry.CommentID && row.PostedDraftID != ""
 		row.CommentID = entry.CommentID
-		row.PostedDraftID = entry.PostedDraftID
+		if !sameRoot {
+			row.PostedDraftID = entry.PostedDraftID
+		}
 		row.LastCheckedHead = entry.LastCheckedHead
 		if updatedAtMs > oldUpdated {
 			row.UpdatedAt = time.UnixMilli(updatedAtMs).UTC()

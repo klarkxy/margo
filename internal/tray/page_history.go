@@ -12,7 +12,6 @@ import (
 	"github.com/ELY-Open-Source/CrychicUI/layout"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
-	"github.com/klarkxy/margo/internal/assistant"
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/state"
 )
@@ -317,9 +316,6 @@ func (a *App) historyDetail(at *engine.AttemptView) {
 					repo, num := key.FullName(), key.Number
 					actionButton(a.T("history.openPR"), func() {
 						a.openPR(repo, num)
-					})
-					a.askButton(a.T("repo.askAssistant"), func() {
-						a.askAt(assistant.Focus{Area: "history", PR: attempt.PR, Attempt: attempt.ID, Head: attempt.Head}, a.T("guide.explain"))
 					})
 				}
 			})

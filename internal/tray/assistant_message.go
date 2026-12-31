@@ -35,7 +35,7 @@ func (a *App) renderChatMessage(msgID string) {
 	if initial.Role == "user" {
 		ui.Row().Key(msgID).Style(fillW, s.Justify(s.End)).Children(func() {
 			ui.Column().Style(s.MaxWidth(560), s.MinWidth(0), s.Padding(sp1, 0), s.Gap(sp1), s.Align(s.End)).Children(func() {
-				if initial.Context != nil && !a.assistant.drawer {
+				if initial.Context != nil {
 					muted(a.focusLabel(*initial.Context)).Style(fillW)
 				}
 				ui.Text(func() string {
