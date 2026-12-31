@@ -510,7 +510,7 @@ func TestQueueRechecksBoundedConcurrencyAndEarlyStopOnCoreRateLimit(t *testing.T
 				prNum*100, prNum*10, prNum*100+1, prNum*100, at, at)
 		case strings.HasPrefix(r.URL.Path, "/repos/o/r/pulls/"):
 			n := getPRCalls.Add(1)
-			if target := rateLimitOnGetPR.Load(); target > 0 && n == target {
+			if target := rateLimitOnGetPR.Load(); target > 0 && n >= target {
 				w.Header().Set("X-RateLimit-Remaining", "0")
 				w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(now.Add(10*time.Minute).Unix(), 10))
 				w.WriteHeader(http.StatusForbidden)
