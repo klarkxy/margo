@@ -90,12 +90,12 @@ const reasoningFirstFindingsFormat = `{
 const defaultPlanAssessment = `  "assessment": {
     "verdict": "needs-decision",
     "summary": "- Adds request validation.\n- The cancellation contract is unresolved.",
-    "direction": "Confirm which layer owns cleanup before merging."
+    "direction": "Which layer should own cleanup?"
   }`
 
 const reasoningFirstPlanAssessment = `  "assessment": {
     "summary": "- Adds request validation.\n- The cancellation contract is unresolved.",
-    "direction": "Confirm which layer owns cleanup before merging.",
+    "direction": "Which layer should own cleanup?",
     "verdict": "needs-decision"
   }`
 

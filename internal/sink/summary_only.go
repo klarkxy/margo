@@ -101,11 +101,8 @@ func decisionLead(direction string) (string, string) {
 		}
 		lower := strings.ToLower(s)
 		// Legacy drafts may describe the conflict instead of asking a question.
-		for _, term := range []string{"conflict", "violat", "contradict", "inconsistent with", "冲突", "违反", "矛盾", "違反", "不一致", "不符合", "反する", "反しています"} {
-			if strings.Contains(lower, term) {
-				conflict = i
-				break
-			}
+		if conflict < 0 && legacyConflict(lower) {
+			conflict = i
 		}
 		if strings.HasSuffix(s, "か。") || strings.HasSuffix(s, "?") || strings.HasSuffix(s, "？") || strings.HasPrefix(lower, "confirm ") || strings.HasPrefix(s, "请确认") || strings.HasSuffix(s, "確認してください。") {
 			return s, strings.TrimSpace(strings.Join(append(lines[:i], lines[i+1:]...), "\n"))
@@ -116,4 +113,17 @@ func decisionLead(direction string) (string, string) {
 		return lead, strings.TrimSpace(strings.Join(append(lines[:conflict], lines[conflict+1:]...), "\n"))
 	}
 	return "", direction
+}
+func legacyConflict(text string) bool {
+	for _, negative := range []string{"no conflict", "does not conflict", "does not violate", "already fixed", "already fixes", "已修复", "无冲突", "不违反", "矛盾しない"} {
+		if strings.Contains(text, negative) {
+			return false
+		}
+	}
+	for _, term := range []string{"conflict", "violat", "contradict", "inconsistent with", "冲突", "违反", "矛盾", "違反", "不一致", "不符合", "反する", "反しています"} {
+		if strings.Contains(text, term) {
+			return true
+		}
+	}
+	return false
 }

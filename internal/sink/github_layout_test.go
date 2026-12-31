@@ -214,3 +214,13 @@ func TestDecisionLeadLocales(t *testing.T) {
 		}
 	}
 }
+func TestLegacyDecisionIsNotOverwrittenByLaterBackground(t *testing.T) {
+	const question = "The change conflicts with the repository requirement."
+	const background = "The previous review noted defaults inconsistent with policy, which this change already fixes."
+	if lead, rest := decisionLead(question + "\n" + background); lead != question || rest != background {
+		t.Fatalf("lead %q, rest %q", lead, rest)
+	}
+	if lead, _ := decisionLead("There is no conflict with this rule."); lead != "" {
+		t.Fatal(lead)
+	}
+}
