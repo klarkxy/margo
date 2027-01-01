@@ -136,10 +136,13 @@ func TestPRCacheRetryUsesVisibleAttemptsUntilSuccess(t *testing.T) {
 	tt := openTester(t, a.View, 1180, 760, ui.TesterOptions{})
 	fallback := a.T("prcache.loaded") + " · " + a.Tf("prcache.hit", "0.0%")
 	framesUntil(t, tt, func() bool {
-		return tt.HasText(fallback) && a.prs.detail.cache.entries[""].failed
+		return a.prs.detail != nil && a.prs.detail.cache.entries[""] != nil && a.prs.detail.cache.entries[""].failed && !a.prs.detail.loading
 	})
 	syncFrame(a, tt)
-	click(t, tt, fallback)
+	click(t, tt, a.T("pr.usage"))
+	if !tt.HasText(fallback) {
+		t.Fatal("missing fallback summary")
+	}
 	if !tt.HasText(a.Tf("prcache.coverage", 2, 2)) {
 		t.Fatal("fallback lost the visible attempt count")
 	}
@@ -206,9 +209,13 @@ func checkPRCacheDisclosure(t *testing.T, dir, name, lang string, w, h float32, 
 	total := a.T("prcache.total") + " · " + a.Tf("prcache.hit", "90.3%")
 	coverage := a.Tf("prcache.coverage", 37, 43)
 	framesUntil(t, tt, func() bool {
-		return tt.HasText(total) && tt.HasText(a.Tf("prcache.hit", "85.0%"))
+		return a.prs.detail != nil && !a.prs.detail.loading && a.prs.detail.cache.entries[""].ready()
 	})
-	if f.called("cache "+ats[0].ID) || tt.HasText(coverage) || !tt.HasText(a.Tf("prcache.hit", "—")) {
+	if tt.HasText(total) || tt.HasText(a.Tf("prcache.hit", "85.0%")) {
+		t.Fatal("usage or attempt details visible before expansion")
+	}
+	click(t, tt, a.T("pr.timeline"))
+	if f.called("cache "+ats[0].ID) || tt.HasText(coverage) || !tt.HasText(a.Tf("prcache.hit", "85.0%")) || !tt.HasText(a.Tf("prcache.hit", "—")) {
 		t.Fatal("collapsed rows fetched details or misreported missing input")
 	}
 	shot := func(suffix string) {
@@ -217,8 +224,8 @@ func checkPRCacheDisclosure(t *testing.T, dir, name, lang string, w, h float32, 
 		}
 	}
 	shot("")
-	click(t, tt, total)
-	if !tt.HasText(coverage) || !tt.HasText(a.Tf("prcache.misses", "194,000", "36,000")) {
+	click(t, tt, a.T("pr.usage"))
+	if !tt.HasText(total) || !tt.HasText(coverage) || !tt.HasText(a.Tf("prcache.misses", "194,000", "36,000")) {
 		t.Fatalf("missing PR coverage or misses: %v", tt.Texts())
 	}
 	var row string
@@ -303,6 +310,7 @@ func TestPRCacheRefreshClearsUnsupportedAndSameLoginCaseFold(t *testing.T) {
 	a.snap.AuthLoaded = true
 	a.snap.Auth.VerifiedLogin = strings.ToUpper(a.identity())
 	syncFrame(a, tt)
+	click(t, tt, a.T("pr.timeline"))
 	click(t, tt, a.T("common.refresh"))
 	framesUntil(t, tt, func() bool {
 		return a.prs.detail != nil && !a.prs.detail.cache.unsupported && a.prs.detail.cache.entries[""].ready()

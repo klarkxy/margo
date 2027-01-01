@@ -218,6 +218,7 @@ type prHeaderKey struct {
 	publishing       bool
 	hasRequest       bool
 	requestID        string
+	model            string
 	runningID        string
 	runningTokens    int64
 	lastID           string
@@ -368,6 +369,7 @@ func (a *App) headerKey(st prDetailState) prHeaderKey {
 		k.failureID = fail.ID
 		k.modelFail = modelFailure(fail)
 	}
+	k.model = a.detailModel(it)
 	k.isTimeout = isTimeout(it)
 	k.statusLabel, k.statusTone = a.itemStatusChip(it)
 	if it.Kind == kindDone && it.Draft != nil && it.Draft.Status == store.DraftPosted {
@@ -583,6 +585,7 @@ func (a *App) liveKey(st prDetailState) prLiveKey {
 		h.writeUint64(uint64(w.Turn))
 		h.writeString(w.Model)
 		h.writeString(w.HomeModel)
+		h.writeString(w.Handoff)
 		h.writeString(w.Error)
 		h.writeString(w.LastActivity)
 		h.writeUint64(uint64(len(w.ActiveTools)))
@@ -716,9 +719,17 @@ func (a *App) prDetail(key string) {
 			}
 			return s.Padding(sp5, pad)
 		})).Children(func() {
-			ui.DynamicOn(func() prHeaderKey {
+			// Keep an open menu across asynchronous draft and history updates.
+			menu := ui.NewSignal(false)
+			ui.Watch(func() *prDetails { return stateMemo.Get().detail }, func(d, prev *prDetails) {
+				if d != prev {
+					menu.Set(false)
+				}
+			})
+			header := ui.NewMemoFunc(func() prHeaderKey {
 				return a.headerKey(stateMemo.Get())
-			}, func(k prHeaderKey) {
+			}, func(x, y prHeaderKey) bool { return x == y })
+			ui.DynamicOn(header.Get, func(k prHeaderKey) {
 				if !k.ok {
 					return
 				}
@@ -739,8 +750,8 @@ func (a *App) prDetail(key string) {
 				if it.View.Head != "" {
 					ref += " · " + shortHead(it.View.Head)
 				}
-				if it.View.Dispatch == nil && !st.removed {
-					ref += " · " + a.dispatchSummaryText(it)
+				if k.model != "" {
+					ref += " · " + k.model
 				}
 				muted(ref).Style(fillW).Selectable()
 				if st.removed {
@@ -763,9 +774,10 @@ func (a *App) prDetail(key string) {
 				}
 				a.publicationStatus(it, d)
 				a.reviewGuidance(it, d)
-				a.prActions(it, d)
-				a.prDispatchSummary(it)
-				a.prCacheSummary(it, d)
+				if dv := it.View.Dispatch; dv != nil && (dv.Error != "" || dv.WaitReason == engine.WaitReasonModelResolveError) && !strings.Contains(k.statusText, a.T("why.model_resolve_error")) {
+					ui.Text(a.T("why.model_resolve_error")).Style(fillW, s.TextColor(colDangerInk))
+				}
+				a.prActions(it, d, menu)
 				a.showReceipt(it)
 			})
 
@@ -804,6 +816,19 @@ func (a *App) prDetail(key string) {
 				a.conclusion(st.detail, st.it)
 			})
 
+			ui.DynamicOn(header.Get, func(k prHeaderKey) {
+				if !k.ok || k.removed || k.detail == nil {
+					return
+				}
+				it, d := stateMemo.Peek().it, k.detail
+				if it.View.Dispatch != nil {
+					a.collapsible("dispatch", a.T("pr.dispatch"), d.expanded("dispatch"), func() {
+						a.prDispatchSummary(it)
+					})
+				}
+				a.prCacheSummary(it, d)
+			})
+
 			ui.DynamicOn(func() prTimelineKey {
 				return a.timelineKey(stateMemo.Get())
 			}, func(k prTimelineKey) {
@@ -814,7 +839,13 @@ func (a *App) prDetail(key string) {
 				if !st.ok || st.removed || st.detail == nil {
 					return
 				}
-				a.timeline(st.detail, st.it)
+				d := st.detail
+				if d.timelineErr != nil {
+					ui.Text(firstLine(errText(d.timelineErr))).Style(fillW, s.TextColor(colDangerInk))
+				}
+				a.collapsible("timeline", a.T("pr.timeline"), d.expanded("timeline"), func() {
+					a.timeline(d, st.it)
+				})
 			})
 		})
 	}).Key("detail-" + key).Style(fillStyle)
@@ -827,7 +858,6 @@ func (a *App) liveReview(it PRItem, d *prDetails) {
 	}
 	workers := a.attemptWorkers(it.Key, at.ID)
 	plan := a.attemptPlan(it.Key, at.ID)
-	var tokens int64
 	active, waiting := 0, 0
 	for _, w := range workers {
 		switch {
@@ -836,13 +866,6 @@ func (a *App) liveReview(it PRItem, d *prDetails) {
 		case !w.State.Terminal():
 			active++
 		}
-		if w.Usage != nil {
-			tokens += int64(w.Usage.Total())
-		}
-	}
-	// The service evicts finished workers. Only the attempt has cumulative usage.
-	if at.Usage != nil && at.Usage.Total() > 0 {
-		tokens = at.Usage.Total()
 	}
 	now := a.nowTime()
 	ui.Row().Style(fillW, s.Wrap(true), s.Align(s.Center), s.Gap(sp3), s.Margin(sp3, 0, sp1, 0)).Children(func() {
@@ -866,11 +889,15 @@ func (a *App) liveReview(it PRItem, d *prDetails) {
 				}
 			}
 		}
-		if tokens > 0 {
-			muted(a.Tf("pr.liveTokens", fmtTokens(tokens))).Tooltip(a.T("pr.liveUsage"))
-		}
 	})
 	a.directionProgress(at.Stage)
+	// A handoff belongs to a worker, not the whole review. Report each
+	// observed outcome once, without treating a retry or model switch as proof.
+	for _, outcome := range []string{"restarted", "compacted", "resumed"} {
+		if slices.ContainsFunc(workers, func(w review.LiveWorker) bool { return w.Handoff == outcome }) {
+			ui.Text(a.T("pr.handoff." + outcome)).Style(fillW)
+		}
+	}
 	if a.snap.LiveErr != nil {
 		muted(a.T("pr.liveUnavailable")).Style(fillW, s.TextColor(s.Palette.Warning))
 		return
@@ -886,7 +913,10 @@ func (a *App) liveReview(it PRItem, d *prDetails) {
 		muted(a.T("stream.planning")).Style(fillW)
 		return
 	}
-	a.directionRows(d, at.ID, plan, workers, true)
+	key := "directions-" + at.ID
+	a.collapsible(key, a.T("pr.directionDetails"), d.expanded(key), func() {
+		a.directionRows(d, at.ID, plan, workers, true)
+	})
 }
 
 func (a *App) conclusion(d *prDetails, it PRItem) {
@@ -1012,7 +1042,7 @@ func renderMD(text string) {
 }
 
 func (a *App) timeline(d *prDetails, it PRItem) {
-	sectionTitle(a.T("pr.timeline"), func() {
+	ui.Row().Style(fillW).Children(func() {
 		ui.Spacer()
 		actionButton(a.T("common.refresh"), func() {
 			// Re-probe the cache endpoint on explicit refresh in case a
@@ -1030,39 +1060,38 @@ func (a *App) timeline(d *prDetails, it PRItem) {
 			return d.loading || !a.snap.Online
 		})
 	})
-	if d.timelineErr != nil {
-		ui.Text(firstLine(errText(d.timelineErr))).Style(fillW, s.TextColor(colDangerInk))
-	}
 	if len(d.timeline.Events) == 0 && len(d.timeline.Dispatch) == 0 && !d.loading && d.timelineErr == nil {
 		muted(a.T("pr.noEvents"))
 	}
+	var previous string
 	for i := len(d.timeline.Dispatch) - 1; i >= 0; i-- {
 		dev := d.timeline.Dispatch[i]
-		ui.Column().Key("disp-"+strconv.Itoa(i)).Style(fillW, s.Padding(sp1, 0), s.Gap(sp1),
-			s.BorderWidth(1, 0, 0, 0), s.BorderColor(colDivider)).Children(func() {
-			reasonText := dev.WaitReason
-			if reasonText == "" {
-				reasonText = dev.Reason
+		reasonText := dev.WaitReason
+		if reasonText == "" {
+			reasonText = dev.Reason
+		}
+		line := a.T("dispatch.event")
+		for _, r := range append([]string{reasonText}, dev.ExtraReasons...) {
+			if r != "" && !(r == engine.WaitReasonReady && dev.ActiveModel != "") {
+				line += " · " + a.dispatchReason(r)
 			}
-			line := a.fmtClock(dev.At) + "  " + a.T("dispatch.event")
-			for _, r := range append([]string{reasonText}, dev.ExtraReasons...) {
-				if r != "" && !(r == engine.WaitReasonReady && dev.ActiveModel != "") {
-					line += " · " + a.dispatchReason(r)
-				}
-			}
-			if dev.Selection != "" {
-				line += " · " + a.Tf("dispatch.target", dev.Selection)
-			}
-			if dev.ActiveModel != "" {
-				line += " · " + a.Tf("dispatch.active", dev.ActiveModel)
-			} else if dev.PreferredModel != "" {
-				line += " · " + a.Tf("dispatch.preferred", dev.PreferredModel)
-			}
-			if !dev.RecheckAt.IsZero() {
-				line += " · " + a.Tf("dispatch.recheck", breakerTime(dev.RecheckAt))
-			}
-			muted(line).Style(fillW).Selectable()
-		})
+		}
+		if dev.Selection != "" && dev.Selection != fallback(dev.ActiveModel, dev.PreferredModel) {
+			line += " · " + a.Tf("dispatch.target", dev.Selection)
+		}
+		if dev.ActiveModel != "" {
+			line += " · " + a.Tf("dispatch.active", dev.ActiveModel)
+		} else if dev.PreferredModel != "" {
+			line += " · " + a.Tf("dispatch.preferred", dev.PreferredModel)
+		}
+		if !dev.RecheckAt.IsZero() {
+			line += " · " + a.Tf("dispatch.recheck", breakerTime(dev.RecheckAt))
+		}
+		if line == previous {
+			continue
+		}
+		previous = line
+		muted(a.fmtClock(dev.At)+"  "+line).Style(fillW, s.Padding(sp1, 0)).Selectable()
 	}
 	for i, ev := range d.timeline.Events {
 		e := ev
@@ -1215,6 +1244,32 @@ func (a *App) dispatchHealthLabel(health string) string {
 	return a.T("common.unknown")
 }
 
+func (a *App) detailModel(it PRItem) string {
+	short := func(key, route string) string {
+		return a.Tf(key, fallback(route[strings.LastIndexByte(route, '/')+1:], route))
+	}
+	dv := it.View.Dispatch
+	if dv != nil && dv.ActiveModel != "" {
+		return short("dispatch.active", dv.ActiveModel)
+	}
+	if at := it.View.Running; at != nil && at.Model != "" {
+		if strings.HasPrefix(at.Model, "@") {
+			return short("dispatch.target", at.Model)
+		}
+		return short("dispatch.active", at.Model)
+	}
+	if it.Kind == kindQueued && dv != nil && dv.PreferredModel != "" {
+		return short("dispatch.preferred", dv.PreferredModel)
+	}
+	if last := it.View.Last; last != nil && last.Model != "" {
+		return short("dispatch.historyModel", last.Model)
+	}
+	if dv != nil && dv.Selection != "" {
+		return short("dispatch.target", dv.Selection)
+	}
+	return ""
+}
+
 func (a *App) dispatchSummaryText(it PRItem) string {
 	dv := it.View.Dispatch
 	var parts []string
@@ -1272,9 +1327,6 @@ func (a *App) prDispatchSummary(it PRItem) {
 		if len(reasons) > 0 {
 			ui.Text(strings.Join(reasons, " · ")).Style(fillW).Selectable()
 		}
-		if dv.Error != "" && dv.WaitReason != engine.WaitReasonModelResolveError {
-			ui.Text(a.T("why.model_resolve_error")).Style(fillW, s.TextColor(colDangerInk))
-		}
 		if len(dv.Candidates) > 0 {
 			muted(a.globalCapacityText()).Style(fillW).Selectable()
 		} else if dv.Selection != "" && dv.Error == "" && a.prs.detail != nil && !a.prs.detail.dispatchLoading {
@@ -1317,17 +1369,23 @@ func init() {
 
 func init() {
 	register(map[string]msg{
-		"pr.timeline":   {"时间线", "Timeline", "タイムライン"},
-		"pr.noEvents":   {"暂无审查记录", "No review history", "レビュー履歴なし"},
-		"pr.next":       {"下次检查", "Next check", "次回確認"},
-		"pr.conclusion": {"审查结论", "Review", "レビュー結果"},
-		"pr.older":      {"查看历史版本", "View previous revision", "過去の版を表示"},
-		"pr.partial":    {"审查覆盖不完整", "Incomplete review coverage", "レビュー範囲が不完全です"},
-		"pr.clear":      {"没有审查意见", "No findings", "指摘なし"},
-		"pr.include":    {"发布这条意见", "Include in review", "この指摘を含める"},
-		"pr.logs":       {"打开日志目录", "Open log folder", "ログフォルダーを開く"},
-		"pr.live":       {"实时进度", "Live progress", "進捗"},
-		"pr.progress":   {"执行中 %d，等待中 %d", "%d active, %d waiting", "実行中 %d、待機中 %d"},
+		"pr.dispatch":          {"模型调度与并发", "Model routing and capacity", "モデルの割り当てと同時実行数"},
+		"pr.usage":             {"用量与缓存", "Usage and cache", "使用量とキャッシュ"},
+		"pr.directionDetails":  {"审查方向详情", "Review direction details", "レビュー観点の詳細"},
+		"pr.handoff.resumed":   {"换模型后，任务从断点继续。", "A task resumed from a checkpoint after switching models.", "モデル切り替え後、タスクを中断地点から再開しました。"},
+		"pr.handoff.compacted": {"换模型后，任务仅恢复了部分上下文。", "A task restored only part of its context after switching models.", "モデル切り替え後、タスクのコンテキストを一部だけ復元しました。"},
+		"pr.handoff.restarted": {"新模型不兼容，任务从当前步骤重新开始。", "The new model was incompatible. A task restarted its current step.", "新しいモデルに互換性がないため、タスクの現在のステップをやり直しています。"},
+		"pr.timeline":          {"时间线", "Timeline", "タイムライン"},
+		"pr.noEvents":          {"暂无审查记录", "No review history", "レビュー履歴なし"},
+		"pr.next":              {"下次检查", "Next check", "次回確認"},
+		"pr.conclusion":        {"审查结论", "Review", "レビュー結果"},
+		"pr.older":             {"查看历史版本", "View previous revision", "過去の版を表示"},
+		"pr.partial":           {"审查覆盖不完整", "Incomplete review coverage", "レビュー範囲が不完全です"},
+		"pr.clear":             {"没有审查意见", "No findings", "指摘なし"},
+		"pr.include":           {"发布这条意见", "Include in review", "この指摘を含める"},
+		"pr.logs":              {"打开日志目录", "Open log folder", "ログフォルダーを開く"},
+		"pr.live":              {"实时进度", "Live progress", "進捗"},
+		"pr.progress":          {"执行中 %d，等待中 %d", "%d active, %d waiting", "実行中 %d、待機中 %d"},
 
 		"pr.activeCount":     {"执行中 %d", "%d active", "実行中 %d"},
 		"pr.waitingCount":    {"等待中 %d", "%d waiting", "待機中 %d"},

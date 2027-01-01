@@ -221,7 +221,33 @@ func (a *App) prCacheSummary(it PRItem, d *prDetails) {
 	} else if (entry != nil && entry.loading) || (entry == nil && d.loading && v.Attempts == 0) {
 		label = a.Tf("prcache.hit", a.T("common.loading"))
 	}
-	a.cacheDisclosure("pr-cache", label, extra, d.expanded("pr-cache"), func() {
+	a.collapsible("pr-cache", a.T("pr.usage"), d.expanded("pr-cache"), func() {
+		muted(label + " " + extra).Style(fillW).Selectable()
+		if it.View.Running != nil {
+			ui.DynamicOn(func() int64 {
+				a.watch()
+				current, ok := a.selectedPR()
+				at := current.View.Running
+				if !ok || a.prs.detail != d || at == nil || at.ID != it.View.Running.ID {
+					return 0
+				}
+				// Only the attempt includes workers evicted from the live snapshot.
+				if at.Usage != nil && at.Usage.Total() > 0 {
+					return at.Usage.Total()
+				}
+				var tokens int64
+				for _, w := range a.attemptWorkers(current.Key, at.ID) {
+					if w.Usage != nil {
+						tokens += int64(w.Usage.Total())
+					}
+				}
+				return tokens
+			}, func(tokens int64) {
+				if tokens > 0 {
+					muted(a.Tf("pr.liveTokens", fmtTokens(tokens))).Tooltip(a.T("pr.liveUsage"))
+				}
+			})
+		}
 		if v.Attempts > 0 {
 			muted(a.Tf("prcache.coverage", v.Reported, v.Attempts)).Style(fillW).Tooltip(a.T("usage.definition"))
 		}

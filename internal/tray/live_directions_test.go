@@ -47,11 +47,31 @@ func showManyDirections(a *App) {
 	}
 }
 
+func TestLiveHandoffRequiresExplicitWorkerState(t *testing.T) {
+	a, tt := newWindow(t, sampleClient())
+	showManyDirections(a)
+	a.snap.Live.Workers[0].HomeModel = "provider/previous"
+	a.snap.Live.Workers[0].Retry = 1
+	for _, outcome := range []string{"", "resumed", "compacted", "restarted", "unknown", ""} {
+		a.snap.Live.Workers[0].Handoff = outcome
+		syncFrame(a, tt)
+		if tt.HasText(a.snap.Live.PRs[0].Directions[1].Label) || !tt.HasText(a.stage("directions 9/11")) {
+			t.Fatalf("handoff %q changed visible progress: %v", outcome, tt.Texts())
+		}
+		for _, key := range []string{"resumed", "compacted", "restarted"} {
+			if tt.HasText(a.T("pr.handoff."+key)) != (outcome == key) {
+				t.Fatalf("handoff %q, incorrect %q notice: %v", outcome, key, tt.Texts())
+			}
+		}
+	}
+}
+
 func TestLiveDirectionsStayReadableOnRefresh(t *testing.T) {
 	a, tt := newWindow(t, sampleClient())
 	showManyDirections(a)
 	syncFrame(a, tt)
 	plan := a.snap.Live.PRs[0].Directions
+	click(t, tt, a.T("pr.directionDetails"))
 	finished := a.Tf("stream.finished", 9)
 	if !tt.HasText(finished) || tt.HasText(plan[0].Label) || tt.HasText(a.T("stream.view")) || tt.HasText("example/review") || tt.HasText(a.Tf("pr.progress", 2, 0)) {
 		t.Fatal(tt.Texts())
@@ -90,6 +110,7 @@ func TestLiveDirectionLegacyCompletion(t *testing.T) {
 	showManyDirections(a)
 	d := &a.snap.Live.PRs[0].Directions[1]
 	syncFrame(a, tt)
+	click(t, tt, a.T("pr.directionDetails"))
 	click(t, tt, d.Label)
 	// The worker can finish one refresh before the direction does.
 	a.snap.Live.Workers[0].State = review.WorkerDone
@@ -133,6 +154,8 @@ func TestLiveDirectionEarlierSnapshot(t *testing.T) {
 		live.PRs[0].Directions[i].PassID = 2
 	}
 	live.Workers[0].PassID, live.Workers[1].PassID = 1, 2
+	syncFrame(a, tt)
+	click(t, tt, a.T("pr.directionDetails"))
 	for _, state := range []review.WorkerState{review.WorkerRunning, review.WorkerQueued} {
 		live.Workers[0].State = state
 		syncFrame(a, tt)
@@ -195,6 +218,7 @@ func TestLiveDirectionFollowsQueuedRowAcrossGroups(t *testing.T) {
 	}
 	plan[0].PassID = 1
 	syncFrame(a, tt)
+	click(t, tt, a.T("pr.directionDetails"))
 	click(t, tt, a.Tf("stream.queued", 4))
 	click(t, tt, plan[0].Label)
 	if !tt.HasText(plan[0].Focus) {
@@ -280,6 +304,7 @@ func TestLiveDirectionKeepsOpenReplayOnFailover(t *testing.T) {
 			d.PassID, old.PassID = 1, 1
 		}
 		syncFrame(a, tt)
+		click(t, tt, a.T("pr.directionDetails"))
 		click(t, tt, d.Label)
 		next := *old
 		next.ID, next.Model, next.State, next.Error = "second", "example/second", review.WorkerRunning, ""
@@ -396,6 +421,7 @@ func TestLiveDirectionExpiredLegacyReplayDoesNotHijackReusedID(t *testing.T) {
 		StartedAt: time.Unix(100, 0),
 	}}
 	syncFrame(a, tt)
+	click(t, tt, a.T("pr.directionDetails"))
 	click(t, tt, "Old direction")
 	if a.prs.detail == nil || a.prs.detail.liveReplay == "" {
 		t.Fatal("expected standalone legacy replay to be selected")
@@ -455,6 +481,10 @@ func TestWorkbenchShotsLiveProgress(t *testing.T) {
 				}
 				writePNG(t, filepath.Join(dir, fmt.Sprintf("live-%.0f-%s.png", dim[0], name)), tt)
 			}
+			a.snap.Live.Workers[0].Handoff = "resumed"
+			syncFrame(a, tt)
+			shot("handoff")
+			click(t, tt, a.T("pr.directionDetails"))
 			shot("active")
 			click(t, tt, a.snap.Live.PRs[0].Directions[1].Label)
 			if !tt.HasText(a.snap.Live.PRs[0].Directions[1].Focus) {

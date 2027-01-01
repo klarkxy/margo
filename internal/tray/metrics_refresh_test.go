@@ -126,6 +126,7 @@ func TestLiveRefreshRejectsStaleWorkersAndRecovers(t *testing.T) {
 	a.openPR("example/core", 414)
 	syncFrame(a, tt)
 	refresh()
+	click(t, tt, a.T("pr.directionDetails"))
 	if !tt.HasText(a.Tf("pr.progress", 1, 1)) || !tt.HasText("read_file") || tt.HasText("Unrelated job") || !tt.HasText("HTTP 429") {
 		t.Fatalf("live worker status: %v", tt.Texts())
 	}
@@ -276,6 +277,7 @@ func TestLivePollDuringFrameAndOnExit(t *testing.T) {
 	}
 	click(t, tt, a.T("common.refresh"))
 	a.Wake = nil
+	click(t, tt, a.T("pr.directionDetails"))
 	if !polled || !a.last.LiveLoaded || !tt.HasText("read_file") {
 		t.Fatal("mid-frame refresh lost the running review")
 	}

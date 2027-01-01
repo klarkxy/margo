@@ -74,6 +74,7 @@ func TestGuidedRetryBranches(t *testing.T) {
 	if a.cfg.dirty() || a.cfg.base.Routes[0].Timeout != "15m" || a.cfg.base.Repos[0].Timeout != "20m" || !f.called("save config") {
 		t.Fatal("rule not applied")
 	}
+	click(t, tt, a.T("common.more"))
 	click(t, tt, a.T("trial.effective"))
 	v = waitTrial(t, a, tt)
 	if v.mode != trialInspect || settingOf(v.effects[0].Before, "timeout").Value != "15m0s" {

@@ -72,6 +72,8 @@ func TestWorkbenchShotsDispatch(t *testing.T) {
 				d.timeline.Dispatch = []engine.DispatchEvent{{At: time.Now(), Selection: "@regular", PreferredModel: "provider/model-b", WaitReason: engine.WaitReasonModelPRCapacity}}
 				d.timelineRev++
 				shot("pr")
+				click(t, tt, a.T("pr.dispatch"))
+				shot("expanded")
 				click(t, tt, a.T("service.details"))
 				settleFrames(tt)
 				click(t, tt, a.T("dispatch.models"))
@@ -93,6 +95,7 @@ func TestWorkbenchShotsDispatch(t *testing.T) {
 				shot("active")
 				a.openPR("example/archive", 8)
 				syncFrame(a, tt)
+				click(t, tt, a.T("pr.dispatch"))
 				framesUntil(t, tt, func() bool {
 					d := a.prs.detail
 					return d != nil && !d.loading && d.fullDispatch != nil && tt.HasText(a.capacityText(1, 15, 1, 0, 0))

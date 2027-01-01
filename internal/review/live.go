@@ -63,6 +63,7 @@ type LiveWorker struct {
 	HomeModel    string      `json:"home_model,omitempty"`
 	Model        string      `json:"model,omitempty"`
 	Spilled      bool        `json:"spilled,omitempty"`
+	Handoff      string      `json:"handoff,omitempty"`
 	Turn         int         `json:"turn,omitempty"`
 	Retry        int         `json:"retry,omitempty"`
 	MaxRetries   int         `json:"max_retries,omitempty"`
@@ -320,6 +321,7 @@ func (h *LiveWorkerHandle) SlotAcquired(model string, spilled bool) {
 	if model != "" {
 		rec.meta.Model = model
 	}
+	rec.meta.Handoff = ""
 	rec.meta.Spilled = spilled
 	rec.meta.SlotAt = now
 	rec.meta.UpdatedAt = now
@@ -413,6 +415,9 @@ func (h *LiveWorkerHandle) OnAgentEvent(ev agent.LiveEvent) {
 	}
 	metaChanged := false
 	switch ev.Kind {
+	case agent.LiveEventHandoff:
+		rec.meta.Handoff = ev.Text
+		metaChanged = true
 	case agent.LiveEventTurnStart:
 		if rec.meta.State != WorkerThinking {
 			rec.meta.State = WorkerThinking

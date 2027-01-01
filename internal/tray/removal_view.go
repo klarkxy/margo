@@ -118,39 +118,13 @@ func (a *App) removedDetail(item PRItem) {
 			})
 		}
 		ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Center)).Children(func() {
-			a.removalAction(item)
+			primaryButton(a.T("remove.restore"), func() {
+				a.askRemoval([]PRItem{item}, true)
+			}).Disabled(func() bool {
+				a.watch()
+				return !a.canRemove()
+			})
 		})
-	})
-}
-
-func (a *App) removalAction(item PRItem) {
-	if a.snap.isRemoved(item) {
-		primaryButton(a.T("remove.restore"), func() {
-			a.askRemoval([]PRItem{item}, true)
-		}).Disabled(func() bool {
-			a.watch()
-			return !a.canRemove()
-		})
-		return
-	}
-	size := ui.Current().Size()
-	narrow := func() bool {
-		a.watch()
-		w := size.Get().Width
-		return w-navWidth(w)-a.prs.split < 420
-	}
-	disabled := func() bool {
-		a.watch()
-		return !a.canRemove()
-	}
-	ui.Show(narrow, func() {
-		plainIcon(a.T("remove.action"), "trash-2", func() {
-			a.askRemoval([]PRItem{item}, false)
-		}).Disabled(disabled).Tooltip(a.T("remove.hint"))
-	}, func() {
-		ghostButton(a.T("remove.action"), func() {
-			a.askRemoval([]PRItem{item}, false)
-		}).Disabled(disabled).Tooltip(a.T("remove.hint"))
 	})
 }
 

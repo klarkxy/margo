@@ -372,6 +372,7 @@ func TestAccountSwitchWithQueuedReview(t *testing.T) {
 	syncFrame(a, tt)
 	refreshIdentity(t, a)
 	syncFrame(a, tt)
+	click(t, tt, a.T("pr.directionDetails"))
 	running, ok := a.selectedPR()
 	if !ok || !tt.HasText("read_file") || !a.hints.live {
 		t.Fatal("missing original review")

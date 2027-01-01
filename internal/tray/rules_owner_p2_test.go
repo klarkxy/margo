@@ -81,6 +81,7 @@ func TestRuleTrialSourceOpensAuthor(t *testing.T) {
 
 func TestPRSourceOpensMatchedRule(t *testing.T) {
 	a, tt := newWindow(t, sampleGuidedClient())
+	click(t, tt, a.T("common.more"))
 	click(t, tt, a.T("trial.effective"))
 	trial := waitTrial(t, a, tt)
 	click(t, tt, a.T("trial.sources"))
@@ -155,6 +156,7 @@ func TestRuleTrialOwnerTimeout(t *testing.T) {
 	f.config.Config.Repos[0].Timeout = ""
 	f.config.Config.Owners = []store.OwnerConfig{{Name: "acme", Timeout: "17m"}}
 	a, tt := newWindow(t, f)
+	click(t, tt, a.T("common.more"))
 	click(t, tt, a.T("trial.effective"))
 	trial := waitTrial(t, a, tt)
 	if trial.repoBase != "17m" {
