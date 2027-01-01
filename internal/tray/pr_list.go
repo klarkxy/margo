@@ -614,6 +614,7 @@ func init() {
 		"why.access_blocked":         {"检查仓库访问权限", "Check repository permissions", "リポジトリの権限を確認"},
 		"why.draft_pr":               {"草稿 PR", "Draft PR", "下書き PR"},
 		"why.not_watched":            {"未监控", "Not monitored", "監視対象外"},
+		"why.failed":                 {"审查失败", "Review failed", "レビュー失敗"},
 		"why.retry_backoff":          {"等待重试", "Waiting to retry", "再試行待ち"},
 		"why.already_reviewed":       {"已审查当前版本", "Current revision reviewed", "現在のリビジョンをレビュー済み"},
 		"why.ready":                  {"等待空闲名额", "Waiting for a slot", "空き待ち"},

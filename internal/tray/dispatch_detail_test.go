@@ -12,6 +12,7 @@ import (
 
 func TestDispatchTranslationsAndWaitReasonsAllThreeLanguages(t *testing.T) {
 	keys := []string{
+		"why.failed",
 		"why.model_pr_capacity",
 		"why.model_worker_capacity",
 		"why.global_pr_capacity",

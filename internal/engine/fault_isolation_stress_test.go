@@ -196,6 +196,41 @@ func TestF01AllFaultModesIsolatedToA(t *testing.T) {
 	}
 }
 
+// Hold a real worker alongside each simulated attempt, including cancellations.
+type stressExecutor struct {
+	*fakeExecutor
+	pool *review.WorkerPool
+	t    *testing.T
+}
+
+func (x stressExecutor) Run(ctx context.Context, cfg store.Config, a Attempt, progress func(Progress)) ExecResult {
+	models := []string{"p1/model-a", "p2/model-b"}
+	idx := 0
+	if a.PR.Owner == "b" {
+		idx = 1
+	}
+	release := x.pool.TryAcquire(models[idx])
+	if release == nil {
+		x.t.Errorf("worker unavailable for %s", a.ID)
+	} else {
+		defer release()
+	}
+	check := func() {
+		used, reserved, limit, live := x.pool.EndpointCapacities(models)
+		if used+reserved > limit || live[idx].WorkerInUse == 0 {
+			x.t.Errorf("attempt %s: used=%d reserved=%d limit=%d live=%+v", a.ID, used, reserved, limit, live)
+		}
+		for _, ep := range live {
+			if ep.PRInUse > 3 || ep.WorkerInUse+ep.WorkerReserved > ep.WorkerLimit {
+				x.t.Errorf("attempt %s exceeded capacity: %+v", a.ID, ep)
+			}
+		}
+	}
+	check()
+	defer check()
+	return x.fakeExecutor.Run(ctx, cfg, a, progress)
+}
+
 // TestT04AndS01ShutdownPublishIdempotencyAndRepeatedFaultSwitchStress verifies
 // T04 (at-most-once publication + exact usage accounting across stop/switch)
 // and S01 (repeated fault/cancel/switch/reload/recovery under queue pressure
@@ -309,6 +344,7 @@ func TestT04AndS01ShutdownPublishIdempotencyAndRepeatedFaultSwitchStress(t *test
 			)
 		}
 		h.watcher.results = []watch.Result{{Me: "me", Outcome: &watch.PollOutcome{}, Repos: repos}}
+		h.engine.executor = stressExecutor{fakeExecutor: h.exec, pool: h.engine.pool, t: t}
 		h.start()
 		defer h.stop()
 		h.releasePoll()
