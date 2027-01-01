@@ -9,7 +9,7 @@ import (
 )
 
 func TestSummaryOnlyPublication(t *testing.T) {
-	for lang, title := range map[string]string{"en": "5 review findings", "zh": "5 条审查意见", "ja": "5 件のレビュー指摘"} {
+	for lang, title := range map[string]string{"en": "4 review findings", "zh": "4 条审查意见", "ja": "4 件のレビュー指摘"} {
 		d := foldedDraft(lang)
 		d.Findings[0].Severity = finding.SeverityCritical
 		d.Findings[1].Severity = ""

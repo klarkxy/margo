@@ -44,6 +44,17 @@ func visibleReview(t *testing.T, body string) string {
 	return out.String()
 }
 
+func TestApprovedOverview(t *testing.T) {
+	d := store.Draft{Language: "zh", HeadSHA: "abcdef1234", Model: "gateway/model", Effort: "high",
+		Assessment: &finding.Assessment{Verdict: finding.AssessmentApproved, Summary: "- 合并并发请求。\n- 取消请求已有测试。\n- 重试路径尚未覆盖。"}}
+	body, _, _, _ := GitHubReview(d, nil, nil)
+	const prefix = "Review: approved\nReviewer: [Margo](https://github.com/klarkxy/margo) (model high) @ `abcdef1`\n"
+	const overview = "合并并发请求。\n\n**审查摘要**\n\n- 取消请求已有测试。\n- 重试路径尚未覆盖。"
+	if !strings.HasPrefix(body, prefix) || !strings.Contains(body, overview) || strings.Contains(body, "0 条意见") || strings.Contains(body, "<details") {
+		t.Fatal(body)
+	}
+}
+
 func TestReviewLayout(t *testing.T) {
 	d := store.Draft{Language: "zh", HeadSHA: "abcdef1234", Since: "1234567890",
 		Assessment: &finding.Assessment{Verdict: finding.AssessmentApproved, Summary: "审查范围", Direction: "设计说明"},
@@ -53,12 +64,12 @@ func TestReviewLayout(t *testing.T) {
 		}}
 	body, _, _, _ := GitHubReview(d, nil, map[string]int64{"b": 42})
 	visible := visibleReview(t, body)
-	for _, want := range []string{"2 条已解决", "审查详情"} {
+	for _, want := range []string{"2 条已解决", labelsFor("zh").disclaimer, "审查范围"} {
 		if !strings.Contains(visible, want) {
 			t.Fatalf("missing %q: %s", want, visible)
 		}
 	}
-	for _, hidden := range []string{labelsFor("zh").disclaimer, "旧问题", "设计说明", "审查范围", "localhost"} {
+	for _, hidden := range []string{"审查详情", "旧问题", "设计说明", "localhost"} {
 		if strings.Contains(visible, hidden) {
 			t.Fatalf("unexpected %q: %s", hidden, visible)
 		}
@@ -88,7 +99,10 @@ func TestFindingAppearsOnceWithReproduction(t *testing.T) {
 		d.Assessment = &finding.Assessment{Verdict: finding.AssessmentNeedsDecision, Direction: "Confirm the fallback.\n- Background.", Summary: "Full scope."}
 		body, comments, _, _ := GitHubReview(d, nil, nil)
 		visible := visibleReview(t, body)
-		if !strings.Contains(visible, "🔴 Changes needed before merging") || !strings.Contains(visible, "Confirm the fallback.") || strings.Contains(visible, "Full scope.") {
+		if mode != store.InlineMinSeverityWarning && !strings.Contains(visible, "high bug") {
+			t.Fatal(visible)
+		}
+		if !strings.Contains(visible, "🔴 Changes needed before merging") || !strings.Contains(visible, "Confirm the fallback.") || !strings.Contains(visible, "Full scope.") {
 			t.Fatal(visible)
 		}
 		combined := body
@@ -98,7 +112,7 @@ func TestFindingAppearsOnceWithReproduction(t *testing.T) {
 		if strings.Count(combined, "high bug") != 1 || strings.Count(combined, "Request page two.") != 1 || strings.Contains(combined, "Legacy repair") {
 			t.Fatal(combined)
 		}
-		if mode == store.InlineMinSeverityWarning && (len(comments) != 1 || !strings.Contains(visibleReview(t, comments[0].Body), "Request page two.")) {
+		if mode == store.InlineMinSeverityWarning && (len(comments) != 1 || strings.Contains(visibleReview(t, comments[0].Body), "Request page two.")) {
 			t.Fatal(comments)
 		}
 	}
@@ -110,8 +124,8 @@ func TestCompactReviewKeepsHistoryAfterCurrentFindings(t *testing.T) {
 	d.Findings[0].Scenario = strings.Repeat("x", summaryOnlyBudget)
 	d.Rechecks = []finding.Recheck{{ID: "old", Status: finding.RecheckResolved, Title: "Previous issue"}}
 	body, _, _, _ := GitHubReview(d, nil, nil)
-	if !strings.HasPrefix(body, "Review: changes-requested\nReviewer: [Margo]") || len(ParseBodyFindingIDs(body)) != len(d.Findings) || strings.Count(body, "<details>") != strings.Count(body, "</details>") || !strings.Contains(body, "Previous issue") || strings.Index(body, "Previous issue") < strings.Index(body, "info nit") || !strings.HasSuffix(body, labelsFor("en").disclaimer+"\n\n</details>\n") {
-		t.Fatal("compact review lost findings, history ordering or footer")
+	if !strings.HasPrefix(body, "Review: changes-requested\nReviewer: [Margo]") || len(ParseBodyFindingIDs(body)) != len(d.Findings) || strings.Count(body, "<details>") != strings.Count(body, "</details>") || !strings.Contains(body, "Previous issue") || strings.Index(body, "Previous issue") < strings.Index(body, "info nit") || !strings.Contains(body, "## 🔴 Changes needed before merging\n\n> [!NOTE]\n> "+labelsFor("en").disclaimer) {
+		t.Fatal("compact review lost findings, history ordering or disclaimer")
 	}
 	if visible := visibleReview(t, body); !strings.Contains(visible, "🔴 Changes needed before merging") || strings.Contains(visible, "Previous issue") {
 		t.Fatal(visible)
@@ -157,7 +171,7 @@ func TestMergeRecommendationMapping(t *testing.T) {
 			visible := visibleReview(t, body)
 			prefix := "Review: " + tc.verdict + "\nReviewer: [Margo](https://github.com/klarkxy/margo) @ `abcdef1`\n"
 			v, ok := ParseReviewVerdict(body, d.HeadSHA)
-			if !ok || v != tc.verdict || !strings.HasPrefix(body, prefix) || strings.Count(body, "Reviewer: ") != 1 || !strings.Contains(visible, "Review: "+tc.verdict) || !strings.Contains(visible, "Reviewer: Margo") || !strings.Contains(visible, tc.title) || !strings.Contains(body, "\n## "+tc.title+"\n") {
+			if !ok || v != tc.verdict || !strings.HasPrefix(body, prefix) || strings.Count(body, "Reviewer: ") != 1 || !strings.Contains(visible, "Review: "+tc.verdict) || !strings.Contains(visible, "Reviewer: Margo") || !strings.Contains(visible, tc.title) || !strings.Contains(body, "\n## "+tc.title+"\n\n> [!NOTE]\n> "+labelsFor("zh").disclaimer) || strings.Count(visible, labelsFor("zh").disclaimer) != 1 {
 				t.Fatal(body)
 			}
 		})

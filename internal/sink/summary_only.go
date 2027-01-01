@@ -14,18 +14,21 @@ import (
 // order. Never cut through a metadata marker or an evidence block.
 const summaryOnlyBudget = maxGitHubReviewBodyRunes - 256
 
-func compactSummary(header, summary string, findings []finding.Finding, labels reportLabels, l ReportLanguage, base string, actions, background []string, d store.Draft, ids map[string]int64, resolvedCount int) string {
+func compactSummary(header, summary string, findings []finding.Finding, labels reportLabels, l ReportLanguage, base string, actions []string, overview, background string, d store.Draft, ids map[string]int64, resolvedCount int) string {
 	notice := l.Text("Some details were shortened to fit the review limit.", "部分详情因审查正文长度限制已精简。", "文字数制限のため一部の詳細を省略しました。")
 	title := l.Text("%d review findings", "%d 条审查意见", "%d 件のレビュー指摘")
-	opening := fmt.Sprintf("<details><summary>"+title+"</summary>", len(findings))
+	n := visibleBlockers(findings)
+	opening := fmt.Sprintf("<details><summary>"+title+"</summary>", len(findings)-n)
 	closing := "</details>"
-	if len(findings) == 0 {
+	if len(findings) == n {
 		opening = ""
 		closing = ""
 	}
-	footer := reviewContext(l, labels, summary, nil)
 	parts := []string{header, notice}
-	left := summaryOnlyBudget - utf8.RuneCountInString(strings.Join(parts, "\n\n")) - 1 - utf8.RuneCountInString(opening+closing+footer) - 6
+	if summary != "" {
+		parts = append(parts, summary)
+	}
+	left := summaryOnlyBudget - utf8.RuneCountInString(strings.Join(parts, "\n\n")) - 1 - utf8.RuneCountInString(opening+closing) - 4
 	short := make([]string, len(findings))
 	for i, f := range findings {
 		short[i] = fmt.Sprintf("<!-- margo %s -->\n- [%s] %s %s", findingMetadata(f), f.Severity.Canonical(), githubLocationLink(base, f.Path, f.StartLine, f.EndLine), truncateRunesWithNotice(f.Title, 160, "…"))
@@ -37,6 +40,7 @@ func compactSummary(header, summary string, findings []finding.Finding, labels r
 		parts = append(parts, s)
 		left -= utf8.RuneCountInString(s) + 2
 	}
+	overviewAt := len(parts)
 	var kept []string
 	d.Rechecks = append([]finding.Recheck(nil), d.Rechecks...)
 	for _, limit := range []int{0, 240, 120, 64, 32} {
@@ -74,21 +78,23 @@ func compactSummary(header, summary string, findings []finding.Finding, labels r
 			left -= extra
 		}
 	}
-	if len(short) > 0 {
+	parts = append(parts, short[:n]...)
+	if len(short) > n {
 		parts = append(parts, opening)
-		parts = append(parts, short...)
+		parts = append(parts, short[n:]...)
 		parts = append(parts, closing)
 	}
-	// Never spend space on history at the expense of current findings.
-
-	for _, s := range background {
-		if size := utf8.RuneCountInString(s) + 2; size <= left {
-			kept = append(kept, s)
-			left -= size
-		}
+	// Optional context must not displace findings or pending rechecks.
+	if size := utf8.RuneCountInString(overview) + 2; overview != "" && size <= left {
+		parts = append(parts, "")
+		copy(parts[overviewAt+1:], parts[overviewAt:])
+		parts[overviewAt] = overview
+		left -= size
 	}
-	footer = reviewContext(l, labels, summary, kept)
-	return strings.Join(append(parts, footer), "\n\n") + "\n"
+	if background != "" && utf8.RuneCountInString(background)+2 <= left {
+		kept = append(kept, background)
+	}
+	return strings.Join(append(parts, kept...), "\n\n") + "\n"
 }
 
 func decisionLead(direction string) (string, string) {
