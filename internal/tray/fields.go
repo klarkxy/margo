@@ -8,7 +8,6 @@ import (
 
 	cuiChoice "github.com/ELY-Open-Source/CrychicUI/choice"
 	"github.com/ELY-Open-Source/CrychicUI/layout"
-	"github.com/ELY-Open-Source/CrychicUI/overlay"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
@@ -42,18 +41,6 @@ func (a *App) dialogButtons(open *bool, label string, enabled func() bool, dange
 			return enabled != nil && !enabled()
 		})
 	})
-}
-
-// modal mounts a CrychicUI overlay.Modal (440 DIP) bound to *open.
-func (a *App) modal(title string, open *bool, content func()) {
-	openSig := bindSignal(a, open)
-	overlay.Modal(title, openSig, overlay.ModalOptions{
-		Close: a.T("common.close"),
-		OnClose: func() {
-			*open = false
-			a.bump()
-		},
-	}, content)
 }
 
 // formDialog keeps the actions visible while longer forms scroll.

@@ -275,7 +275,6 @@ func (c *fileReadCache) putBase(rel, content string) {
 
 func (c *fileReadCache) loadHead(ctx context.Context, rel string, loader func(context.Context) (cachedHeadFile, error)) (cachedHeadFile, error) {
 	if c == nil {
-		readlimit.Record(ctx, false)
 		return loader(ctx)
 	}
 	return loadFlight(ctx, &c.mu, c.head, c.headInflight, c.headPreloading, rel, loader)
@@ -283,7 +282,6 @@ func (c *fileReadCache) loadHead(ctx context.Context, rel string, loader func(co
 
 func (c *fileReadCache) loadBase(ctx context.Context, rel string, loader func(context.Context) (string, error)) (string, error) {
 	if c == nil {
-		readlimit.Record(ctx, false)
 		return loader(ctx)
 	}
 	return loadFlight(ctx, &c.mu, c.base, c.baseInflight, c.preloading, rel, loader)
@@ -320,7 +318,6 @@ func loadFlightIf[K comparable, T any](
 	mu.RLock()
 	if v, ok := entries[key]; ok {
 		mu.RUnlock()
-		readlimit.Record(ctx, true)
 		return v, nil
 	}
 	mu.RUnlock()
@@ -332,7 +329,6 @@ func loadFlightIf[K comparable, T any](
 	}
 	if v, ok := entries[key]; ok {
 		mu.Unlock()
-		readlimit.Record(ctx, true)
 		return v, nil
 	}
 	for {
@@ -353,7 +349,6 @@ func loadFlightIf[K comparable, T any](
 		mu.Lock()
 		if v, ok := entries[key]; ok {
 			mu.Unlock()
-			readlimit.Record(ctx, true)
 			return v, nil
 		}
 		if err := ctx.Err(); err != nil {
@@ -365,7 +360,6 @@ func loadFlightIf[K comparable, T any](
 	if f != nil {
 		f.waiters++
 		mu.Unlock()
-		readlimit.Record(ctx, true)
 	} else {
 		flightCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
 		f = &cacheFlight[T]{
@@ -400,7 +394,6 @@ func loadFlightIf[K comparable, T any](
 				flight.cancel()
 				close(flight.done)
 			}()
-			readlimit.Record(lctx, false)
 			val, err = loader(lctx)
 		}(f, flightCtx)
 	}

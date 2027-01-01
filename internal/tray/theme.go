@@ -2,7 +2,6 @@ package tray
 
 import (
 	"github.com/ELY-Open-Source/CrychicUI/display"
-	"github.com/ELY-Open-Source/CrychicUI/feedback"
 	"github.com/ELY-Open-Source/CrychicUI/sound"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -207,19 +206,6 @@ func toneColors(t tone) (fg, bg s.Color) {
 		return colAccentInk, colAccentSoft
 	default:
 		return s.Palette.TextMuted, colNeutralSoft
-	}
-}
-
-func toneFeedback(t tone) feedback.Tone {
-	switch t {
-	case toneSuccess:
-		return feedback.ToneSuccess
-	case toneWarning:
-		return feedback.ToneWarning
-	case toneDanger:
-		return feedback.ToneDanger
-	default:
-		return feedback.ToneInfo
 	}
 }
 

@@ -9,7 +9,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/klarkxy/margo/internal/readlimit"
 	"github.com/klarkxy/margo/internal/structured"
 )
 
@@ -89,7 +88,6 @@ func (b *gitTreeBackend) preloadReads(ctx context.Context, cache *fileReadCache,
 		if err != nil || r.N > maxBatchBlobBytes {
 			return
 		}
-		readlimit.Record(ctx, false)
 		data := make([]byte, r.N)
 		if _, err := io.ReadFull(r, data); err != nil || batch.finishBlob() != nil {
 			return

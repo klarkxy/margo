@@ -108,20 +108,6 @@ func isExactDedupToolName(name string) bool {
 	}
 }
 
-func isExactDedupCall(call *llm.ToolUse) bool {
-	if call == nil {
-		return false
-	}
-	if isExactDedupToolName(call.Name) {
-		return true
-	}
-	if isSingleDedupReadTool(call.Name) {
-		args, ok := parseReadCallArgs(call.Args)
-		return ok && args.Outline
-	}
-	return false
-}
-
 func effectiveReadToolName(base bool) string {
 	if base {
 		return "read_base_file"
@@ -682,13 +668,6 @@ func collectContextHistory(messages []llm.Message, frozenEnd int) ([]contextRead
 
 // Matching paths, ranges and line counts do not prove that the displayed
 // text is identical. A live file or an installed dependency may have changed.
-func identicalReadLines(prev, next contextReadWindow) bool {
-	if prev.content == next.content {
-		return true
-	}
-	return identicalOverlapLines(prev, next, next.first, next.last)
-}
-
 func identicalOverlapLines(prev, next contextReadWindow, first, last int) bool {
 	if first > last {
 		return true
@@ -939,10 +918,6 @@ func collapseOverlappingReadLines(toolName, rawPath string, w contextReadWindow,
 	out.WriteString(footer)
 	rendered := out.String()
 	return rendered, true, extractReadWindows(toolName, rawPath, false, rendered, false)
-}
-
-func dedupSingleSection(toolName, rawPath string, outline bool, body string, prior []contextReadWindow) (string, []contextReadWindow) {
-	return dedupSingleSectionWithFold(toolName, rawPath, outline, body, prior, false)
 }
 
 func dedupSingleSectionWithFold(toolName, rawPath string, outline bool, body string, prior []contextReadWindow, allowFolded bool) (string, []contextReadWindow) {

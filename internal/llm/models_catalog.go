@@ -207,15 +207,6 @@ func SetOfficialProviderHostForTest(t testing.TB, rawBaseURL, providerID string)
 	})
 }
 
-// ResolveOfficialProviderID maps a Margo provider to an official models.dev
-// provider ID using its BaseURL host. A configured provider with a custom
-// unrecognized BaseURL host returns "" even if its user-chosen Name matches an
-// official provider ID. Only when BaseURL is empty does lookup fall back to the
-// provider Name (or official preset alias) when present in the snapshot.
-func ResolveOfficialProviderID(provider Provider) string {
-	return activeModelsSnapshot().resolveProviderID(provider)
-}
-
 func (s *ModelsSnapshot) resolveProviderID(provider Provider) string {
 	if s == nil {
 		return ""

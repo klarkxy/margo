@@ -28,10 +28,6 @@ func (a *App) invalidateTargets() {
 	}
 }
 
-func (a *App) targetButton(b ui.Element, disabled bool) ui.Element {
-	return a.targetButtonDyn(b, func() bool { return disabled })
-}
-
 func (a *App) targetButtonDyn(b ui.Element, disabled func() bool) ui.Element {
 	return b.Disabled(func() bool {
 		a.watch()

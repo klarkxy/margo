@@ -321,17 +321,6 @@ func (p *WorkerPool) BindLaneEndpoint(ctx context.Context, choices []string) str
 	return home
 }
 
-// HasModelCapacity reports whether endpoint currently has free per-model
-// capacity (ignoring global worker saturation).
-func (p *WorkerPool) HasModelCapacity(endpoint string) bool {
-	if p == nil {
-		return true
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.modelFreeLocked(endpoint)
-}
-
 // CanPrepare checks model capacity, including idle lanes. GETs do not
 // consume workers, so they can overlap a protected opening. The engine
 // budgets reads against global slots, with one interactive read-ahead.
