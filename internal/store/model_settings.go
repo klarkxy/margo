@@ -8,9 +8,10 @@ import (
 // ResolvedModelSettings retains the winning key for each setting shown by ExplainConfig.
 type ResolvedModelSettings struct {
 	ModelSettings
-	ConcurrencyKey string
-	effortKey      string
-	idleKey        string
+	PRConcurrencyKey string
+	ConcurrencyKey   string
+	effortKey        string
+	idleKey          string
 }
 
 // ResolveModelSettings reads overrides without changing the selection or the saved map.
@@ -34,6 +35,10 @@ func ResolveModelSettings(cfg Config, selection string) ResolvedModelSettings {
 		}
 		if out.IdleTimeout == "" && ms.IdleTimeout != "" {
 			out.IdleTimeout, out.idleKey = ms.IdleTimeout, key
+		}
+		if out.MaxPRConcurrency == 0 && ms.MaxPRConcurrency > 0 {
+			out.MaxPRConcurrency = ms.MaxPRConcurrency
+			out.PRConcurrencyKey = key
 		}
 		if out.MaxConcurrency == 0 && ms.MaxConcurrency > 0 {
 			out.MaxConcurrency = ms.MaxConcurrency
@@ -89,6 +94,24 @@ func ResolveIdleTimeout(value, field string) (time.Duration, error) {
 		idle = 2 * time.Minute
 	}
 	return idle, err
+}
+
+// ModelPRConcurrency returns the per-model primary PR cap, or zero for no additional cap.
+func ModelPRConcurrency(cfg Config, selection string) int {
+	return ResolveModelSettings(cfg, selection).MaxPRConcurrency
+}
+
+// ModelPRConcurrencyFallback reports whether clearing selection's own
+// max_pr_concurrency still leaves a positive runtime limit from another key.
+func ModelPRConcurrencyFallback(cfg Config, selection string) (int, string) {
+	if isBareModelSelection(cfg, selection) {
+		return 0, ""
+	}
+	res := ResolveModelSettings(cfg, selection)
+	if res.MaxPRConcurrency > 0 && res.PRConcurrencyKey != "" && res.PRConcurrencyKey != selection {
+		return res.MaxPRConcurrency, res.PRConcurrencyKey
+	}
+	return 0, ""
 }
 
 // ModelConcurrency returns the per-model worker cap, or zero for no additional cap.

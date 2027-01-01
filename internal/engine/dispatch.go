@@ -38,6 +38,7 @@ const (
 // DispatchCandidate is the public, sanitized per-candidate state for a PR's target model.
 // Private breaker keys, provider URLs, credentials, and raw upstream bodies are never included.
 type DispatchCandidate struct {
+	breakerKey     string    // Resolved at dispatch, retained only in the local snapshot.
 	Model          string    `json:"model"`
 	Canonical      string    `json:"canonical,omitempty"`
 	Health         string    `json:"health"`
@@ -45,6 +46,7 @@ type DispatchCandidate struct {
 	Cause          string    `json:"cause,omitempty"`
 	Probing        bool      `json:"probing,omitempty"`
 	PRInUse        int       `json:"pr_in_use,omitempty"`
+	PRPending      int       `json:"pr_pending,omitempty"`
 	PRLimit        int       `json:"pr_limit,omitempty"`
 	WorkerInUse    int       `json:"worker_in_use,omitempty"`
 	WorkerReserved int       `json:"worker_reserved,omitempty"`
@@ -148,12 +150,14 @@ func (d *DispatchView) Equal(other *DispatchView) bool {
 	for i := range d.Candidates {
 		a, b := d.Candidates[i], other.Candidates[i]
 		if a.Model != b.Model ||
+			a.breakerKey != b.breakerKey ||
 			a.Canonical != b.Canonical ||
 			a.Health != b.Health ||
 			!a.Until.Equal(b.Until) ||
 			a.Cause != b.Cause ||
 			a.Probing != b.Probing ||
 			a.PRInUse != b.PRInUse ||
+			a.PRPending != b.PRPending ||
 			a.PRLimit != b.PRLimit ||
 			a.WorkerInUse != b.WorkerInUse ||
 			a.WorkerReserved != b.WorkerReserved ||
@@ -358,6 +362,7 @@ type dispatchSnapshotCache struct {
 	globalPRRunning   int
 	globalPRPriority  int
 	globalPRPreparing int
+	pending           [][]string
 	globalPRPrepPrio  int
 	globalPRLimit     int
 	globalWorkerInUse int
@@ -376,6 +381,7 @@ func (e *Engine) newDispatchSnapshotCache(now time.Time) *dispatchSnapshotCache 
 		globalPRRunning:   total,
 		globalPRPriority:  prioRunning,
 		globalPRPreparing: len(e.preparing) + len(e.preparingPriority),
+		pending:           e.preparingEndpoints(now),
 		globalPRPrepPrio:  len(e.preparingPriority),
 		globalPRLimit:     e.concurrency(),
 		globalWorkerFree:  e.pool.AvailableSlots(),
@@ -403,7 +409,7 @@ func (c *dispatchSnapshotCache) loadCandidates(e *Engine, candidates []resolvedC
 		}
 	}
 	if !c.hasGlobalPool || len(missingCanon) > 0 {
-		inUse, reserved, limit, caps := e.pool.EndpointCapacities(missingCanon)
+		inUse, reserved, limit, caps := e.pool.EndpointCapacitiesWithPending(missingCanon, c.pending)
 		c.globalWorkerInUse = inUse
 		c.globalWorkerRes = reserved
 		c.globalWorkerLimit = limit
@@ -472,6 +478,7 @@ func (e *Engine) evaluateDispatch(pr *prState, now time.Time, cache *dispatchSna
 				dv.PreferredModel = cand.Model
 			}
 			dv.Candidates[i] = DispatchCandidate{
+				breakerKey:     cand.BreakerKey,
 				Model:          cand.Model,
 				Canonical:      cand.Canonical,
 				Health:         h.State,
@@ -479,10 +486,11 @@ func (e *Engine) evaluateDispatch(pr *prState, now time.Time, cache *dispatchSna
 				Cause:          h.Cause.Reason,
 				Probing:        h.Probing,
 				PRInUse:        capSnap.PRInUse,
-				PRLimit:        capSnap.PRLimit,
+				PRPending:      capSnap.PRPending,
+				PRLimit:        min(capSnap.PRLimit, cache.globalPRLimit),
 				WorkerInUse:    capSnap.WorkerInUse,
 				WorkerReserved: capSnap.WorkerReserved,
-				WorkerLimit:    capSnap.WorkerLimit,
+				WorkerLimit:    min(capSnap.WorkerLimit, cache.globalWorkerLimit),
 				EligibleHome:   eligibleHome,
 			}
 		}
@@ -555,8 +563,19 @@ func (e *Engine) evaluateDispatch(pr *prState, now time.Time, cache *dispatchSna
 		if !prio && len(target.Candidates) > 0 && allBlockedByProbe && anyProbing {
 			reasons = append(reasons, WaitReasonModelProbe)
 		}
-		if len(endpoints) > 0 && !e.pool.CanPrepare(prio, endpoints...) {
-			reasons = append(reasons, WaitReasonModelWorkerCapacity)
+		if len(endpoints) > 0 {
+			pending := cache.pending
+			read := e.preparing[repo]
+			if e.preflightClient() == nil || pr.preparedDetail() != nil || e.preparingPriority[pr.key] != nil || (read != nil && read.prKey == pr.key) {
+				// A prepared PR competes for actual lanes. A read in progress
+				// already owns its preflight budget and must not count twice.
+				pending = nil
+			}
+			if !e.pool.CanReservePRWithPending(pending, endpoints...) {
+				reasons = append(reasons, WaitReasonModelPRCapacity)
+			} else if !e.pool.CanPrepare(prio, endpoints...) {
+				reasons = append(reasons, WaitReasonModelWorkerCapacity)
+			}
 		}
 		if prio && !canRunPriority || !prio && !canRunNormal {
 			reasons = append(reasons, WaitReasonGlobalPRCapacity)

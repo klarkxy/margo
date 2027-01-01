@@ -203,6 +203,7 @@ type detailRead struct {
 	batch        bool
 	priority     bool
 	refreshing   bool
+	prKey        state.PRKey
 	updatedTitle string
 	waiters      []context.Context
 	stops        []func() bool
@@ -244,7 +245,7 @@ func (e *Engine) readDetail(pr *prState, client *gh.Client, reopen bool, prepare
 	initialTitle := pr.title
 	active := e.readClient()
 	ctx, cancel := context.WithTimeout(gh.WithReadLimits(e.readContext(e.bgCtx), time.Minute, e.clock.Now), time.Minute)
-	r := &detailRead{cancel: cancel, done: make(chan struct{})}
+	r := &detailRead{prKey: key, cancel: cancel, done: make(chan struct{})}
 	class := gh.ReadPrepare
 	if prepare != nil {
 		r.batch = prepare.Trigger == policy.TriggerBatchRetry
@@ -303,11 +304,10 @@ func (e *Engine) readDetail(pr *prState, client *gh.Client, reopen bool, prepare
 			defer close(r.done)
 			defer cancel()
 			if prepare != nil {
-				if r.priority {
-					if e.preparingPriority[key] == r {
-						delete(e.preparingPriority, key)
-					}
-				} else if e.preparing[key.FullName()] == r {
+				if e.preparingPriority[key] == r {
+					delete(e.preparingPriority, key)
+				}
+				if e.preparing[key.FullName()] == r {
 					delete(e.preparing, key.FullName())
 				}
 			}

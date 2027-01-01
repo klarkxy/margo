@@ -93,7 +93,7 @@ func TestModelsSetRejectsConcurrentConfigEdit(t *testing.T) {
 	if err := store.SaveConfig(edit); err != nil {
 		t.Fatal(err)
 	}
-	if err := saveModelSelection(loaded, revision, modelTarget{kind: targetGlobal, index: -1, label: "global default"}, "model-b", "", "", nil); !errors.Is(err, store.ErrConfigConflict) {
+	if err := saveModelSelection(loaded, revision, modelTarget{kind: targetGlobal, index: -1, label: "global default"}, "model-b", "", "", nil, nil); !errors.Is(err, store.ErrConfigConflict) {
 		t.Fatalf("saveModelSelection err = %v, want ErrConfigConflict", err)
 	}
 	cfg, err := store.LoadConfig()
@@ -322,7 +322,7 @@ func TestModelsModelFlagUpdatesConcreteSettingsWithoutChangingDefault(t *testing
 	// With only one provider, preserve the legacy bare-key migration.
 	cfg.Providers = cfg.Providers[:1]
 	limit := 12
-	applyConcreteModelSettings(&cfg, "//vendor/x", "", nil, &limit)
+	applyConcreteModelSettings(&cfg, "//vendor/x", "", nil, &limit, nil)
 	if ms, key := store.LookupModelSettings(cfg.Models, "//vendor/x", "vendor/x"); key != "vendor/x" || ms.Protocol != store.ProtocolAnthropic || ms.MaxConcurrency != 12 {
 		t.Fatalf("single-provider migration = (%+v, %q)", ms, key)
 	}
@@ -412,7 +412,7 @@ func TestModelsEscapedConcurrencyStaysWithFirstProvider(t *testing.T) {
 			cfg.Models = map[string]store.ModelSettings{"vendor/m": {MaxConcurrency: inherited}}
 		}
 		for _, limit := range []int{2, 0} {
-			applyConcreteModelSettings(&cfg, "//vendor/m", "auto", nil, &limit)
+			applyConcreteModelSettings(&cfg, "//vendor/m", "auto", nil, &limit, nil)
 			want := limit
 			if limit == 0 {
 				want = inherited
@@ -581,6 +581,76 @@ func TestModelsSingleProviderDoubleSlashRepeatedConcurrency(t *testing.T) {
 	}
 	if ms := store.ResolveModelSettings(loaded, "first/vendor/m"); ms.Protocol != store.ProtocolAnthropic {
 		t.Fatalf("Protocol lost after clear: %+v (models=%+v)", ms, loaded.Models)
+	}
+}
+
+func TestModelsMaxPRConcurrencyCLI(t *testing.T) {
+	isolateModelsTest(t)
+	// Reject negative value.
+	if code := runModels([]string{"--model", "first/m1", "--max-pr-concurrency", "-1"}); code != 2 {
+		t.Fatalf("negative --max-pr-concurrency exit = %d, want 2", code)
+	}
+	// Set max_pr_concurrency alongside max_concurrency without clobbering other fields.
+	if code := runModels([]string{"--model", "first/m1", "--max-pr-concurrency", "8", "--max-concurrency", "32", "--effort", "high"}); code != 0 {
+		t.Fatalf("set max-pr-concurrency exit = %d", code)
+	}
+	loaded, err := store.LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ms := loaded.Models["first/m1"]; ms.MaxPRConcurrency != 8 || ms.MaxConcurrency != 32 || ms.Effort != "high" {
+		t.Fatalf("saved model settings = %+v, want PR=8 worker=32 effort=high", ms)
+	}
+	// Clear max_pr_concurrency with 0 preserves max_concurrency and effort.
+	if code := runModels([]string{"--model", "first/m1", "--max-pr-concurrency", "0"}); code != 0 {
+		t.Fatalf("clear max-pr-concurrency exit = %d", code)
+	}
+	loaded, err = store.LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ms := loaded.Models["first/m1"]; ms.MaxPRConcurrency != 0 || ms.MaxConcurrency != 32 || ms.Effort != "high" {
+		t.Fatalf("after clear model settings = %+v, want PR=0 worker=32 effort=high", ms)
+	}
+	// Regression: clearing explicit //ID max_concurrency must work even when canon holds max_pr_concurrency.
+	cfg, err := store.LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Models = map[string]store.ModelSettings{
+		"first/vendor/m": {MaxPRConcurrency: 6},
+		"//vendor/m":     {MaxConcurrency: 10},
+	}
+	if err := store.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if code := runModels([]string{"--model", "//vendor/m", "--max-concurrency", "0"}); code != 0 {
+		t.Fatalf("clear //vendor/m max-concurrency exit = %d", code)
+	}
+	loaded, err = store.LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := store.ModelConcurrency(loaded, "first/vendor/m"); got != 0 {
+		t.Fatalf("ModelConcurrency(first/vendor/m) after clearing //vendor/m = %d, want 0 (models=%+v)", got, loaded.Models)
+	}
+	if got := store.ModelPRConcurrency(loaded, "first/vendor/m"); got != 6 {
+		t.Fatalf("ModelPRConcurrency(first/vendor/m) lost after clearing //vendor/m: got %d, want 6", got)
+	}
+}
+
+func TestMixedEscapedModelLimits(t *testing.T) {
+	for _, tc := range []struct{ worker, pr int }{{0, 8}, {32, 0}} {
+		cfg := store.Config{Providers: []store.ProviderConfig{{Name: "first"}}}
+		canonical, escaped := store.ModelSettings{MaxPRConcurrency: 6}, store.ModelSettings{MaxConcurrency: 10}
+		if tc.pr == 0 {
+			canonical, escaped = escaped, canonical
+		}
+		cfg.Models = map[string]store.ModelSettings{"first/vendor/m": canonical, "//vendor/m": escaped}
+		applyConcreteModelSettings(&cfg, "//vendor/m", "", nil, &tc.worker, &tc.pr)
+		if store.ModelConcurrency(cfg, "first/vendor/m") != tc.worker || store.ModelPRConcurrency(cfg, "first/vendor/m") != tc.pr || len(cfg.Models) != 1 {
+			t.Fatalf("want worker=%d pr=%d, got %+v", tc.worker, tc.pr, cfg.Models)
+		}
 	}
 }
 

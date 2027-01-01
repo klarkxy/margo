@@ -46,7 +46,7 @@ func TestBaselinePRAndWorkerSaturationDiagnostics(t *testing.T) {
 			{Name: "default-a", Action: store.RouteActionReview},
 		}
 
-		repos := make([]watch.RepoPulls, 0, 11)
+		repos := make([]watch.RepoPulls, 0, 10)
 		for i := 1; i <= 10; i++ {
 			name := fmt.Sprintf("a/r%02d", i)
 			repos = append(repos, watch.RepoPulls{
@@ -54,10 +54,6 @@ func TestBaselinePRAndWorkerSaturationDiagnostics(t *testing.T) {
 				Pulls: []gh.Pull{openPull(i, "me", fmt.Sprintf("sha-a-%d", i))},
 			})
 		}
-		repos = append(repos, watch.RepoPulls{
-			Repo: "z/b1", Owner: "z", RepoName: "b1",
-			Pulls: []gh.Pull{openPull(1, "me", "sha-b-1")},
-		})
 		h.watcher.results = []watch.Result{{Me: "me", Outcome: &watch.PollOutcome{}, Repos: repos}}
 		h.start()
 		defer h.stop()
@@ -72,10 +68,19 @@ func TestBaselinePRAndWorkerSaturationDiagnostics(t *testing.T) {
 			}
 			startedA = append(startedA, att)
 		}
+		// Now B arrives after A's 10 hanging tasks have saturated global concurrency=10.
+		bKey := state.NewPRKey("z", "b1", 1)
+		if err := h.engine.call(h.ctx, func() error {
+			h.engine.observeOpenPull(bKey, openPull(1, "me", "sha-b-1"), h.clock.Now())
+			h.engine.decideAndDispatch(nil)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		h.advance(2 * time.Millisecond)
 		h.expectNoStart()
 
 		// B has never started; verify exact dispatch diagnostics and bounded timeline.
-		bKey := state.NewPRKey("z", "b1", 1)
 		snap := h.engine.Snapshot()
 		bv := viewByKey(snap, bKey)
 		if bv == nil || bv.Dispatch == nil {

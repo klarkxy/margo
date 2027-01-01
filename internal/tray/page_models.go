@@ -291,6 +291,9 @@ func (a *App) individualView() {
 						if v.MaxOutput > 0 {
 							summary = append(summary, a.Tf("model.outputValue", v.MaxOutput))
 						}
+						if v.MaxPRConcurrency > 0 {
+							summary = append(summary, a.Tf("model.maxPR", v.MaxPRConcurrency))
+						}
 						if v.MaxConcurrency > 0 {
 							summary = append(summary, a.Tf("model.max", v.MaxConcurrency))
 						}
@@ -370,6 +373,7 @@ func (a *App) modelDialogs() {
 		ui.Show(concrete, func() {
 			optInt(a, "model.context_window", a.T("model.contextWindow"), "", a.T("model.tokens"), &m.single.ContextWindow, a.T("set.automatic"))
 			optInt(a, "model.max_output", a.T("model.maxOutput"), "", a.T("model.tokens"), &m.single.MaxOutput, a.T("set.automatic"))
+			optInt(a, "model.pr_concurrency", a.T("model.prConcurrency"), "", "", &m.single.MaxPRConcurrency, a.T("set.automatic"))
 			optInt(a, "model.concurrency", a.T("model.concurrency"), "", "", &m.single.MaxConcurrency, a.T("set.automatic"))
 		})
 		effortField(a, &m.single.Effort, cfg.Effort)
@@ -422,6 +426,8 @@ func init() {
 		"model.invalid":           {"名称重复或模型池配置无效", "Duplicate name or invalid pool settings", "名前の重複または設定エラー"},
 		"model.individual":        {"单模型设置", "Per-model settings", "モデル別設定"},
 		"model.emptySingle":       {"所有模型使用默认配置", "All models use defaults", "全モデルで既定値を使用"},
+		"model.maxPR":             {"PR 上限 %d", "PR cap %d", "PR上限 %d"},
+		"model.prConcurrency":     {"单模型 PR 上限", "Max PR concurrency", "モデル別 PR 上限"},
 		"model.max":               {"并发 %d", "Concurrency %d", "同時実行 %d"},
 		"model.concurrency":       {"最大并发", "Max concurrency", "最大同時実行数"},
 	})

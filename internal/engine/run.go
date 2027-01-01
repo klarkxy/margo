@@ -90,6 +90,9 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 				return
 			}
 		}
+		if view.ErrorClass == policy.ErrClassModelCapacity && ev.Usage == nil {
+			e.refundHeldStart(view)
+		}
 		pr := e.pr(key)
 		if view.Trigger == triggerRecheck {
 			e.indexDraft(view)

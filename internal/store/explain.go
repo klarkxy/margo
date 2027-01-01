@@ -311,6 +311,40 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 	}
 	add("worker_concurrency", fmt.Sprintf("%d", workerConc), workerSource, workerExplicit)
 
+	if run.Model != "" && !IsPoolSyntax(run.Model) {
+		ms := ResolveModelSettings(cfg, run.Model)
+		if ms.MaxPRConcurrency > 0 {
+			val := strconv.Itoa(ms.MaxPRConcurrency)
+			note := ""
+			if ms.MaxPRConcurrency > concurrency {
+				val = strconv.Itoa(concurrency)
+				note = fmt.Sprintf("configured %d, capped by concurrency %d", ms.MaxPRConcurrency, concurrency)
+			}
+			out = append(out, EffectiveSetting{
+				Key:      "model.max_pr_concurrency",
+				Value:    val,
+				Source:   fmt.Sprintf("models[%q]", ms.PRConcurrencyKey),
+				Explicit: strconv.Itoa(ms.MaxPRConcurrency),
+				Note:     note,
+			})
+		}
+		if ms.MaxConcurrency > 0 {
+			val := strconv.Itoa(ms.MaxConcurrency)
+			note := ""
+			if ms.MaxConcurrency > workerConc {
+				val = strconv.Itoa(workerConc)
+				note = fmt.Sprintf("configured %d, capped by worker_concurrency %d", ms.MaxConcurrency, workerConc)
+			}
+			out = append(out, EffectiveSetting{
+				Key:      "model.max_concurrency",
+				Value:    val,
+				Source:   fmt.Sprintf("models[%q]", ms.ConcurrencyKey),
+				Explicit: strconv.Itoa(ms.MaxConcurrency),
+				Note:     note,
+			})
+		}
+	}
+
 	priority, prioSource, prioExplicit := "low", "default", ""
 	if cfg.ProcessPriority != "" {
 		priority, prioSource, prioExplicit = cfg.ProcessPriority, "config", cfg.ProcessPriority

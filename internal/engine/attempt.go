@@ -335,6 +335,8 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 			if ra.stopAfterHold {
 				errClass = stoppedHeldClass
 			}
+		case errors.Is(result.Err, review.ErrModelCapacity):
+			outcome, errClass = state.OutcomeInterrupted, policy.ErrClassModelCapacity
 		case errors.Is(ra.causeCtx.Err(), context.DeadlineExceeded):
 			outcome = state.OutcomeTimedOut
 			errClass = policy.ErrClassTimeout
@@ -548,6 +550,9 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 			e.decideAndDispatch(nil)
 			return
 		}
+	}
+	if errClass == policy.ErrClassModelCapacity && ev.Usage == nil {
+		e.refundHeldStart(view)
 	}
 	if ra.target != nil {
 		e.indexDraft(view)

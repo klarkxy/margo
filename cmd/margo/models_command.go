@@ -186,7 +186,7 @@ func concreteModelBareKey(cfg store.Config, model, canon string) string {
 	return model
 }
 
-func applyConcreteModelSettings(cfg *store.Config, model, protocol string, effort *string, maxConcurrency *int) string {
+func applyConcreteModelSettings(cfg *store.Config, model, protocol string, effort *string, maxConcurrency, maxPRConcurrency *int) string {
 	canon := store.CanonicalModelEndpoint(*cfg, model)
 	bare := concreteModelBareKey(*cfg, model, canon)
 	isDoubleSlash := strings.HasPrefix(model, "//")
@@ -201,7 +201,7 @@ func applyConcreteModelSettings(cfg *store.Config, model, protocol string, effor
 	settingsKey := model
 	ms, exists := cfg.Models[model]
 	_, hasFallback := cfg.Models[bare]
-	clearing := maxConcurrency != nil && *maxConcurrency == 0
+	clearing := (maxConcurrency != nil && *maxConcurrency == 0) || (maxPRConcurrency != nil && *maxPRConcurrency == 0)
 	if !clearing && !bareCollides && bare != model &&
 		isDoubleSlash && exists && !hasFallback && len(cfg.Providers) == 1 {
 		// Migrating a legacy //ID to a bare ID is safe only with one provider.
@@ -221,20 +221,40 @@ func applyConcreteModelSettings(cfg *store.Config, model, protocol string, effor
 			ms.Effort = e
 		}
 	}
-	if maxConcurrency != nil {
-		// A new //ID limit belongs to the first provider's worker bucket, and
-		// if canon already carries a concurrency limit, keep updating canon
+	if maxConcurrency != nil || maxPRConcurrency != nil {
+		// A new //ID limit belongs to the first provider's bucket, and if canon
+		// already carries the same requested limit field, keep updating canon
 		// instead of writing a shadowed limit onto bare after migration.
-		// Keep explicitly stored //ID overrides addressable for removal.
-		canonHasLimit := model != canon && cfg.Models[canon].MaxConcurrency > 0
-		if isDoubleSlash && !bareCollides && model != canon && ((settingsKey == model && ms.MaxConcurrency == 0) || canonHasLimit) {
-			if settingsKey != canon {
-				putModelSettings(cfg, settingsKey, ms)
-			}
-			settingsKey = canon
-			ms = cfg.Models[canon]
+		// Keep explicitly stored //ID overrides addressable for removal even
+		// when canon carries a different limit field.
+		canonEntry := cfg.Models[canon]
+		// Each limit may live on a different key, even in one invocation.
+		useCanon := func(value, local, canonical int) bool {
+			return isDoubleSlash && !bareCollides && settingsKey != canon &&
+				!(value == 0 && local > 0) && (canonical > 0 || (settingsKey == model && local == 0))
 		}
-		ms.MaxConcurrency = *maxConcurrency
+		wroteCanon := false
+		if maxConcurrency != nil {
+			if useCanon(*maxConcurrency, ms.MaxConcurrency, canonEntry.MaxConcurrency) {
+				canonEntry.MaxConcurrency = *maxConcurrency
+				wroteCanon = true
+			} else {
+				ms.MaxConcurrency = *maxConcurrency
+			}
+		}
+		if maxPRConcurrency != nil {
+			if useCanon(*maxPRConcurrency, ms.MaxPRConcurrency, canonEntry.MaxPRConcurrency) {
+				canonEntry.MaxPRConcurrency = *maxPRConcurrency
+				wroteCanon = true
+			} else {
+				ms.MaxPRConcurrency = *maxPRConcurrency
+			}
+		}
+		if wroteCanon {
+			putModelSettings(cfg, settingsKey, ms)
+			putModelSettings(cfg, canon, canonEntry)
+			return canon
+		}
 	}
 	putModelSettings(cfg, settingsKey, ms)
 	return settingsKey
@@ -254,12 +274,9 @@ func putModelSettings(cfg *store.Config, settingsKey string, ms store.ModelSetti
 	}
 }
 
-func reportInheritedConcurrency(cfg store.Config, model string, requested *int) {
-	if requested == nil || *requested != 0 {
-		return
-	}
+func reportInheritedConcurrency(cfg store.Config, model string, requested, requestedPR *int) {
 	ms := store.ResolveModelSettings(cfg, model)
-	if ms.MaxConcurrency > 0 {
+	if requested != nil && *requested == 0 && ms.MaxConcurrency > 0 {
 		msg := helpText{
 			"warning: %q still has an inherited concurrency limit of %d from models[%q].\n",
 			"警告：%q 仍受继承的并发上限 %d 约束，来源为 models[%q]。\n",
@@ -267,10 +284,18 @@ func reportInheritedConcurrency(cfg store.Config, model string, requested *int) 
 		}
 		fmt.Fprintf(os.Stderr, msg[cliHelpLanguage()], model, ms.MaxConcurrency, ms.ConcurrencyKey)
 	}
+	if requestedPR != nil && *requestedPR == 0 && ms.MaxPRConcurrency > 0 {
+		msg := helpText{
+			"warning: %q still has an inherited PR concurrency limit of %d from models[%q].\n",
+			"警告：%q 仍受继承的 PR 并发上限 %d 约束，来源为 models[%q]。\n",
+			"警告: %q には同時 PR 数の上限 %d が models[%q] から引き続き継承されます。\n",
+		}
+		fmt.Fprintf(os.Stderr, msg[cliHelpLanguage()], model, ms.MaxPRConcurrency, ms.PRConcurrencyKey)
+	}
 }
 
-func saveConcreteModelSettings(cfg store.Config, revision, model, protocol string, effort *string, maxConcurrency *int) error {
-	settingsKey := applyConcreteModelSettings(&cfg, model, protocol, effort, maxConcurrency)
+func saveConcreteModelSettings(cfg store.Config, revision, model, protocol string, effort *string, maxConcurrency, maxPRConcurrency *int) error {
+	settingsKey := applyConcreteModelSettings(&cfg, model, protocol, effort, maxConcurrency, maxPRConcurrency)
 	if _, err := store.SaveConfigAtRevision(cfg, revision); err != nil {
 		return err
 	}
@@ -279,11 +304,11 @@ func saveConcreteModelSettings(cfg store.Config, revision, model, protocol strin
 		configPath = "config.json"
 	}
 	fmt.Printf("model settings saved: %s (in %s)\n", settingsKey, configPath)
-	reportInheritedConcurrency(cfg, model, maxConcurrency)
+	reportInheritedConcurrency(cfg, model, maxConcurrency, maxPRConcurrency)
 	return nil
 }
 
-func saveModelSelection(cfg store.Config, revision string, target modelTarget, model, protocol, effort string, maxConcurrency *int) error {
+func saveModelSelection(cfg store.Config, revision string, target modelTarget, model, protocol, effort string, maxConcurrency, maxPRConcurrency *int) error {
 	switch target.kind {
 	case targetRepo:
 		cfg.Repos[target.index].Model = model
@@ -301,8 +326,8 @@ func saveModelSelection(cfg store.Config, revision string, target modelTarget, m
 			cfg.Effort = effort
 		}
 	}
-	if protocol != "" || maxConcurrency != nil {
-		applyConcreteModelSettings(&cfg, model, protocol, nil, maxConcurrency)
+	if protocol != "" || maxConcurrency != nil || maxPRConcurrency != nil {
+		applyConcreteModelSettings(&cfg, model, protocol, nil, maxConcurrency, maxPRConcurrency)
 	}
 	if _, err := store.SaveConfigAtRevision(cfg, revision); err != nil {
 		return err
@@ -316,7 +341,7 @@ func saveModelSelection(cfg store.Config, revision string, target modelTarget, m
 	} else {
 		fmt.Printf("default model saved: %s (global default in %s)\n", model, configPath)
 	}
-	reportInheritedConcurrency(cfg, model, maxConcurrency)
+	reportInheritedConcurrency(cfg, model, maxConcurrency, maxPRConcurrency)
 	return nil
 }
 
@@ -325,6 +350,11 @@ func init() {
 		"Cap concurrent workers for this model. 0 clears this override. Inherited and global worker limits still apply.",
 		"设置此模型的并发工作数上限。0 清除当前覆盖，继承的上限和全局工作数上限仍生效。",
 		"モデルの同時ワーカー数の上限。0 で個別設定を解除します。継承した上限と全体の上限は引き続き適用されます。",
+	}
+	helpFlagText["models/max-pr-concurrency"] = helpText{
+		"Cap concurrent primary PRs for this model. 0 clears this override. Inherited and global concurrency limits still apply.",
+		"设置此模型的主 PR 并发上限。0 清除当前覆盖，继承的上限和全局并发上限仍生效。",
+		"モデルの同時メイン PR 数の上限。0 で個別設定を解除します。継承した上限と全体の上限は引き続き適用されます。",
 	}
 }
 
@@ -340,8 +370,9 @@ func runModels(args []string) int {
 	protocolFlag := fs.String("protocol", "", "optional protocol override for this model (auto, openai-chat, openai-responses, anthropic)")
 	effortFlag := fs.String("effort", "", "optional effort override (low, medium, high)")
 	concurrencyFlag := fs.Int("max-concurrency", 0, helpFlagText["models/max-concurrency"][helpEnglish])
+	prConcurrencyFlag := fs.Int("max-pr-concurrency", 0, helpFlagText["models/max-pr-concurrency"][helpEnglish])
 	jsonOut := fs.Bool("json", false, "write JSON model list")
-	valueFlags := map[string]bool{"set": true, "model": true, "repo": true, "author": true, "filter": true, "provider": true, "protocol": true, "effort": true, "max-concurrency": true}
+	valueFlags := map[string]bool{"set": true, "model": true, "repo": true, "author": true, "filter": true, "provider": true, "protocol": true, "effort": true, "max-concurrency": true, "max-pr-concurrency": true}
 	if err := parseCLIFlags(fs, interspersedFlagArgs(args, valueFlags)); err != nil {
 		return flagExitCode(err)
 	}
@@ -351,7 +382,7 @@ func runModels(args []string) int {
 	}
 	query := strings.TrimSpace(*filterFlag)
 	var setRequested, modelRequested, protocolRequested, effortRequested bool
-	var maxConcurrency *int
+	var maxConcurrency, maxPRConcurrency *int
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "set":
@@ -364,10 +395,16 @@ func runModels(args []string) int {
 			effortRequested = true
 		case "max-concurrency":
 			maxConcurrency = concurrencyFlag
+		case "max-pr-concurrency":
+			maxPRConcurrency = prConcurrencyFlag
 		}
 	})
 	if maxConcurrency != nil && *maxConcurrency < 0 {
 		fmt.Fprintln(os.Stderr, "--max-concurrency must not be negative")
+		return 2
+	}
+	if maxPRConcurrency != nil && *maxPRConcurrency < 0 {
+		fmt.Fprintln(os.Stderr, "--max-pr-concurrency must not be negative")
 		return 2
 	}
 	if modelRequested {
@@ -375,8 +412,8 @@ func runModels(args []string) int {
 			fmt.Fprintln(os.Stderr, "--model cannot be combined with --set, --repo, --author, --filter, or --json")
 			return 2
 		}
-		if !protocolRequested && !effortRequested && maxConcurrency == nil {
-			fmt.Fprintln(os.Stderr, "--model requires at least one of --max-concurrency, --protocol, or --effort")
+		if !protocolRequested && !effortRequested && maxConcurrency == nil && maxPRConcurrency == nil {
+			fmt.Fprintln(os.Stderr, "--model requires at least one of --max-pr-concurrency, --max-concurrency, --protocol, or --effort")
 			return 2
 		}
 	}
@@ -426,7 +463,7 @@ func runModels(args []string) int {
 				return 2
 			}
 		}
-		if err := saveConcreteModelSettings(cfg, revision, modelSel, proto, effortPtr, maxConcurrency); err != nil {
+		if err := saveConcreteModelSettings(cfg, revision, modelSel, proto, effortPtr, maxConcurrency, maxPRConcurrency); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
 		}
@@ -448,8 +485,8 @@ func runModels(args []string) int {
 			return 1
 		}
 		if store.IsPoolSyntax(*setFlag) {
-			if strings.TrimSpace(*protocolFlag) != "" || maxConcurrency != nil {
-				fmt.Fprintln(os.Stderr, "--protocol and --max-concurrency apply to concrete models, not @pool references")
+			if strings.TrimSpace(*protocolFlag) != "" || maxConcurrency != nil || maxPRConcurrency != nil {
+				fmt.Fprintln(os.Stderr, "--protocol, --max-concurrency, and --max-pr-concurrency apply to concrete models, not @pool references")
 				return 2
 			}
 			members, _, _, perr := store.ExpandModelCandidates(cfg, *setFlag)
@@ -467,7 +504,7 @@ func runModels(args []string) int {
 			fmt.Fprintln(os.Stderr, err)
 			return 2
 		}
-		if err := saveModelSelection(cfg, revision, target, *setFlag, strings.TrimSpace(*protocolFlag), strings.TrimSpace(*effortFlag), maxConcurrency); err != nil {
+		if err := saveModelSelection(cfg, revision, target, *setFlag, strings.TrimSpace(*protocolFlag), strings.TrimSpace(*effortFlag), maxConcurrency, maxPRConcurrency); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
 		}
@@ -513,7 +550,7 @@ func runModels(args []string) int {
 		fmt.Fprintln(os.Stderr, "invalid selection")
 		return 2
 	}
-	if err := saveModelSelection(cfg, revision, target, models[choice-1].ID, strings.TrimSpace(*protocolFlag), strings.TrimSpace(*effortFlag), maxConcurrency); err != nil {
+	if err := saveModelSelection(cfg, revision, target, models[choice-1].ID, strings.TrimSpace(*protocolFlag), strings.TrimSpace(*effortFlag), maxConcurrency, maxPRConcurrency); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}

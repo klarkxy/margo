@@ -175,7 +175,7 @@ func TestSaveModelSelectionCanonicalizesBareSingleProviderSettingsKey(t *testing
 		t.Fatal(err)
 	}
 	limit := 2
-	if err := saveModelSelection(cfg, rev, modelTarget{kind: targetGlobal}, "m1", "", "", &limit); err != nil {
+	if err := saveModelSelection(cfg, rev, modelTarget{kind: targetGlobal}, "m1", "", "", &limit, nil); err != nil {
 		t.Fatal(err)
 	}
 	saved, err := store.LoadConfig()
