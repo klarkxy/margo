@@ -49,6 +49,16 @@ func AcquireLogDir(dir string) func() {
 		activeLogDirs[clean] = entry
 	} else {
 		entry.refs++
+		// If the initial acquisition did not obtain the cross-process flock
+		// (e.g. an external holder had it locked), retry so overlapping callers
+		// can upgrade to cross-process protection once the external lock clears.
+		if !entry.locked && entry.fl != nil {
+			locked, err := entry.fl.TryLock()
+			if err != nil {
+				slog.Warn("failed to acquire log dir lock", "dir", clean, "error", err)
+			}
+			entry.locked = locked
+		}
 	}
 	activeLogDirsMu.Unlock()
 

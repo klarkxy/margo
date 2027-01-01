@@ -469,3 +469,132 @@ func TestAcquireLogDirMissingDirHandledGracefully(t *testing.T) {
 		t.Fatal("expected missing dir to be inactive after release")
 	}
 }
+
+func TestAcquireLogDirRetriesLockOnOverlappingAcquireAfterExternalRelease(t *testing.T) {
+	dir := t.TempDir()
+	lockPath := filepath.Join(dir, activeLogLockName)
+
+	external := flock.New(lockPath)
+	locked, err := external.TryLock()
+	if err != nil || !locked {
+		t.Fatalf("external TryLock failed: locked=%v err=%v", locked, err)
+	}
+
+	// First acquisition observes external lock and tracks in-process ref with locked=false.
+	r1 := AcquireLogDir(dir)
+
+	// External holder releases before a second overlapping caller acquires.
+	if err := external.Unlock(); err != nil {
+		r1()
+		t.Fatalf("external Unlock failed: %v", err)
+	}
+
+	r2 := AcquireLogDir(dir)
+
+	// Release r1; r2 must still hold the upgraded cross-process flock.
+	r1()
+
+	probe := flock.New(lockPath)
+	locked, err = probe.TryLock()
+	if err != nil {
+		r2()
+		t.Fatalf("probe TryLock error: %v", err)
+	}
+	if locked {
+		_ = probe.Unlock()
+		r2()
+		t.Fatal("expected overlapping AcquireLogDir to acquire cross-process lock after external release")
+	}
+
+	r2()
+
+	locked, err = probe.TryLock()
+	if err != nil {
+		t.Fatalf("probe TryLock after release error: %v", err)
+	}
+	if !locked {
+		t.Fatal("expected external TryLock to succeed after all references released")
+	}
+	_ = probe.Unlock()
+}
+
+func TestLatestDirModTimeIgnoresActiveLock(t *testing.T) {
+	base := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	fallback := base.Add(-48 * time.Hour)
+	artifactTS := base.Add(-24 * time.Hour)
+	lockTS := base
+
+	t.Run("ignores newer active lock when log artifacts exist", func(t *testing.T) {
+		dir := t.TempDir()
+		artifact := filepath.Join(dir, "usage.json")
+		lockFile := filepath.Join(dir, activeLogLockName)
+		if err := os.WriteFile(artifact, []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(lockFile, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(artifact, artifactTS, artifactTS); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(lockFile, lockTS, lockTS); err != nil {
+			t.Fatal(err)
+		}
+
+		got := latestDirModTime(dir, fallback)
+		if !got.Equal(artifactTS) {
+			t.Fatalf("latestDirModTime = %v, want artifact mtime %v (ignoring %s at %v)", got, artifactTS, activeLogLockName, lockTS)
+		}
+	})
+
+	t.Run("returns fallback when only active lock exists", func(t *testing.T) {
+		dir := t.TempDir()
+		lockFile := filepath.Join(dir, activeLogLockName)
+		if err := os.WriteFile(lockFile, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(lockFile, lockTS, lockTS); err != nil {
+			t.Fatal(err)
+		}
+
+		got := latestDirModTime(dir, fallback)
+		if !got.Equal(fallback) {
+			t.Fatalf("latestDirModTime = %v, want fallback %v (ignoring %s at %v)", got, fallback, activeLogLockName, lockTS)
+		}
+	})
+
+	t.Run("CleanupLogs expires old dir despite fresh active lock mtime", func(t *testing.T) {
+		cache := t.TempDir()
+		restore := SetCacheDirForTest(cache)
+		defer restore()
+
+		logsRoot := filepath.Join(cache, "logs")
+		dir := filepath.Join(logsRoot, "20261101-expired-with-lock")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		artifact := filepath.Join(dir, "usage.json")
+		lockFile := filepath.Join(dir, activeLogLockName)
+		if err := os.WriteFile(artifact, []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(lockFile, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		oldTS := base.Add(-20 * 24 * time.Hour)
+		if err := os.Chtimes(artifact, oldTS, oldTS); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(lockFile, base, base); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(dir, oldTS, oldTS); err != nil {
+			t.Fatal(err)
+		}
+
+		CleanupLogs(base, LogSettings{KeepDays: 14, MaxDebugRuns: 5})
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Fatalf("expected expired dir with fresh %s to be removed, stat err = %v", activeLogLockName, err)
+		}
+	})
+}
