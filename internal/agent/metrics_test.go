@@ -222,6 +222,129 @@ func TestExtractToolCallRecordsGrepZeroMatchModes(t *testing.T) {
 	}
 }
 
+func TestExtractToolCallRecordsBatchReadCompacted(t *testing.T) {
+	sec1 := "pkg/first.go (lines 1-25 of 25)\n    1  package pkg\n"
+	sec2 := "[Unchanged in context: pkg/second.go lines 10-30 (of 80 lines) are identical to the earlier read of lines 1-80 above.]\n"
+	compacted := "=== [1/3] ===\n" + sec1 +
+		"=== [2/3] ===\n" + sec2 +
+		"=== [3/3] ===\npkg/third.go (lines 1-50 of 50)\n    1  package pkg\n…\npkg/third.go [error: corrupted tail]\n" + compactedSuffix
+
+	calls := []*llm.ToolUse{
+		{
+			ID:   "bc1",
+			Name: "read_files",
+			Args: json.RawMessage(`{"files":[{"path":"pkg/first.go"},{"path":"pkg/second.go"},{"path":"pkg/third.go","start_line":5,"end_line":20}]}`),
+		},
+		{
+			ID:   "bc2",
+			Name: "read_files",
+			Args: json.RawMessage(`{"files":[{"path":"pkg/only.go"}]}`),
+		},
+	}
+	results := []llm.Part{
+		{
+			Kind: llm.PartToolResult,
+			ToolResult: &llm.ToolResult{
+				ToolUseID: "bc1",
+				Content:   compacted,
+			},
+		},
+		{
+			Kind: llm.PartToolResult,
+			ToolResult: &llm.ToolResult{
+				ToolUseID: "bc2",
+				Content:   "=== [1/1] ===\npkg/only.go (lines 1-100 of 100)\n…tail" + compactedSuffix,
+			},
+		},
+	}
+
+	got := ExtractToolCallRecords(calls, results, nil)
+	if len(got) != 2 {
+		t.Fatalf("len(got) = %d, want 2", len(got))
+	}
+
+	rec := got[0]
+	if !rec.DedupHit || rec.IsError {
+		t.Fatalf("expected outer DedupHit=true and IsError=false, got %+v", rec)
+	}
+	if len(rec.BatchReads) != 3 {
+		t.Fatalf("len(BatchReads) = %d, want 3", len(rec.BatchReads))
+	}
+	if rec.BatchReads[0].Path != "pkg/first.go" || rec.BatchReads[0].Start != 1 || rec.BatchReads[0].End != 25 || !rec.BatchReads[0].FullFile || rec.BatchReads[0].ResultBytes != len(sec1) {
+		t.Fatalf("expected leading section 0 salvaged, got %+v", rec.BatchReads[0])
+	}
+	if rec.BatchReads[1].Path != "pkg/second.go" || !rec.BatchReads[1].DedupHit || !rec.BatchReads[1].WholeReceipt || rec.BatchReads[1].Start != 10 || rec.BatchReads[1].End != 30 || rec.BatchReads[1].ResultBytes != len(sec2) {
+		t.Fatalf("expected leading section 1 salvaged, got %+v", rec.BatchReads[1])
+	}
+	// Corrupted tail section must be skipped rather than misparsed (explicit args still apply).
+	if rec.BatchReads[2].Path != "pkg/third.go" || rec.BatchReads[2].ResultBytes != 0 || rec.BatchReads[2].IsError || rec.BatchReads[2].DedupHit || rec.BatchReads[2].Start != 5 || rec.BatchReads[2].End != 20 || rec.BatchReads[2].FullFile {
+		t.Fatalf("expected corrupted tail section 2 skipped, got %+v", rec.BatchReads[2])
+	}
+
+	// Single-file compacted batch cannot be salvaged and must not parse corrupted content.
+	single := got[1]
+	if len(single.BatchReads) != 1 {
+		t.Fatalf("len(single.BatchReads) = %d, want 1", len(single.BatchReads))
+	}
+	if single.BatchReads[0].Path != "pkg/only.go" || single.BatchReads[0].ResultBytes != 0 || single.BatchReads[0].Start != 0 || single.BatchReads[0].End != 0 || single.BatchReads[0].FullFile {
+		t.Fatalf("expected single-file compacted batch to skip corrupted content, got %+v", single.BatchReads[0])
+	}
+}
+
+func TestExtractToolCallRecordsPathNormalizationParity(t *testing.T) {
+	spacedRaw := " pkg/spaced.go "
+	wantSpaced, ok := cleanDedupPath(spacedRaw)
+	if !ok {
+		t.Fatalf("cleanDedupPath(%q) unexpectedly failed", spacedRaw)
+	}
+
+	calls := []*llm.ToolUse{
+		{
+			ID:   "p1",
+			Name: "read_file",
+			Args: json.RawMessage(`{"path":" pkg/spaced.go "}`),
+		},
+		{
+			ID:   "p2",
+			Name: "read_file",
+			Args: json.RawMessage(`{"path":"."}`),
+		},
+		{
+			ID:   "p3",
+			Name: "read_file",
+			Args: json.RawMessage(`{"path":"bad\npath.go"}`),
+		},
+		{
+			ID:   "p4",
+			Name: "read_files",
+			Args: json.RawMessage(`{"files":[{"path":"./dir\\sub\\file.go"},{"path":" pkg/spaced.go "}]}`),
+		},
+	}
+	results := []llm.Part{
+		{Kind: llm.PartToolResult, ToolResult: &llm.ToolResult{ToolUseID: "p1", Content: " pkg/spaced.go  (lines 1-5 of 5)\n    1  package pkg\n"}},
+		{Kind: llm.PartToolResult, ToolResult: &llm.ToolResult{ToolUseID: "p2", Content: "not found", IsError: true}},
+		{Kind: llm.PartToolResult, ToolResult: &llm.ToolResult{ToolUseID: "p3", Content: "base version of pkg/fallback.go (lines 1-3 of 3)\n    1  package pkg\n"}},
+		{Kind: llm.PartToolResult, ToolResult: &llm.ToolResult{ToolUseID: "p4", Content: "=== [1/2] ===\ndir/sub/file.go (lines 1-2 of 2)\n    1  a\n\n=== [2/2] ===\n pkg/spaced.go  (lines 1-2 of 2)\n    1  b\n"}},
+	}
+
+	got := ExtractToolCallRecords(calls, results, nil)
+	if len(got) != 4 {
+		t.Fatalf("len(got) = %d, want 4", len(got))
+	}
+	if got[0].ReadPath != wantSpaced {
+		t.Fatalf("p1 ReadPath = %q, want %q (parity with cleanDedupPath)", got[0].ReadPath, wantSpaced)
+	}
+	if got[1].ReadPath != "" {
+		t.Fatalf("p2 ReadPath = %q, want empty for dot path", got[1].ReadPath)
+	}
+	if got[2].ReadPath != "pkg/fallback.go" {
+		t.Fatalf("p3 ReadPath = %q, want fallback header path pkg/fallback.go", got[2].ReadPath)
+	}
+	if len(got[3].BatchReads) != 2 || got[3].BatchReads[0].Path != "dir/sub/file.go" || got[3].BatchReads[1].Path != wantSpaced {
+		t.Fatalf("unexpected p4 batch paths: %+v", got[3].BatchReads)
+	}
+}
+
 func TestObserverFuncNilSafe(t *testing.T) {
 	var fn ObserverFunc
 	fn.OnTurn(TurnEvent{Turn: 1})
