@@ -358,6 +358,7 @@ func TestGitTreeZeroDiskAndFallbackToLocal(t *testing.T) {
 		warnings = append(warnings, fmt.Sprintf(format, args...))
 	}
 	t.Cleanup(func() {
+		waitWorktreeTrims()
 		verifyGitTree = oldVerify
 		logf = oldLog
 	})

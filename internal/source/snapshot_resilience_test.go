@@ -83,7 +83,10 @@ func TestSnapshotNonStrictLockCapAndStrictUnchanged(t *testing.T) {
 	logf = func(format string, args ...any) {
 		warnings = append(warnings, fmt.Sprintf(format, args...))
 	}
-	t.Cleanup(func() { logf = origLog })
+	t.Cleanup(func() {
+		waitWorktreeTrims()
+		logf = origLog
+	})
 
 	fbStart := time.Now()
 	fbInput, fbCleanup, err := Prepare(t.Context(), opts)
@@ -148,7 +151,10 @@ func TestCommittedLayerFSFallbackChain(t *testing.T) {
 			}
 			return origGitRun(ctx, dir, args...)
 		}
-		t.Cleanup(func() { gitRun = origGitRun })
+		t.Cleanup(func() {
+			waitWorktreeTrims()
+			gitRun = origGitRun
+		})
 
 		origVerify := verifyGitTree
 		verifyCalls := 0
@@ -165,7 +171,10 @@ func TestCommittedLayerFSFallbackChain(t *testing.T) {
 		logf = func(format string, args ...any) {
 			warnings = append(warnings, fmt.Sprintf(format, args...))
 		}
-		t.Cleanup(func() { logf = origLog })
+		t.Cleanup(func() {
+			waitWorktreeTrims()
+			logf = origLog
+		})
 
 		headSHA := gitOutput(t, opts.RepoDir, "rev-parse", "HEAD")
 		baseSHA := gitOutput(t, opts.RepoDir, "rev-parse", "HEAD^")
@@ -218,7 +227,10 @@ func TestCommittedLayerFSFallbackChain(t *testing.T) {
 		logf = func(format string, args ...any) {
 			warnings = append(warnings, fmt.Sprintf(format, args...))
 		}
-		t.Cleanup(func() { logf = origLog })
+		t.Cleanup(func() {
+			waitWorktreeTrims()
+			logf = origLog
+		})
 
 		input, cleanup, err := Prepare(t.Context(), opts)
 		if err != nil {

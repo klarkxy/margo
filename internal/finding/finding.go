@@ -654,17 +654,6 @@ func unionEvidence(a, b []Ref) []Ref {
 	return DedupeEvidence(combined)
 }
 
-func DecodeFindingsReport(raw json.RawMessage) ([]Candidate, *Assessment, error) {
-	var payload struct {
-		Findings   []Candidate `json:"findings"`
-		Assessment *Assessment `json:"assessment,omitempty"`
-	}
-	if err := json.Unmarshal(raw, &payload); err != nil {
-		return nil, nil, err
-	}
-	return payload.Findings, NormalizeAssessment(payload.Assessment), nil
-}
-
 func DecodeFindings(raw json.RawMessage) ([]Candidate, error) {
 	var payload struct {
 		Findings []Candidate `json:"findings"`
@@ -796,13 +785,6 @@ func FilterKnown(found, known []Finding) []Finding {
 
 func FilterKnownWithDiff(found, known []Finding, sets ...*diff.Set) []Finding {
 	return filterKnownWithRenameSets(found, known, renameMapsPerSet(sets...))
-}
-
-func FilterKnownWithRenames(found, known []Finding, renames map[string]string) []Finding {
-	if len(renames) == 0 {
-		return filterKnownWithRenameSets(found, known, nil)
-	}
-	return filterKnownWithRenameSets(found, known, []map[string]string{renames})
 }
 
 const knownCodeLineDriftLimit = 5

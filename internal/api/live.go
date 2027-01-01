@@ -1,11 +1,8 @@
 package api
 
 import (
-	"bufio"
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"slices"
@@ -135,81 +132,47 @@ func (h *Handler) registerLive() {
 		}
 		defer unsub()
 
-		flusher, ok := w.(http.Flusher)
+		sw, ok := newSSEWriter(w)
 		if !ok {
-			writeError(w, fmt.Errorf("streaming unsupported"))
 			return
-		}
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.Header().Set("Cache-Control", "no-cache")
-		w.Header().Set("Connection", "keep-alive")
-		w.Header().Set("X-Accel-Buffering", "no")
-		w.WriteHeader(http.StatusOK)
-
-		send := func(pkt review.LiveStreamPacket) error {
-			data, err := json.Marshal(pkt)
-			if err != nil {
-				return err
-			}
-			if _, err := fmt.Fprintf(w, "data: %s\n\n", data); err != nil {
-				return err
-			}
-			flusher.Flush()
-			return nil
 		}
 
 		ws := workerSnap
-		if err := send(review.LiveStreamPacket{Op: "worker", Worker: &ws}); err != nil {
+		if err := sw.send(review.LiveStreamPacket{Op: "worker", Worker: &ws}); err != nil {
 			return
 		}
 		for i := range replay {
 			entry := replay[i]
-			if err := send(review.LiveStreamPacket{Op: "add", Entry: &entry}); err != nil {
+			if err := sw.send(review.LiveStreamPacket{Op: "add", Entry: &entry}); err != nil {
 				return
 			}
 		}
 		if workerSnap.State.Terminal() {
-			_ = send(review.LiveStreamPacket{Op: "eof", Worker: &ws})
+			_ = sw.send(review.LiveStreamPacket{Op: "eof", Worker: &ws})
 			return
 		}
 
-		keepalive := time.NewTicker(15 * time.Second)
-		defer keepalive.Stop()
 		var lastSentSeq uint64
 		if len(replay) > 0 {
 			lastSentSeq = replay[len(replay)-1].Seq
 		}
-		for {
-			select {
-			case <-r.Context().Done():
-				return
-			case pkt, open := <-ch:
-				if !open {
-					if finalSnap, finalEntry, ok := h.live.WorkerTerminal(workerID); ok {
-						if finalEntry != nil && finalEntry.Seq > lastSentSeq {
-							_ = send(review.LiveStreamPacket{Op: "add", Entry: finalEntry})
-						}
-						_ = send(review.LiveStreamPacket{Op: "worker", Worker: &finalSnap})
-						_ = send(review.LiveStreamPacket{Op: "eof", Worker: &finalSnap})
-					}
-					return
-				}
-				if pkt.Entry != nil && pkt.Entry.Seq > lastSentSeq {
-					lastSentSeq = pkt.Entry.Seq
-				}
-				if err := send(pkt); err != nil {
-					return
-				}
-				if pkt.Op == "eof" {
-					return
-				}
-			case <-keepalive.C:
-				if _, err := io.WriteString(w, ": keepalive\n\n"); err != nil {
-					return
-				}
-				flusher.Flush()
+		serveSSE(r.Context(), sw, ch, func(pkt review.LiveStreamPacket) (bool, error) {
+			if pkt.Entry != nil && pkt.Entry.Seq > lastSentSeq {
+				lastSentSeq = pkt.Entry.Seq
 			}
-		}
+			if err := sw.send(pkt); err != nil {
+				return false, err
+			}
+			return pkt.Op == "eof", nil
+		}, func() {
+			if finalSnap, finalEntry, ok := h.live.WorkerTerminal(workerID); ok {
+				if finalEntry != nil && finalEntry.Seq > lastSentSeq {
+					_ = sw.send(review.LiveStreamPacket{Op: "add", Entry: finalEntry})
+				}
+				_ = sw.send(review.LiveStreamPacket{Op: "worker", Worker: &finalSnap})
+				_ = sw.send(review.LiveStreamPacket{Op: "eof", Worker: &finalSnap})
+			}
+		})
 	})
 }
 
@@ -220,58 +183,10 @@ func (c *Client) Live(ctx context.Context) (LiveSnapshot, error) {
 
 func (c *Client) StreamWorker(ctx context.Context, workerID string, onPacket func(review.LiveStreamPacket)) error {
 	path := "/api/live/workers/" + url.PathEscape(workerID) + "/stream"
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+path, nil)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+c.token)
-	req.Header.Set("Accept", "text/event-stream")
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		var failure struct {
-			Error string `json:"error"`
-		}
-		_ = json.Unmarshal(data, &failure)
-		if failure.Error == "" {
-			failure.Error = http.StatusText(resp.StatusCode)
-		}
-		return &Error{Status: resp.StatusCode, Message: failure.Error}
-	}
-	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 0, 64<<10), 1<<20)
-	for scanner.Scan() {
-		line := scanner.Text()
-		if !strings.HasPrefix(line, "data:") {
-			continue
-		}
-		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if payload == "" {
-			continue
-		}
-		var pkt review.LiveStreamPacket
-		if err := json.Unmarshal([]byte(payload), &pkt); err != nil {
-			continue
-		}
+	return streamSSE(ctx, c, path, 1<<20, func(pkt review.LiveStreamPacket) bool {
 		if onPacket != nil {
 			onPacket(pkt)
 		}
-		if pkt.Op == "eof" {
-			return nil
-		}
-	}
-	if err := scanner.Err(); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return err
-	}
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	return io.ErrUnexpectedEOF
+		return pkt.Op == "eof"
+	})
 }

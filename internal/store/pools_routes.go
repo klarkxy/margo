@@ -326,11 +326,6 @@ func MatchRoutes(cfg Config, ctx RouteContext) []MatchedRoute {
 	return out
 }
 
-// MatchRouteConditions reports whether a single route's conditions match ctx.
-func MatchRouteConditions(route RouteConfig, ctx RouteContext) bool {
-	return MatchRouteConditionsState(route, ctx) == RouteMatchYes
-}
-
 // RouteMatchState represents the tri-state result of evaluating a route's conditions.
 type RouteMatchState uint8
 

@@ -563,6 +563,7 @@ func IsolateUserDirsForTest(t testing.TB) {
 	for _, key := range []string{"APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "HOME", "USERPROFILE"} {
 		t.Setenv(key, dir)
 	}
+	t.Cleanup(runTestCacheCleanups)
 }
 
 func testUserDirGuard(kind, dir string) {
@@ -614,12 +615,36 @@ var testCacheDir struct {
 	dir string
 }
 
+var testCacheCleanups struct {
+	sync.Mutex
+	fns []func()
+}
+
+func RegisterCacheCleanupForTest(fn func()) {
+	if fn == nil {
+		return
+	}
+	testCacheCleanups.Lock()
+	testCacheCleanups.fns = append(testCacheCleanups.fns, fn)
+	testCacheCleanups.Unlock()
+}
+
+func runTestCacheCleanups() {
+	testCacheCleanups.Lock()
+	fns := append([]func(){}, testCacheCleanups.fns...)
+	testCacheCleanups.Unlock()
+	for _, fn := range fns {
+		fn()
+	}
+}
+
 func SetCacheDirForTest(dir string) func() {
 	testCacheDir.Lock()
 	previous := testCacheDir.dir
 	testCacheDir.dir = dir
 	testCacheDir.Unlock()
 	return func() {
+		runTestCacheCleanups()
 		testCacheDir.Lock()
 		testCacheDir.dir = previous
 		testCacheDir.Unlock()
