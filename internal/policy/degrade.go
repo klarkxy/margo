@@ -13,11 +13,10 @@ import (
 )
 
 const (
-	SoftDegradeWindow      = 30 * time.Second
-	SoftDegradeDuration    = 30 * time.Second
-	SoftDegradeThreshold   = 2
-	maxSoftSignalEvents    = 128
-	maxSoftSignalSeenEntry = 256
+	SoftDegradeWindow    = 30 * time.Second
+	SoftDegradeDuration  = 30 * time.Second
+	SoftDegradeThreshold = 2
+	maxSoftSignalEvents  = 128
 )
 
 type softSignalEntry struct {

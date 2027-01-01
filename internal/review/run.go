@@ -252,16 +252,17 @@ func runAgent(ctx context.Context, client agent.Streamer, cfg agent.RunConfig, i
 	if endpointName == "" {
 		endpointName = strings.TrimSpace(cfg.Model)
 	}
-	var softSeq atomic.Uint64
+	var reportSoft func(error)
 	if observeSoft != nil {
 		if cfg.MaxRetryDelay <= 0 {
-			// In service-managed reviews, release long waits (>30s) at a safe
-			// boundary so worker/lane capacity is not held sleeping.
-			cfg.MaxRetryDelay = 30 * time.Second
+			cfg.MaxRetryDelay = managedRetryMaxDelay
 		}
 		roleID := strings.TrimSpace(cfg.SessionID)
 		if roleID == "" {
 			roleID = fmt.Sprintf("worker-%d", softWorkerSeq.Add(1))
+		}
+		reportSoft = func(err error) {
+			observeSoft(endpointName, roleID, fmt.Sprintf("%s#%d", roleID, softWorkerSeq.Add(1)), err)
 		}
 		prevRetry := cfg.OnStreamRetry
 		cfg.OnStreamRetry = func(retryErr error) {
@@ -269,8 +270,7 @@ func runAgent(ctx context.Context, client agent.Streamer, cfg agent.RunConfig, i
 				prevRetry(retryErr)
 			}
 			if retryErr != nil {
-				evID := fmt.Sprintf("%s#%d", roleID, softSeq.Add(1))
-				observeSoft(endpointName, roleID, evID, retryErr)
+				reportSoft(retryErr)
 			}
 		}
 	}
@@ -328,13 +328,8 @@ func runAgent(ctx context.Context, client agent.Streamer, cfg agent.RunConfig, i
 		})
 	}
 	res, err := agent.Run(runCtx, client, cfg, initial)
-	if observeSoft != nil && err != nil {
-		roleID := strings.TrimSpace(cfg.SessionID)
-		if roleID == "" {
-			roleID = fmt.Sprintf("worker-%d", softWorkerSeq.Add(1))
-		}
-		evID := fmt.Sprintf("%s#end-%d", roleID, softSeq.Add(1))
-		observeSoft(endpointName, roleID, evID, err)
+	if reportSoft != nil && err != nil {
+		reportSoft(err)
 	}
 	if denied != nil && isUnauthorized(err) {
 		denied()

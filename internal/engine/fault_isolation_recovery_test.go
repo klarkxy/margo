@@ -180,7 +180,25 @@ func TestFaultResponseSoftDegradePoolStatesAndScopedSwitch(t *testing.T) {
 		if att2.PR != k1 || att2.Retry != 1 {
 			t.Fatalf("switched attempt = %+v, want o/r1#1 with Retry=1", att2)
 		}
-		h.finishAndWait(att2.ID, ExecResult{Model: "p2/model-b", Draft: draftFor("o", "r1", 1, "sha1")})
+		h.finishAndWait(att2.ID, ExecResult{
+			Model: "p2/model-b", Draft: draftFor("o", "r1", 1, "sha1"),
+			Usage: &state.Usage{UncachedInput: 50, Output: 10},
+		})
+		checkSpend := func(ctx context.Context, e *Engine) {
+			t.Helper()
+			var budget policy.TokenBudget
+			if err := e.call(ctx, func() error {
+				budget = e.dailyTokenBudget(h.clock.Now(), k1.FullName())
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			// The failed A call and successful B call each count exactly once.
+			if budget.GlobalUsed != 180 || budget.OwnerUsed != 180 || budget.RepoUsed != 180 {
+				t.Fatalf("same-head switch budget = %+v, want 120 + 60 tokens", budget)
+			}
+		}
+		checkSpend(h.ctx, h.engine)
 		h.stop()
 
 		// T03: Restart a fresh Engine from the SAME durable state directory while A's 5m cooldown
@@ -215,10 +233,7 @@ func TestFaultResponseSoftDegradePoolStatesAndScopedSwitch(t *testing.T) {
 			<-done2
 		}()
 		watcher2.release <- struct{}{}
-		// Synchronize via callActor to ensure recoverStartup finished.
-		if err := e2.call(ctx2, func() error { return nil }); err != nil {
-			t.Fatal(err)
-		}
+		checkSpend(ctx2, e2)
 		if e2.IsEndpointHealthy("p1/model-a") {
 			t.Fatal("expected p1/model-a unexpired cooldown to be restored after restart")
 		}

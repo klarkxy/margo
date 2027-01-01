@@ -347,7 +347,9 @@ func TestDeferredAutoPostAbandonedWithoutObservation(t *testing.T) {
 			h.watcher.results = []watch.Result{pullResult("o/r", "o", "r", openPull(1, "me", "aaa111"))}
 			h.start()
 			defer h.stop()
-			// No poll result yet: the observation is still missing.
+			// Finish startup config reads but keep the first observation blocked.
+			h.awaitPollStarted()
+			h.barrier()
 			tc.mutate(h, draft.ID)
 			decideAll(h)
 			assertAbandoned(t, h, id, tc.reason)

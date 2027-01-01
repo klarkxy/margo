@@ -70,7 +70,7 @@ func pendingBatch(in Input, initial Decision) (Decision, bool) {
 	}
 	decision.Retry++
 	decision.FailedAttemptID = last.ID
-	due := last.retryDueForCandidates(decision.Retry, in.TargetCandidates)
+	due, _ := retryDeadline(attempts, &last, decision.Retry, in.TargetCandidates)
 	if due.After(in.Now) && (decision.Action == ActionRun || !decision.At.IsZero() && due.After(decision.At)) {
 		decision.Action, decision.Reason, decision.At = ActionWait, ReasonRetryBackoff, due
 	}
