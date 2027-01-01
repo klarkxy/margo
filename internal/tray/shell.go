@@ -66,14 +66,17 @@ func (a *App) shell() {
 				ui.DynamicOn(func() string {
 					a.watch()
 					if !a.snap.Online && a.snap.Err != nil && (Page(a.page) == PagePRs || Page(a.page) == PageHistory) {
-						return "unavailable"
+						if Page(a.page) == PageHistory {
+							return "history.unavailable"
+						}
+						return "pr.unavailable"
 					}
 					if a.setupNeeded() {
 						return "setup"
 					}
 					return a.page
 				}, func(dest string) {
-					if dest == "unavailable" {
+					if dest == "pr.unavailable" || dest == "history.unavailable" {
 						ui.DynamicOn(func() time.Time {
 							a.watch()
 							return a.snap.lastStatusAt
@@ -82,7 +85,7 @@ func (a *App) shell() {
 							if !at.IsZero() {
 								body = a.Tf("service.lastStatus", a.fmtClock(at))
 							}
-							emptyStateWith("cloud-off", a.T("pr.unavailable"), body, "", nil)
+							emptyStateWith("cloud-off", a.T(dest), body, "", nil)
 						})
 						return
 					}
@@ -631,6 +634,7 @@ func init() {
 		"alert.adjust":           {"调整", "Adjust", "調整"},
 		"service.reconnecting":   {"正在重连", "Reconnecting", "再接続中"},
 		"service.lastStatus":     {"上次成功获取服务状态 %s", "Last service update at %s", "前回のサービス状態の取得 %s"},
+		"history.unavailable":    {"暂时无法获取执行历史", "Execution history temporarily unavailable", "現在実行履歴を取得できません"},
 		"pr.unavailable":         {"暂时无法获取 PR 列表", "PR list temporarily unavailable", "現在 PR 一覧を取得できません"},
 		"alert.statusTimeout":    {"获取服务状态超时，正在重连。评审可能仍在运行。", "Status request timed out. Reconnecting. Reviews may still be running.", "状態の取得がタイムアウトしたため再接続しています。レビューは続いている可能性があります。"},
 		"alert.offline":          {"无法连接后台服务，任务可能仍在运行。", "Can't reach the service. Reviews may still be running.", "サービスと通信できません。レビューが続いている可能性があります。"},

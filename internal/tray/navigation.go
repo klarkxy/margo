@@ -14,10 +14,12 @@ var (
 
 func (a *App) MenuStatus() (string, string) {
 	a.mu.Lock()
-	s, lang := a.summary, a.lang
+	s, lang, starting := a.summary, a.lang, a.starting
 	a.mu.Unlock()
 	key := "service.online"
-	if s.reconnecting {
+	if !s.online && starting {
+		key = "service.starting"
+	} else if s.reconnecting {
 		key = "service.reconnecting"
 	} else if !s.online {
 		key = "service.offline"
