@@ -585,3 +585,43 @@ func TestWorkerPoolUrgentLaneJumpsBackgroundWaiters(t *testing.T) {
 	mustGrant(t, bgFanout)
 	p.release(&poolLane{}, "m")
 }
+
+func TestWorkerPoolEndpointCapacities(t *testing.T) {
+	p := NewWorkerPool(10)
+	p.SetPolicy(10, func(ep string) string {
+		if ep == "alias-a" {
+			return "p1/model-a"
+		}
+		return ep
+	}, func(ep string) int {
+		if ep == "p1/model-a" {
+			return 4
+		}
+		return 0
+	})
+
+	lane1 := p.TryReserveLane("alias-a")
+	lane2 := p.TryReserveLane("p1/model-a")
+	if lane1 == nil || lane2 == nil {
+		t.Fatal("expected two lanes for model-a")
+	}
+	mustGrant(t, acquireAsync(p, context.Background(), slotRequest{lane: lane1, home: "alias-a"}))
+
+	gInUse, gRes, gLim, caps := p.EndpointCapacities([]string{"alias-a", "p2/model-b"})
+	if gInUse != 1 || gRes != 1 || gLim != 10 {
+		t.Fatalf("global = (%d, %d, %d), want (1, 1, 10)", gInUse, gRes, gLim)
+	}
+	if len(caps) != 2 {
+		t.Fatalf("len(caps) = %d, want 2", len(caps))
+	}
+	if caps[0].Canonical != "p1/model-a" || caps[0].PRInUse != 2 || caps[0].WorkerInUse != 1 || caps[0].WorkerReserved != 1 || caps[0].WorkerLimit != 4 {
+		t.Fatalf("caps[0] = %+v", caps[0])
+	}
+	if caps[1].Canonical != "p2/model-b" || caps[1].PRInUse != 0 || caps[1].WorkerInUse != 0 || caps[1].WorkerLimit != 0 {
+		t.Fatalf("caps[1] = %+v", caps[1])
+	}
+
+	p.release(lane1, "alias-a")
+	p.ReleaseLane(lane1)
+	p.ReleaseLane(lane2)
+}

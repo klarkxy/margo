@@ -244,7 +244,7 @@ func (e *Engine) currentRun(pr *prState, v *PRView) *RunStatus {
 	case v.Reason == policy.ReasonVerificationPending, v.Reason == policy.ReasonIdentityUnknown,
 		v.Reason == policy.ReasonReviewersUnknown, v.Reason == policy.ReasonScanUnverified,
 		v.Reason == policy.ReasonPartialDiscovery, v.Reason == policy.ReasonPersistenceFailed,
-		v.Reason == policy.ReasonAccessBlocked, v.VerificationPending && v.Request == nil:
+		v.Reason == policy.ReasonAccessBlocked, v.Reason == policy.ReasonModelResolveError, v.VerificationPending && v.Request == nil:
 		s.State = "verify"
 	case v.Reason == policy.ReasonFailed:
 		if s.Latest != nil && s.Latest.ID == pr.decision.InterruptedBudgetID && s.Latest.Outcome == state.OutcomeInterrupted {

@@ -523,17 +523,23 @@ func NewServer(b Backend) *Handler {
 			return
 		}
 		now := time.Now()
+		fullDetail := r.URL.Query().Get("detail") == "1"
 		pulls := []engine.PRView{}
 		for _, pv := range snap.PRs {
+			include := false
 			if pv.State == "closed" {
-				if pv.Running != nil || book.HasPendingDraft(pv.Key) {
-					pulls = append(pulls, *pv)
-				}
+				include = pv.Running != nil || book.HasPendingDraft(pv.Key)
+			} else {
+				include = pv.State == "open" || pv.Request != nil || pv.Running != nil || book.HasPendingDraft(pv.Key) || hasRecentFailedAttempt(*pv, book, now)
+			}
+			if !include {
 				continue
 			}
-			if pv.State == "open" || pv.Request != nil || pv.Running != nil || book.HasPendingDraft(pv.Key) || hasRecentFailedAttempt(*pv, book, now) {
-				pulls = append(pulls, *pv)
+			view := *pv
+			if !fullDetail && view.Dispatch != nil && view.Action == policy.ActionIdle && view.Running == nil && view.Dispatch.Error == "" {
+				view.Dispatch = view.Dispatch.Compact()
 			}
+			pulls = append(pulls, view)
 		}
 		if r.URL.Query().Get("view") == "workbench" {
 			pending, _, _ := book.ListPendingDraftSummaries(0, 0, "")

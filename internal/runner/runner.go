@@ -697,6 +697,10 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 			return updated, nil
 		}
 	}
+	var onModel func(model, source string)
+	if mt, ok := d.Tracker.(interface{ Model(string, string) }); ok {
+		onModel = mt.Model
+	}
 	result, err := executeReview(ctx, d.Config, ReviewOptions{
 		RefreshPrior:      refresh,
 		Discussions:       reviewDiscussions(client, input.PR),
@@ -715,6 +719,7 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 		shareTimeout:      d.AttemptID != "" && settings.TimeoutSource == "default",
 		Stderr:            stderr,
 		Progress:          progress,
+		OnModel:           onModel,
 		Pool:              d.Pool,
 		Priority:          req.Priority,
 		Live:              d.Live,

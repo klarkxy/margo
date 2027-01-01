@@ -72,6 +72,7 @@ const (
 	ReasonTokenBudgetGlobal   Reason = "token_budget_global"
 	ReasonTokenBudgetOwner    Reason = "token_budget_owner"
 	ReasonTokenBudgetRepo     Reason = "token_budget_repo"
+	ReasonModelResolveError   Reason = "model_resolve_error"
 	ReasonReady               Reason = "ready"
 	ReasonManualRequest       Reason = "manual_request"
 )
