@@ -23,23 +23,11 @@ func TestFaultResponseSoftDegradePoolStatesAndScopedSwitch(t *testing.T) {
 		h.watcher.results = []watch.Result{{
 			Me:      "me",
 			Outcome: &watch.PollOutcome{},
-			Repos: []watch.RepoPulls{
-				{Repo: "a/r1", Owner: "a", RepoName: "r1", Pulls: []gh.Pull{openPull(1, "me", "h1")}},
-				{Repo: "a/r2", Owner: "a", RepoName: "r2", Pulls: []gh.Pull{openPull(2, "me", "h2")}},
-				{Repo: "a/r3", Owner: "a", RepoName: "r3", Pulls: []gh.Pull{openPull(3, "me", "h3")}},
-			},
+			Repos:   []watch.RepoPulls{{Repo: "a/r1", Owner: "a", RepoName: "r1", Pulls: []gh.Pull{openPull(1, "me", "h1")}}},
 		}}
 		h.start()
 		defer h.stop()
 		h.barrier()
-
-		// Start only r1 first by pausing before adding r2/r3, or simpler: trigger soft degradation
-		// after r1 starts while r2 is waiting on debounce.
-		h.watcher.results = []watch.Result{{
-			Me:      "me",
-			Outcome: &watch.PollOutcome{},
-			Repos:   []watch.RepoPulls{{Repo: "a/r1", Owner: "a", RepoName: "r1", Pulls: []gh.Pull{openPull(1, "me", "h1")}}},
-		}}
 		h.releasePoll()
 		h.advance(2 * time.Millisecond)
 

@@ -15,7 +15,7 @@ import (
 var (
 	retryBaseDelay          = 2 * time.Second
 	retryRateLimitBaseDelay = 5 * time.Second
-	retryMaxDelay           = 30 * time.Second
+	retryMaxDelay           = 60 * time.Second
 	retryJitter             = func(maxExtra time.Duration) time.Duration {
 		if maxExtra <= 0 {
 			return 0
@@ -25,6 +25,13 @@ var (
 )
 
 func retryDelayFor(err error, retryNum int) (time.Duration, bool) {
+	return retryDelayForWithCap(err, retryNum, 0)
+}
+
+func retryDelayForWithCap(err error, retryNum int, maxDelay time.Duration) (time.Duration, bool) {
+	if maxDelay <= 0 {
+		maxDelay = retryMaxDelay
+	}
 	if !retryable(err) {
 		return 0, false
 	}
@@ -38,22 +45,22 @@ func retryDelayFor(err error, retryNum int) (time.Duration, bool) {
 			if !httpErr.RetryAfterAt.IsZero() {
 				delay = max(0, time.Until(httpErr.RetryAfterAt))
 			}
-			if delay > retryMaxDelay {
+			if delay > maxDelay {
 				return 0, false
 			}
 			extra := min(delay/4, 2*time.Second)
-			return min(delay+retryJitter(extra), retryMaxDelay), true
+			return min(delay+retryJitter(extra), maxDelay), true
 		}
 		if httpErr.StatusCode == http.StatusTooManyRequests {
 			if httpErr.UsageWindowLimited() {
 				return 0, false
 			}
-			delay := min(time.Duration(1<<uint(retryNum-1))*retryRateLimitBaseDelay, retryMaxDelay)
-			return min(delay+retryJitter(delay/4), retryMaxDelay), true
+			delay := min(time.Duration(1<<uint(retryNum-1))*retryRateLimitBaseDelay, maxDelay)
+			return min(delay+retryJitter(delay/4), maxDelay), true
 		}
 	}
-	delay := min(time.Duration(1<<uint(retryNum-1))*retryBaseDelay, retryMaxDelay)
-	return min(delay+retryJitter(delay/4), retryMaxDelay), true
+	delay := min(time.Duration(1<<uint(retryNum-1))*retryBaseDelay, maxDelay)
+	return min(delay+retryJitter(delay/4), maxDelay), true
 }
 
 func stepDownEffort(effort string) string {
@@ -118,6 +125,7 @@ type streamOptions struct {
 	logger              Logger
 	totalDrops          *int
 	maxConsecutiveDrops int
+	maxRetryDelay       time.Duration
 	degradedEffortCap   *string
 }
 
@@ -310,7 +318,7 @@ func callWithRetries(ctx context.Context, client Streamer, req llm.Request, opts
 		if attempt == 3 || slow || beforeHeadersFailover || attempt >= 1 && err == emptyStream && opts.canFailover != nil && opts.canFailover() {
 			break
 		}
-		delay, ok := retryDelayFor(err, attempt+1)
+		delay, ok := retryDelayForWithCap(err, attempt+1, opts.maxRetryDelay)
 		if !ok {
 			return streamReply{}, failedUsage, err
 		}

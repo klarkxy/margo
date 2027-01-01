@@ -254,6 +254,11 @@ func runAgent(ctx context.Context, client agent.Streamer, cfg agent.RunConfig, i
 	}
 	var softSeq atomic.Uint64
 	if observeSoft != nil {
+		if cfg.MaxRetryDelay <= 0 {
+			// In service-managed reviews, release long waits (>30s) at a safe
+			// boundary so worker/lane capacity is not held sleeping.
+			cfg.MaxRetryDelay = 30 * time.Second
+		}
 		roleID := strings.TrimSpace(cfg.SessionID)
 		if roleID == "" {
 			roleID = fmt.Sprintf("worker-%d", softWorkerSeq.Add(1))
