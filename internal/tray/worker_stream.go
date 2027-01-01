@@ -33,6 +33,7 @@ type streamSnapshot struct {
 type workerFeed struct {
 	mu sync.Mutex
 	streamSnapshot
+	entriesSnap       []streamEntry
 	lastSeq           uint64
 	redraw            *time.Timer
 	cancel            context.CancelFunc
@@ -151,6 +152,7 @@ func (app *App) followWorker(ctx context.Context, feed *workerFeed, worker revie
 				}
 				feed.worker = staging.worker
 				feed.entries = staging.entries
+				feed.entriesSnap = nil
 				feed.lastSeq = staging.lastSeq
 				feed.truncated = staging.truncated
 				feed.connected = true
@@ -200,8 +202,11 @@ func (app *App) followWorker(ctx context.Context, feed *workerFeed, worker revie
 func (feed *workerFeed) snapshot() streamSnapshot {
 	feed.mu.Lock()
 	defer feed.mu.Unlock()
+	if feed.entriesSnap == nil && len(feed.entries) > 0 {
+		feed.entriesSnap = slices.Clone(feed.entries)
+	}
 	view := feed.streamSnapshot
-	view.entries = slices.Clone(view.entries)
+	view.entries = feed.entriesSnap
 	return view
 }
 
@@ -238,6 +243,7 @@ func (feed *workerFeed) apply(packet review.LiveStreamPacket) {
 				feed.truncated = true
 			}
 		}
+		feed.entriesSnap = nil
 	case "truncate_turn":
 		if entry == nil {
 			return
@@ -245,7 +251,10 @@ func (feed *workerFeed) apply(packet review.LiveStreamPacket) {
 		for count > 0 && feed.entries[count-1].Turn == entry.Turn && streamText(feed.entries[count-1].Kind) {
 			count--
 		}
-		feed.entries = slices.Delete(feed.entries, count, len(feed.entries))
+		if count < len(feed.entries) {
+			feed.entries = slices.Delete(feed.entries, count, len(feed.entries))
+			feed.entriesSnap = nil
+		}
 	default:
 		return
 	}

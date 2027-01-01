@@ -97,6 +97,15 @@ type streamTrackState struct {
 	revision uint64
 }
 
+func sameStreamSnapshot(a, b streamSnapshot) bool {
+	return a.revision == b.revision &&
+		a.connected == b.connected &&
+		a.ended == b.ended &&
+		a.truncated == b.truncated &&
+		a.reconnecting == b.reconnecting &&
+		a.err == b.err
+}
+
 func (app *App) workerStreamDialog() {
 	ui.Watch(func() uint64 { return app.watch() }, func(_, _ uint64) {
 		if feed := app.activeWorkerFeed(); feed != nil && !app.workerFeedValid(feed) {
@@ -142,7 +151,14 @@ func (app *App) workerStreamDialog() {
 		viewMemo := ui.NewMemoFunc(func() streamSnapshot {
 			app.watch()
 			return feed.snapshot()
-		}, nil)
+		}, sameStreamSnapshot)
+		stepsOnlyMemo := ui.NewMemo(func() bool {
+			app.watch()
+			return viewer.mode == 1
+		})
+		rowsMemo := ui.NewMemoFunc(func() []streamEntry {
+			return coalesceStreamEntries(viewMemo.Get().entries, stepsOnlyMemo.Get())
+		}, slices.Equal)
 
 		ui.Watch(func() streamTrackState {
 			v := viewMemo.Get()
@@ -302,23 +318,20 @@ func (app *App) workerStreamDialog() {
 				ui.ScrollView().Key(fmt.Sprintf("events-%d", key)).TrackScroll(scroll).
 					Style(fillW, growV, s.Background(s.Palette.Surface), s.Radius(radius)).Children(func() {
 					ui.Column().Style(fillW, s.Padding(sp3, sp4), s.Gap(sp2)).Children(func() {
-						ui.Dynamic(func() {
-							app.watch()
-							v := viewMemo.Get()
-							rows := coalesceStreamEntries(v.entries, viewer.mode == 1)
-							if v.truncated {
-								muted(app.T("stream.gap"))
-							}
-							for _, entry := range rows {
-								app.streamRow(entry)
-							}
-							if len(rows) == 0 && v.err == nil {
+						ui.Show(func() bool { return viewMemo.Get().truncated }, func() {
+							muted(app.T("stream.gap"))
+						})
+						ui.For(rowsMemo, func(entry streamEntry) uint64 { return entry.Seq }, func(entry streamEntry) {
+							app.streamRow(entry)
+						})
+						ui.Show(func() bool { return len(rowsMemo.Get()) == 0 && viewMemo.Get().err == nil }, func() {
+							ui.DynamicOn(func() bool { return viewMemo.Get().connected }, func(connected bool) {
 								label := app.T("stream.empty")
-								if !v.connected {
+								if !connected {
 									label = app.T("stream.connecting")
 								}
 								emptyState(label, "")
-							}
+							})
 						})
 					})
 				})
