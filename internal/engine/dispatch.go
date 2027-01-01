@@ -186,6 +186,7 @@ type resolvedCandidate struct {
 }
 
 type resolvedTarget struct {
+	priority       bool
 	Selection      string
 	Source         string
 	SourceLabel    string
@@ -255,7 +256,9 @@ type storedDispatchEvent struct {
 }
 
 func (e *Engine) resolveTargetForPR(pr *prState) resolvedTarget {
-	return e.resolveTargetWithConfig(e.cfg, pr)
+	target := e.resolveTargetWithConfig(e.cfg, pr)
+	target.priority = e.isPriorityPR(pr)
+	return target
 }
 
 func (e *Engine) resolveTargetWithConfig(cfg store.Config, pr *prState) resolvedTarget {
@@ -342,7 +345,9 @@ func (e *Engine) admissionEndpointsForTarget(t resolvedTarget, now time.Time) []
 		if !e.breakers.IsAvailableFor(c.BreakerKey, "", now) {
 			continue
 		}
-		if e.breakers.IsDegraded(c.BreakerKey, now) && e.pool.InUsePRFor(c.Canonical) > 0 {
+		// Soft degradation limits background expansion. A priority handoff
+		// rechecks these candidates after its own lane is already counted.
+		if !t.priority && e.breakers.IsDegraded(c.BreakerKey, now) && e.pool.InUsePRFor(c.Canonical) > 0 {
 			degraded = append(degraded, c.Canonical)
 			continue
 		}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -36,7 +37,9 @@ func IsSoftDegradeEligible(err error) bool {
 	if errors.Is(err, context.Canceled) {
 		return false
 	}
-	if _, ok := gh.ReadFailureOf(err); ok || gh.IsTransient(err) || gitx.IsTransient(err) {
+	// gh.IsTransient also matches generic network errors and unexpected EOF
+	// inside typed model errors. Exclude only explicit GitHub and git failures.
+	if _, ok := gh.ReadFailureOf(err); ok || errors.As(err, new(*gh.APIError)) || gitx.IsTransient(err) {
 		return false
 	}
 	if errors.As(err, new(*llm.RequestError)) {
@@ -107,14 +110,19 @@ func (s *BreakerSet) RecordSoftSignal(endpoint, sourceID, eventID string, err er
 		eventID:  eventID,
 		at:       at,
 	})
-	if len(b.softSignals) > maxSoftSignalEvents {
-		b.softSignals = b.softSignals[len(b.softSignals)-maxSoftSignalEvents:]
-	}
-
-	// Count distinct execution roles/attempts within the window.
+	// Preserve each role's latest signal during a burst. Evict the oldest
+	// redundant event first, or the oldest source if every role is unique.
 	distinct := make(map[string]struct{}, len(b.softSignals))
-	for _, entry := range b.softSignals {
-		distinct[entry.sourceID] = struct{}{}
+	evict := 0
+	for i := len(b.softSignals) - 1; i >= 0; i-- {
+		source := b.softSignals[i].sourceID
+		if _, seen := distinct[source]; seen {
+			evict = i
+		}
+		distinct[source] = struct{}{}
+	}
+	if len(b.softSignals) > maxSoftSignalEvents {
+		b.softSignals = slices.Delete(b.softSignals, evict, evict+1)
 	}
 	if len(distinct) < SoftDegradeThreshold {
 		return false

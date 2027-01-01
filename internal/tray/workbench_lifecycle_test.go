@@ -151,10 +151,27 @@ func TestConfigDelayedReadsAndFailedStop(t *testing.T) {
 	f.saveErr = nil
 	a.disablePosting()
 	settle(t, a, func() bool { return !a.isBusy("config.save") })
-	a.publish(first)
+	if a.cfg.savedAt.IsZero() || a.cfg.saveErr != "" || a.cfg.work.AnyAutoPostEnabled() || a.snap.Config.Config.AnyAutoPostEnabled() {
+		t.Fatalf("stop retry did not succeed: %q", a.cfg.saveErr)
+	}
+	// A delayed read and save may share a clock tick. Only a strictly
+	// newer read can supersede the successful stop.
+	for _, fetched := range []time.Time{first.FetchedAt, a.cfg.savedAt} {
+		stale := *first
+		stale.FetchedAt = fetched
+		a.publish(&stale)
+		a.drain()
+		if a.cfg.work.AnyAutoPostEnabled() || a.snap.Config.Config.AnyAutoPostEnabled() {
+			t.Fatalf("old read reversed stop (read minus save: %v)", fetched.Sub(a.cfg.savedAt))
+		}
+	}
+	newer := *first
+	newer.FetchedAt = a.cfg.savedAt.Add(time.Nanosecond)
+	newer.Config.Revision = "rev-newer"
+	a.publish(&newer)
 	a.drain()
-	if a.cfg.work.AnyAutoPostEnabled() || a.snap.Config.Config.AnyAutoPostEnabled() {
-		t.Fatal("old read reversed stop")
+	if a.cfg.revision != newer.Config.Revision || a.snap.Config.Revision != newer.Config.Revision {
+		t.Fatal("newer config read was ignored after stop")
 	}
 }
 

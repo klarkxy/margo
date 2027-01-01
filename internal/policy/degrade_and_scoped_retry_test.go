@@ -2,7 +2,12 @@ package policy
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"testing"
 	"time"
 
@@ -11,6 +16,48 @@ import (
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
+
+func TestSoftDegradeWrappedModelFailures(t *testing.T) {
+	now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	network := &url.Error{Op: "Post", Err: &net.OpError{Op: "read", Net: "tcp", Err: errors.New("connection reset")}}
+	closed := &llm.StreamClosedError{Truncated: true, Err: io.ErrUnexpectedEOF}
+	for _, err := range []error{network, io.ErrUnexpectedEOF, &llm.TransportError{Err: context.Canceled}, &gh.APIError{Status: 503}} {
+		if IsSoftDegradeEligible(err) {
+			t.Errorf("unexpected endpoint signal from %T", err)
+		}
+	}
+	for _, err := range []error{&llm.TransportError{Err: network}, closed, &llm.StreamBreakerError{Drops: 2, Cause: closed}} {
+		s := NewBreakerSet()
+		s.RecordSoftSignal("p/a", "attempt:d1", "1", err, now)
+		at := now.Add(time.Second)
+		if !s.RecordSoftSignal("p/a", "attempt:d2", "2", err, at) || !s.DegradedUntil("p/a", at).Equal(at.Add(SoftDegradeDuration)) {
+			t.Errorf("two independent %T failures did not degrade the endpoint", err)
+		}
+	}
+}
+
+func TestSoftDegradeBurstRetainsDistinctSources(t *testing.T) {
+	now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	s := NewBreakerSet()
+	err := &llm.HTTPError{StatusCode: http.StatusServiceUnavailable}
+	s.RecordSoftSignal("p/a", "quiet", "first", err, now)
+	for i := range maxSoftSignalEvents + 2 {
+		s.RecordSoftSignal("p/a", "busy", fmt.Sprint(i), err, now.Add(time.Second))
+	}
+	at := now.Add(20 * time.Second)
+	s.RecordSoftSignal("p/a", "busy", "latest", err, at)
+	if got := s.DegradedUntil("p/a", at); !got.Equal(at.Add(SoftDegradeDuration)) {
+		t.Fatalf("quiet role evicted during burst, degraded until %v", got)
+	}
+	if n := len(s.breakers["p/a"].softSignals); n > maxSoftSignalEvents {
+		t.Fatalf("retained %d events", n)
+	}
+	gen := s.SoftGeneration("p/a")
+	s.RecordSoftSignal("p/a", "busy", "after-window", err, now.Add(SoftDegradeWindow+time.Second))
+	if s.SoftGeneration("p/a") != gen {
+		t.Fatal("expired quiet role prolonged degradation")
+	}
+}
 
 func TestSoftDegradeSignalsGenerationAndExpiry(t *testing.T) {
 	now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)

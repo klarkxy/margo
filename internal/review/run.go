@@ -33,6 +33,10 @@ const DefaultServiceTurnTimeout = 10 * time.Minute
 
 var softWorkerSeq atomic.Uint64
 
+// The model session is shared across roles. The engine scopes this role name
+// to the current attempt, including any in-pass restarts of the same worker.
+type softRoleKey struct{}
+
 type Options struct {
 	RefreshPrior             func(context.Context) ([]source.PriorFinding, error)
 	Discussions              *tools.Discussions
@@ -257,7 +261,7 @@ func runAgent(ctx context.Context, client agent.Streamer, cfg agent.RunConfig, i
 		if cfg.MaxRetryDelay <= 0 {
 			cfg.MaxRetryDelay = managedRetryMaxDelay
 		}
-		roleID := strings.TrimSpace(cfg.SessionID)
+		roleID, _ := ctx.Value(softRoleKey{}).(string)
 		if roleID == "" {
 			roleID = fmt.Sprintf("worker-%d", softWorkerSeq.Add(1))
 		}

@@ -54,6 +54,25 @@ func TestManagedWorkerSoftSignalIdentityAndUsage(t *testing.T) {
 	}
 }
 
+func TestManagedWorkerSoftSignalDistinctRolesInOneSession(t *testing.T) {
+	var roles []string
+	ctx := WithEndpointSoftSignal(t.Context(), func(_, role, _ string, _ error) {
+		roles = append(roles, role)
+	})
+	cfg := agent.RunConfig{Model: "p/model", SessionID: "shared-review"}
+	var cp *checkpointCoordinator
+	for _, name := range []string{"reviewer-d1", "reviewer-d1", "reviewer-d2"} {
+		// Each invocation ends immediately with a long Retry-After.
+		_, err := cp.runAgent(ctx, name, &softFailureStream{calls: 1}, cfg, []llm.Part{{Kind: llm.PartText, Text: "test"}}, nil)
+		if !errors.As(err, new(*llm.HTTPError)) {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	if len(roles) != 3 || roles[0] == "" || roles[0] != roles[1] || roles[1] == roles[2] {
+		t.Fatalf("same-role retries must share a source, distinct reviewers must differ: %v", roles)
+	}
+}
+
 func TestManagedWorkerYieldsLongRetryAfter(t *testing.T) {
 	defer SetWorkerRetryDelaysForTest([]time.Duration{5 * time.Second})()
 	managed := WithEndpointSoftSignal(t.Context(), func(string, string, string, error) {})
