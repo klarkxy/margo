@@ -470,9 +470,10 @@ func TestGitHubIdentitySwitchAndLogoutDisableRepoAutoPostTrueOnly(t *testing.T) 
 		GitHubHTTP:    ghSrv.Client(),
 		NewGitHub: func(_ context.Context, user string) (*gh.Client, error) {
 			tok := "tok-default"
-			if user == "bot-a" {
+			switch user {
+			case "bot-a":
 				tok = "tok-a"
-			} else if user == "bot-b" {
+			case "bot-b":
 				tok = "tok-b"
 			}
 			return &gh.Client{User: user, Token: tok, BaseURL: ghSrv.URL, HTTP: ghSrv.Client()}, nil

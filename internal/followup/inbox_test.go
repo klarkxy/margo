@@ -83,7 +83,7 @@ func TestReplyRestartAndMovingPages(t *testing.T) {
 			}
 			rows = append(rows, map[string]any{"id": 1000 + i, "in_reply_to_id": 11, "body": body, "created_at": at, "updated_at": at, "pull_request_url": "http://" + r.Host + "/repos/o/r/pulls/7"})
 		}
-		json.NewEncoder(w).Encode(rows)
+		_ = json.NewEncoder(w).Encode(rows)
 	})
 	dir := t.TempDir()
 	open := func() *state.Store {
@@ -157,7 +157,7 @@ func TestReplyVerificationRevalidatesOnlyInteriorPages(t *testing.T) {
 			q.Set("page", strconv.Itoa(page+1))
 			w.Header().Set("Link", "<http://"+r.Host+"/repositories/12345/pulls/comments?"+q.Encode()+`>; rel="next"`)
 		}
-		json.NewEncoder(w).Encode([]map[string]any{{"id": 900 + page, "in_reply_to_id": 11, "created_at": at, "updated_at": at, "pull_request_url": "http://" + r.Host + "/repos/o/r/pulls/7"}})
+		_ = json.NewEncoder(w).Encode([]map[string]any{{"id": 900 + page, "in_reply_to_id": 11, "created_at": at, "updated_at": at, "pull_request_url": "http://" + r.Host + "/repos/o/r/pulls/7"}})
 	})
 	doc, _ := fixture()
 	idx := Registered(registeredBook(t, doc), 9, func(state.PRKey) bool { return true })["o/r"]
@@ -203,7 +203,7 @@ func TestReplyFilterAndETag(t *testing.T) {
 			}
 			rows = append(rows, map[string]any{"id": 10 + i, "in_reply_to_id": root, "body": body, "created_at": created, "updated_at": start, "pull_request_url": fmt.Sprintf("http://%s/repos/o/r/pulls/%d", r.Host, number)})
 		}
-		json.NewEncoder(w).Encode(rows)
+		_ = json.NewEncoder(w).Encode(rows)
 	})
 	doc, _ := fixture()
 	idx := Registered(registeredBook(t, doc), 9, func(state.PRKey) bool { return true })["o/r"]
@@ -303,7 +303,7 @@ func TestReplyRegistrationAfterRestart(t *testing.T) {
 			}
 			rows = append(rows, map[string]any{"id": 5001 + i, "in_reply_to_id": root, "created_at": created, "updated_at": at, "pull_request_url": "http://" + r.Host + "/repos/o/r/pulls/7"})
 		}
-		json.NewEncoder(w).Encode(rows)
+		_ = json.NewEncoder(w).Encode(rows)
 	})
 	dir := t.TempDir()
 	doc, _ := fixture()
@@ -407,7 +407,7 @@ func TestReplyBoundedCatchup(t *testing.T) {
 			q.Set("page", strconv.Itoa(page+1))
 			w.Header().Set("Link", "<"+r.URL.Path+"?"+q.Encode()+`>; rel="next"`)
 		}
-		json.NewEncoder(w).Encode(rows[(page-1)*100 : min(len(rows), page*100)])
+		_ = json.NewEncoder(w).Encode(rows[(page-1)*100 : min(len(rows), page*100)])
 	})
 	dir := t.TempDir()
 	doc, _ := fixture()

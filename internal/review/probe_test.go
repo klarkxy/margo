@@ -23,12 +23,11 @@ type fakeProbeController struct {
 }
 
 type fakeProbeEndpoint struct {
-	open      bool
-	halfOpen  bool
-	gen       uint64
-	probeID   string
-	probeGen  uint64
-	attemptID string
+	open     bool
+	halfOpen bool
+	gen      uint64
+	probeID  string
+	probeGen uint64
 }
 
 func newFakeProbeController() *fakeProbeController {

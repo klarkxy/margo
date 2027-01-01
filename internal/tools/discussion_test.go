@@ -19,7 +19,7 @@ func TestDiscussionRequestBudget(t *testing.T) {
 	var calls atomic.Int32
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if calls.Add(1) == 1 {
-			http.Error(w, "unavailable", 403)
+			http.Error(w, "unavailable", http.StatusForbidden)
 			return
 		}
 		fmt.Fprint(w, `[]`)
@@ -71,7 +71,7 @@ func TestDiscussionCanceledWait(t *testing.T) {
 func TestDiscussionNormalizesOnlyModelText(t *testing.T) {
 	const body = "first\r\nsecond\rthird"
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		json.NewEncoder(w).Encode([]map[string]any{{"id": 1, "body": body}})
+		_ = json.NewEncoder(w).Encode([]map[string]any{{"id": 1, "body": body}})
 	}))
 	defer s.Close()
 	d := NewDiscussions(&gh.Client{BaseURL: s.URL, HTTP: s.Client()}, "o", "r", 7, map[int]gh.DiscussionComment{7: {Body: body}})
@@ -90,7 +90,7 @@ func TestDiscussionCommentCursor(t *testing.T) {
 	long := strings.Repeat("a", 20000) + " tail"
 	snapshot := func(id int, body string) *Discussions {
 		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			json.NewEncoder(w).Encode([]map[string]any{{"id": id, "body": body}, {"id": 2, "body": long}})
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"id": id, "body": body}, {"id": 2, "body": long}})
 		}))
 		t.Cleanup(s.Close)
 		return NewDiscussions(&gh.Client{BaseURL: s.URL, HTTP: s.Client()}, "o", "r", 7, nil)
@@ -155,14 +155,14 @@ func TestDiscussionPageContinuity(t *testing.T) {
 					secondCalls.Add(1)
 					start += 20
 				} else if firstCalls.Add(1) > 1 && mode == "recheck failed" {
-					http.Error(w, "unavailable", 403)
+					http.Error(w, "unavailable", http.StatusForbidden)
 					return
 				}
 				rows := []map[string]any{}
 				for id := start; id < start+20 && id <= 31; id++ {
 					rows = append(rows, map[string]any{"id": id, "body": fmt.Sprintf("decision %d", id)})
 				}
-				json.NewEncoder(w).Encode(rows)
+				_ = json.NewEncoder(w).Encode(rows)
 			}))
 			defer s.Close()
 			d := NewDiscussions(&gh.Client{BaseURL: s.URL, HTTP: s.Client()}, "o", "r", 7, nil)
@@ -212,14 +212,14 @@ func TestDiscussionPRReviewsAndInlineComments(t *testing.T) {
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/repos/o/r/pulls/7/reviews":
-			json.NewEncoder(w).Encode([]map[string]any{
+			_ = json.NewEncoder(w).Encode([]map[string]any{
 				{"id": 10, "state": "CHANGES_REQUESTED", "body": "Two P1 bugs found", "commit_id": "69f5263", "submitted_at": "2026-12-23T04:00:00Z", "user": map[string]string{"login": "Fei2411"}},
 				{"id": 11, "state": "COMMENTED", "body": "   ", "commit_id": "69f5263", "submitted_at": "2026-12-23T04:01:00Z", "user": map[string]string{"login": "Fei2411"}},
 				{"id": 12, "state": "PENDING", "body": "draft", "commit_id": "69f5263", "user": map[string]string{"login": "me"}},
 				{"id": 13, "state": "COMMENTED", "body": "Second review", "commit_id": "69f5263", "submitted_at": "2026-12-23T04:05:00Z", "user": map[string]string{"login": "bot"}},
 			})
 		case "/repos/o/r/pulls/7/comments":
-			json.NewEncoder(w).Encode([]map[string]any{
+			_ = json.NewEncoder(w).Encode([]map[string]any{
 				{"id": 20, "pull_request_review_id": 10, "body": "[P1] pauseDepth leaked", "path": "src/core.js", "start_line": 40, "line": 42, "original_start_line": 40, "original_line": 42, "side": "RIGHT", "commit_id": "69f5263", "created_at": "2026-12-23T04:01:00Z", "updated_at": "2026-12-23T04:01:00Z", "user": map[string]string{"login": "Fei2411"}},
 				{"id": 21, "pull_request_review_id": 11, "in_reply_to_id": 20, "body": "Fixed in next commit", "path": "src/core.js", "line": nil, "original_start_line": 39, "original_line": 42, "side": "RIGHT", "commit_id": "newhead", "original_commit_id": "69f5263", "created_at": "2026-12-23T04:10:00Z", "updated_at": "2026-12-23T04:10:00Z", "user": map[string]string{"login": "dev"}},
 			})
@@ -299,13 +299,13 @@ func TestDiscussionPRReviewsPartialFailureAndPagination(t *testing.T) {
 					http.Error(w, "denied", http.StatusForbidden)
 					return
 				}
-				json.NewEncoder(w).Encode([]map[string]any{
+				_ = json.NewEncoder(w).Encode([]map[string]any{
 					{"id": 50, "state": "CHANGES_REQUESTED", "body": "recovered review", "user": map[string]string{"login": "alice"}},
 				})
 				return
 			}
 			commentCalls.Add(1)
-			json.NewEncoder(w).Encode([]map[string]any{
+			_ = json.NewEncoder(w).Encode([]map[string]any{
 				{"id": 99, "pull_request_review_id": 50, "body": "inline finding", "path": "a.go", "line": 10, "user": map[string]string{"login": "bob"}},
 			})
 		}))
@@ -350,12 +350,12 @@ func TestDiscussionPRReviewsPartialFailureAndPagination(t *testing.T) {
 					for i := range rows {
 						rows[i] = map[string]any{"id": i + 1, "state": "COMMENTED", "body": fmt.Sprintf("r%d", i+1)}
 					}
-					json.NewEncoder(w).Encode(rows)
+					_ = json.NewEncoder(w).Encode(rows)
 					return
 				}
-				json.NewEncoder(w).Encode([]map[string]any{{"id": 21, "state": "COMMENTED", "body": "r21"}})
+				_ = json.NewEncoder(w).Encode([]map[string]any{{"id": 21, "state": "COMMENTED", "body": "r21"}})
 			case "/repos/o/r/pulls/7/comments":
-				json.NewEncoder(w).Encode([]map[string]any{})
+				_ = json.NewEncoder(w).Encode([]map[string]any{})
 			}
 		}))
 		defer s.Close()
@@ -383,9 +383,9 @@ func TestDiscussionPRReviewsPartialFailureAndPagination(t *testing.T) {
 				for i := range rows {
 					rows[i] = map[string]any{"id": i + 1, "state": "COMMENTED", "body": fmt.Sprintf("r-%s-%d", page, i+1)}
 				}
-				json.NewEncoder(w).Encode(rows)
+				_ = json.NewEncoder(w).Encode(rows)
 			case "/repos/o/r/pulls/7/comments":
-				json.NewEncoder(w).Encode([]map[string]any{})
+				_ = json.NewEncoder(w).Encode([]map[string]any{})
 			}
 		}))
 		defer s.Close()
@@ -426,22 +426,22 @@ func TestDiscussionPRReviewsPartialFailureAndPagination(t *testing.T) {
 					for i := range rows {
 						rows[i] = map[string]any{"id": i + 1, "state": "COMMENTED", "body": ""}
 					}
-					json.NewEncoder(w).Encode(rows)
+					_ = json.NewEncoder(w).Encode(rows)
 					return
 				}
-				json.NewEncoder(w).Encode([]map[string]any{
+				_ = json.NewEncoder(w).Encode([]map[string]any{
 					{"id": 21, "state": "CHANGES_REQUESTED", "body": "real review on page 2", "user": map[string]string{"login": "alice"}},
 				})
 			case "/repos/o/r/pulls/7/comments":
 				commentCalls.Add(1)
 				if page == "1" {
-					json.NewEncoder(w).Encode([]map[string]any{
+					_ = json.NewEncoder(w).Encode([]map[string]any{
 						{"id": 101, "body": "only comment", "path": "x.go", "line": 1, "user": map[string]string{"login": "bob"}},
 					})
 					return
 				}
 				t.Errorf("should not fetch comments page 2 when page 1 had < 20 comments")
-				json.NewEncoder(w).Encode([]map[string]any{})
+				_ = json.NewEncoder(w).Encode([]map[string]any{})
 			}
 		}))
 		defer s.Close()

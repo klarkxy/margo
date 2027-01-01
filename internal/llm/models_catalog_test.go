@@ -13,8 +13,6 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
-func boolPtr(v bool) *bool { return &v }
-
 func TestEmbeddedModelsSnapshotValidAndOffline(t *testing.T) {
 	if bytes.Contains(embeddedModelsSnapshotJSON, []byte("\r")) {
 		t.Fatal("embedded models snapshot must use LF line endings")

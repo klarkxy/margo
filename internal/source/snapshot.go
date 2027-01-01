@@ -580,7 +580,7 @@ func (c snapshotCache) recordEphemeralRelease(branch string, removed bool) bool 
 	if err != nil || !ok {
 		return len(c.entries) > snapshotLimit || !removed
 	}
-	defer writer.Unlock()
+	defer func() { _ = writer.Unlock() }()
 	if c.load() != nil {
 		return len(c.entries) > snapshotLimit || !removed
 	}
@@ -601,12 +601,12 @@ func (c snapshotCache) collect(timeout time.Duration) {
 	if ok, err := writer.TryLock(); err != nil || !ok {
 		return
 	}
-	defer writer.Unlock()
+	defer func() { _ = writer.Unlock() }()
 	readers := flock.New(c.indexPath + ".readers")
 	if ok, err := readers.TryLock(); err != nil || !ok {
 		return
 	}
-	defer readers.Unlock()
+	defer func() { _ = readers.Unlock() }()
 	if c.load() != nil {
 		return
 	}

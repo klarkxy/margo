@@ -188,7 +188,7 @@ func TestConfigEffectiveLegacyNotices(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &emptyGot); err != nil {
 		t.Fatal(err)
 	}
-	if string(w.Body.Bytes()) == "" || emptyGot.Notices == nil || len(emptyGot.Notices) != 0 {
+	if w.Body.String() == "" || emptyGot.Notices == nil || len(emptyGot.Notices) != 0 {
 		t.Fatalf("empty notices = %#v body=%s", emptyGot.Notices, w.Body.String())
 	}
 }

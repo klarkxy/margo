@@ -240,7 +240,7 @@ func (env Env) fileStats(ctx context.Context, raw json.RawMessage) (string, erro
 	if blob.Binary {
 		var b strings.Builder
 		b.WriteString(notesText(notes))
-		b.WriteString(fmt.Sprintf("%s: binary file, %d bytes\n", rel, blob.Size))
+		fmt.Fprintf(&b, "%s: binary file, %d bytes\n", rel, blob.Size)
 		for _, n := range d.extraNotes {
 			b.WriteString(n + "\n")
 		}
@@ -254,7 +254,7 @@ func (env Env) fileStats(ctx context.Context, raw json.RawMessage) (string, erro
 	}
 	limit := env.cap()
 	for i := d.start; i > 0 && i <= d.end; i++ {
-		b.WriteString(fmt.Sprintf("%d:%d\n", i, utf8.RuneCountInString(d.lines[i-1])))
+		fmt.Fprintf(&b, "%d:%d\n", i, utf8.RuneCountInString(d.lines[i-1]))
 		if b.Len() > limit {
 			break
 		}

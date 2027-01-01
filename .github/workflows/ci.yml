@@ -16,7 +16,7 @@ jobs:
   check:
     name: Go checks
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
         with:
@@ -33,6 +33,19 @@ jobs:
             printf 'Run gofmt on:\n%s\n' "$unformatted"
             exit 1
           fi
+      - name: Run golangci-lint (Linux)
+        uses: golangci/golangci-lint-action@v7
+        env:
+          GOTOOLCHAIN: local
+        with:
+          version: v2.16.0
+          install-mode: goinstall
+          args: ./...
+      - name: Run golangci-lint (Windows)
+        env:
+          GOOS: windows
+          GOARCH: amd64
+        run: golangci-lint run ./...
       - name: Vet Go packages
         run: go vet ./internal/... ./cmd/margo/... ./cmd/margo-eval/...
       - name: Run race tests with coverage

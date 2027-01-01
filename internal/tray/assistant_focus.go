@@ -364,9 +364,10 @@ func (a *App) queueSuggestion(q assistant.QueueSuggestion) {
 		}
 		actionButton(a.Tf(label, prRef(repo, num)), func() {
 			a.openPR(repo, num)
-			if q.Action == "request_review" {
+			switch q.Action {
+			case "request_review":
 				a.prs.manual = manualForm{open: true, repo: repo, number: strconv.Itoa(num), params: q.Params}
-			} else if q.Action == "retry_review" {
+			case "retry_review":
 				if it, found := a.selectedPR(); found && it.Attention == attnFailed {
 					a.reviewAgain(it)
 					if a.prs.manual.open {

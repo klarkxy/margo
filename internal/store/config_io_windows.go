@@ -67,7 +67,7 @@ func retryConfigIO(err error, attempt int, replacing bool) bool {
 		return false
 	}
 	if !errors.Is(err, windows.ERROR_SHARING_VIOLATION) && !errors.Is(err, windows.ERROR_LOCK_VIOLATION) &&
-		!(replacing && errors.Is(err, windows.ERROR_ACCESS_DENIED)) {
+		(!replacing || !errors.Is(err, windows.ERROR_ACCESS_DENIED)) {
 		return false
 	}
 	time.Sleep(time.Millisecond << attempt)

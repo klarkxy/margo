@@ -24,7 +24,7 @@ func TestPreparePRReviewMarksClosedAndMissingPRsRefused(t *testing.T) {
 			fmt.Fprint(w, `{"number":221,"title":"merged pr","state":"closed","html_url":"https://github.com/o/r/pull/221","user":{"login":"me"},"author_association":"OWNER","head":{"sha":"deadbeef"},"base":{"sha":"000000","ref":"master"}}`)
 		case "/repos/o/r/pulls/401", "/repos/o/r/pulls/403", "/repos/o/r/pulls/410", "/repos/o/r/pulls/429", "/repos/o/r/pulls/503":
 			var status int
-			fmt.Sscanf(r.URL.Path, "/repos/o/r/pulls/%d", &status)
+			_, _ = fmt.Sscanf(r.URL.Path, "/repos/o/r/pulls/%d", &status)
 			w.WriteHeader(status)
 		case "/repos/o/r/pulls/4003":
 			w.Header().Set("Retry-After", "7")

@@ -290,7 +290,7 @@ func TestChangeHintsFormatPriorityAndCap(t *testing.T) {
 	cfgIdx := strings.Index(hints, "Changed config keys:")
 	cmtIdx := strings.Index(hints, "Comment-only change")
 	addIdx := strings.Index(hints, "Added:")
-	if !(migIdx < cfgIdx && cfgIdx < cmtIdx && cmtIdx < addIdx) {
+	if migIdx >= cfgIdx || cfgIdx >= cmtIdx || cmtIdx >= addIdx {
 		t.Fatalf("unexpected priority ordering:\n%s", hints)
 	}
 

@@ -138,7 +138,7 @@ func (c *snapshotCache) importTree(ctx context.Context, ancestor, sha, branch st
 	if err != nil {
 		return err
 	}
-	defer batch.Abort()
+	defer func() { _ = batch.Abort() }()
 	applyErr := c.applyChanges(ctx, branch, sha, changes, batch)
 	if applyErr != nil {
 		ctxErr := ctx.Err()

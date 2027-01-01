@@ -474,7 +474,7 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 	if repoName != "" {
 		ids := RepoIndices(cfg, repoName)
 		add("repo.indices", fmt.Sprint(ids), "repos", "")
-		mode, source := "owner", "default"
+		var mode, source string
 		switch len(ids) {
 		case 0:
 			owner, _, _ := strings.Cut(repoName, "/")

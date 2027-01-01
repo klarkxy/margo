@@ -436,9 +436,10 @@ func matchRouteWhoState(patterns []string, ctx RouteContext) whoMatchState {
 			continue
 		}
 		hasPositive = true
-		if st == whoMatched {
+		switch st {
+		case whoMatched:
 			positiveMatched = true
-		} else if st == whoIdentityUnknown || st == whoReviewersUnknown {
+		case whoIdentityUnknown, whoReviewersUnknown:
 			posIndeterminate = combineIndeterminate(posIndeterminate, st)
 		}
 	}

@@ -193,7 +193,7 @@ func TestOpenBatchLifecycle(t *testing.T) {
 		if err != nil {
 			t.Fatalf("OpenBatch: %v", err)
 		}
-		defer batch.Abort()
+		defer func() { _ = batch.Abort() }()
 
 		e1, err := batch.Next()
 		if err != nil {
@@ -277,7 +277,7 @@ func TestOpenBatchLifecycle(t *testing.T) {
 		if err != nil {
 			t.Fatalf("OpenBatch: %v", err)
 		}
-		defer batch.Abort()
+		defer func() { _ = batch.Abort() }()
 
 		e, err := batch.Next()
 		if err != nil {
@@ -299,7 +299,7 @@ func TestOpenBatchLifecycle(t *testing.T) {
 		if err != nil {
 			t.Fatalf("OpenBatch: %v", err)
 		}
-		defer batch.Abort()
+		defer func() { _ = batch.Abort() }()
 		_, _ = batch.Next()
 		_ = batch.Close()
 		stderr := batch.Stderr()
@@ -316,7 +316,7 @@ func TestOpenBatchLifecycle(t *testing.T) {
 		if err != nil {
 			t.Fatalf("OpenBatchInteractive: %v", err)
 		}
-		defer batch.Abort()
+		defer func() { _ = batch.Abort() }()
 
 		for _, tc := range []struct {
 			spec string

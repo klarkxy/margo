@@ -76,7 +76,7 @@ func TestWindowsCheckpointReadContention(t *testing.T) {
 			<-done
 			holdConfigForReadTest(t, path, lockBytes)
 			start := time.Now()
-			if data, err := ReadSnapshotFile(path); len(data) != 0 || !(errors.Is(err, windows.ERROR_SHARING_VIOLATION) || errors.Is(err, windows.ERROR_LOCK_VIOLATION)) || time.Since(start) > time.Second {
+			if data, err := ReadSnapshotFile(path); len(data) != 0 || (!errors.Is(err, windows.ERROR_SHARING_VIOLATION) && !errors.Is(err, windows.ERROR_LOCK_VIOLATION)) || time.Since(start) > time.Second {
 				t.Fatalf("persistent contention: %q %v, elapsed=%v", data, err, time.Since(start))
 			}
 		})

@@ -208,11 +208,12 @@ func runJobsActionContext(ctx context.Context, action string, args []string) int
 	usage := fmt.Sprintf("Usage: margo jobs %s <attempt ID> [--json]", action)
 	var timeoutFlag *string
 	var freshFlag *bool
-	if action == "wait" {
+	switch action {
+	case "wait":
 		usage = "Usage: margo jobs wait <attempt ID or request ID> [--json]"
 		timeoutFlag = fs.String("timeout", defaultJobWaitTimeout.String(), "maximum time polling for the review (e.g. 10m)")
 		usage += " [--timeout DURATION]\n\nTimeout (exit 4) or Ctrl-C stops waiting without canceling the attempt."
-	} else if action == "retry" {
+	case "retry":
 		freshFlag = fs.Bool("fresh", false, "ignore any saved review checkpoint and start from scratch")
 		usage += " [--fresh]"
 	}

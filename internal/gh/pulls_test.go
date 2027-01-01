@@ -75,7 +75,7 @@ func TestPullPageFailureDiagnostics(t *testing.T) {
 			defer s1.Close()
 			c1 := &Client{BaseURL: "https://fixture.invalid", Scheduler: s1, HTTP: &http.Client{Transport: scheduledTransport(func(r *http.Request) (*http.Response, error) {
 				page := 1
-				fmt.Sscan(r.URL.Query().Get("page"), &page)
+				_, _ = fmt.Sscan(r.URL.Query().Get("page"), &page)
 				delay := 2 * time.Second
 				if page == 3 {
 					delay = 40 * time.Second
@@ -117,7 +117,7 @@ func TestPullPageFailureDiagnostics(t *testing.T) {
 			defer s2.Close()
 			c2 := &Client{BaseURL: "https://fixture.invalid", Scheduler: s2, HTTP: &http.Client{Transport: scheduledTransport(func(r *http.Request) (*http.Response, error) {
 				page := 1
-				fmt.Sscan(r.URL.Query().Get("page"), &page)
+				_, _ = fmt.Sscan(r.URL.Query().Get("page"), &page)
 				select {
 				case <-time.After(26 * time.Second):
 				case <-r.Context().Done():
@@ -187,7 +187,7 @@ func TestPullPageFailureDiagnostics(t *testing.T) {
 			defer s.Close()
 			c := &Client{BaseURL: "https://fixture.invalid", Scheduler: s, HTTP: &http.Client{Transport: scheduledTransport(func(r *http.Request) (*http.Response, error) {
 				page := 1
-				fmt.Sscan(r.URL.Query().Get("page"), &page)
+				_, _ = fmt.Sscan(r.URL.Query().Get("page"), &page)
 				httpDelay := time.Duration(page) * 100 * time.Millisecond
 				time.Sleep(httpDelay)
 				h := http.Header{"ETag": {fmt.Sprintf("e%d", page)}}

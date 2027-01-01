@@ -242,7 +242,8 @@ func TestPollProbesUnwatchedFailedPRAndClosesOrUpdatesHead(t *testing.T) {
 	go func() { done <- eng.Run(ctx) }()
 	defer func() {
 		cancel()
-		<-done
+		err := <-done
+		_ = err
 	}()
 
 	<-baseWatcher.pollStarted

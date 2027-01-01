@@ -1150,7 +1150,6 @@ func TestReconcileCancelsWedgedAmbiguousIntentAfterGraceWindow(t *testing.T) {
 			ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
 			ts.rejectReviewStatus = http.StatusBadGateway
 			db := lf.open(t)
-			draft := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
 			deps := postDeps(db, ts)
 			deps.Now = func() time.Time { return now }
 
@@ -1160,7 +1159,7 @@ func TestReconcileCancelsWedgedAmbiguousIntentAfterGraceWindow(t *testing.T) {
 			f2.ID = "f2"
 			f2.StartLine = 2
 			f2.EndLine = 2
-			draft = savePostTestDraft(t, db, []finding.Finding{f1, f2})
+			draft := savePostTestDraft(t, db, []finding.Finding{f1, f2})
 			if _, err := Post(context.Background(), deps, draft.ID, []string{f2.ID}, confirmYes); !errors.Is(err, store.ErrPublishPending) {
 				t.Fatalf("502 should leave publish pending: %v", err)
 			}

@@ -194,7 +194,6 @@ type reviewerOutcome struct {
 	direction  string
 	files      []string
 	candidates []finding.Candidate
-	assessment *finding.Assessment
 	usage      llm.Usage
 	stats      agent.Stats
 	duration   time.Duration
@@ -1912,7 +1911,7 @@ func runDirectionReviewersWithCheckpoint(
 				}
 				var timing workerTurnTiming
 				var tripped bool
-				slot, found, res, attemptErr, retrySpill, handled := func() (selected agentSlot, candidates []finding.Candidate, result agent.Result, attemptFailure error, spillAgain, done bool) {
+				slot, found, res, retrySpill, handled, attemptErr := func() (selected agentSlot, candidates []finding.Candidate, result agent.Result, spillAgain, done bool, attemptFailure error) {
 					// Acquire prefillGate AFTER launchGate and BEFORE WorkerPool slot so
 					// waiting large prefillers never hold WorkerPool capacity.
 					releasePrefill := noopPrefillRelease
@@ -1923,7 +1922,7 @@ func runDirectionReviewersWithCheckpoint(
 						obs.RecordQueueWait(time.Since(prefillStart))
 						if prefillErr != nil {
 							fail(fmt.Errorf("direction %d: %w", k, prefillErr))
-							return agentSlot{}, nil, agent.Result{}, nil, false, true
+							return agentSlot{}, nil, agent.Result{}, false, true, nil
 						}
 						defer releasePrefill()
 						if trippedErr := opts.passTracker.trippedError(opts.checkpointEndpoint()); trippedErr != nil {
@@ -1932,7 +1931,7 @@ func runDirectionReviewersWithCheckpoint(
 							} else {
 								fail(fmt.Errorf("direction %d: %w", k, trippedErr))
 							}
-							return agentSlot{}, nil, agent.Result{}, nil, false, true
+							return agentSlot{}, nil, agent.Result{}, false, true, nil
 						}
 					}
 					slotPrio := priorityFanout
@@ -1944,7 +1943,7 @@ func runDirectionReviewersWithCheckpoint(
 					obs.RecordQueueWait(time.Since(slotStart))
 					if err != nil {
 						fail(fmt.Errorf("direction %d: %w", k, err))
-						return agentSlot{}, nil, agent.Result{}, nil, false, true
+						return agentSlot{}, nil, agent.Result{}, false, true, nil
 					}
 					defer slot.release()
 					// Publish the result before releasing capacity to a queued sibling.
@@ -1963,7 +1962,7 @@ func runDirectionReviewersWithCheckpoint(
 							// Only the spilled overflow endpoint tripped while queued;
 							// re-acquire so this worker can run on the healthy home
 							// endpoint instead of failing or blaming home.
-							return agentSlot{}, nil, agent.Result{}, nil, true, false
+							return agentSlot{}, nil, agent.Result{}, true, false, nil
 						}
 						if retryErr != nil {
 							reports[i].Model = ""
@@ -1972,16 +1971,16 @@ func runDirectionReviewersWithCheckpoint(
 								reports[i].Model = epErr.Endpoint
 							}
 							fail(fmt.Errorf("direction %d: %w", k, retryErr))
-							return agentSlot{}, nil, agent.Result{}, nil, false, true
+							return agentSlot{}, nil, agent.Result{}, false, true, nil
 						}
 						reports[i].Model = ""
 						slot.report(&reports[i])
 						fail(fmt.Errorf("direction %d: %w", k, slot.wrap(trippedErr)))
-						return agentSlot{}, nil, agent.Result{}, nil, false, true
+						return agentSlot{}, nil, agent.Result{}, false, true, nil
 					}
 					if retryErr != nil && !workerRetryFits(ctx, 0) {
 						fail(fmt.Errorf("direction %d: %w", k, retryErr))
-						return agentSlot{}, nil, agent.Result{}, nil, false, true
+						return agentSlot{}, nil, agent.Result{}, false, true, nil
 					}
 					wrapUpEntered = true
 					slotName := slot.Name
@@ -2063,7 +2062,7 @@ func runDirectionReviewersWithCheckpoint(
 					checklistsSection := snap.directionChecklistForHistory(directions[k-1], reviewed, history)
 					initial := []llm.Part{{Kind: llm.PartText, Text: directionTaskWithBudget(directions, k, opts.Language, checklistsSection, opts.Experiments.ReasoningFirst, turns)}}
 					if err := opts.fitRestoredWorker(&cfg, initial); err != nil {
-						return slot, nil, agent.Result{}, err, false, false
+						return slot, nil, agent.Result{}, false, false, err
 					}
 					activeStart := time.Now()
 					res, err := workerCP.runAgent(ctx, name, slot.Client, cfg, initial, nil)
@@ -2075,13 +2074,13 @@ func runDirectionReviewersWithCheckpoint(
 					outcomes[i].usage.Add(res.Usage)
 					addUsage(name, res.Usage)
 					if err != nil {
-						return slot, nil, res, err, false, false
+						return slot, nil, res, false, false, err
 					}
 					found, err := finding.DecodeFindings(res.Raw)
 					if err != nil {
-						return slot, nil, res, fmt.Errorf("returned invalid findings JSON: %w", err), false, false
+						return slot, nil, res, false, false, fmt.Errorf("returned invalid findings JSON: %w", err)
 					}
-					return slot, found, res, nil, false, false
+					return slot, found, res, false, false, nil
 				}()
 				if handled {
 					return

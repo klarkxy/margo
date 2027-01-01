@@ -499,7 +499,8 @@ func TestShutdownInterruptsAndSaves(t *testing.T) {
 	h.exec.finish(a1.ID, ExecResult{Draft: draftFor("o", "r1", 1, "h1")})
 	h.exec.finish(a2.ID, ExecResult{Err: errors.New("canceled")})
 	select {
-	case <-h.done:
+	case err := <-h.done:
+		_ = err
 		h.stopped = true
 	case <-time.After(5 * time.Second):
 		t.Fatal("engine did not shut down")
@@ -664,7 +665,8 @@ func TestShutdownReleasesInFlightGoroutines(t *testing.T) {
 	}
 	h.cancel()
 	select {
-	case <-h.done:
+	case err := <-h.done:
+		_ = err
 		h.stopped = true
 	case <-time.After(5 * time.Second):
 		t.Fatal("engine did not shut down with in-flight goroutines")
@@ -936,7 +938,8 @@ func TestLiveStageProgressAndRecoveredHeadAndParams(t *testing.T) {
 	go func() { done2 <- e2.Run(ctx2) }()
 	defer func() {
 		cancel2()
-		<-done2
+		err := <-done2
+		_ = err
 	}()
 	deadline := time.Now().Add(3 * time.Second)
 	for e2.Snapshot().Readiness != "ready" && time.Now().Before(deadline) {
@@ -971,14 +974,16 @@ func TestShutdownWaitsForInFlightAutoPostAndRecordsPublished(t *testing.T) {
 
 	h.cancel()
 	select {
-	case <-h.done:
+	case err := <-h.done:
+		_ = err
 		t.Fatal("engine exited before in-flight AutoPost completed")
 	case <-time.After(80 * time.Millisecond):
 	}
 
 	close(h.publisher.postGate)
 	select {
-	case <-h.done:
+	case err := <-h.done:
+		_ = err
 		h.stopped = true
 	case <-time.After(3 * time.Second):
 		t.Fatal("engine did not exit after AutoPost finished")
@@ -1063,7 +1068,7 @@ func TestStartupReconcileRetriesTransientAndRecordsPublished(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		defer h.book.ReleaseDraft(draftID, tok)
+		defer func() { _ = h.book.ReleaseDraft(draftID, tok) }()
 		return h.book.FinishPublish(draftID, tok, store.PostRecord{
 			ReviewID: 99, HTMLURL: "https://github.com/o/r/pull/1#pullrequestreview-99",
 			PostedAt: h.clock.Now(), PublishID: intent.ID,

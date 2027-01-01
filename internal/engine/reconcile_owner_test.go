@@ -76,7 +76,7 @@ func TestLateReconciliationCannotSettleReplacementReceipt(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		defer h.book.ReleaseDraft(id, claim)
+		defer func() { _ = h.book.ReleaseDraft(id, claim) }()
 		if err := h.book.CancelPublish(id, claim, intent); err != nil {
 			return err
 		}

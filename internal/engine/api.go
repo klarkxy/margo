@@ -265,7 +265,7 @@ func (e *Engine) cancelReview(ctx context.Context, k state.PRKey, target *Review
 			pr.cancelChecks()
 			pr.cancelDetail()
 			// Canceling a replacement must not rewrite the outgoing attempt's outcome.
-			if pr.running != nil && pr.running.cause != causeShutdown && !(target != nil && pr.running.cause == causeSuperseded) {
+			if pr.running != nil && pr.running.cause != causeShutdown && (target == nil || pr.running.cause != causeSuperseded) {
 				pr.running.cause = causeUserCanceled
 				pr.running.cancel()
 			}

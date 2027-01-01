@@ -1412,7 +1412,7 @@ func reconcileReview(ctx context.Context, d Deps, client *gh.Client, draft, publ
 				}
 			}
 			var apiErr *gh.APIError
-			if definitivelyRejectedByGitHub(pubErr) && !(errors.As(pubErr, &apiErr) && apiErr.RateLimited) {
+			if definitivelyRejectedByGitHub(pubErr) && (!errors.As(pubErr, &apiErr) || !apiErr.RateLimited) {
 				if errors.As(pubErr, &apiErr) && apiErr.Status == http.StatusUnprocessableEntity {
 					if markErr := d.Ledger.MarkPublishRejected422(draft.ID, token, intent.ID); markErr != nil {
 						return reviewReceipt{}, fmt.Errorf("%w; could not record rejection: %w", pubErr, markErr)
@@ -1732,7 +1732,7 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 			// ReviewNotSentError), clean up any leftover PENDING review and
 			// persist the already-landed part reviews as a partial receipt so
 			// the draft never becomes permanently wedged.
-			if definitivelyRejectedByGitHub(err) && !(errors.As(err, &apiErr) && apiErr.RateLimited) {
+			if definitivelyRejectedByGitHub(err) && (!errors.As(err, &apiErr) || !apiErr.RateLimited) {
 				is422 := errors.As(err, &apiErr) && apiErr.Status == http.StatusUnprocessableEntity
 				if is422 {
 					if markErr := d.Ledger.MarkPublishRejected422(draftID, token, intent.ID); markErr != nil {

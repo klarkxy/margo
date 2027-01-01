@@ -1,8 +1,6 @@
 package tray
 
 import (
-	"github.com/ELY-Open-Source/CrychicUI/display"
-	"github.com/ELY-Open-Source/CrychicUI/feedback"
 	"github.com/ELY-Open-Source/CrychicUI/sound"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -207,51 +205,6 @@ func toneColors(t tone) (fg, bg s.Color) {
 		return colAccentInk, colAccentSoft
 	default:
 		return s.Palette.TextMuted, colNeutralSoft
-	}
-}
-
-func toneFeedback(t tone) feedback.Tone {
-	switch t {
-	case toneSuccess:
-		return feedback.ToneSuccess
-	case toneWarning:
-		return feedback.ToneWarning
-	case toneDanger:
-		return feedback.ToneDanger
-	default:
-		return feedback.ToneInfo
-	}
-}
-
-func toneBadge(t tone) display.BadgeVariant {
-	switch t {
-	case toneAccent, toneInfo:
-		return display.BadgeAccent
-	case toneSuccess:
-		return display.BadgeSuccess
-	case toneWarning:
-		return display.BadgeWarning
-	case toneDanger:
-		return display.BadgeDanger
-	default:
-		return display.BadgeNeutral
-	}
-}
-
-func (p *palette) tone(t tone) (fg, bg s.Color) {
-	switch t {
-	case toneInfo:
-		return p.Info, p.InfoSoft
-	case toneSuccess:
-		return p.Success, p.SuccessSoft
-	case toneWarning:
-		return p.Warning, p.WarningSoft
-	case toneDanger:
-		return p.Danger, p.DangerSoft
-	case toneAccent:
-		return p.AccentInk, p.AccentSoft
-	default:
-		return p.Muted, p.NeutralSoft
 	}
 }
 

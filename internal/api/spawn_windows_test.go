@@ -186,8 +186,8 @@ func TestStartDetachedServiceBreaksAwayFromJobObject(t *testing.T) {
 	if err := windows.CreateProcess(nil, cmdLine, nil, nil, false, flags, &envBlock[0], nil, &si, &pi); err != nil {
 		t.Fatalf("CreateProcess parent: %v", err)
 	}
-	defer windows.CloseHandle(pi.Thread)
-	defer windows.CloseHandle(pi.Process)
+	defer func() { _ = windows.CloseHandle(pi.Thread) }()
+	defer func() { _ = windows.CloseHandle(pi.Process) }()
 
 	if err := windows.AssignProcessToJobObject(job, pi.Process); err != nil {
 		_ = windows.TerminateProcess(pi.Process, 1)

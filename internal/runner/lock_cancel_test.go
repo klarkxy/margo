@@ -23,7 +23,7 @@ func TestEnsureCachedRepoCloneRespectsCanceledContext(t *testing.T) {
 	if err := holder.Lock(); err != nil {
 		t.Fatal(err)
 	}
-	defer holder.Unlock()
+	defer func() { _ = holder.Unlock() }()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

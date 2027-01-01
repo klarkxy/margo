@@ -1699,11 +1699,12 @@ func TestOpenAIResponsesReasoningRejectionFallbackAndCache(t *testing.T) {
 					fmt.Fprint(w, tc.body)
 					return
 				}
-				if model == "gpt-4o" {
+				switch model {
+				case "gpt-4o":
 					if _, has := body["reasoning"]; has {
 						t.Errorf("gpt-4o request %d unexpectedly sent reasoning after rejection", n)
 					}
-				} else if model == "o3" {
+				case "o3":
 					if rObj, ok := body["reasoning"].(map[string]any); !ok || rObj["effort"] != "low" {
 						t.Errorf("o3 request lost reasoning after gpt-4o rejection: %#v", body["reasoning"])
 					}

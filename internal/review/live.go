@@ -416,7 +416,6 @@ func (h *LiveWorkerHandle) OnAgentEvent(ev agent.LiveEvent) {
 	case agent.LiveEventTurnStart:
 		if rec.meta.State != WorkerThinking {
 			rec.meta.State = WorkerThinking
-			metaChanged = true
 		}
 		rec.meta.LastActivity = fmt.Sprintf("turn %d", ev.Turn)
 		metaChanged = true

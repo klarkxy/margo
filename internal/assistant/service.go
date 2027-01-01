@@ -993,7 +993,7 @@ func (s *Service) runLoop(ctx context.Context, seq uint64, msgID string, plan *d
 		// Each desktop edit has passed validation. Offer the net diff for
 		// review without treating the model's unfinished turn as a success.
 		publishPlan = true
-		s.failRun(seq, msgID, fmt.Errorf("assistant reached the limit of %d tool rounds. The response is incomplete. Review any proposed changes before accepting them.", maxToolRounds))
+		s.failRun(seq, msgID, fmt.Errorf("assistant reached the limit of %d tool rounds; response is incomplete; review any proposed changes before accepting them", maxToolRounds))
 	}
 }
 

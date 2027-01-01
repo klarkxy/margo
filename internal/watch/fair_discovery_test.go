@@ -55,7 +55,7 @@ func TestFairDiscoveryAndSlowPullPages(t *testing.T) {
 				order = append(order, r.URL.Path)
 				if r.URL.Path == "/repos/o/r00/pulls" {
 					page := 1
-					fmt.Sscan(r.URL.Query().Get("page"), &page)
+					_, _ = fmt.Sscan(r.URL.Query().Get("page"), &page)
 					slowPages = append(slowPages, page)
 					if page == 1 || slow > 22*time.Second {
 						select {
@@ -132,7 +132,7 @@ func TestMultiRoundOverlapSlowPagesAndFairRotation(t *testing.T) {
 				order = append(order, r.URL.Path)
 				if r.URL.Path == "/repos/o/r00/pulls" {
 					page := 1
-					fmt.Sscan(r.URL.Query().Get("page"), &page)
+					_, _ = fmt.Sscan(r.URL.Query().Get("page"), &page)
 					switch mode {
 					case "overlap":
 						time.Sleep(150 * time.Millisecond)

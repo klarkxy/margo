@@ -133,7 +133,7 @@ func assertProcessExited(t *testing.T, pid int, h windows.Handle, timeout time.D
 			// Process no longer exists.
 			return
 		}
-		defer windows.CloseHandle(h)
+		defer func() { _ = windows.CloseHandle(h) }()
 	}
 	ev, err := windows.WaitForSingleObject(h, uint32(timeout.Milliseconds()))
 	if err != nil {

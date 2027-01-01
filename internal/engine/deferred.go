@@ -177,12 +177,10 @@ func (e *Engine) deferAutoPost(pr *prState, attemptID, draftID, head string, tri
 }
 
 func (e *Engine) queueDeferred(pr *prState, attemptID, draftID, head string, trigger policy.Trigger, pub state.Publication) {
-	reason := pub.Reason
 	if (trigger != policy.TriggerWatch && trigger != policy.TriggerBatchRetry) || !e.effectiveAutoPostForPR(pr) {
+		reason := ReasonAutoPostDisabled
 		if trigger != policy.TriggerWatch && trigger != policy.TriggerBatchRetry {
 			reason = string(policy.ReasonManualRequest)
-		} else {
-			reason = ReasonAutoPostDisabled
 		}
 		e.recordPublication(pr, attemptID, draftID, state.Publication{Status: "skipped", Reason: reason})
 		e.logf("attempt %s: auto-post skipped (%s)", attemptID, reason)

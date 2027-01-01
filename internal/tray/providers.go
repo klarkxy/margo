@@ -557,7 +557,7 @@ func (a *App) providerDialogs() {
 					a.bump()
 				}).Disabled(func() bool {
 					a.watch()
-					return !(strings.TrimSpace(g.secret) != "" && a.providerMatches(g.name) && a.snap.Online)
+					return strings.TrimSpace(g.secret) == "" || !a.providerMatches(g.name) || !a.snap.Online
 				})
 			})
 		})

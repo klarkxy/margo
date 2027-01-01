@@ -408,7 +408,7 @@ func TestBookRecheckHandoff(t *testing.T) {
 			if err != nil || !reflect.DeepEqual(got.Rechecks, []finding.Recheck{result}) {
 				t.Fatalf("claim after retry = %+v, %v", got, err)
 			}
-			defer b.ReleaseDraft(d.ID, token)
+			defer func() { _ = b.ReleaseDraft(d.ID, token) }()
 			if got, ok := b.RecheckResult(k, second); !ok || got != result {
 				t.Fatalf("original key lookup = %+v, %v", got, ok)
 			}
@@ -468,7 +468,7 @@ func TestBookRecheckClaimRace(t *testing.T) {
 				t.Error(err)
 				return
 			}
-			defer b.ReleaseDraft(d.ID, token)
+			defer func() { _ = b.ReleaseDraft(d.ID, token) }()
 			if got.HeadSHA != d.HeadSHA || len(got.PendingRechecks) != 0 || !reflect.DeepEqual(got.Rechecks, []finding.Recheck{final}) {
 				t.Error("claim observed stale draft")
 			}
@@ -488,7 +488,7 @@ func TestBookRecheckClaimRace(t *testing.T) {
 	if err != nil || len(got.PendingRechecks) != 0 || !reflect.DeepEqual(got.Rechecks, []finding.Recheck{final}) {
 		t.Fatal(got, err)
 	}
-	defer reopened.ReleaseDraft(d.ID, token)
+	defer func() { _ = reopened.ReleaseDraft(d.ID, token) }()
 	if _, err := reopened.BeginPublish(d.ID, token, store.PublishIntent{Rechecks: got.Rechecks}); err != nil {
 		t.Fatal(err)
 	}

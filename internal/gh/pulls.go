@@ -240,7 +240,7 @@ func (c *Client) checkPullNext(first, next string, number int, chain *pullChain)
 		return fmt.Errorf("invalid next pull page after %d", number-1)
 	}
 	for key, values := range q {
-		if len(values) != 1 || !(key == "page" || key == "state" && values[0] == "open" || key == "per_page" && values[0] == "100") {
+		if len(values) != 1 || (key != "page" && (key != "state" || values[0] != "open") && (key != "per_page" || values[0] != "100")) {
 			return fmt.Errorf("invalid next pull page parameter after %d", number-1)
 		}
 	}

@@ -50,7 +50,7 @@ func TestPreparePRReviewThreadRecheck(t *testing.T) {
 				}
 				comments = append(comments, map[string]any{"id": 100 + i, "in_reply_to_id": root, "body": text, "user": map[string]string{"login": "bob"}})
 			}
-			json.NewEncoder(w).Encode(comments)
+			_ = json.NewEncoder(w).Encode(comments)
 		default:
 			http.NotFound(w, r)
 		}

@@ -339,7 +339,7 @@ func (b *layerfsBackend) ReadHead(ctx context.Context, rel string) (FileBlob, er
 		}
 		// In strict worktree projection mode (HeadSHA == ""), never fall back
 		// to live disk mainDir.
-		if b.mainDir != "" && !(b.isStrict() && b.snap.HeadSHA == "") {
+		if b.mainDir != "" && (!b.isStrict() || b.snap.HeadSHA != "") {
 			root, e := fileRoot(b.mainDir)
 			if e != nil {
 				return FileBlob{}, e

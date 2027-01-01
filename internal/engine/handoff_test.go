@@ -104,9 +104,10 @@ func TestHandoffBatchResumesOnlyLiveClaim(t *testing.T) {
 			result := ExecResult{Err: context.Canceled}
 			if mode == "partial" || mode == "failed recheck" || mode == "success" {
 				result = ExecResult{Draft: draftFor("o", "bad", 2, "abc")}
-				if mode == "partial" {
+				switch mode {
+				case "partial":
 					result.Draft.Coverage = &store.CoverageSummary{Status: store.CoveragePartial}
-				} else if mode == "failed recheck" {
+				case "failed recheck":
 					result.Draft.Rechecks = []finding.Recheck{{ID: "incomplete", ExecutionFailed: true}}
 				}
 			}
@@ -131,15 +132,16 @@ func TestHandoffBatchResumesOnlyLiveClaim(t *testing.T) {
 			if err != nil || len(p.Items) != 1 || p.Items[0].RequestID != a.RequestID {
 				t.Fatalf("lost batch: %+v %v", p, err)
 			}
-			if mode == "success" {
+			switch mode {
+			case "success":
 				if !p.Done || p.Items[0].Reason != state.OutcomeSucceeded || h.book.Request(a.PR) != nil {
 					t.Fatalf("completed batch replayed: %+v", p)
 				}
-			} else if mode == "stopped" {
+			case "stopped":
 				if !p.Done || !p.Stopped || p.Items[0].Status != "stopped" || h.book.Request(a.PR) != nil {
 					t.Fatalf("revived stopped batch: %+v", p)
 				}
-			} else {
+			default:
 				if p.Done || h.book.Request(a.PR) == nil {
 					t.Fatalf("prematurely completed: %+v", p)
 				}
@@ -199,7 +201,8 @@ func TestHandoffDrainsRunningAndBackgroundPastGrace(t *testing.T) {
 		t.Fatal("actor did not drain")
 	}
 	select {
-	case <-h.done:
+	case err := <-h.done:
+		_ = err
 		h.stopped = true
 		t.Fatal("Run returned with an outstanding background writer")
 	case <-time.After(4 * h.engine.shutdownGrace):

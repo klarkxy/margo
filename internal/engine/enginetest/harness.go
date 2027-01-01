@@ -112,7 +112,8 @@ func New(t testing.TB, opts Options) *Harness {
 			return
 		}
 		select {
-		case <-h.done:
+		case err := <-h.done:
+			_ = err
 		case <-time.After(10 * time.Second):
 			t.Fatal("engine did not stop")
 		}

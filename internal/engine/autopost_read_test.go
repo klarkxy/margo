@@ -31,23 +31,23 @@ func TestAutoPostDefersDeniedGetPR(t *testing.T) {
 					fmt.Fprint(w, `{"login":"me"}`)
 				case "GET /repos/o/r/pulls/2":
 					w.Header().Set("Retry-After", "180")
-					http.Error(w, "rate limited", 429)
+					http.Error(w, "rate limited", http.StatusTooManyRequests)
 				case "GET /repos/o/r/pulls/1":
 					n := reads.Add(1)
 					if n == 1 && serverFailure {
-						http.Error(w, "unavailable", 503)
+						http.Error(w, "unavailable", http.StatusServiceUnavailable)
 						return
 					}
 					if n == 1 && phase == "response429" {
 						w.Header().Set("Retry-After", "180")
-						http.Error(w, "limited", 429)
+						http.Error(w, "limited", http.StatusTooManyRequests)
 						return
 					}
 					fmt.Fprint(w, `{"number":1,"state":"open","head":{"sha":"aaa111"},"base":{"repo":{"full_name":"o/r"}},"user":{"login":"author"},"author_association":"MEMBER","requested_reviewers":[]}`)
 				case "POST /repos/o/r/pulls/1/reviews":
 					writes.Add(1)
 					if phase == "write503" {
-						http.Error(w, "unknown", 503)
+						http.Error(w, "unknown", http.StatusServiceUnavailable)
 						return
 					}
 					fmt.Fprint(w, `{"id":42,"state":"COMMENTED","submitted_at":"2025-06-01T12:03:00Z","commit_id":"aaa111","html_url":"https://example.invalid/review/42"}`)

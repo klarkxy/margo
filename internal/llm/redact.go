@@ -82,7 +82,7 @@ func stripControlChars(s string) string {
 		}
 	}
 	cleaned := mid.String()
-	if !strings.ContainsAny(cleaned, "\x1b\x9b") && !strings.Contains(cleaned, "\u009b") {
+	if strings.IndexByte(cleaned, 0x1b) < 0 && strings.IndexByte(cleaned, 0x9b) < 0 && !strings.Contains(cleaned, "\u009b") {
 		return cleaned
 	}
 

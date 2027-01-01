@@ -58,7 +58,7 @@ func newLifecycleMetrics() *lifecycleMetrics {
 }
 
 func classifyHTTPReadOp(method, path string) (op string, isWrite bool) {
-	if method != http.MethodGet && method != http.MethodHead && !(method == http.MethodPost && path == "/graphql") {
+	if method != http.MethodGet && method != http.MethodHead && (method != http.MethodPost || path != "/graphql") {
 		return "write:" + method + ":" + path, true
 	}
 	parts := strings.Split(strings.Trim(path, "/"), "/")
@@ -136,12 +136,6 @@ func (m *lifecycleMetrics) readCountFor(op string) int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.readsByOp[op]
-}
-
-func (m *lifecycleMetrics) totalReads() int {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.readCount
 }
 
 func (m *lifecycleMetrics) snapshotSummary() string {
@@ -444,7 +438,8 @@ func (e *lifecycleEnv) stop() {
 	e.stopped = true
 	e.cancel()
 	e.sched.Close()
-	<-e.done
+	err := <-e.done
+	_ = err
 	synctest.Wait()
 }
 
@@ -1087,15 +1082,15 @@ func testLifecycleSlowPageAndRecovery(t *testing.T) {
 			p1 := openPull(2, "dev", "r01-sha1")
 			handler := func(r *http.Request) (*http.Response, error) {
 				hdr := ampleQuotaHeader(time.Now())
-				switch {
-				case r.URL.Path == "/user":
+				switch r.URL.Path {
+				case "/user":
 					return jsonResponse(r, http.StatusOK, hdr, `{"login":"me"}`), nil
-				case r.URL.Path == "/user/repository_invitations":
+				case "/user/repository_invitations":
 					return jsonResponse(r, http.StatusOK, hdr, `[]`), nil
-				case r.URL.Path == "/graphql":
+				case "/graphql":
 					body, _ := io.ReadAll(r.Body)
 					return graphqlAccessOK(r, "me", body), nil
-				case r.URL.Path == "/repos/o/r00/pulls":
+				case "/repos/o/r00/pulls":
 					if midFail.Load() {
 						if r.URL.Query().Get("page") == "2" {
 							return jsonResponse(r, http.StatusServiceUnavailable, hdr, `{"message":"page 2 503"}`), nil
@@ -1104,11 +1099,11 @@ func testLifecycleSlowPageAndRecovery(t *testing.T) {
 						return jsonResponse(r, http.StatusOK, hdr, `[]`), nil
 					}
 					return jsonResponse(r, http.StatusOK, hdr, marshalPullPage([]gh.Pull{p0}, "o", "r00")), nil
-				case r.URL.Path == "/repos/o/r01/pulls":
+				case "/repos/o/r01/pulls":
 					return jsonResponse(r, http.StatusOK, hdr, marshalPullPage([]gh.Pull{p1}, "o", "r01")), nil
-				case r.URL.Path == "/repos/o/r00/pulls/1":
+				case "/repos/o/r00/pulls/1":
 					return jsonResponse(r, http.StatusOK, hdr, marshalPRDetail(p0, "o", "r00")), nil
-				case r.URL.Path == "/repos/o/r01/pulls/2":
+				case "/repos/o/r01/pulls/2":
 					return jsonResponse(r, http.StatusOK, hdr, marshalPRDetail(p1, "o", "r01")), nil
 				default:
 					return jsonResponse(r, http.StatusNotFound, hdr, `{"message":"not found"}`), nil
@@ -1163,20 +1158,20 @@ func testLifecycleSlowPageAndRecovery(t *testing.T) {
 
 			handler := func(r *http.Request) (*http.Response, error) {
 				hdr := ampleQuotaHeader(time.Now())
-				switch {
-				case r.URL.Path == "/user":
+				switch r.URL.Path {
+				case "/user":
 					return jsonResponse(r, http.StatusOK, hdr, `{"login":"me"}`), nil
-				case r.URL.Path == "/user/repository_invitations":
+				case "/user/repository_invitations":
 					return jsonResponse(r, http.StatusOK, hdr, `[]`), nil
-				case r.URL.Path == "/graphql":
+				case "/graphql":
 					body, _ := io.ReadAll(r.Body)
 					return graphqlAccessOK(r, "me", body), nil
-				case r.URL.Path == "/repos/o/r00/pulls":
+				case "/repos/o/r00/pulls":
 					if vanished.Load() {
 						return jsonResponse(r, http.StatusOK, hdr, `[]`), nil
 					}
 					return jsonResponse(r, http.StatusOK, hdr, marshalPullPage([]gh.Pull{pr1}, "o", "r00")), nil
-				case r.URL.Path == "/repos/o/r00/pulls/1":
+				case "/repos/o/r00/pulls/1":
 					n := probeCalls.Add(1)
 					if n <= 2 {
 						return jsonResponse(r, http.StatusBadGateway, hdr, `{"message":"bad gateway"}`), nil
@@ -1254,12 +1249,12 @@ func testLifecycleSlowPageAndRecovery(t *testing.T) {
 			healthyPull := openPull(1, "dev", "ok-sha-1")
 			handler := func(r *http.Request) (*http.Response, error) {
 				hdr := ampleQuotaHeader(time.Now())
-				switch {
-				case r.URL.Path == "/user":
+				switch r.URL.Path {
+				case "/user":
 					return jsonResponse(r, http.StatusOK, hdr, `{"login":"me"}`), nil
-				case r.URL.Path == "/user/repository_invitations":
+				case "/user/repository_invitations":
 					return jsonResponse(r, http.StatusOK, hdr, `[]`), nil
-				case r.URL.Path == "/graphql":
+				case "/graphql":
 					body, _ := io.ReadAll(r.Body)
 					var payload struct {
 						Variables struct{ Owner, Name string }
@@ -1269,11 +1264,11 @@ func testLifecycleSlowPageAndRecovery(t *testing.T) {
 						return jsonResponse(r, http.StatusOK, hdr, `{"data":{"viewer":{"login":"me"},"repository":null},"errors":[{"type":"NOT_FOUND","path":["repository"]}]}`), nil
 					}
 					return graphqlAccessOK(r, "me", body), nil
-				case r.URL.Path == "/repos/o/denied/pulls":
+				case "/repos/o/denied/pulls":
 					return jsonResponse(r, http.StatusForbidden, hdr, `{"message":"Resource not accessible by integration"}`), nil
-				case r.URL.Path == "/repos/o/healthy/pulls":
+				case "/repos/o/healthy/pulls":
 					return jsonResponse(r, http.StatusOK, hdr, marshalPullPage([]gh.Pull{healthyPull}, "o", "healthy")), nil
-				case r.URL.Path == "/repos/o/healthy/pulls/1":
+				case "/repos/o/healthy/pulls/1":
 					return jsonResponse(r, http.StatusOK, hdr, marshalPRDetail(healthyPull, "o", "healthy")), nil
 				default:
 					return jsonResponse(r, http.StatusNotFound, hdr, `{"message":"not found"}`), nil
@@ -1326,21 +1321,21 @@ func testLifecycleSlowPageAndRecovery(t *testing.T) {
 			pr1 := openPull(1, "dev", "sec-sha-1")
 			handler := func(r *http.Request) (*http.Response, error) {
 				hdr := ampleQuotaHeader(time.Now())
-				switch {
-				case r.URL.Path == "/user":
+				switch r.URL.Path {
+				case "/user":
 					return jsonResponse(r, http.StatusOK, hdr, `{"login":"me"}`), nil
-				case r.URL.Path == "/user/repository_invitations":
+				case "/user/repository_invitations":
 					return jsonResponse(r, http.StatusOK, hdr, `[]`), nil
-				case r.URL.Path == "/graphql":
+				case "/graphql":
 					body, _ := io.ReadAll(r.Body)
 					return graphqlAccessOK(r, "me", body), nil
-				case r.URL.Path == "/repos/o/r00/pulls":
+				case "/repos/o/r00/pulls":
 					if secondaryOnce.Swap(false) {
 						hdr.Set("Retry-After", "120")
 						return jsonResponse(r, http.StatusForbidden, hdr, `{"message":"You have exceeded a secondary rate limit. Please wait a few minutes before you try again."}`), nil
 					}
 					return jsonResponse(r, http.StatusOK, hdr, marshalPullPage([]gh.Pull{pr1}, "o", "r00")), nil
-				case r.URL.Path == "/repos/o/r00/pulls/1":
+				case "/repos/o/r00/pulls/1":
 					return jsonResponse(r, http.StatusOK, hdr, marshalPRDetail(pr1, "o", "r00")), nil
 				default:
 					return jsonResponse(r, http.StatusNotFound, hdr, `{"message":"not found"}`), nil
@@ -1417,11 +1412,12 @@ func testLifecycleSlowPageAndRecovery(t *testing.T) {
 					}
 					sha := "sha-restart"
 					title := "pull"
-					if num == 10 {
+					switch num {
+					case 10:
 						sha = "sha-cancel"
-					} else if num == 11 {
+					case 11:
 						sha = h11
-					} else if num == 13 {
+					case 13:
 						sha = "sha-alice-detail"
 						title = "stale-from-alice"
 					}

@@ -215,13 +215,6 @@ func clonePRDocMeta(doc *PRDoc) *PRDoc {
 	return &out
 }
 
-func clonePRDoc(doc *PRDoc) *PRDoc {
-	out := clonePRDocMeta(doc)
-	out.Drafts = cloneDrafts(doc.Drafts)
-	out.Findings = cloneFindingEntries(doc.Findings)
-	return out
-}
-
 func splitRepo(repo string) (owner, name string) {
 	owner, name, _ = strings.Cut(repo, "/")
 	return owner, name

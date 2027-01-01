@@ -69,7 +69,7 @@ func init() {
 	case "wait":
 		time.Sleep(time.Minute)
 	case "file apply":
-		io.Copy(os.Stdout, os.Stdin)
+		_, _ = io.Copy(os.Stdout, os.Stdin)
 	default:
 		if len(args) != 5 || strings.Join(args[:3], " ") != "project init margo/test" {
 			os.Exit(2)

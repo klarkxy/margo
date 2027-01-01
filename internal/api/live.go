@@ -244,7 +244,6 @@ func (c *Client) StreamWorker(ctx context.Context, workerID string, onPacket fun
 	}
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 0, 64<<10), 1<<20)
-	sawEOF := false
 	for scanner.Scan() {
 		line := scanner.Text()
 		if !strings.HasPrefix(line, "data:") {
@@ -262,7 +261,6 @@ func (c *Client) StreamWorker(ctx context.Context, workerID string, onPacket fun
 			onPacket(pkt)
 		}
 		if pkt.Op == "eof" {
-			sawEOF = true
 			return nil
 		}
 	}
@@ -275,8 +273,5 @@ func (c *Client) StreamWorker(ctx context.Context, workerID string, onPacket fun
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if !sawEOF {
-		return io.ErrUnexpectedEOF
-	}
-	return nil
+	return io.ErrUnexpectedEOF
 }

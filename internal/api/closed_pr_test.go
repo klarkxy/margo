@@ -160,7 +160,7 @@ func TestPullsExcludesClosedAndSupersededFailedPRsAndReviewsChecksReopen(t *test
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer book.ReleaseDraft(d101.ID, token)
+		defer func() { _ = book.ReleaseDraft(d101.ID, token) }()
 		if partial.Posted == nil || partial.Posted.ReviewID != receipt.ReviewID || partial.PublishIntent == nil || partial.PublishIntent.ID != receipt.PublishID {
 			t.Fatal("lost the original receipt")
 		}

@@ -1,0 +1,16 @@
+repos:
+  - repo: local
+    hooks:
+      - id: gofmt
+        name: gofmt
+        entry: >-
+          bash -c 'set -euo pipefail; out="$(gofmt -l "$@")"; if [ -n "$out" ]; then echo "ERROR: unformatted Go files (run '\''gofmt -w .'\''):"; echo "$out"; exit 1; fi' --
+        language: system
+        types: [go]
+      - id: golangci-lint
+        name: golangci-lint
+        entry: >-
+          bash -c 'set -euo pipefail; golangci-lint run ./... && GOOS=windows GOARCH=amd64 golangci-lint run ./...'
+        language: system
+        types: [go]
+        pass_filenames: false

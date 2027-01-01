@@ -179,7 +179,7 @@ func TestPullScanDiagnosticsSnapshotSafetyAndAutoRecovery(t *testing.T) {
 			roundOrder = append(roundOrder, r.URL.Path)
 			mu.Unlock()
 			page := 1
-			fmt.Sscan(r.URL.Query().Get("page"), &page)
+			_, _ = fmt.Sscan(r.URL.Query().Get("page"), &page)
 			switch curMode {
 			case "overlap":
 				if page < 4 {
@@ -299,7 +299,8 @@ func TestPullScanDiagnosticsSnapshotSafetyAndAutoRecovery(t *testing.T) {
 	defer func() {
 		cancel()
 		select {
-		case <-done:
+		case err := <-done:
+			_ = err
 		case <-time.After(10 * time.Second):
 			t.Fatal("engine did not stop")
 		}

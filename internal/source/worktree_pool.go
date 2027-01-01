@@ -331,7 +331,7 @@ func trimWorktrees(root string) {
 	if ok, _ := guard.TryLock(); !ok {
 		return
 	}
-	defer guard.Unlock()
+	defer func() { _ = guard.Unlock() }()
 	entries, _ := os.ReadDir(root)
 	var slots []poolSlot
 	for _, e := range entries {

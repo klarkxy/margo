@@ -170,7 +170,7 @@ func inlineMinSeverityForPreview(draft *store.Draft, cfg func() (store.Config, e
 
 func (d draftResponse) toDraft() store.Draft {
 	// Clients may be reading drafts from a service predating this guard.
-	draft := d.Draft.ForReport()
+	draft := d.ForReport()
 	draft.Posting = d.Posting
 	draft.PreviouslyPosted = d.PreviouslyPosted
 	return draft
@@ -1424,7 +1424,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 401, map[string]string{"error": "unauthorized"})
 		return
 	}
-	if h.handoff.begin != nil && !(r.Method == http.MethodPost && (r.URL.Path == handoffPath || r.URL.Path == stopPath)) {
+	if h.handoff.begin != nil && (r.Method != http.MethodPost || (r.URL.Path != handoffPath && r.URL.Path != stopPath)) {
 		// Even a GET can persist config migrations. Only the live stream
 		// may stay open across the switch; it reads from the tracker alone.
 		read := r.Method == http.MethodGet || r.Method == http.MethodHead
@@ -1433,7 +1433,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			h.handoff.writes.RLock()
 			defer h.handoff.writes.RUnlock()
 		}
-		if h.handoff.accepted.Load() && !(read && (r.URL.Path == "/api/status" || r.URL.Path == "/api/alerts")) {
+		if h.handoff.accepted.Load() && (!read || (r.URL.Path != "/api/status" && r.URL.Path != "/api/alerts")) {
 			if h.handoff.stopping {
 				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "service is stopping", "code": DaemonStopping})
 				return

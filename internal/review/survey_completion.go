@@ -94,9 +94,10 @@ func surveyCodeSpan(line string, open int) int {
 			for i < len(line) && line[i] == '`' {
 				i++
 			}
-			if open == 0 {
+			switch open {
+			case 0:
 				open = i - start
-			} else if open == i-start {
+			case i - start:
 				open = 0
 			}
 		default:

@@ -142,9 +142,8 @@ func TestLegacyMediumPublishIntentReconcilesLegacyLowFindingWithoutInlineComment
 				t.Fatalf("legacy medium intent preview comments = %#v", review.Comments)
 			}
 			review.Body = strings.TrimSpace(review.Body) + "\n\n" + publishMarker(d.PublishIntent.ID)
-			if _, err := deps.GitHub.CreateReview(ctx, "o", "r", 7, review); err != nil && !errors.Is(err, store.ErrPublishPending) {
-				// loseReviewResponse causes CreateReview to return EOF after recording the review on ts.
-			}
+			// loseReviewResponse causes CreateReview to return EOF after recording the review on ts.
+			_, _ = deps.GitHub.CreateReview(ctx, "o", "r", 7, review)
 			result, err := Reconcile(ctx, deps, d.ID, d.PublishIntent.ID)
 			if err != nil || !result.Reconciled {
 				t.Fatalf("reconcile legacy medium intent: %#v, %v", result, err)

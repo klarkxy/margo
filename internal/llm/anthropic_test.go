@@ -369,7 +369,8 @@ func TestAnthropicThinkingRejectionFallbackAndCache(t *testing.T) {
 					fmt.Fprint(w, tc.body)
 					return
 				}
-				if model == "claude-3-5-sonnet" {
+				switch model {
+				case "claude-3-5-sonnet":
 					if _, has := body["thinking"]; has {
 						t.Errorf("request %d unexpectedly sent thinking after rejection", n)
 					}
@@ -379,7 +380,7 @@ func TestAnthropicThinkingRejectionFallbackAndCache(t *testing.T) {
 					if body["max_tokens"].(float64) != 16384 {
 						t.Errorf("fallback max_tokens = %v, want default 16384 (not thinking-bumped 25600)", body["max_tokens"])
 					}
-				} else if model == "claude-sonnet-4" {
+				case "claude-sonnet-4":
 					if _, has := body["thinking"]; !has {
 						t.Errorf("claude-sonnet-4 lost thinking after claude-3-5-sonnet rejection")
 					}

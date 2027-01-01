@@ -183,9 +183,10 @@ func TestReplyPending(t *testing.T) {
 			defer e.bgCancel()
 			defer e.pubCancel()
 			var offset time.Duration
-			if mode == "fast" {
+			switch mode {
+			case "fast":
 				offset = -2 * time.Hour
-			} else if mode == "slow" {
+			case "slow":
 				offset = 2 * time.Hour
 			}
 			serverNow := func() time.Time { return h.clock.Now().Add(offset) }

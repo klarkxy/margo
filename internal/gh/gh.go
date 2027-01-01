@@ -373,14 +373,14 @@ func graphQLWrites(query string) bool {
 	i := 0
 	for i < len(query) {
 		c := query[i]
-		switch {
-		case c == '#':
+		switch c {
+		case '#':
 			// GraphQL line terminators are LF, CR and CRLF; a comment ends
 			// at any of them, so a lone CR must not swallow the rest.
 			for i < len(query) && query[i] != '\n' && query[i] != '\r' {
 				i++
 			}
-		case c == '"':
+		case '"':
 			if strings.HasPrefix(query[i:], `"""`) {
 				end := strings.Index(query[i+3:], `"""`)
 				if end < 0 {
@@ -692,7 +692,7 @@ func (c *Client) doRawTracked(ctx context.Context, method, path string, payload 
 		finish, denied := admit(ctx, host, identity, readRepo(displayPath, body), readOperation(displayPath))
 		if denied != nil {
 			if release != nil {
-				release(0, nil, nil)
+				_ = release(0, nil, nil)
 			}
 			return 0, nil, nil, denied
 		}
@@ -734,7 +734,7 @@ func (c *Client) doRawTracked(ctx context.Context, method, path string, payload 
 	probe, _ := ctx.Value(prAttemptKey{}).(*bool)
 	if (pullPage || probe != nil) && ctx.Err() != nil {
 		if release != nil {
-			release(0, nil, nil)
+			_ = release(0, nil, nil)
 		}
 		return 0, nil, nil, ctx.Err()
 	}
@@ -752,7 +752,7 @@ func (c *Client) doRawTracked(ctx context.Context, method, path string, payload 
 			metrics.HTTP += time.Since(sent)
 		}
 		if release != nil {
-			release(0, nil, nil)
+			_ = release(0, nil, nil)
 		}
 		var opErr *net.OpError
 		var dnsErr *net.DNSError
@@ -786,7 +786,7 @@ func (c *Client) doRawTracked(ctx context.Context, method, path string, payload 
 	if resource == "core" {
 		c.recordRateLimit(header)
 	}
-	if (read && status >= 300 && !(method == http.MethodGet && status == http.StatusNotModified)) || status == http.StatusUnauthorized {
+	if (read && status >= 300 && (method != http.MethodGet || status != http.StatusNotModified)) || status == http.StatusUnauthorized {
 		now := readTime(ctx)
 		api := parseAPIErrorAt(method, path, status, header, data, token, now)
 		err = api

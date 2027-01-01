@@ -676,20 +676,6 @@ func largeDiffInput(t *testing.T) *source.ReviewInput {
 	return &source.ReviewInput{Mode: source.ModeWorktree, RepoDir: dir, MainDir: dir, Base: "base", Diff: &diff.Set{Files: []*diff.File{file}}}
 }
 
-func hasSurveyRequest(streamer *sequenceStreamer) bool {
-	for _, req := range streamer.requests {
-		if len(req.Messages) == 0 {
-			continue
-		}
-		for _, part := range req.Messages[len(req.Messages)-1].Parts {
-			if strings.Contains(part.Text, "survey the change") {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 func TestOversizedDiffFoldsInL2AndRunsSurvey(t *testing.T) {
 	streamer := &surveyRoleStreamer{}
 	artifacts, err := NewArtifacts()
