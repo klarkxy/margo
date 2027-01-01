@@ -331,6 +331,32 @@ type pendingReconcile struct {
 	draftID, intentID, repo string
 	blocked                 *policy.GitHubReadKey
 	notBefore               time.Time
+	receiptDelay            time.Duration // Nonzero for uncertain auto-posts. Never resume a write.
+}
+
+const (
+	firstReceiptDelay = 5 * time.Second
+	maxReceiptDelay   = 15 * time.Minute
+)
+
+func (e *Engine) queueAutoReceipt(draftID string) {
+	draft, err := e.book.LoadDraft(draftID)
+	if err != nil || draft.PublishIntent == nil || draft.PublishIntent.ID == "" {
+		return
+	}
+	for i, job := range e.reconciles {
+		if job.draftID == draftID && job.intentID == draft.PublishIntent.ID {
+			e.reconciles[i].receiptDelay = max(job.receiptDelay, firstReceiptDelay)
+			return
+		}
+	}
+	now := e.clock.Now()
+	// Bound the wait even when the recorded write and engine clocks differ.
+	delay := min(maxReceiptDelay, max(firstReceiptDelay, draft.PublishIntent.StartedAt.Sub(now)))
+	e.reconciles = append(e.reconciles, pendingReconcile{
+		draftID: draftID, intentID: draft.PublishIntent.ID, repo: draft.Owner + "/" + draft.Repo,
+		receiptDelay: firstReceiptDelay, notBefore: now.Add(delay),
+	})
 }
 
 // Startup also recovers ambiguous submissions. An account change only
@@ -348,7 +374,11 @@ func (e *Engine) queuePendingReconciles(receiptsOnly bool) {
 		if receiptsOnly && (draft.Posted == nil || draft.Posted.Partial || draft.Reply != nil) {
 			continue
 		}
-		e.reconciles = append(e.reconciles, pendingReconcile{draftID: id, intentID: draft.PublishIntent.ID, repo: draft.Owner + "/" + draft.Repo})
+		job := pendingReconcile{draftID: id, intentID: draft.PublishIntent.ID, repo: draft.Owner + "/" + draft.Repo}
+		if v := e.attempts[e.lastByDraft[id]]; v != nil && v.Publish != nil && v.Publish.Reconcile {
+			job.receiptDelay = firstReceiptDelay
+		}
+		e.reconciles = append(e.reconciles, job)
 	}
 }
 
@@ -406,7 +436,14 @@ func (e *Engine) reconcilePending(job pendingReconcile) {
 			}
 		}
 		callCtx, cancel := context.WithTimeout(gh.WithReadLimits(e.readContext(e.pubCtx), 2*time.Minute, e.clock.Now), 2*time.Minute)
-		err := e.publisher.Reconcile(callCtx, draftID, intentID)
+		var err error
+		if p, ok := e.publisher.(interface {
+			reconcileReceipt(context.Context, string, string) error
+		}); ok && job.receiptDelay > 0 {
+			err = p.reconcileReceipt(callCtx, draftID, intentID)
+		} else {
+			err = e.publisher.Reconcile(callCtx, draftID, intentID)
+		}
 		cancel()
 		lastErr = err
 		var api *gh.APIError
@@ -416,7 +453,8 @@ func (e *Engine) reconcilePending(job pendingReconcile) {
 				break
 			}
 		}
-		if err == nil || e.bgCtx.Err() != nil {
+		// Release the shared worker between receipt checks, even for transient failures.
+		if job.receiptDelay > 0 || err == nil || e.bgCtx.Err() != nil {
 			break
 		}
 		if errors.Is(err, store.ErrPublishPending) {
@@ -456,8 +494,14 @@ finish:
 		// worker released its claim. Check the book at actor delivery.
 		draft, loadErr := e.book.LoadDraft(draftID)
 		var held *heldRead
-		if !e.shutdown && loadErr == nil && draft.PublishIntent != nil && draft.PublishIntent.ID == intentID &&
-			(errors.As(lastErr, &held) || !job.notBefore.IsZero()) {
+		if !e.shutdown && !e.recoveryFailed && loadErr == nil && draft.PublishIntent != nil && draft.PublishIntent.ID == intentID &&
+			(errors.As(lastErr, &held) || !job.notBefore.IsZero() || job.receiptDelay > 0) {
+			if job.receiptDelay > 0 {
+				job.receiptDelay = min(2*job.receiptDelay, maxReceiptDelay)
+				if next := e.clock.Now().Add(job.receiptDelay); next.After(job.notBefore) {
+					job.notBefore = next
+				}
+			}
 			if held != nil {
 				job.blocked = &held.key
 			}
