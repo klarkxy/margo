@@ -11,8 +11,8 @@ import (
 )
 
 type breakerView struct {
-	open    bool
-	details []policy.BreakerDetail
+	open, models bool
+	details      []policy.BreakerDetail
 }
 
 func (a *App) breakerDialog() {
@@ -28,9 +28,17 @@ func (a *App) breakerDialog() {
 	ui.Dialog(open, func(panel ui.Element) {
 		panel.Style(s.MaxWidth(640), s.Width(func() s.Length { return s.Px(min(620, size.Get().Width-60)) }))
 		ui.Column().Style(fillW, s.Gap(sp3)).Children(func() {
-			ui.Text(a.T("breaker.title")).Style(s.FontSize(fsTitle), s.FontWeight(s.Bold))
+			title := "breaker.title"
+			if b.models {
+				title = "dispatch.models"
+			}
+			ui.Text(a.T(title)).Style(s.FontSize(fsTitle), s.FontWeight(s.Bold))
 			layout.ScrollArea(func() {
 				ui.Column().Style(fillW, s.Gap(sp3), s.Padding(0, sp2, sp1, 0)).Children(func() {
+					if b.models {
+						ui.Dynamic(a.modelStatusRows)
+						return
+					}
 					if len(b.details) == 0 {
 						muted(a.T("breaker.missing")).Style(fillW)
 					}

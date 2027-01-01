@@ -102,6 +102,35 @@ func TestModelPickerDirectInput(t *testing.T) {
 	}
 }
 
+func TestModelLimitPreviewResolvesDraftAliases(t *testing.T) {
+	f := modelTestClient()
+	cfg := &f.config.Config
+	cfg.Concurrency, cfg.WorkerConcurrency = 4, 32
+	cfg.Models = map[string]store.ModelSettings{
+		"gateway/alpha": {MaxPRConcurrency: 2},
+		"alpha":         {MaxPRConcurrency: 8, MaxConcurrency: 12},
+		"//alpha":       {MaxConcurrency: 6},
+	}
+	a, tt := modelWindow(t, f)
+	a.openSingle("alpha")
+	syncFrame(a, tt)
+	settleFrames(tt)
+	check := func(workers int) {
+		t.Helper()
+		want := a.Tf("model.effective", 2, workers) + " · " + a.Tf("model.cleared", 2, 6)
+		if !tt.HasText(want) {
+			t.Fatalf("missing %q in %q", want, tt.Texts())
+		}
+	}
+	check(12)
+	a.models.single.MaxConcurrency = 45
+	syncFrame(a, tt)
+	check(32)
+	if a.cfg.work.Models["alpha"].MaxConcurrency != 12 || a.cfg.dirty() {
+		t.Fatal("preview modified the saved model settings")
+	}
+}
+
 func TestModelSettingsLimits(t *testing.T) {
 	f := modelTestClient()
 	a, tt := modelWindow(t, f)
@@ -125,24 +154,30 @@ func TestModelSettingsLimits(t *testing.T) {
 	}
 	edit("model.contextWindow", "128037")
 	edit("model.maxOutput", "8193")
+	edit("model.prConcurrency", "2")
 	edit("model.concurrency", "3")
 	if f.called("save config") || a.cfg.dirty() {
 		t.Fatal("dialog edits leaked before Done")
 	}
 	click(t, tt, a.T("common.done"))
 	waitForApplied(t, a, tt)
-	want := store.ModelSettings{ContextWindow: 128037, MaxOutput: 8193, MaxConcurrency: 3}
+	want := store.ModelSettings{ContextWindow: 128037, MaxOutput: 8193, MaxPRConcurrency: 2, MaxConcurrency: 3}
 	if got := a.cfg.base.Models["gateway/custom"]; got != want {
 		t.Fatalf("settings=%+v, want %+v, error=%s", got, want, a.cfg.saveErr)
 	}
 	a.openSingle("gateway/custom")
 	syncFrame(a, tt)
 	for _, bad := range []string{"-4", "8.5", "99999999999999999999999999"} {
+		edit("model.prConcurrency", bad)
+		if a.models.single.MaxPRConcurrency != want.MaxPRConcurrency {
+			t.Fatalf("accepted invalid PR limit %q", bad)
+		}
 		edit("model.maxOutput", bad)
 		if a.models.single.MaxOutput != want.MaxOutput {
 			t.Fatalf("accepted %q", bad)
 		}
 	}
+	edit("model.prConcurrency", "0")
 	edit("model.contextWindow", "")
 	edit("model.maxOutput", "")
 	click(t, tt, a.T("common.done"))

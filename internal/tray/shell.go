@@ -195,7 +195,7 @@ func (a *App) serviceBlock() {
 	})
 	ui.Column().Style(fillW, s.Gap(sp1), s.Padding(sp3, sp3),
 		s.BorderWidth(1, 0, 0, 0), s.BorderColor(colDivider)).Children(func() {
-		row := ui.Row().Style(fillW, s.Gap(sp2), s.Align(s.Center), s.Cursor(s.CursorPointer)).
+		row := ui.ButtonBase().Label(a.T("service.details")).Style(fillW, s.Direction(s.Horizontal), s.Gap(sp2), s.Align(s.Center), s.Cursor(s.CursorPointer)).
 			OnClick(func() {
 				if a.snap.Online {
 					a.settings.statusOpen = !a.settings.statusOpen
@@ -312,6 +312,11 @@ func (a *App) serviceDetails() {
 			kv(a.T("service.dayTokens"), limitText(a, st.Watch.DayTokens, st.Watch.DayTokenLimit, true))
 			kv(a.T("service.version"), st.Version)
 			muted(a.T("service.pauseHint")).Style(fillW)
+			actionButton(a.T("dispatch.models"), func() {
+				a.settings.statusOpen = false
+				a.breakerView = breakerView{open: true, models: true}
+				a.bump()
+			}).Style(fillW)
 			actionButton(a.T("service.limits"), func() {
 				a.settings.statusOpen = false
 				a.jumpLimits()

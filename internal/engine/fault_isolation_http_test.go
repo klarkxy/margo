@@ -16,11 +16,13 @@ import (
 	"time"
 
 	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/secret"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
+	"github.com/klarkxy/margo/internal/watch"
 )
 
 func setupEngineMultiPRRepo(t *testing.T, owner, repo string, prNums ...int) (baseSHA, headSHA string) {
@@ -77,6 +79,7 @@ func setupEngineMultiPRRepo(t *testing.T, owner, repo string, prNums ...int) (ba
 type mockLLMBehavior struct {
 	block       chan struct{} // when non-nil, hold connection open until closed or request canceled
 	hangHeaders bool          // write 200 SSE headers + flush before blocking
+	blocked     chan bool     // whether headers were flushed at the barrier
 	statusCode  int           // non-zero HTTP error status
 	retryAfter  string
 	emptySSE    bool
@@ -164,11 +167,17 @@ func (m *mockLLMServer) handle(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if b.block != nil {
+		flushed := false
 		if b.hangHeaders {
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.WriteHeader(http.StatusOK)
-			if fl, ok := w.(http.Flusher); ok {
-				fl.Flush()
+			flushed = http.NewResponseController(w).Flush() == nil
+		}
+		if b.blocked != nil {
+			select {
+			case b.blocked <- flushed:
+			case <-r.Context().Done():
+				return
 			}
 		}
 		select {
@@ -186,7 +195,8 @@ func (m *mockLLMServer) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	if b.emptySSE {
 		w.Header().Set("Content-Type", "text/event-stream")
-		fmt.Fprint(w, "data: [DONE]\n\n")
+		// EOF without events or [DONE] is a failed stream, even before the first delta.
+		w.WriteHeader(http.StatusOK)
 		return
 	}
 	if b.truncated {
@@ -210,48 +220,86 @@ func (m *mockLLMServer) handle(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// TestLocalHTTPWorkerIsolationHealthyBCompletesWhileAHangs verifies via real
-// local HTTP/SSE mock services and RunnerExecutor that when model-a hangs
-// (no error, no breaker trip) at its worker cap while reporting live ActiveModel,
-// model-b still dispatches, executes through the real HTTP server, and finishes
-// BEFORE model-a's blocking barrier is released.
+func assertHTTPFault(t *testing.T, mode string, a AttemptView, requests int) {
+	t.Helper()
+	if a.Model != "p1/model-a" || a.DraftID != "" || a.Retry != 0 {
+		t.Fatalf("unexpected A result for %s: %+v", mode, a)
+	}
+	switch mode {
+	case "hang_before_headers", "hang_after_headers":
+		if a.Outcome != state.OutcomeStopped || requests != 1 {
+			t.Fatalf("canceling the blocked request should stop A, got %s after %d requests", a.Outcome, requests)
+		}
+	case "empty_sse", "truncated_sse":
+		if a.Outcome != state.OutcomeFailed || a.ErrorClass != policy.ErrClassProviderStreamBreaker || requests != 3 {
+			t.Fatalf("expected stream breaker after three dropped streams, got %+v after %d requests", a, requests)
+		}
+	default:
+		if a.Outcome != state.OutcomeFailed || a.ErrorClass != policy.ErrClassProviderTransient || !strings.Contains(a.Error, strings.TrimPrefix(mode, "http_")) {
+			t.Fatalf("expected %s transient failure, got %+v", mode, a)
+		}
+	}
+}
+
+// C01 exercises ordinary watch admission, live model binding and real HTTP
+// recovery. A holds eight PR slots until B finishes, then returns 503s.
 func TestLocalHTTPWorkerIsolationHealthyBCompletesWhileAHangs(t *testing.T) {
+	t.Run("C01_shared", func(t *testing.T) { testHTTPRecovery(t, false) })
+	t.Run("C01_split", func(t *testing.T) { testHTTPRecovery(t, true) })
+}
+
+func testHTTPRecovery(t *testing.T, split bool) {
 	store.IsolateUserDirsForTest(t)
 	t.Cleanup(store.SetConfigDirForTest(t.TempDir()))
 	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
 	secret.UseMemoryForTest(t)
 
-	baseSHA, headSHA := setupEngineMultiPRRepo(t, "o", "r", 1, 2)
-	cpStore := review.NewCheckpointStore(t.TempDir())
-
-	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/repos/o/r/pulls/1":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"number": 1, "state": "open", "title": "PR A1", "body": "",
-				"html_url": "https://github.com/o/r/pull/1", "author_association": "OWNER",
-				"user": map[string]any{"login": "me"},
-				"base": map[string]any{"sha": baseSHA}, "head": map[string]any{"sha": headSHA},
-			})
-		case "/repos/o/r/pulls/2":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"number": 2, "state": "open", "title": "PR B2", "body": "",
-				"html_url": "https://github.com/o/r/pull/2", "author_association": "OWNER",
-				"user": map[string]any{"login": "me"},
-				"base": map[string]any{"sha": baseSHA}, "head": map[string]any{"sha": headSHA},
-			})
-		default:
-			http.NotFound(w, r)
+	// Separate clones keep repository locks independent while sharing immutable test refs.
+	baseSHA, headSHA := setupEngineMultiPRRepo(t, "o", "a1", 1)
+	seed, err := runner.CachedRepoDir("o", "a1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote := runTestGit(t, seed, "remote", "get-url", "origin")
+	var keys []state.PRKey
+	var repos []watch.RepoPulls
+	mux := http.NewServeMux()
+	for i := 1; i <= 10; i++ {
+		repo := fmt.Sprintf("a%d", i)
+		if i == 10 {
+			repo = "b"
 		}
-	}))
+		if i > 1 {
+			dir, err := runner.CachedRepoDir("o", repo)
+			if err != nil {
+				t.Fatal(err)
+			}
+			runTestGit(t, seed, "clone", remote, dir)
+		}
+		key := state.NewPRKey("o", repo, 1)
+		keys = append(keys, key)
+		repos = append(repos, watch.RepoPulls{Repo: key.FullName(), Owner: key.Owner, RepoName: key.Repo, Pulls: []gh.Pull{openPull(1, "me", headSHA)}})
+		mux.HandleFunc("/repos/"+key.FullName()+"/pulls/1", func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"number": 1, "state": "open", "title": repo, "author_association": "OWNER",
+				"html_url": "https://github.com/" + key.FullName() + "/pull/1", "user": map[string]any{"login": "me"},
+				"base": map[string]any{"sha": baseSHA}, "head": map[string]any{"sha": headSHA},
+			})
+		})
+	}
+	cpStore := review.NewCheckpointStore(t.TempDir())
+	ghSrv := httptest.NewServer(mux)
 	t.Cleanup(ghSrv.Close)
 
 	llmSrv := newMockLLMServer(t)
-	blockA := make(chan struct{})
-	var releaseOnce sync.Once
-	releaseA := func() { releaseOnce.Do(func() { close(blockA) }) }
-	t.Cleanup(releaseA)
-	llmSrv.SetBehavior("model-a", mockLLMBehavior{block: blockA, hangHeaders: true})
+	srvB := llmSrv
+	if split {
+		srvB = newMockLLMServer(t)
+	}
+	blockA, probe := make(chan struct{}), make(chan struct{})
+	releaseA := sync.OnceFunc(func() { close(blockA) })
+	releaseProbe := sync.OnceFunc(func() { close(probe) })
+	llmSrv.SetBehavior("model-a", mockLLMBehavior{block: blockA, statusCode: http.StatusServiceUnavailable, retryAfter: "120"})
 
 	if err := secret.Set("p1", "sk-test-a"); err != nil {
 		t.Fatal(err)
@@ -275,8 +323,15 @@ func TestLocalHTTPWorkerIsolationHealthyBCompletesWhileAHangs(t *testing.T) {
 	disableFilter := false
 	noChecks := false
 	cfg := store.DefaultConfig()
-	cfg.Concurrency = 4
-	cfg.WorkerConcurrency = 4
+	cfg.Concurrency = 10
+	cfg.WorkerConcurrency = 40
+	cfg.Watch.Limits.PerHour = 100
+	cfg.Watch.Limits.PerDay = 200
+	cfg.Watch.Interval = "30m"
+	watcher.results = []watch.Result{
+		{Me: "me", Repos: repos[:9]},
+		{Me: "me", Repos: repos},
+	}
 	cfg.ConservativeFilter = &disableFilter
 	cfg.Model = "p1/model-a"
 	cfg.Plan = "survey"
@@ -284,13 +339,16 @@ func TestLocalHTTPWorkerIsolationHealthyBCompletesWhileAHangs(t *testing.T) {
 	cfg.Watch.Debounce = "1ms"
 	cfg.Providers = []store.ProviderConfig{
 		{Name: "p1", Protocol: store.ProtocolOpenAIChat, BaseURL: llmSrv.URL()},
-		{Name: "p2", Protocol: store.ProtocolOpenAIChat, BaseURL: llmSrv.URL()},
+		{Name: "p2", Protocol: store.ProtocolOpenAIChat, BaseURL: srvB.URL()},
 	}
 	cfg.Models = map[string]store.ModelSettings{
-		"p1/model-a": {MaxConcurrency: 1},
-		"p2/model-b": {MaxConcurrency: 2},
+		"p1/model-a": {MaxPRConcurrency: 8, MaxConcurrency: 32},
+		"p2/model-b": {MaxPRConcurrency: 8, MaxConcurrency: 32},
 	}
-	cfg.Repos = []store.RepoConfig{{Name: "o/r"}}
+	cfg.Routes = []store.RouteConfig{
+		{Name: "b", Repos: []string{"o/b"}, Action: store.RouteActionReview, Model: "p2/model-b"},
+		{Name: "a", Action: store.RouteActionReview},
+	}
 
 	ghClient := &gh.Client{BaseURL: ghSrv.URL, Token: "gh-token", HTTP: ghSrv.Client()}
 	eng, err := New(Options{
@@ -319,58 +377,110 @@ func TestLocalHTTPWorkerIsolationHealthyBCompletesWhileAHangs(t *testing.T) {
 	}()
 	t.Cleanup(func() {
 		releaseA()
+		releaseProbe()
 		cancel()
 		<-done
 	})
-	watcher.release <- struct{}{}
-
-	keyA := state.NewPRKey("o", "r", 1)
-	keyB := state.NewPRKey("o", "r", 2)
-
-	// Start A and wait until its real HTTP request arrives and is permanently hanging.
-	if _, err := eng.Request(ctx, keyA, state.ReviewParams{Model: "p1/model-a"}, "api"); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case <-llmSrv.Arrivals("model-a"):
-	case <-time.After(15 * time.Second):
-		av := viewByKey(eng.Snapshot(), keyA)
-		t.Fatalf("model-a request never arrived at local mock server; A view=%+v dispatch=%+v last=%+v reqs=%d",
-			av, av.Dispatch, av.Last, llmSrv.RequestCount("model-a"))
-	}
-
-	// Confirm A has NOT tripped any breaker and live ActiveModel is reported.
-	if !eng.IsEndpointHealthy("p1/model-a") {
-		t.Fatal("model-a breaker should still be closed while hanging")
-	}
-	if av := viewByKey(eng.Snapshot(), keyA); av == nil || av.Dispatch == nil || av.Dispatch.ActiveModel != "p1/model-a" {
-		t.Fatalf("expected live ActiveModel=p1/model-a for hanging PR A, got %+v", av)
-	}
-
-	// Submit B while A is STILL hanging.
-	if _, err := eng.Request(ctx, keyB, state.ReviewParams{Model: "p2/model-b"}, "api"); err != nil {
-		t.Fatal(err)
-	}
-
-	// Wait for B to complete its ENTIRE review BEFORE releasing A's barrier!
-	deadline := time.Now().Add(30 * time.Second)
-	for time.Now().Before(deadline) {
-		bv := viewByKey(eng.Snapshot(), keyB)
-		if bv != nil && bv.Last != nil && bv.Last.Outcome == state.OutcomeSucceeded {
-			if bv.Last.Model != "p2/model-b" {
-				t.Fatalf("B finished with model %q, want p2/model-b", bv.Last.Model)
-			}
-			if llmSrv.RequestCount("model-b") == 0 {
-				t.Fatal("B did not send a real request to mock LLM server")
-			}
-			// Confirm A is still running (barrier has NOT been released!).
-			if av := viewByKey(eng.Snapshot(), keyA); av == nil || av.Running == nil {
-				t.Fatalf("expected A to still be running when B completed, got %+v", av)
-			}
-			releaseA()
-			return
+	h := &harness{t: t, engine: eng, watcher: watcher, clock: clock}
+	poll := func() {
+		t.Helper()
+		watcher.release <- struct{}{}
+		select {
+		case <-watcher.recorded:
+		case <-done:
+			t.Fatal("engine exited before processing the poll")
+		case <-time.After(30 * time.Second):
+			t.Fatal("timed out waiting for watch discovery")
 		}
-		time.Sleep(15 * time.Millisecond)
+		h.barrier()
+		h.advance(2 * time.Millisecond)
 	}
-	t.Fatalf("B did not complete while A was hanging; snapshot B=%+v", viewByKey(eng.Snapshot(), keyB))
+	poll()
+	awaitRequest := func(s *mockLLMServer, model string) {
+		t.Helper()
+		select {
+		case <-s.Arrivals(model):
+		case <-time.After(30 * time.Second):
+			t.Fatalf("waiting for %s request after %d arrivals: %+v", model, s.RequestCount(model), eng.Attempts("", 12))
+		}
+	}
+	for range 8 {
+		awaitRequest(llmSrv, "model-a")
+	}
+	checkBlocked := func() {
+		t.Helper()
+		snap := eng.Snapshot()
+		if snap.Running != 8 || !eng.IsEndpointHealthy("p1/model-a") || llmSrv.RequestCount("model-a") != 8 {
+			t.Fatalf("expected eight blocked A requests, running=%d requests=%d", snap.Running, llmSrv.RequestCount("model-a"))
+		}
+		for _, key := range keys[:8] {
+			v := viewByKey(snap, key)
+			if v == nil || v.Last != nil || v.Running == nil || v.Dispatch == nil || v.Dispatch.ActiveModel != "p1/model-a" {
+				t.Fatalf("expected %s blocked on model-a: %+v", key, v)
+			}
+		}
+		if v := viewByKey(snap, keys[8]); v == nil || v.Running != nil || v.Last != nil || v.Dispatch == nil || v.Dispatch.WaitReason != WaitReasonModelPRCapacity {
+			t.Fatalf("ninth A should wait for PR capacity: %+v", v)
+		}
+	}
+	checkBlocked()
+	eng.events <- func() { eng.startPoll(ctx) }
+	poll()
+	awaitRequest(srvB, "model-b")
+	b := waitForCheckpointAttempt(t, eng, keys[9], "")
+	if b.Outcome != state.OutcomeSucceeded || b.Model != "p2/model-b" || b.DraftID == "" {
+		t.Fatalf("B did not finish before release: %+v", b)
+	}
+	checkBlocked()
+	releaseA()
+	var failed [9]string
+	for i, key := range keys[:8] {
+		a := waitForCheckpointAttempt(t, eng, key, "")
+		if a.Outcome != state.OutcomeFailed || a.ErrorClass != policy.ErrClassProviderTransient || !strings.Contains(a.Error, "503") || a.DraftID != "" {
+			t.Fatalf("expected 503 for %s: %+v", key, a)
+		}
+		failed[i] = a.ID
+	}
+	breaker := eng.breakerKey("p1/model-a")
+	until := eng.breakers.OpenUntil(breaker, clock.Now())
+	if !until.After(clock.Now()) || !eng.IsEndpointHealthy("p2/model-b") {
+		t.Fatalf("expected A-only cooldown, until=%v", until)
+	}
+	llmSrv.SetBehavior("model-a", mockLLMBehavior{block: probe})
+	h.advance(until.Sub(clock.Now()) - time.Millisecond)
+	if eng.Snapshot().Running != 0 || llmSrv.RequestCount("model-a") != 8 {
+		t.Fatalf("early recovery: %+v", eng.Attempts("", 12))
+	}
+	h.advance(time.Millisecond)
+	awaitRequest(llmSrv, "model-a")
+	h.barrier()
+	if eng.Snapshot().Running != 1 || llmSrv.RequestCount("model-a") != 9 || eng.breakers.IsAvailableFor(breaker, "other", clock.Now()) {
+		t.Fatalf("expected a single recovery probe: %+v", eng.Attempts("", 12))
+	}
+	releaseProbe()
+	for i, key := range keys[:9] {
+		a := waitForCheckpointAttempt(t, eng, key, failed[i])
+		if a.Outcome != state.OutcomeSucceeded || a.Model != "p1/model-a" || a.DraftID == "" || !book.HasOpenDraft(key) {
+			t.Fatalf("failed to recover %s: %+v", key, a)
+		}
+	}
+	h.barrier()
+	in, reserved, _, caps := eng.pool.EndpointCapacities([]string{"p1/model-a", "p2/model-b"})
+	if in != 0 || reserved != 0 || eng.Snapshot().Running != 0 || !eng.IsEndpointHealthy("p1/model-a") {
+		t.Fatalf("incomplete recovery: in=%d reserved=%d capacities=%+v", in, reserved, caps)
+	}
+	for _, c := range caps {
+		if c.PRInUse != 0 || c.WorkerInUse != 0 || c.WorkerReserved != 0 {
+			t.Fatalf("leaked capacity: %+v", c)
+		}
+	}
+	// Only complete reviews incurred usage. Each received three metered SSE responses.
+	const tokensPerReview = (40 + 10) + (50 + 10) + (50 + 10)
+	if got := eng.StatusSummary(clock.Now()).DayTokens; got != int64(len(keys)*tokensPerReview) {
+		t.Fatalf("daily tokens = %d, want %d", got, len(keys)*tokensPerReview)
+	}
+	drafts, err := book.ListDraftSummaries(100, 0, "")
+	if err != nil || len(drafts) != len(keys) || !book.HasOpenDraft(keys[9]) {
+		t.Fatalf("expected one persisted draft per PR, got %d, err=%v", len(drafts), err)
+	}
 }

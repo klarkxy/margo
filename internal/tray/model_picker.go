@@ -142,7 +142,11 @@ func modelInput(sig *ui.Signal[string], options func() []string) *ui.TextInputEl
 func (a *App) modelPicker(key string, value *string, inherited string) {
 	hint := a.T("model.choosePlaceholder")
 	if inherited != "" {
-		hint = a.Tf("common.inherit", inherited)
+		if key == "manual.model" {
+			hint = inherited
+		} else {
+			hint = a.Tf("common.inherit", inherited)
+		}
 	}
 	config := func() store.Config {
 		if key == "manual.model" {

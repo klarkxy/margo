@@ -471,6 +471,9 @@ func NewServer(b Backend) *Handler {
 			}
 		}
 		status.Ready = ready
+		models, uniqueWaiting := eng.ModelStatuses()
+		status.Models = models
+		status.WaitingPRs = uniqueWaiting
 		status.Attempts = counts
 		status.Publish = publish
 		status.Watch.Hour = watchHour

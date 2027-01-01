@@ -34,6 +34,7 @@ import (
 type Client interface {
 	Status(ctx context.Context) (api.Status, error)
 	Workbench(ctx context.Context) ([]api.WorkbenchPull, string, error)
+	PR(ctx context.Context, key state.PRKey) (engine.PRView, error)
 	Timeline(ctx context.Context, key state.PRKey, before string) (api.Timeline, error)
 	Attempts(ctx context.Context, limit int, before string) ([]engine.AttemptView, error)
 	DraftReview(ctx context.Context, id string, drop []string) (api.DraftReview, error)

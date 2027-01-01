@@ -541,7 +541,7 @@ func (e *Engine) evaluateDispatch(pr *prState, now time.Time, cache *dispatchSna
 				Probing:        h.Probing,
 				PRInUse:        capSnap.PRInUse,
 				PRPending:      capSnap.PRPending,
-				PRLimit:        min(capSnap.PRLimit, cache.globalPRLimit),
+				PRLimit:        capSnap.PRLimit,
 				WorkerInUse:    capSnap.WorkerInUse,
 				WorkerReserved: capSnap.WorkerReserved,
 				WorkerLimit:    min(capSnap.WorkerLimit, cache.globalWorkerLimit),

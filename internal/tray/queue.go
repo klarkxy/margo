@@ -75,7 +75,7 @@ func waitBucketFor(it PRItem) waitBucket {
 	if queueFor(it) != queueWaiting {
 		return ""
 	}
-	reason := itemReasonCode(it)
+	reason := dispatchWaitReason(it, itemReasonCode(it))
 	switch policy.Reason(reason) {
 	case policy.ReasonRetryBackoff:
 		return waitRetry

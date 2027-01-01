@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -144,18 +145,53 @@ func (a *App) details(it PRItem) *prDetails {
 	if cur := it.View.Current; cur != nil {
 		sig += cur.NextAt.String()
 	}
+	var dispatchRevision uint64
+	if dv := it.View.Dispatch; dv != nil {
+		dispatchRevision = dv.Version
+	}
 	p := a.prs.detail
 	if p == nil || p.key != it.Key || p.head != it.View.Head || p.draftID != id || p.account != a.identity() || p.signature != sig || !p.cache.matches(a.snap) {
 		p = &prDetails{key: it.Key, head: it.View.Head, draftID: id, account: a.identity(), signature: sig, revision: it.View.AttemptsRevision, opened: map[string]*bool{}}
 		p.cache = prCacheState{key: it.View.Key, epoch: a.snap.accountEpoch, generation: a.snap.generation}
 		a.prs.detail = p
+		p.dispatchRevision = dispatchRevision
 		a.loadTimeline(p, it.View.Key, "")
 		a.loadDraft(p)
-	} else if !p.loading && it.View.AttemptsRevision != p.revision {
-		p.revision = it.View.AttemptsRevision
+	} else if !p.loading && (it.View.AttemptsRevision != p.revision || dispatchRevision != p.dispatchRevision) {
+		p.revision, p.dispatchRevision = it.View.AttemptsRevision, dispatchRevision
 		a.loadTimeline(p, it.View.Key, "")
 	}
+	a.loadDispatchCandidates(p, it.View)
 	return p
+}
+
+// Idle rows omit candidates. Their health and capacity can change without a
+// dispatch revision, so refresh once per poll, never once per UI frame.
+func (a *App) loadDispatchCandidates(d *prDetails, view engine.PRView) {
+	dv := view.Dispatch
+	if dv == nil || len(dv.Candidates) != 0 || dv.Selection == "" || dv.Error != "" || !a.snap.Online || a.snap.accountPending {
+		d.dispatchInput, d.fullDispatch = nil, nil
+		return
+	}
+	if d.dispatchLoading || d.dispatchReadAt.Equal(a.snap.FetchedAt) && d.dispatchInput.Equal(dv) {
+		return
+	}
+	d.dispatchInput, d.dispatchReadAt, d.dispatchLoading = dv, a.snap.FetchedAt, true
+	var full engine.PRView
+	a.query("", func(ctx context.Context) error {
+		var err error
+		full, err = a.client.PR(ctx, view.Key)
+		return err
+	}, func(err error) {
+		d.dispatchLoading = false
+		if a.prs.detail != d || !d.cache.matches(a.snap) || !a.currentAccount(d.cache.epoch) || d.dispatchInput != dv {
+			return
+		}
+		d.fullDispatch = nil
+		if err == nil && full.Key == view.Key && full.Head == d.head && full.Dispatch.Compact().Equal(dv) {
+			d.fullDispatch = full.Dispatch
+		}
+	})
 }
 
 type prDetailState struct {
@@ -235,6 +271,8 @@ type prHeaderKey struct {
 	receiptURL       string
 	receiptErr       string
 	receiptWarn      string
+	dispatchVer      uint64
+	dispatchSig      string
 }
 
 type prLiveKey struct {
@@ -269,6 +307,7 @@ type prTimelineKey struct {
 	loading         bool
 	hasErr          bool
 	timelineRev     uint64
+	dispatchCount   int
 	attemptCacheRev uint64
 	draftID         string
 	hasOpenPath     bool
@@ -395,6 +434,35 @@ func (a *App) headerKey(st prDetailState) prHeaderKey {
 		if len(r.result.Warnings) > 0 {
 			k.receiptWarn = strings.Join(r.result.Warnings, "\x00")
 		}
+	}
+	if dv := it.View.Dispatch; dv != nil {
+		k.dispatchVer = dv.Version
+		var sb strings.Builder
+		if len(dv.Candidates) == 0 && d != nil && d.dispatchLoading {
+			sb.WriteByte('+')
+		}
+		sb.WriteString(a.globalCapacityText())
+		sb.WriteString(dv.Selection)
+		sb.WriteByte('|')
+		fmt.Fprintf(&sb, "%q|%q|%q|%q|%q|%d|%q|", dv.Source, dv.SourceLabel, dv.RuleName, dv.PoolStrategy, dv.ExtraReasons, dv.RecheckAt.Unix(), dv.PendingContext)
+		if dv.RuleIndex != nil {
+			fmt.Fprintf(&sb, "#%d|", *dv.RuleIndex)
+		}
+		if last := it.View.Last; last != nil {
+			sb.WriteString(last.Model)
+		}
+		sb.WriteByte('|')
+		sb.WriteString(dv.PreferredModel)
+		sb.WriteByte('|')
+		sb.WriteString(dv.ActiveModel)
+		sb.WriteByte('|')
+		sb.WriteString(dv.WaitReason)
+		sb.WriteByte('|')
+		sb.WriteString(dv.Error)
+		for _, c := range dv.Candidates {
+			fmt.Fprintf(&sb, "|%q:%q:%q:%d/%d:%d/%d:%d:%d", c.Model, c.Health, c.Cause, c.PRInUse, c.PRLimit, c.WorkerInUse, c.WorkerLimit, c.WorkerReserved, c.Until.Unix())
+		}
+		k.dispatchSig = sb.String()
 	}
 	return k
 }
@@ -589,7 +657,7 @@ func (a *App) timelineKey(st prDetailState) prTimelineKey {
 		}
 	}
 	var localDay int
-	if len(d.timeline.Events) > 0 {
+	if len(d.timeline.Events) > 0 || len(d.timeline.Dispatch) > 0 {
 		localDay = localDayKey(a.nowTime())
 	}
 	return prTimelineKey{
@@ -597,6 +665,7 @@ func (a *App) timelineKey(st prDetailState) prTimelineKey {
 		loading:         d.loading,
 		hasErr:          d.timelineErr != nil,
 		timelineRev:     d.timelineRev,
+		dispatchCount:   len(d.timeline.Dispatch),
 		attemptCacheRev: d.cache.attemptRev,
 		draftID:         d.draftID,
 		hasOpenPath:     a.OpenPath != nil,
@@ -631,7 +700,11 @@ func (a *App) prDetail(key string) {
 			a.prs.detail = nil
 			return prDetailState{ok: true, removed: true, it: it}
 		}
-		return prDetailState{ok: true, it: it, detail: a.details(it)}
+		detail := a.details(it)
+		if full := detail.fullDispatch; full != nil && full.Compact().Equal(it.View.Dispatch) {
+			it.View.Dispatch = full
+		}
+		return prDetailState{ok: true, it: it, detail: detail}
 	}, func(_, _ prDetailState) bool { return false })
 
 	layout.ScrollArea(func() {
@@ -666,6 +739,9 @@ func (a *App) prDetail(key string) {
 				if it.View.Head != "" {
 					ref += " · " + shortHead(it.View.Head)
 				}
+				if it.View.Dispatch == nil && !st.removed {
+					ref += " · " + a.dispatchSummaryText(it)
+				}
 				muted(ref).Style(fillW).Selectable()
 				if st.removed {
 					a.removedDetail(it)
@@ -688,6 +764,7 @@ func (a *App) prDetail(key string) {
 				a.publicationStatus(it, d)
 				a.reviewGuidance(it, d)
 				a.prActions(it, d)
+				a.prDispatchSummary(it)
 				a.prCacheSummary(it, d)
 				a.showReceipt(it)
 			})
@@ -942,6 +1019,9 @@ func (a *App) timeline(d *prDetails, it PRItem) {
 			// transient identity-check 404 marked it unsupported.
 			d.cache.unsupported = false
 			d.cache.summaryRev++
+			// Invalidate the compact read even if this callback captured an
+			// enriched row. The next frame uses the current workbench row.
+			d.dispatchInput = nil
 			a.loadTimeline(d, it.View.Key, "")
 			a.loadDraft(d)
 			a.bump()
@@ -953,8 +1033,36 @@ func (a *App) timeline(d *prDetails, it PRItem) {
 	if d.timelineErr != nil {
 		ui.Text(firstLine(errText(d.timelineErr))).Style(fillW, s.TextColor(colDangerInk))
 	}
-	if len(d.timeline.Events) == 0 && !d.loading && d.timelineErr == nil {
+	if len(d.timeline.Events) == 0 && len(d.timeline.Dispatch) == 0 && !d.loading && d.timelineErr == nil {
 		muted(a.T("pr.noEvents"))
+	}
+	for i := len(d.timeline.Dispatch) - 1; i >= 0; i-- {
+		dev := d.timeline.Dispatch[i]
+		ui.Column().Key("disp-"+strconv.Itoa(i)).Style(fillW, s.Padding(sp1, 0), s.Gap(sp1),
+			s.BorderWidth(1, 0, 0, 0), s.BorderColor(colDivider)).Children(func() {
+			reasonText := dev.WaitReason
+			if reasonText == "" {
+				reasonText = dev.Reason
+			}
+			line := a.fmtClock(dev.At) + "  " + a.T("dispatch.event")
+			for _, r := range append([]string{reasonText}, dev.ExtraReasons...) {
+				if r != "" && !(r == engine.WaitReasonReady && dev.ActiveModel != "") {
+					line += " · " + a.dispatchReason(r)
+				}
+			}
+			if dev.Selection != "" {
+				line += " · " + a.Tf("dispatch.target", dev.Selection)
+			}
+			if dev.ActiveModel != "" {
+				line += " · " + a.Tf("dispatch.active", dev.ActiveModel)
+			} else if dev.PreferredModel != "" {
+				line += " · " + a.Tf("dispatch.preferred", dev.PreferredModel)
+			}
+			if !dev.RecheckAt.IsZero() {
+				line += " · " + a.Tf("dispatch.recheck", breakerTime(dev.RecheckAt))
+			}
+			muted(line).Style(fillW).Selectable()
+		})
 	}
 	for i, ev := range d.timeline.Events {
 		e := ev
@@ -1084,6 +1192,127 @@ func (d *prDetails) drops() []string {
 	}
 	slices.Sort(ids)
 	return ids
+}
+
+func (a *App) dispatchHealthTone(health string) tone {
+	switch health {
+	case "healthy":
+		return toneSuccess
+	case "degraded", "half_open", "probing":
+		return toneWarning
+	case "open":
+		return toneDanger
+	default:
+		return toneNeutral
+	}
+}
+
+func (a *App) dispatchHealthLabel(health string) string {
+	k := "dispatch.health." + health
+	if catalog[k] != (msg{}) {
+		return a.T(k)
+	}
+	return a.T("common.unknown")
+}
+
+func (a *App) dispatchSummaryText(it PRItem) string {
+	dv := it.View.Dispatch
+	var parts []string
+	if dv == nil {
+		parts = append(parts, a.Tf("dispatch.target", a.T("common.unknown")))
+	} else {
+		src := a.T("common.unknown")
+		if key := "dispatch.source." + dv.Source; catalog[key] != (msg{}) {
+			src = a.T(key)
+		}
+		if dv.RuleIndex != nil {
+			src = a.Tf("dispatch.rule", *dv.RuleIndex+1)
+		}
+		if dv.RuleName != "" {
+			src += " · " + dv.RuleName
+		} else if label, ok := strings.CutPrefix(dv.SourceLabel, dv.Source+" "); ok && label != "" && dv.Source != "manual" {
+			src += " · " + label
+		}
+		if key := "model." + dv.PoolStrategy; dv.PoolStrategy != "" && catalog[key] != (msg{}) {
+			src += " · " + a.T(key)
+		}
+		parts = append(parts, a.Tf("dispatch.targetWithSource", fallback(dv.Selection, a.T("common.unknown")), src))
+		if dv.PreferredModel != "" {
+			parts = append(parts, a.Tf("dispatch.preferred", dv.PreferredModel))
+		}
+		if dv.ActiveModel != "" {
+			parts = append(parts, a.Tf("dispatch.active", dv.ActiveModel))
+		} else {
+			parts = append(parts, a.T("dispatch.unbound"))
+		}
+	}
+	if last := it.View.Last; last != nil && last.Model != "" {
+		parts = append(parts, a.Tf("dispatch.historyModel", last.Model))
+	}
+	return strings.Join(parts, " · ")
+}
+
+func (a *App) prDispatchSummary(it PRItem) {
+	dv := it.View.Dispatch
+	if dv == nil {
+		return
+	}
+	ui.Column().Style(fillW, s.Gap(sp1), s.Padding(sp2), s.Radius(radius),
+		s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(colDivider)).Children(func() {
+		ui.Text(a.dispatchSummaryText(it)).Style(fillW).Selectable()
+		var reasons []string
+		for _, reason := range append([]string{dv.WaitReason}, dv.ExtraReasons...) {
+			if reason != "" && reason != engine.WaitReasonReady {
+				reasons = append(reasons, a.dispatchReason(reason))
+			}
+		}
+		if !dv.RecheckAt.IsZero() {
+			reasons = append(reasons, a.Tf("dispatch.recheck", breakerTime(dv.RecheckAt)))
+		}
+		if len(reasons) > 0 {
+			ui.Text(strings.Join(reasons, " · ")).Style(fillW).Selectable()
+		}
+		if dv.Error != "" && dv.WaitReason != engine.WaitReasonModelResolveError {
+			ui.Text(a.T("why.model_resolve_error")).Style(fillW, s.TextColor(colDangerInk))
+		}
+		if len(dv.Candidates) > 0 {
+			muted(a.globalCapacityText()).Style(fillW).Selectable()
+		} else if dv.Selection != "" && dv.Error == "" && a.prs.detail != nil && !a.prs.detail.dispatchLoading {
+			muted(a.T("dispatch.candidatesUnknown")).Style(fillW)
+		}
+		for i, c := range dv.Candidates {
+			ui.Column().Key("cand-"+strconv.Itoa(i)).Style(fillW, s.Gap(sp1)).Children(func() {
+				a.modelHealthRow(c.Model, c.Health, c.Cause, c.Until)
+				muted(a.capacityText(c.PRInUse, c.PRLimit, c.WorkerInUse, c.WorkerLimit, c.WorkerReserved)).Style(fillW).Selectable()
+			})
+		}
+	})
+}
+
+func (a *App) dispatchReason(reason string) string {
+	if key := "why." + reason; catalog[key] != (msg{}) {
+		return a.T(key)
+	}
+	return a.T("common.unknown")
+}
+
+func init() {
+	register(map[string]msg{
+		"dispatch.target":           {"目标模型：%s", "Target: %s", "対象モデル: %s"},
+		"dispatch.targetWithSource": {"目标模型：%s（%s）", "Target: %s (%s)", "対象モデル: %s（%s）"},
+		"dispatch.active":           {"执行中：%s", "Active: %s", "実行中: %s"},
+		"dispatch.unbound":          {"执行模型：未绑定", "Active: unbound", "実行モデル: 未確定"},
+		"dispatch.preferred":        {"首选：%s", "Preferred: %s", "優先候補: %s"},
+		"dispatch.historyModel":     {"上次历史：%s", "Last run: %s", "前回履歴: %s"},
+		"dispatch.event":            {"调度", "Dispatch", "ディスパッチ"},
+		"dispatch.health.healthy":   {"健康", "Healthy", "正常"},
+		"dispatch.health.degraded":  {"降级", "Degraded", "縮退中"},
+		"dispatch.health.open":      {"熔断", "Cooling down", "冷却中"},
+		"dispatch.health.half_open": {"待探测", "Half-open", "プローブ待ち"},
+		"dispatch.health.probing":   {"探测中", "Probing", "プローブ中"},
+		"manual.followRules":        {"沿用规则（不覆盖）", "Follow rules (no override)", "ルールに従う（上書きなし）"},
+		"manual.followRuleModel":    {"沿用规则（%s）", "Follow rules (%s)", "ルールに従う（%s）"},
+	})
 }
 
 func init() {

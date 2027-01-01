@@ -85,6 +85,17 @@ func TestWorkerPoolJointCapacity(t *testing.T) {
 		}
 	})
 
+	t.Run("pending_reads_survive_a_filled_bucket", func(t *testing.T) {
+		p := NewWorkerPool(4)
+		p.SetPRLimitPolicy(func(string) int { return 1 })
+		a := p.TryReserveLane("a")
+		defer p.ReleaseLane(a)
+		_, _, _, caps := p.EndpointCapacitiesWithPending([]string{"a", "b"}, [][]string{{"a"}, {"a", "b"}})
+		if caps[0].PRInUse != 1 || caps[0].PRPending != 1 || caps[1].PRPending != 1 {
+			t.Fatalf("missing or duplicate preflight reads: %+v", caps)
+		}
+	})
+
 	t.Run("C06_switch_preserves_idle_worker", func(t *testing.T) {
 		p := NewWorkerPool(3)
 		p.SetPolicy(3, nil, func(string) int { return 1 })

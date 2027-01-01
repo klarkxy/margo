@@ -226,7 +226,8 @@ func (a *App) manualDialog() {
 			layout.ScrollArea(func() {
 				ui.Column().Style(fillW, s.Gap(sp2), s.Padding(0, sp2, 0, 0)).Children(func() {
 					fieldRow(a.T("pr.model"), "", func() {
-						a.modelPicker("manual.model", &m.params.Model, a.cfg.base.Model)
+						// A previous manual selection may differ from the rule for this request.
+						a.modelPicker("manual.model", &m.params.Model, a.T("manual.followRules"))
 					})
 					effortField(a, &m.params.Effort, a.cfg.base.Effort)
 					optText(a, "manual.timeout", a.T("field.timeout"), a.T("pr.timeoutHint"), &m.params.Timeout, "")
