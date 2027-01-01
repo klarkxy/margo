@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+
+	"github.com/klarkxy/margo/internal/state"
 )
 
 // Prefs are the preferences of this computer's window, kept apart from the
@@ -114,7 +116,7 @@ func SavePrefs(path string, prefs Prefs) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpName, path); err != nil {
+	if err := state.RenameFile(tmpName, path); err != nil {
 		return err
 	}
 	ok = true
