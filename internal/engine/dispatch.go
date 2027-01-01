@@ -556,7 +556,8 @@ func (e *Engine) evaluateDispatch(pr *prState, now time.Time, cache *dispatchSna
 			reasons = append(reasons, WaitReasonModelProbe)
 		}
 		if len(endpoints) > 0 {
-			if !e.pool.CanPreparePR(endpoints...) || !e.pool.CanReservePRWithPending(e.preparingEndpoints(), endpoints...) {
+			needsRead := e.preflightClient() != nil && pr.preparedDetail() == nil
+			if !e.pool.CanPreparePR(endpoints...) || (needsRead && !e.pool.CanReservePRWithPending(e.preparingEndpoints(now), endpoints...)) {
 				reasons = append(reasons, WaitReasonModelPRCapacity)
 			} else if !e.pool.CanPrepareWorkers(prio, endpoints...) {
 				reasons = append(reasons, WaitReasonModelWorkerCapacity)

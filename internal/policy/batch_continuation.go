@@ -27,7 +27,7 @@ func matchBatchContinuation(all []AttemptSummary, request *state.Request, lastFi
 	if !found || last.UserCanceled {
 		return nil, AttemptSummary{}, false, 0, false
 	}
-	handoff = last.Outcome == state.OutcomeInterrupted && last.ErrorClass == ErrClassHandoff
+	handoff = last.Outcome == state.OutcomeInterrupted && (last.ErrorClass == ErrClassHandoff || last.ErrorClass == ErrClassModelCapacity)
 	if !handoff && (last.Outcome != state.OutcomeFailed || last.Retry >= EffectiveMaxRetries(settings) || !last.resumableModelFailure()) {
 		return nil, AttemptSummary{}, false, 0, false
 	}

@@ -105,20 +105,30 @@ func (pr *prState) preparedDetail() *gh.PR {
 	return pr.preflight.detail
 }
 
-func (e *Engine) preparingEndpoints() [][]string {
+func (e *Engine) preparingEndpoints(now time.Time) [][]string {
 	if len(e.preparing) == 0 && len(e.preparingPriority) == 0 {
 		return nil
 	}
+	seen := make(map[*detailRead]bool, len(e.preparing)+len(e.preparingPriority))
 	out := make([][]string, 0, len(e.preparing)+len(e.preparingPriority))
-	for _, r := range e.preparing {
-		if r != nil && !r.canceled && len(r.endpoints) > 0 {
-			out = append(out, r.endpoints)
+	collect := func(r *detailRead) {
+		if r == nil || r.canceled || seen[r] {
+			return
+		}
+		seen[r] = true
+		pr := e.prs[r.prKey]
+		if pr == nil {
+			return
+		}
+		if eps := e.admissionEndpointsForTarget(e.resolveTargetForPR(pr), now); len(eps) > 0 {
+			out = append(out, eps)
 		}
 	}
+	for _, r := range e.preparing {
+		collect(r)
+	}
 	for _, r := range e.preparingPriority {
-		if r != nil && !r.canceled && len(r.endpoints) > 0 {
-			out = append(out, r.endpoints)
-		}
+		collect(r)
 	}
 	return out
 }
@@ -131,7 +141,7 @@ func (e *Engine) modelFairnessKey(pr *prState, now time.Time) string {
 	if len(eps) == 1 {
 		return eps[0]
 	}
-	return strings.Join(eps, ",")
+	return strings.Join(eps, "\x00")
 }
 
 // Consume completed reads before allocating their vacancies to new preflights

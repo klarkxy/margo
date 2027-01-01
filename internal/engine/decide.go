@@ -490,7 +490,7 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 			(preparing < workerSlots || len(e.preparingPriority) < expressConcurrency)
 		var priorityReads, prepared []*prState
 		var pick *prState
-		inFlightPrep := e.preparingEndpoints()
+		inFlightPrep := e.preparingEndpoints(now)
 		for _, k := range keys {
 			pr := e.prs[k]
 			if !pr.ready || pr.running != nil || pr.publishing || e.replies.isWriting(k.FullName()) || skipped[k] {
@@ -670,10 +670,11 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 					}
 					decision := pick.decision
 					r := e.readDetail(pick, client, false, &decision)
-					r.endpoints = e.admissionEndpointsForPR(pick)
-					e.preparingPriority[pick.key] = r
-					if pick.preflight != nil {
-						e.protectPriorityRefresh(pick.key, r)
+					if e.preparing[repo] != r {
+						e.preparingPriority[pick.key] = r
+						if pick.preflight != nil {
+							e.protectPriorityRefresh(pick.key, r)
+						}
 					}
 					pick.ready = false
 					continue
@@ -692,8 +693,9 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 					e.markBatchStart(now)
 				}
 				r := e.readDetail(pick, client, false, &decision)
-				r.endpoints = e.admissionEndpointsForPR(pick)
-				e.preparing[repo] = r
+				if e.preparingPriority[pick.key] != r {
+					e.preparing[repo] = r
+				}
 				pick.ready = false
 				e.lastRepo = repo
 				continue

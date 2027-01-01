@@ -222,14 +222,20 @@ func applyConcreteModelSettings(cfg *store.Config, model, protocol string, effor
 		}
 	}
 	if maxConcurrency != nil || maxPRConcurrency != nil {
-		// A new //ID limit belongs to the first provider's bucket, and
-		// if canon already carries a concurrency limit, keep updating canon
+		// A new //ID limit belongs to the first provider's bucket, and if canon
+		// already carries the same requested limit field, keep updating canon
 		// instead of writing a shadowed limit onto bare after migration.
-		// Keep explicitly stored //ID overrides addressable for removal.
+		// Keep explicitly stored //ID overrides addressable for removal even
+		// when canon carries a different limit field.
 		canonEntry := cfg.Models[canon]
-		canonHasLimit := model != canon && (canonEntry.MaxConcurrency > 0 || canonEntry.MaxPRConcurrency > 0)
-		msHasTarget := (maxConcurrency != nil && ms.MaxConcurrency > 0) || (maxPRConcurrency != nil && ms.MaxPRConcurrency > 0)
-		if isDoubleSlash && !bareCollides && model != canon && ((settingsKey == model && !msHasTarget) || canonHasLimit) {
+		canonHasRequestedLimit := model != canon && ((maxConcurrency != nil && canonEntry.MaxConcurrency > 0) ||
+			(maxPRConcurrency != nil && canonEntry.MaxPRConcurrency > 0))
+		msHasRequestedLimit := (maxConcurrency != nil && ms.MaxConcurrency > 0) ||
+			(maxPRConcurrency != nil && ms.MaxPRConcurrency > 0)
+		clearingExplicitOverride := (maxConcurrency != nil && *maxConcurrency == 0 && ms.MaxConcurrency > 0) ||
+			(maxPRConcurrency != nil && *maxPRConcurrency == 0 && ms.MaxPRConcurrency > 0)
+		if isDoubleSlash && !bareCollides && model != canon && !clearingExplicitOverride &&
+			((settingsKey == model && !msHasRequestedLimit) || canonHasRequestedLimit) {
 			if settingsKey != canon {
 				putModelSettings(cfg, settingsKey, ms)
 			}

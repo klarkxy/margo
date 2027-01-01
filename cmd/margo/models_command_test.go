@@ -612,6 +612,31 @@ func TestModelsMaxPRConcurrencyCLI(t *testing.T) {
 	if ms := loaded.Models["first/m1"]; ms.MaxPRConcurrency != 0 || ms.MaxConcurrency != 32 || ms.Effort != "high" {
 		t.Fatalf("after clear model settings = %+v, want PR=0 worker=32 effort=high", ms)
 	}
+	// Regression: clearing explicit //ID max_concurrency must work even when canon holds max_pr_concurrency.
+	cfg, err := store.LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Models = map[string]store.ModelSettings{
+		"first/vendor/m": {MaxPRConcurrency: 6},
+		"//vendor/m":     {MaxConcurrency: 10},
+	}
+	if err := store.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if code := runModels([]string{"--model", "//vendor/m", "--max-concurrency", "0"}); code != 0 {
+		t.Fatalf("clear //vendor/m max-concurrency exit = %d", code)
+	}
+	loaded, err = store.LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := store.ModelConcurrency(loaded, "first/vendor/m"); got != 0 {
+		t.Fatalf("ModelConcurrency(first/vendor/m) after clearing //vendor/m = %d, want 0 (models=%+v)", got, loaded.Models)
+	}
+	if got := store.ModelPRConcurrency(loaded, "first/vendor/m"); got != 6 {
+		t.Fatalf("ModelPRConcurrency(first/vendor/m) lost after clearing //vendor/m: got %d, want 6", got)
+	}
 }
 
 func initRepoWithRemote(t *testing.T, remote string) string {
