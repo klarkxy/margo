@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -573,6 +574,123 @@ func TestWorkerStreamDialogKeyedRowReuseAndUpdates(t *testing.T) {
 	if !feed.truncated || !tester.HasText(app.T("stream.gap")) || tester.HasText("tool-01") || !tester.HasText(fmt.Sprintf("evict-%d", 36+maxStreamEntries)) {
 		t.Fatalf("buffer eviction did not update view: truncated=%v", feed.truncated)
 	}
+}
+
+func TestWorkerFeedWorkerMutationsIncrementRevision(t *testing.T) {
+	t.Run("apply worker and eof packets", func(t *testing.T) {
+		app, tester := newWindow(t, sampleClient())
+		defer app.closeWorkerStream()
+		showSampleDirections(app)
+
+		initial := app.snap.Live.Workers[0]
+		initial.Turn = 1
+		initial.Model = "model/initial"
+		initial.State = review.WorkerThinking
+		initial.Usage = nil
+
+		feed := &workerFeed{
+			pr:             sampleStreamPR,
+			cancel:         func() {},
+			epoch:          app.snap.accountEpoch,
+			generation:     app.snap.generation,
+			streamSnapshot: streamSnapshot{worker: initial, connected: true},
+			viewer:         streamViewer{open: true, follow: true},
+		}
+		app.workerFeed = feed
+		syncFrame(app, tester)
+		settleFrames(tester)
+		if !tester.HasText("model/initial") || !tester.HasText(app.Tf("stream.turn", 1)) {
+			t.Fatalf("missing initial worker metadata: %v", tester.Texts())
+		}
+
+		// Op "worker" mutating worker metadata must increment revision and update viewMemo.
+		before := feed.snapshot()
+		updated := initial
+		updated.Turn = 4
+		updated.Model = "model/upgraded"
+		updated.State = review.WorkerStreaming
+		updated.Usage = &llm.Usage{CacheRead: 9000, UncachedInput: 1000, Output: 500}
+		feed.apply(review.LiveStreamPacket{Op: "worker", Worker: &updated})
+		after := feed.snapshot()
+		if after.revision != before.revision+1 {
+			t.Fatalf("worker packet did not increment revision: %d -> %d", before.revision, after.revision)
+		}
+		if sameStreamSnapshot(before, after) {
+			t.Fatal("sameStreamSnapshot treated worker metadata update as unchanged")
+		}
+		syncFrame(app, tester)
+		if !tester.HasText("model/upgraded") || !tester.HasText(app.Tf("stream.turn", 4)) || !tester.HasText("90.0%") {
+			t.Fatalf("worker metadata update did not refresh dialog: %v", tester.Texts())
+		}
+
+		// Op "eof" with updated worker metadata must also increment revision and refresh dialog.
+		beforeEOF := feed.snapshot()
+		done := updated
+		done.Turn = 5
+		done.State = review.WorkerDone
+		feed.apply(review.LiveStreamPacket{Op: "eof", Worker: &done})
+		afterEOF := feed.snapshot()
+		if afterEOF.revision != beforeEOF.revision+1 {
+			t.Fatalf("eof packet did not increment revision: %d -> %d", beforeEOF.revision, afterEOF.revision)
+		}
+		if sameStreamSnapshot(beforeEOF, afterEOF) {
+			t.Fatal("sameStreamSnapshot treated eof worker update as unchanged")
+		}
+		syncFrame(app, tester)
+		if !tester.HasText(app.Tf("stream.turn", 5)) || !tester.HasText(app.T("stream.ended")) {
+			t.Fatalf("eof worker metadata update did not refresh dialog: %v", tester.Texts())
+		}
+	})
+
+	t.Run("reconnect replay swap updates worker metadata and revision", func(t *testing.T) {
+		client := sampleClient()
+		app, tester := newWindow(t, client)
+		defer app.closeWorkerStream()
+		showSampleDirections(app)
+
+		baseWorker := app.snap.Live.Workers[0]
+		baseWorker.Turn = 2
+		baseWorker.Model = "model/before-reconnect"
+		baseWorker.State = review.WorkerThinking
+
+		replayedWorker := baseWorker
+		replayedWorker.Turn = 7
+		replayedWorker.Model = "model/after-reconnect"
+		replayedWorker.State = review.WorkerStreaming
+		replayedWorker.EventCount = 1
+
+		attempt := 0
+		client.streamWorker = func(ctx context.Context, id string, emit func(review.LiveStreamPacket)) error {
+			attempt++
+			if attempt == 1 {
+				w := baseWorker
+				emit(review.LiveStreamPacket{Op: "worker", Worker: &w})
+				emit(review.LiveStreamPacket{Op: "add", Entry: &review.LiveStreamEntry{Seq: 1, Turn: 2, Kind: "text", Text: "first-chunk"}})
+				return io.ErrUnexpectedEOF
+			}
+			w := replayedWorker
+			emit(review.LiveStreamPacket{Op: "worker", Worker: &w})
+			emit(review.LiveStreamPacket{Op: "add", Entry: &review.LiveStreamEntry{Seq: 1, Turn: 2, Kind: "text", Text: "first-chunk"}})
+			<-ctx.Done()
+			return ctx.Err()
+		}
+
+		app.openWorkerStream(sampleStreamPR, baseWorker)
+		framesUntil(t, tester, func() bool {
+			return tester.HasText("model/after-reconnect") && tester.HasText(app.Tf("stream.turn", 7))
+		})
+		feed := app.activeWorkerFeed()
+		if feed == nil {
+			t.Fatal("expected active worker feed after reconnect")
+		}
+		snap := feed.snapshot()
+		if snap.worker.Model != "model/after-reconnect" || snap.worker.Turn != 7 {
+			t.Fatalf("unexpected worker metadata after replay swap: %+v", snap.worker)
+		}
+		if snap.revision < 3 {
+			t.Fatalf("expected revision to advance across initial packets and replay swap, got %d", snap.revision)
+		}
+	})
 }
 
 func seedBenchmarkWorkerStream(b *testing.B, rows int) (*App, *ui.Tester, *workerFeed, uint64) {

@@ -97,6 +97,9 @@ type streamTrackState struct {
 	revision uint64
 }
 
+// sameStreamSnapshot reports whether two snapshots are equivalent for memo
+// invalidation. Every mutation to worker metadata or entries increments
+// revision, while connection/error lifecycle flags may change independently.
 func sameStreamSnapshot(a, b streamSnapshot) bool {
 	return a.revision == b.revision &&
 		a.connected == b.connected &&

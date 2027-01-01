@@ -645,10 +645,28 @@ func TestPRDetailClockUpdatesRunningWorkerAndTimelineMidnight(t *testing.T) {
 	})
 }
 
+func detailSettled(a *App) bool {
+	d := a.prs.detail
+	if d == nil || d.loading || d.fetching {
+		return false
+	}
+	for _, entry := range d.cache.entries {
+		if entry != nil && entry.loading {
+			return false
+		}
+	}
+	a.mu.Lock()
+	pending := len(a.pending) > 0 || a.redrawQueued
+	a.mu.Unlock()
+	return !pending
+}
+
 func TestLiveDirectionsExpandedGroupRebuildSkipsRedundantBump(t *testing.T) {
 	a, tt := newWindow(t, sampleClient())
+	framesUntil(t, tt, func() bool { return detailSettled(a) })
 	showManyDirections(a)
 	syncFrame(a, tt)
+	framesUntil(t, tt, func() bool { return detailSettled(a) })
 	settleFrames(tt)
 
 	finished := a.Tf("stream.finished", 9)
