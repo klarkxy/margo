@@ -100,9 +100,9 @@ func DescribePull(v engine.PRView, d *store.DraftSummary) ReviewState {
 		r.State, r.Attention = "draft", "draft"
 	case st == "ci":
 		r.State = "ci"
-	case v.Reason == policy.ReasonAccessBlocked:
-		// currentRun calls this "verify", but the missing access needs
-		// intervention. Keep a waiting request in the queue as well.
+	case v.Reason == policy.ReasonAccessBlocked || v.Reason == policy.ReasonModelResolveError:
+		// currentRun calls this "verify", but the missing access or broken model
+		// config needs intervention. Keep a waiting request in the queue as well.
 		r.Attention = "blocked"
 		if v.Action == policy.ActionWait || st == "verify" || v.Request != nil {
 			r.State = "queued"
@@ -191,8 +191,9 @@ type TimelineEvent struct {
 	Publication *state.Publication  `json:"publication,omitempty"`
 }
 type Timeline struct {
-	Events []TimelineEvent `json:"events"`
-	Before string          `json:"before,omitempty"`
+	Events   []TimelineEvent        `json:"events"`
+	Dispatch []engine.DispatchEvent `json:"dispatch,omitempty"`
+	Before   string                 `json:"before,omitempty"`
 }
 
 func BuildTimeline(v *engine.PRView, attempts []engine.AttemptView, limit int) Timeline {
@@ -349,6 +350,10 @@ func (h *Handler) registerWorkbench() {
 			}
 		}
 		const page = 40
-		writeJSON(w, 200, BuildTimeline(v, h.engine.PRAttempts(key, before, page+1), page))
+		tl := BuildTimeline(v, h.engine.PRAttempts(key, before, page+1), page)
+		if before == "" {
+			tl.Dispatch = h.engine.PRDispatchEvents(key)
+		}
+		writeJSON(w, 200, tl)
 	})
 }

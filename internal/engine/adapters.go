@@ -234,6 +234,9 @@ type progressTracker struct {
 
 func (t progressTracker) Stage(stage string) { t.progress(Progress{Stage: stage}) }
 func (t progressTracker) Head(head string)   { t.progress(Progress{Head: head}) }
+func (t progressTracker) Model(model, source string) {
+	t.progress(Progress{Model: model, ModelSource: source})
+}
 
 type lineWriter struct {
 	logf func(format string, args ...any)

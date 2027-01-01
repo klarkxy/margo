@@ -28,6 +28,8 @@ func (e *Engine) publishSnapshot(readiness string) {
 		readiness = prevReadiness
 	}
 
+	now := e.clock.Now()
+	dispatchCache := e.newDispatchSnapshotCache(now)
 	keys := make([]state.PRKey, 0, len(e.prs))
 	for k := range e.prs {
 		keys = append(keys, k)
@@ -35,6 +37,7 @@ func (e *Engine) publishSnapshot(readiness string) {
 	prKeyOrder(keys)
 	views := make([]*PRView, 0, len(keys))
 	openPRs := make([]previewPR, 0, len(keys))
+	var dispatchEvents map[state.PRKey][]DispatchEvent
 	for _, key := range keys {
 		pr := e.prs[key]
 		if pr.obs != nil && pr.obs.State == "open" {
@@ -50,25 +53,51 @@ func (e *Engine) publishSnapshot(readiness string) {
 				HasPostedDraft:     tracked && hasPosted,
 			})
 		}
-		if prev, ok := prevByKey[key]; ok && pr.view == prev && !pr.dirty && previous.Me == e.me {
-			views = append(views, prev)
-			continue
+		prev, hasPrev := prevByKey[key]
+		recheckDispatch := pr.dirty || !hasPrev || pr.view != prev || previous.Me != e.me ||
+			pr.dispatchScopeRev != e.scopeRevision || pr.running != nil ||
+			pr.decision.Action == policy.ActionRun || pr.decision.Action == policy.ActionWait
+		var dv *DispatchView
+		if recheckDispatch {
+			dv = e.evaluateDispatch(pr, now, dispatchCache)
 		}
-		view := e.buildPRView(pr)
-		pr.view = view
-		pr.dirty = false
-		views = append(views, view)
+		if hasPrev && pr.view == prev && !pr.dirty && previous.Me == e.me && (!recheckDispatch || dv.Equal(prev.Dispatch)) {
+			views = append(views, prev)
+		} else {
+			if !recheckDispatch {
+				dv = e.evaluateDispatch(pr, now, dispatchCache)
+			}
+			view := e.buildPRViewWithDispatch(pr, dv)
+			pr.view = view
+			pr.dirty = false
+			pr.dispatchScopeRev = e.scopeRevision
+			views = append(views, view)
+		}
+		if len(pr.dispatchEvents) > 0 {
+			if pr.dispatchEventsSnap == nil {
+				copied := make([]DispatchEvent, len(pr.dispatchEvents))
+				for i, s := range pr.dispatchEvents {
+					copied[i] = s.ev.clone()
+				}
+				pr.dispatchEventsSnap = copied
+			}
+			if dispatchEvents == nil {
+				dispatchEvents = make(map[state.PRKey][]DispatchEvent)
+			}
+			dispatchEvents[key] = pr.dispatchEventsSnap
+		}
 	}
 	concurrency := e.concurrency()
 	snap := &Snapshot{
 		Watch: e.inventorySnapshot(views), config: e.cfg, openPRs: openPRs,
-		Version:     prevVersion + 1,
-		Readiness:   readiness,
-		Paused:      e.paused,
-		Me:          e.me,
-		Concurrency: concurrency,
-		Running:     e.runningCount(),
-		PRs:         views,
+		dispatchEvents: dispatchEvents,
+		Version:        prevVersion + 1,
+		Readiness:      readiness,
+		Paused:         e.paused,
+		Me:             e.me,
+		Concurrency:    concurrency,
+		Running:        e.runningCount(),
+		PRs:            views,
 	}
 	models, _, _, err := store.ExpandModelCandidates(e.cfg, e.cfg.Model)
 	if err != nil || len(models) == 0 {
@@ -107,10 +136,15 @@ func (v AttemptView) displayAttempt() AttemptView {
 }
 
 func (e *Engine) buildPRView(pr *prState) *PRView {
+	return e.buildPRViewWithDispatch(pr, nil)
+}
+
+func (e *Engine) buildPRViewWithDispatch(pr *prState, dv *DispatchView) *PRView {
 	view := &PRView{
 		VerificationPending: pr.verificationPending, VerificationReason: pr.verificationReason,
 		Key:        pr.key,
 		Publishing: pr.publishing,
+		Dispatch:   dv.Clone(),
 	}
 	if pr.obs != nil {
 		view.State = pr.obs.State

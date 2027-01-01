@@ -40,6 +40,7 @@ func (e *Engine) reloadConfig() {
 			}
 			pr.cancelChecks()
 			pr.cancelDetail()
+			pr.dirty = true
 		}
 		e.stopReplies()
 		e.scopeRevision++
@@ -232,7 +233,7 @@ func (e *Engine) input(pr *prState, now time.Time) policy.Input {
 		Attempts:         pr.summaries,
 		Request:          e.book.Request(pr.key),
 		WatchStarts:      watchStarts,
-		BreakerOpenUntil: e.breakerOpenUntilForSelection(e.targetSelectionForPR(pr), now),
+		BreakerOpenUntil: e.breakerOpenUntilForTarget(e.resolveTargetForPR(pr), now),
 		TokenBudget:      e.dailyTokenBudget(now, pr.key.FullName()),
 	}
 	return in
@@ -272,6 +273,14 @@ func (e *Engine) applyDecision(pr *prState, d policy.Decision, now time.Time) {
 	}
 	if d.Trigger == policy.TriggerBatchRetry && d.RequestID != "" && e.batchCleanup[pr.key] == d.RequestID {
 		d = policy.Decision{Action: policy.ActionWait, Reason: policy.ReasonPersistenceFailed, MatchedRuleIndex: -1}
+	}
+	if d.Action == policy.ActionRun {
+		if target := e.resolveTargetForPR(pr); target.ResolveError != "" {
+			d.Action = policy.ActionWait
+			d.Reason = policy.ReasonModelResolveError
+			d.At = time.Time{}
+			d.NeedChecks = false
+		}
 	}
 	if !d.NeedChecks && pr.checksCancel != nil {
 		pr.cancelChecks()
@@ -392,35 +401,7 @@ func (e *Engine) availablePRSlots() int {
 }
 
 func (e *Engine) admissionEndpointsForPR(pr *prState) []string {
-	sel := strings.TrimSpace(e.targetSelectionForPR(pr))
-	if sel == "" {
-		return nil
-	}
-	if !store.IsPoolSyntax(sel) {
-		return []string{store.CanonicalModelEndpoint(e.cfg, sel)}
-	}
-	members, poolCfg, _, err := store.ExpandModelCandidates(e.cfg, sel)
-	if err != nil || len(members) == 0 {
-		return nil
-	}
-	healthy := make([]string, 0, len(members))
-	for _, member := range members {
-		if e.breakers.IsAvailableFor(breakerKeyFor(e.cfg, member), "", e.clock.Now()) {
-			healthy = append(healthy, store.CanonicalModelEndpoint(e.cfg, member))
-		}
-	}
-	if len(healthy) == 0 {
-		for _, member := range members {
-			healthy = append(healthy, store.CanonicalModelEndpoint(e.cfg, member))
-		}
-	}
-	if poolCfg != nil && poolCfg.EffectiveStrategy() == store.PoolStrategyFailover && len(healthy) > 0 {
-		return healthy[:1]
-	}
-	// Admission compares sets. The runner gets the original order from the
-	// model configuration, including the round-robin cursor and failover order.
-	slices.Sort(healthy)
-	return slices.Compact(healthy)
+	return e.admissionEndpointsForTarget(e.resolveTargetForPR(pr), e.clock.Now())
 }
 
 func (e *Engine) poolCanStartPR(pr *prState) bool {
@@ -474,6 +455,7 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 		e.checkPreflight(e.prs[k])
 	}
 	watchStarted := false
+	skipped := map[state.PRKey]bool{}
 	for {
 		workerSlots := e.pool.AvailableSlots()
 		base := e.concurrency()
@@ -509,7 +491,11 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 		var pick *prState
 		for _, k := range keys {
 			pr := e.prs[k]
-			if !pr.ready || pr.running != nil || pr.publishing || e.replies.isWriting(k.FullName()) {
+			if !pr.ready || pr.running != nil || pr.publishing || e.replies.isWriting(k.FullName()) || skipped[k] {
+				continue
+			}
+			target := e.resolveTargetForPR(pr)
+			if target.ResolveError != "" {
 				continue
 			}
 			prio := e.isPriorityPR(pr)
@@ -541,10 +527,10 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 			// (matching policy.Decide), while pool selections with a healthy
 			// backup still steer them away from the probed member via
 			// healthyKeyForAttempt.
-			if e.breakerProbeBlocksPR(pr, now) {
+			if e.breakerProbeBlocksTarget(target, now) {
 				continue
 			}
-			if !e.pool.CanPrepare(false, e.admissionEndpointsForPR(pr)...) {
+			if !e.pool.CanPrepare(false, e.admissionEndpointsForTarget(target, now)...) {
 				continue
 			}
 			if pick == nil || e.beforeCandidate(pr, pick) {
@@ -552,9 +538,11 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 			}
 		}
 		slices.SortFunc(prepared, e.comparePriority)
-		var waiting [][]string
+		var waiting, expectedEndpoints [][]string
 		for _, pr := range prepared {
-			waiting = append(waiting, e.admissionEndpointsForPR(pr))
+			eps := e.admissionEndpointsForPR(pr)
+			waiting = append(waiting, eps)
+			expectedEndpoints = append(expectedEndpoints, slices.Clone(eps))
 		}
 		// Keep expired but previously verified requests behind fresh ones
 		// until the actor can start their refresh. Clearing them first would
@@ -571,7 +559,8 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 		if i, lane := e.pool.TryAdmitPriorityQueue(queue); lane != nil {
 			pr := prepared[i]
 			e.applyDecision(pr, policy.Decide(e.input(pr, now)), now)
-			if pr.decision.Action != policy.ActionRun || !e.isPriorityPR(pr) || !e.detailReady(pr) {
+			target := e.resolveTargetForPR(pr)
+			if pr.decision.Action != policy.ActionRun || !e.isPriorityPR(pr) || !e.detailReady(pr) || target.ResolveError != "" || !slices.Equal(expectedEndpoints[i], e.admissionEndpointsForTarget(target, now)) {
 				if pr.preflight != nil && pr.preflight.detail == nil {
 					e.pool.RequeueExpiredPriority(lane)
 				} else {
@@ -582,6 +571,7 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 			repo := pr.key.FullName()
 			if !e.tryEnterActorRepo(repo) {
 				e.pool.RollbackPriority(lane)
+				skipped[pr.key] = true
 				continue
 			}
 			started := e.startAttemptWithLane(pr, now, nil, lane)
@@ -594,8 +584,11 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 		}
 		// Check admission only after publishing this scan's waiters. A refresh
 		// may have just started or timed out. A GET can still run in parallel.
+		skippedPick := false
 		if pick != nil && (!preflight || pick.preparedDetail() != nil) && !e.poolCanStartPR(pick) {
+			skipped[pick.key] = true
 			pick = nil
+			skippedPick = true
 		}
 		// A completed read already waiting on the same endpoints covers the
 		// next opening. Let a different model prepare even if that one is full.
@@ -632,6 +625,9 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 			pick = refresh
 		}
 		if pick == nil {
+			if skippedPick {
+				continue
+			}
 			break
 		}
 		d := policy.Decide(e.input(pick, now))
@@ -696,14 +692,21 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 		if !e.detailReady(pick) {
 			continue
 		}
-		lane := e.pool.TryReserveLane(e.admissionEndpointsForPR(pick)...)
+		target := e.resolveTargetForPR(pick)
+		if target.ResolveError != "" {
+			skipped[pick.key] = true
+			continue
+		}
+		lane := e.pool.TryReserveLane(e.admissionEndpointsForTarget(target, now)...)
 		if lane == nil {
-			// Capacity changed after the scan. Yield to the actor so a release,
-			// refresh completion or timeout can make progress.
-			break
+			// This PR's target model could not reserve a lane; keep scanning
+			// remaining PRs so healthy models with available capacity proceed.
+			skipped[pick.key] = true
+			continue
 		}
 		if !e.tryEnterActorRepo(repo) {
 			e.pool.ReleaseLane(lane)
+			skipped[pick.key] = true
 			continue
 		}
 		started := e.startAttemptWithLane(pick, now, nil, lane)
@@ -765,31 +768,7 @@ func (e *Engine) runningCount() int {
 }
 
 func (e *Engine) targetSelectionForPR(pr *prState) string {
-	if pr == nil {
-		return e.cfg.Model
-	}
-	if req := e.book.Request(pr.key); req != nil && strings.TrimSpace(req.Params.Model) != "" {
-		return strings.TrimSpace(req.Params.Model)
-	}
-	repoFullName := pr.key.FullName()
-	repoEntry := store.FindRepo(e.cfg, repoFullName)
-	routeCtx := e.routeContextForPR(pr)
-	person := store.FindPerson(e.cfg, routeCtx.Author)
-	resolved, err := store.ResolveRunFor(e.cfg, store.RunScope{
-		Repo:               repoEntry,
-		Person:             person,
-		RepoName:           repoFullName,
-		Author:             routeCtx.Author,
-		AuthorAssociation:  routeCtx.AuthorAssociation,
-		Me:                 routeCtx.Me,
-		ReviewersKnown:     routeCtx.ReviewersKnown,
-		RequestedReviewers: routeCtx.RequestedReviewers,
-		HasPostedDraft:     routeCtx.HasPostedDraft,
-	})
-	if err == nil && resolved.Model != "" {
-		return resolved.Model
-	}
-	return e.cfg.Model
+	return e.resolveTargetForPR(pr).Selection
 }
 
 func (e *Engine) breakerKeysForSelection(selection string) []string {
@@ -799,7 +778,7 @@ func (e *Engine) breakerKeysForSelection(selection string) []string {
 	}
 	candidates, _, _, err := store.ExpandModelCandidates(e.cfg, selection)
 	if err != nil {
-		return []string{breakerKeyFor(e.cfg, selection)}
+		return nil
 	}
 	for i, name := range candidates {
 		candidates[i] = breakerKeyFor(e.cfg, name)
@@ -808,9 +787,13 @@ func (e *Engine) breakerKeysForSelection(selection string) []string {
 }
 
 func (e *Engine) breakerOpenUntilForSelection(selection string, now time.Time) time.Time {
-	return e.breakers.OpenUntilForCandidates(e.breakerKeysForSelection(selection), now)
+	keys := e.breakerKeysForSelection(selection)
+	if len(keys) == 0 {
+		return time.Time{}
+	}
+	return e.breakers.OpenUntilForCandidates(keys, now)
 }
 
 func (e *Engine) breakerProbeBlocksPR(pr *prState, now time.Time) bool {
-	return e.breakers.ProbeBlockedForCandidates(e.breakerKeysForSelection(e.targetSelectionForPR(pr)), now)
+	return e.breakerProbeBlocksTarget(e.resolveTargetForPR(pr), now)
 }

@@ -330,3 +330,107 @@ func TestResolveRunForRepoReviewOverrides(t *testing.T) {
 		t.Errorf("invalid repo idle_timeout error = %v", err)
 	}
 }
+
+func TestResolveModelForRoutesAndPendingContext(t *testing.T) {
+	cfg := Config{
+		Model: "prov/model-a",
+		Routes: []RouteConfig{
+			{
+				Name:    "repo-and-author",
+				Repos:   []string{"acme/app"},
+				Authors: []string{"alice"},
+				Action:  RouteActionReview,
+				Model:   "prov/model-b",
+			},
+			{
+				Name:   "requested-only",
+				Who:    []string{RouteWhoRequested},
+				Action: RouteActionReview,
+				Model:  "prov/model-c",
+			},
+			{
+				Name:   "action-only",
+				Repos:  []string{"acme/other"},
+				Action: RouteActionReview,
+			},
+		},
+	}
+
+	// R01: 4 combinations of repos AND authors.
+	cases := []struct {
+		name       string
+		repo       string
+		author     string
+		wantModel  string
+		wantSource string
+		wantRule   int
+	}{
+		{"both match", "acme/app", "alice", "prov/model-b", "route", 0},
+		{"repo only", "acme/app", "bob", "prov/model-a", "config", -1},
+		{"author only", "other/repo", "alice", "prov/model-a", "config", -1},
+		{"neither matches", "other/repo", "bob", "prov/model-a", "config", -1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ResolveModelFor(cfg, RunScope{
+				RepoName:       tc.repo,
+				Author:         tc.author,
+				Me:             "reviewer",
+				ReviewersKnown: true,
+			})
+			if err != nil {
+				t.Fatalf("ResolveModelFor: %v", err)
+			}
+			if got.Selection != tc.wantModel || got.SourceKind != tc.wantSource || got.RuleIndex != tc.wantRule {
+				t.Fatalf("got = %+v, want selection=%q source=%q rule=%d", got, tc.wantModel, tc.wantSource, tc.wantRule)
+			}
+		})
+	}
+
+	// Missing identity or reviewers records PendingContext when an earlier route sets Model.
+	unknownID, err := ResolveModelFor(cfg, RunScope{RepoName: "acme/other", Author: "bob"})
+	if err != nil {
+		t.Fatalf("ResolveModelFor unknown identity: %v", err)
+	}
+	if unknownID.PendingContext != "identity_unknown" {
+		t.Fatalf("PendingContext = %q, want identity_unknown", unknownID.PendingContext)
+	}
+
+	unknownRev, err := ResolveModelFor(cfg, RunScope{RepoName: "acme/other", Author: "bob", Me: "reviewer", ReviewersKnown: false})
+	if err != nil {
+		t.Fatalf("ResolveModelFor unknown reviewers: %v", err)
+	}
+	if unknownRev.PendingContext != "reviewers_unknown" {
+		t.Fatalf("PendingContext = %q, want reviewers_unknown", unknownRev.PendingContext)
+	}
+
+	// Explicit flag override wins cleanly without pending context.
+	override, err := ResolveModelFor(cfg, RunScope{
+		RepoName: "acme/other",
+		Author:   "bob",
+		Flags:    RunFlags{Model: "prov/manual"},
+	})
+	if err != nil {
+		t.Fatalf("ResolveModelFor flag: %v", err)
+	}
+	if override.Selection != "prov/manual" || override.SourceKind != "flag" || override.PendingContext != "" || override.RuleIndex != -1 {
+		t.Fatalf("override = %+v", override)
+	}
+
+	// Two separate rules express OR cleanly.
+	orCfg := Config{
+		Model: "prov/model-a",
+		Routes: []RouteConfig{
+			{Name: "by-repo", Repos: []string{"acme/app"}, Action: RouteActionReview, Model: "prov/model-b"},
+			{Name: "by-author", Authors: []string{"alice"}, Action: RouteActionReview, Model: "prov/model-b"},
+		},
+	}
+	gotRepoOnly, _ := ResolveModelFor(orCfg, RunScope{RepoName: "acme/app", Author: "bob", Me: "reviewer", ReviewersKnown: true})
+	gotAuthorOnly, _ := ResolveModelFor(orCfg, RunScope{RepoName: "other/repo", Author: "alice", Me: "reviewer", ReviewersKnown: true})
+	if gotRepoOnly.Selection != "prov/model-b" || gotRepoOnly.RuleIndex != 0 {
+		t.Fatalf("OR repo-only = %+v, want prov/model-b rule 0", gotRepoOnly)
+	}
+	if gotAuthorOnly.Selection != "prov/model-b" || gotAuthorOnly.RuleIndex != 1 {
+		t.Fatalf("OR author-only = %+v, want prov/model-b rule 1", gotAuthorOnly)
+	}
+}

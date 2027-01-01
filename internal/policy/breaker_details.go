@@ -64,6 +64,86 @@ func failureCause(err error, class ErrorClass, l providerLimits, at time.Time, p
 	return c
 }
 
+// EndpointHealth is a read-only, sanitized health snapshot for one breaker key.
+// It never includes private endpoint keys, URLs, credentials, or upstream bodies.
+type EndpointHealth struct {
+	State   string       `json:"state"`
+	Until   time.Time    `json:"until,omitempty,omitzero"`
+	Probing bool         `json:"probing,omitempty"`
+	Cause   BreakerCause `json:"cause,omitempty"`
+}
+
+func breakerActiveCause(b *Breaker, until time.Time) BreakerCause {
+	if b == nil {
+		return BreakerCause{}
+	}
+	if !until.IsZero() {
+		switch {
+		case until.Equal(b.authoritativeUntil):
+			return b.authoritativeCause
+		case until.Equal(b.cooldownUntil):
+			return b.cooldownCause
+		case until.Equal(b.authUntil):
+			return b.authCause
+		}
+	}
+	if b.openCause.Reason != "" {
+		return b.openCause
+	}
+	if b.authoritativeCause.Reason != "" {
+		return b.authoritativeCause
+	}
+	if b.cooldownCause.Reason != "" {
+		return b.cooldownCause
+	}
+	return b.authCause
+}
+
+// EndpointStatuses returns per-key health snapshots in input order under a single lock.
+func (s *BreakerSet) EndpointStatuses(keys []string, now time.Time) []EndpointHealth {
+	out := make([]EndpointHealth, len(keys))
+	if s == nil {
+		for i := range out {
+			out[i].State = "healthy"
+		}
+		return out
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, key := range keys {
+		b := s.breakers[normalizeEndpointKey(key)]
+		if b == nil {
+			out[i] = EndpointHealth{State: "healthy"}
+			continue
+		}
+		until := b.OpenUntil(now)
+		if !until.IsZero() {
+			out[i] = EndpointHealth{
+				State: "open",
+				Until: until,
+				Cause: breakerActiveCause(b, until),
+			}
+			continue
+		}
+		if b.needsProbe(now) {
+			st := "half_open"
+			probing := false
+			if b.probeID != "" {
+				st = "probing"
+				probing = true
+			}
+			out[i] = EndpointHealth{
+				State:   st,
+				Probing: probing,
+				Cause:   breakerActiveCause(b, time.Time{}),
+			}
+			continue
+		}
+		out[i] = EndpointHealth{State: "healthy"}
+	}
+	return out
+}
+
 // CandidateDetails returns one entry per input in order, only when the
 // whole selection is blocked. Read all deadlines and causes under one lock.
 func (s *BreakerSet) CandidateDetails(keys []string, now time.Time) []BreakerDetail {
@@ -82,16 +162,7 @@ func (s *BreakerSet) CandidateDetails(keys []string, now time.Time) []BreakerDet
 		if until.IsZero() {
 			return nil
 		}
-		cause := b.openCause
-		switch {
-		case until.Equal(b.authoritativeUntil):
-			cause = b.authoritativeCause
-		case until.Equal(b.cooldownUntil):
-			cause = b.cooldownCause
-		case until.Equal(b.authUntil):
-			cause = b.authCause
-		}
-		out = append(out, BreakerDetail{BreakerCause: cause, Until: until})
+		out = append(out, BreakerDetail{BreakerCause: breakerActiveCause(b, until), Until: until})
 	}
 	return out
 }

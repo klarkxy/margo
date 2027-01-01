@@ -40,8 +40,22 @@ type RunScope struct {
 	Flags              RunFlags
 }
 
+type ResolvedModel struct {
+	Selection      string
+	SourceKind     string
+	SourceLabel    string
+	ExplainLabel   string
+	RuleIndex      int
+	RuleName       string
+	PendingContext string
+}
+
 type ResolvedRun struct {
 	RunSettings
+	ModelSourceKind           string
+	ModelRuleIndex            int
+	ModelRuleName             string
+	ModelPendingContext       string
 	ModelExplain              string
 	ModelExplicit             string
 	EffortSource              string
@@ -80,21 +94,37 @@ func ResolveRun(cfg Config, repo *RepoConfig, person *PersonConfig, flags RunFla
 	return resolved.RunSettings, nil
 }
 
-func ResolveRunFor(cfg Config, scope RunScope) (ResolvedRun, error) {
-	repo := scope.Repo
-	person := scope.Person
+// ResolveModelFor resolves only the model selection and provenance for scope,
+// using the same precedence and route-matching semantics as ResolveRunFor.
+// When an earlier route with a model override cannot be evaluated because
+// identity or requested reviewers are unknown, PendingContext records why.
+func ResolveModelFor(cfg Config, scope RunScope) (ResolvedModel, error) {
+	resolved, _, _, _, _, _, _, _, _, err := resolveRunModelContext(cfg, scope)
+	return resolved, err
+}
+
+func resolveRunModelContext(cfg Config, scope RunScope) (
+	model ResolvedModel,
+	repo *RepoConfig,
+	owner *OwnerConfig,
+	ownerLabel string,
+	person *PersonConfig,
+	repoRunLabel, repoExplainLabel string,
+	personRunLabel, personExplainLabel string,
+	err error,
+) {
+	repo = scope.Repo
+	person = scope.Person
 	flags := scope.Flags
 
 	repoName := strings.TrimSpace(scope.RepoName)
 	repoPath := strings.TrimSpace(scope.RepoPath)
-	if repo != nil {
-		if repoName == "" {
-			repoName = strings.TrimSpace(repo.Name)
-		}
+	if repo != nil && repoName == "" {
+		repoName = strings.TrimSpace(repo.Name)
 	}
 	repo = rawReviewRepo(cfg, repo, repoName)
-	owner, ownerIndex := ownerForRepo(cfg, repoName)
-	ownerLabel := ""
+	var ownerIndex int
+	owner, ownerIndex = ownerForRepo(cfg, repoName)
 	if owner != nil {
 		ownerLabel = ownerSource(owner, ownerIndex)
 		if repo == nil {
@@ -111,7 +141,6 @@ func ResolveRunFor(cfg Config, scope RunScope) (ResolvedRun, error) {
 		author = strings.TrimSpace(person.Login)
 	}
 
-	repoRunLabel, repoExplainLabel := "", ""
 	if repo != nil {
 		label := repo.Name
 		repoRunLabel = "repo " + label
@@ -121,7 +150,6 @@ func ResolveRunFor(cfg Config, scope RunScope) (ResolvedRun, error) {
 			repoExplainLabel = repoRunLabel
 		}
 	}
-	personRunLabel, personExplainLabel := "", ""
 	if person != nil {
 		personRunLabel = "person " + person.Login
 		if scope.PersonIndex >= 0 {
@@ -129,6 +157,110 @@ func ResolveRunFor(cfg Config, scope RunScope) (ResolvedRun, error) {
 		} else {
 			personExplainLabel = personRunLabel
 		}
+	}
+
+	routeCtx := RouteContext{
+		RepoName:           repoName,
+		RepoPath:           repoPath,
+		Author:             author,
+		AuthorAssociation:  scope.AuthorAssociation,
+		Me:                 scope.Me,
+		ReviewersKnown:     scope.ReviewersKnown,
+		RequestedReviewers: scope.RequestedReviewers,
+		HasPostedDraft:     scope.HasPostedDraft,
+	}
+
+	model = ResolvedModel{RuleIndex: -1}
+	routes := EffectiveRoutesFor(cfg, repoName)
+	var routeModel, routeModelRun, routeModelExplain, routeModelName string
+	routeModelIdx := -1
+	pendingContext := ""
+	for i, r := range routes {
+		if r.Model == "" {
+			continue
+		}
+		switch MatchRouteConditionsState(r, routeCtx) {
+		case RouteMatchYes:
+			if routeModel == "" {
+				routeModel = r.Model
+				routeModelRun = RouteSourceLabel(i, r)
+				routeModelExplain = RouteExplainLabel(i, r)
+				routeModelIdx = i
+				routeModelName = r.Name
+			}
+		case RouteMatchIdentityUnknown:
+			if routeModel == "" && pendingContext == "" {
+				pendingContext = "identity_unknown"
+			}
+		case RouteMatchReviewersUnknown:
+			if routeModel == "" && pendingContext == "" {
+				pendingContext = "reviewers_unknown"
+			}
+		}
+		if routeModel != "" {
+			break
+		}
+	}
+
+	switch {
+	case flags.Model != "":
+		model.Selection = flags.Model
+		model.SourceKind = "flag"
+		model.SourceLabel = "flag"
+		model.ExplainLabel = "flag"
+	case routeModel != "":
+		model.Selection = routeModel
+		model.SourceKind = "route"
+		model.SourceLabel = routeModelRun
+		model.ExplainLabel = routeModelExplain
+		model.RuleIndex = routeModelIdx
+		model.RuleName = routeModelName
+		model.PendingContext = pendingContext
+	case repo != nil && repo.Model != "":
+		model.Selection = repo.Model
+		model.SourceKind = "repo"
+		model.SourceLabel = repoRunLabel
+		model.ExplainLabel = repoExplainLabel
+		model.PendingContext = pendingContext
+	case owner != nil && owner.Model != "":
+		model.Selection = owner.Model
+		model.SourceKind = "owner"
+		model.SourceLabel = "owner " + owner.Name
+		model.ExplainLabel = ownerLabel
+		model.PendingContext = pendingContext
+	case person != nil && person.Model != "":
+		model.Selection = person.Model
+		model.SourceKind = "person"
+		model.SourceLabel = personRunLabel
+		model.ExplainLabel = personExplainLabel
+		model.PendingContext = pendingContext
+	case cfg.Model != "":
+		model.Selection = cfg.Model
+		model.SourceKind = "config"
+		model.SourceLabel = "config"
+		model.ExplainLabel = "config"
+		model.PendingContext = pendingContext
+	default:
+		model.SourceKind = "default"
+		model.ExplainLabel = "default"
+		model.PendingContext = pendingContext
+		err = fmt.Errorf("no model configured; run margo models or pass --model")
+	}
+	return model, repo, owner, ownerLabel, person, repoRunLabel, repoExplainLabel, personRunLabel, personExplainLabel, err
+}
+
+func ResolveRunFor(cfg Config, scope RunScope) (ResolvedRun, error) {
+	flags := scope.Flags
+	model, repo, owner, ownerLabel, person, repoRunLabel, repoExplainLabel, _, personExplainLabel, modelErr := resolveRunModelContext(cfg, scope)
+
+	repoName := strings.TrimSpace(scope.RepoName)
+	repoPath := strings.TrimSpace(scope.RepoPath)
+	if scope.Repo != nil && repoName == "" {
+		repoName = strings.TrimSpace(scope.Repo.Name)
+	}
+	author := strings.TrimSpace(scope.Author)
+	if author == "" && person != nil {
+		author = strings.TrimSpace(person.Login)
 	}
 
 	matchedRoutes := MatchRoutes(cfg, RouteContext{
@@ -142,47 +274,25 @@ func ResolveRunFor(cfg Config, scope RunScope) (ResolvedRun, error) {
 		HasPostedDraft:     scope.HasPostedDraft,
 	})
 
-	routeModel, routeModelRun, routeModelExplain := firstRouteField(matchedRoutes, func(r RouteConfig) string { return r.Model })
 	routeEffort, _, routeEffortExplain := firstRouteField(matchedRoutes, func(r RouteConfig) string { return r.Effort })
 	routePlan, _, routePlanExplain := firstRouteField(matchedRoutes, func(r RouteConfig) string { return r.Plan })
 	routeIntensity, _, routeIntensityExplain := firstRouteField(matchedRoutes, func(r RouteConfig) string { return r.Intensity })
 	routeTimeout, routeTimeoutRun, routeTimeoutExplain := firstRouteField(matchedRoutes, func(r RouteConfig) string { return r.Timeout })
 
-	settings := ResolvedRun{}
-	switch {
-	case flags.Model != "":
-		settings.Model = flags.Model
-		settings.ModelSource = "flag"
-		settings.ModelExplain = "flag"
-		settings.ModelExplicit = flags.Model
-	case routeModel != "":
-		settings.Model = routeModel
-		settings.ModelSource = routeModelRun
-		settings.ModelExplain = routeModelExplain
-		settings.ModelExplicit = routeModel
-	case repo != nil && repo.Model != "":
-		settings.Model = repo.Model
-		settings.ModelSource = repoRunLabel
-		settings.ModelExplain = repoExplainLabel
-		settings.ModelExplicit = repo.Model
-	case owner != nil && owner.Model != "":
-		settings.Model = owner.Model
-		settings.ModelSource = "owner " + owner.Name
-		settings.ModelExplain = ownerLabel
-		settings.ModelExplicit = owner.Model
-	case person != nil && person.Model != "":
-		settings.Model = person.Model
-		settings.ModelSource = personRunLabel
-		settings.ModelExplain = personExplainLabel
-		settings.ModelExplicit = person.Model
-	case cfg.Model != "":
-		settings.Model = cfg.Model
-		settings.ModelSource = "config"
-		settings.ModelExplain = "config"
-		settings.ModelExplicit = cfg.Model
-	default:
-		settings.ModelExplain = "default"
-		return settings, fmt.Errorf("no model configured; run margo models or pass --model")
+	settings := ResolvedRun{
+		RunSettings: RunSettings{
+			Model:       model.Selection,
+			ModelSource: model.SourceLabel,
+		},
+		ModelSourceKind:     model.SourceKind,
+		ModelRuleIndex:      model.RuleIndex,
+		ModelRuleName:       model.RuleName,
+		ModelPendingContext: model.PendingContext,
+		ModelExplain:        model.ExplainLabel,
+		ModelExplicit:       model.Selection,
+	}
+	if modelErr != nil {
+		return settings, modelErr
 	}
 
 	var poolEffort, poolIdle, poolSource string

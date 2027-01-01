@@ -903,3 +903,61 @@ func (p *WorkerPool) Snapshot() PoolSnapshot {
 		Buckets: buckets,
 	}
 }
+
+// EndpointCapacity is a read-only capacity snapshot for a single canonical endpoint.
+type EndpointCapacity struct {
+	Canonical      string
+	PRInUse        int
+	PRLimit        int
+	WorkerInUse    int
+	WorkerReserved int
+	WorkerLimit    int
+}
+
+// EndpointCapacities inspects global and per-endpoint capacity under one lock
+// without consuming slots or invoking callbacks.
+func (p *WorkerPool) EndpointCapacities(endpoints []string) (globalWorkerInUse, globalWorkerReserved, globalWorkerLimit int, byEndpoint []EndpointCapacity) {
+	byEndpoint = make([]EndpointCapacity, len(endpoints))
+	if p == nil {
+		for i, ep := range endpoints {
+			byEndpoint[i] = EndpointCapacity{Canonical: strings.TrimSpace(ep)}
+		}
+		return 0, 0, 0, byEndpoint
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	globalWorkerInUse = p.total
+	globalWorkerLimit = p.globalLimit
+	prCount := make(map[string]int, len(p.lanes))
+	reservedCount := make(map[string]int, len(p.lanes))
+	for lane := range p.lanes {
+		if lane.active == 0 {
+			globalWorkerReserved++
+		}
+		buckets := p.normalizedBucketsLocked(lane.endpoints)
+		if len(buckets) == 1 {
+			for b := range buckets {
+				prCount[b]++
+				if lane.active == 0 {
+					reservedCount[b]++
+				}
+			}
+		}
+	}
+	for i, ep := range endpoints {
+		trimmed := strings.TrimSpace(ep)
+		bucket := ""
+		if trimmed != "" {
+			bucket = p.bucketLocked(trimmed)
+		}
+		byEndpoint[i] = EndpointCapacity{
+			Canonical:      bucket,
+			PRInUse:        prCount[bucket],
+			PRLimit:        0,
+			WorkerInUse:    p.inUse[bucket],
+			WorkerReserved: reservedCount[bucket],
+			WorkerLimit:    p.modelLimitLocked(bucket),
+		}
+	}
+	return globalWorkerInUse, globalWorkerReserved, globalWorkerLimit, byEndpoint
+}

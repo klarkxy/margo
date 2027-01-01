@@ -139,9 +139,11 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 	if attempt.Trigger == policy.TriggerManual && attempt.RequestID != "" && attempt.Params.Fresh {
 		attemptCtx = review.TrackFreshCheckpoint(attemptCtx)
 	}
+	resolvedTarget := e.resolveTargetForPR(pr)
 	ra := &runningAttempt{
 		endpointConfig: e.cfg,
-		selection:      e.targetSelectionForPR(pr),
+		selection:      resolvedTarget.Selection,
+		resolved:       resolvedTarget,
 		target:         target,
 		lane:           lane,
 		version:        e.pullVersion(pr.key),
@@ -151,7 +153,7 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 		startedAt:      now,
 		causeCtx:       attemptCtx,
 	}
-	candidates := e.breakerKeysForSelection(ra.selection)
+	candidates := resolvedTarget.breakerKeys()
 	ra.admissionGens = e.breakers.Generations(candidates)
 	var initialLease policy.ProbeLease
 	if adm := e.breakers.AdmitFirstCandidate(candidates, attempt.ID, now); adm.Lease.Valid() {
@@ -225,6 +227,17 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 						current.running.cause = causeSuperseded
 						current.running.cancel()
 					}
+				}
+				if p.Model != "" && (p.Model != current.running.activeModel || p.ModelSource != current.running.activeModelSource) {
+					current.running.activeModel = p.Model
+					current.running.activeModelSource = p.ModelSource
+					if v, ok := e.attempts[attempt.ID]; ok {
+						v.Model = p.Model
+						if p.ModelSource != "" {
+							v.ModelSource = p.ModelSource
+						}
+					}
+					changed = true
 				}
 				if changed {
 					current.dirty = true

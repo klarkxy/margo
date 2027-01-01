@@ -69,7 +69,7 @@ type Attempt struct {
 	HasPostedDraft     bool
 }
 
-type Progress struct{ Stage, Head string }
+type Progress struct{ Stage, Head, Model, ModelSource string }
 
 type ExecResult struct {
 	retryIfTime    *review.IncompleteRetryableError
@@ -144,25 +144,28 @@ const (
 )
 
 type runningAttempt struct {
-	endpointConfig  store.Config // Resolve shorthand against the provider selected at dispatch.
-	selection       string
-	admissionGens   map[string]uint64 // Monotonic breaker generations captured at request admission.
-	initialLease    policy.ProbeLease // Initial single-candidate half-open probe lease claimed at dispatch, if any.
-	obsoleteAt      time.Time         // First observation superseding this worker, never its exit time.
-	stopAfterHold   bool
-	awaitingHandoff bool
-	target          *targetJob
-	lane            *review.PoolLane
-	version         pullVersion
-	pendingScope    uint64 // Only for the pending-reply read after review directions finish.
-	pendingRevoked  bool
-	attempt         Attempt
-	cancel          context.CancelFunc
-	startedAt       time.Time
-	stage           string
-	stageAt         time.Time
-	cause           cancelCause
-	causeCtx        context.Context
+	endpointConfig    store.Config // Resolve shorthand against the provider selected at dispatch.
+	selection         string
+	resolved          resolvedTarget
+	activeModel       string
+	activeModelSource string
+	admissionGens     map[string]uint64 // Monotonic breaker generations captured at request admission.
+	initialLease      policy.ProbeLease // Initial single-candidate half-open probe lease claimed at dispatch, if any.
+	obsoleteAt        time.Time         // First observation superseding this worker, never its exit time.
+	stopAfterHold     bool
+	awaitingHandoff   bool
+	target            *targetJob
+	lane              *review.PoolLane
+	version           pullVersion
+	pendingScope      uint64 // Only for the pending-reply read after review directions finish.
+	pendingRevoked    bool
+	attempt           Attempt
+	cancel            context.CancelFunc
+	startedAt         time.Time
+	stage             string
+	stageAt           time.Time
+	cause             cancelCause
+	causeCtx          context.Context
 }
 
 type prState struct {
@@ -189,21 +192,28 @@ type prState struct {
 	checksHeldUntil         time.Time
 	checksCancel            context.CancelFunc
 
-	requestOrigin  *pullVersion // in-process identity until a CLI request has a verified login
-	runs           runIndex
-	historyRev     uint64
-	summaries      []policy.AttemptSummary
-	lastFinishedID string
-	decision       policy.Decision
-	running        *runningAttempt
-	publishing     bool
-	ready          bool
-	readyAt        time.Time
-	timerStop      func() bool
-	timerEpoch     uint64
-	detail         *detailRead
-	view           *PRView
-	dirty          bool
+	requestOrigin      *pullVersion // in-process identity until a CLI request has a verified login
+	runs               runIndex
+	historyRev         uint64
+	summaries          []policy.AttemptSummary
+	lastFinishedID     string
+	decision           policy.Decision
+	running            *runningAttempt
+	publishing         bool
+	ready              bool
+	readyAt            time.Time
+	timerStop          func() bool
+	timerEpoch         uint64
+	detail             *detailRead
+	view               *PRView
+	dirty              bool
+	hasDispatchSig     bool
+	dispatchSig        dispatchSignature
+	dispatchSince      time.Time
+	dispatchVersion    uint64
+	dispatchScopeRev   uint64
+	dispatchEvents     []storedDispatchEvent
+	dispatchEventsSnap []DispatchEvent
 }
 
 type previewPR struct {
@@ -218,9 +228,10 @@ type previewPR struct {
 }
 
 type Snapshot struct {
-	Watch   WatchInventory
-	config  store.Config
-	openPRs []previewPR
+	Watch          WatchInventory
+	config         store.Config
+	openPRs        []previewPR
+	dispatchEvents map[state.PRKey][]DispatchEvent
 
 	Version          uint64
 	Readiness        string
@@ -252,6 +263,7 @@ type PRView struct {
 	MatchedRuleIndex    *int           `json:"matched_rule_index,omitempty"`
 	MatchedRuleName     string         `json:"matched_rule_name,omitempty"`
 	At                  time.Time      `json:"at,omitempty,omitzero"`
+	Dispatch            *DispatchView  `json:"dispatch,omitempty"`
 	Request             *state.Request `json:"request,omitempty"`
 	Running             *AttemptView   `json:"running,omitempty"`
 	Last                *AttemptView   `json:"last,omitempty"`
@@ -403,13 +415,16 @@ type Engine struct {
 	recheckReceipts      bool
 	loopDone             chan struct{}
 
-	bgCtx        context.Context
-	bgCancel     context.CancelFunc
-	pubCtx       context.Context
-	pubCancel    context.CancelFunc
-	bgWG         sync.WaitGroup
-	pubWG        sync.WaitGroup
-	cleaningLogs atomic.Bool
+	bgCtx              context.Context
+	bgCancel           context.CancelFunc
+	pubCtx             context.Context
+	pubCancel          context.CancelFunc
+	bgWG               sync.WaitGroup
+	pubWG              sync.WaitGroup
+	cleaningLogs       atomic.Bool
+	dispatchEventSeq   uint64
+	dispatchEventTotal int
+	dispatchEventRing  []globalDispatchRef
 }
 
 func New(opts Options) (*Engine, error) {

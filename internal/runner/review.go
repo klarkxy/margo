@@ -35,6 +35,7 @@ type ReviewOptions struct {
 	shareTimeout       bool // Only service-derived defaults span all failover passes.
 	Stderr             io.Writer
 	Progress           func(stage string)
+	OnModel            func(model, source string)
 	Pool               *review.WorkerPool
 	Priority           bool
 	Live               *review.LiveTracker
@@ -340,6 +341,9 @@ func executeReviewPasses(ctx context.Context, cfg store.Config, opts ReviewOptio
 		candidate := candidates[i]
 		phaseStart := time.Now()
 		activeSource := formatCandidateSource(opts.ModelSource, poolKey, candidate)
+		if opts.OnModel != nil {
+			opts.OnModel(candidate, activeSource)
+		}
 		fmt.Fprintf(stderr, "model: %s (%s)\n", candidate, activeSource)
 
 		resolved, err := resolve(candidate)
