@@ -150,6 +150,7 @@ type runningAttempt struct {
 	activeModel       string
 	activeModelSource string
 	admissionGens     map[string]uint64 // Monotonic breaker generations captured at request admission.
+	admissionSoftGens map[string]uint64 // Monotonic soft-degrade generations captured at request admission.
 	initialLease      policy.ProbeLease // Initial single-candidate half-open probe lease claimed at dispatch, if any.
 	obsoleteAt        time.Time         // First observation superseding this worker, never its exit time.
 	stopAfterHold     bool
@@ -404,6 +405,8 @@ type Engine struct {
 	readStop             func() bool
 	readAt               time.Time
 	readEpoch            uint64
+	degradeTimer         func() bool
+	degradeTimerAt       time.Time
 	loggedOnce           map[string]string
 	recoveryFailed       bool
 	shutdown             bool
@@ -602,15 +605,17 @@ type engineProbeController struct {
 	engine       *Engine
 	cfg          store.Config
 	attemptID    string
+	softGens     map[string]uint64
 	mu           sync.Mutex
 	initialLease policy.ProbeLease
 }
 
-func (e *Engine) newEndpointProbeController(cfg store.Config, attemptID string, initial policy.ProbeLease) review.EndpointProbeController {
+func (e *Engine) newEndpointProbeController(cfg store.Config, attemptID string, initial policy.ProbeLease, softGens map[string]uint64) review.EndpointProbeController {
 	return &engineProbeController{
 		engine:       e,
 		cfg:          cfg,
 		attemptID:    attemptID,
+		softGens:     softGens,
 		initialLease: initial,
 	}
 }
@@ -670,7 +675,16 @@ func (c *engineProbeController) ReleaseInitial(keepEndpoint string) {
 
 func (c *engineProbeController) RecordValidatedTurn(endpoint string, generation uint64) {
 	key := breakerKeyFor(c.cfg, endpoint)
-	if c.engine.breakers.RecordValidatedTurnSuccess(key, generation, c.engine.clock.Now()) {
+	now := c.engine.clock.Now()
+	changed := c.engine.breakers.RecordValidatedTurnSuccess(key, generation, now)
+	var softGen uint64
+	if c.softGens != nil {
+		softGen = c.softGens[key]
+	}
+	if c.engine.breakers.ClearSoftDegradeForGeneration(key, softGen, now) {
+		changed = true
+	}
+	if changed {
 		c.engine.send(func() { c.engine.decideAndDispatch(nil) })
 	}
 }

@@ -212,6 +212,19 @@ func (t resolvedTarget) breakerKeys() []string {
 	return keys
 }
 
+func (t resolvedTarget) canonicalCandidates() []string {
+	if t.ResolveError != "" || len(t.Candidates) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(t.Candidates))
+	for _, c := range t.Candidates {
+		if c.Canonical != "" && !slices.Contains(out, c.Canonical) {
+			out = append(out, c.Canonical)
+		}
+	}
+	return out
+}
+
 type dispatchSignature struct {
 	action         policy.Action
 	reason         policy.Reason
@@ -320,10 +333,19 @@ func (e *Engine) admissionEndpointsForTarget(t resolvedTarget, now time.Time) []
 		return []string{t.Candidates[0].Canonical}
 	}
 	healthy := make([]string, 0, len(t.Candidates))
+	degraded := make([]string, 0, len(t.Candidates))
 	for _, c := range t.Candidates {
-		if e.breakers.IsAvailableFor(c.BreakerKey, "", now) {
-			healthy = append(healthy, c.Canonical)
+		if !e.breakers.IsAvailableFor(c.BreakerKey, "", now) {
+			continue
 		}
+		if e.breakers.IsDegraded(c.BreakerKey, now) && e.pool.InUsePRFor(c.Canonical) > 0 {
+			degraded = append(degraded, c.Canonical)
+			continue
+		}
+		healthy = append(healthy, c.Canonical)
+	}
+	if len(healthy) == 0 {
+		healthy = degraded
 	}
 	if len(healthy) == 0 {
 		for _, c := range t.Candidates {
@@ -335,6 +357,33 @@ func (e *Engine) admissionEndpointsForTarget(t resolvedTarget, now time.Time) []
 	}
 	slices.Sort(healthy)
 	return slices.Compact(healthy)
+}
+
+func (e *Engine) breakerSoftDegradedBlocksTarget(t resolvedTarget, now time.Time) (bool, time.Time) {
+	if t.ResolveError != "" || len(t.Candidates) == 0 {
+		return false, time.Time{}
+	}
+	var earliest time.Time
+	hasDegraded := false
+	for _, c := range t.Candidates {
+		if !e.breakers.IsAvailableFor(c.BreakerKey, "", now) {
+			continue
+		}
+		until := e.breakers.DegradedUntil(c.BreakerKey, now)
+		if until.IsZero() {
+			// At least one non-degraded healthy candidate is available.
+			return false, time.Time{}
+		}
+		if e.pool.InUsePRFor(c.Canonical) == 0 {
+			// No in-flight PR on this degraded endpoint: allow 1 controlled recovery PR.
+			return false, time.Time{}
+		}
+		hasDegraded = true
+		if earliest.IsZero() || until.Before(earliest) {
+			earliest = until
+		}
+	}
+	return hasDegraded, earliest
 }
 
 func (e *Engine) breakerOpenUntilForTarget(t resolvedTarget, now time.Time) time.Time {
@@ -554,6 +603,14 @@ func (e *Engine) evaluateDispatch(pr *prState, now time.Time, cache *dispatchSna
 		}
 		if !prio && len(target.Candidates) > 0 && allBlockedByProbe && anyProbing {
 			reasons = append(reasons, WaitReasonModelProbe)
+		}
+		if !prio {
+			if degradedBlocked, until := e.breakerSoftDegradedBlocksTarget(target, now); degradedBlocked {
+				reasons = append(reasons, WaitReasonModelDegraded)
+				if dv.RecheckAt.IsZero() || (until.After(now) && until.Before(dv.RecheckAt)) {
+					dv.RecheckAt = until
+				}
+			}
 		}
 		if len(endpoints) > 0 {
 			if !e.pool.CanPreparePR(endpoints...) || !e.pool.CanReservePRWithPending(e.preparingEndpoints(), endpoints...) {

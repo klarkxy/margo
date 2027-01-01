@@ -145,6 +145,8 @@ type AttemptSummary struct {
 	Trigger        Trigger
 	Retry          int
 	RetryNotBefore time.Time
+	RetryScope     *state.RetryScope
+	Model          string
 	RequestID      string
 	Outcome        string
 	UserCanceled   bool
@@ -185,6 +187,7 @@ type Input struct {
 
 	WatchStarts      []time.Time
 	BreakerOpenUntil time.Time
+	TargetCandidates []string
 	TokenBudget      TokenBudget
 }
 
@@ -358,7 +361,7 @@ type seqAnalysis struct {
 	due          time.Time
 }
 
-func analyzeSequence(seq []AttemptSummary, maxRetries int) seqAnalysis {
+func analyzeSequence(seq []AttemptSummary, maxRetries int, targetCandidates []string) seqAnalysis {
 	if len(seq) == 0 {
 		return seqAnalysis{neutral: true}
 	}
@@ -373,7 +376,7 @@ func analyzeSequence(seq []AttemptSummary, maxRetries int) seqAnalysis {
 		// retried, and a new head is judged again.
 		if !last.UserCanceled && (last.resumableModelFailure() || last.ErrorClass == ErrClassGitHubTransient || last.ErrorClass == ErrClassUnverified) && last.Retry < maxRetries {
 			next := last.Retry + 1
-			return seqAnalysis{retryPending: true, nextRetry: next, due: last.retryDue(next)}
+			return seqAnalysis{retryPending: true, nextRetry: next, due: last.retryDueForCandidates(next, targetCandidates)}
 		}
 		return seqAnalysis{terminal: true, outcome: last.Outcome}
 	case state.OutcomeTimedOut:
@@ -509,7 +512,7 @@ func Decide(in Input) Decision {
 	maxRetries := EffectiveMaxRetries(in.Settings)
 	if in.Request != nil {
 		manualSeq := manualAttempts(in.Attempts, in.Request)
-		seq := analyzeSequence(manualSeq, maxRetries)
+		seq := analyzeSequence(manualSeq, maxRetries, in.TargetCandidates)
 		if !seq.terminal && len(manualSeq) > 0 {
 			limit, exhausted := retryTimeLimit(manualSeq, in.Settings.JobTimeout)
 			if exhausted {
@@ -593,7 +596,7 @@ func Decide(in Input) Decision {
 	lowerHead := strings.ToLower(head)
 	onHead := attemptsOnHead(in.Attempts, head, false)
 	watched := attemptsOnHead(onHead, head, true)
-	headSeq, watchSeq := analyzeSequence(onHead, maxRetries), analyzeSequence(watched, maxRetries)
+	headSeq, watchSeq := analyzeSequence(onHead, maxRetries, in.TargetCandidates), analyzeSequence(watched, maxRetries, in.TargetCandidates)
 	var failedID string
 	if n := len(onHead); n > 0 {
 		last := onHead[n-1]
@@ -707,13 +710,7 @@ func Decide(in Input) Decision {
 		if a.Outcome != state.OutcomeFailed && a.Outcome != state.OutcomeTimedOut {
 			continue
 		}
-		var due time.Time
-		if delay := longFailureDelay(a); delay > 0 {
-			due = a.FinishedAt.Add(delay)
-		}
-		if a.RetryNotBefore.After(due) {
-			due = a.RetryNotBefore
-		}
+		due := a.explicitFailureDueForCandidates(in.TargetCandidates)
 		if !due.IsZero() {
 			waitUntil(due, ReasonRetryBackoff)
 			if !watchSeq.retryPending && d.Reason == ReasonRetryBackoff && d.At.Equal(due) {
@@ -1103,6 +1100,11 @@ type Breaker struct {
 	authHalfOpen       bool
 	probeID            string
 	probeGen           uint64
+
+	softSignals   []softSignalEntry
+	softGen       uint64
+	degradedUntil time.Time
+	degradedCause BreakerCause
 }
 
 func NewBreaker() *Breaker {

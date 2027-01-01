@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/klarkxy/margo/internal/agent"
@@ -29,6 +30,8 @@ import (
 // DefaultServiceTurnTimeout is the default wall-time ceiling for a single
 // logical model turn in service-managed reviews.
 const DefaultServiceTurnTimeout = 10 * time.Minute
+
+var softWorkerSeq atomic.Uint64
 
 type Options struct {
 	RefreshPrior             func(context.Context) ([]source.PriorFinding, error)
@@ -243,12 +246,31 @@ func runAgent(ctx context.Context, client agent.Streamer, cfg agent.RunConfig, i
 	}
 	observeAuth, _ := ctx.Value(endpointAuthKey{}).(func(string, bool))
 	observeLimit, _ := ctx.Value(endpointLimitKey{}).(func(string, error))
+	observeSoft, _ := ctx.Value(endpointSoftKey{}).(func(string, string, string, error))
 	probeGate := EndpointProbeFromContext(ctx)
-	if probeGate != nil {
-		endpoint := strings.TrimSpace(cfg.CheckpointModel)
-		if endpoint == "" {
-			endpoint = strings.TrimSpace(cfg.Model)
+	endpointName := strings.TrimSpace(cfg.CheckpointModel)
+	if endpointName == "" {
+		endpointName = strings.TrimSpace(cfg.Model)
+	}
+	var softSeq atomic.Uint64
+	if observeSoft != nil {
+		roleID := strings.TrimSpace(cfg.SessionID)
+		if roleID == "" {
+			roleID = fmt.Sprintf("worker-%d", softWorkerSeq.Add(1))
 		}
+		prevRetry := cfg.OnStreamRetry
+		cfg.OnStreamRetry = func(retryErr error) {
+			if prevRetry != nil {
+				prevRetry(retryErr)
+			}
+			if retryErr != nil {
+				evID := fmt.Sprintf("%s#%d", roleID, softSeq.Add(1))
+				observeSoft(endpointName, roleID, evID, retryErr)
+			}
+		}
+	}
+	if probeGate != nil {
+		endpoint := endpointName
 		prevBeforeTurn := cfg.BeforeTurn
 		cfg.BeforeTurn = func(turnCtx context.Context) (func(bool), error) {
 			var prevRelease func(bool)
@@ -274,7 +296,7 @@ func runAgent(ctx context.Context, client agent.Streamer, cfg agent.RunConfig, i
 			}, nil
 		}
 	}
-	if observeAuth == nil && observeLimit == nil {
+	if observeAuth == nil && observeLimit == nil && observeSoft == nil {
 		return agent.Run(ctx, client, cfg, initial)
 	}
 	runCtx := ctx
@@ -301,6 +323,14 @@ func runAgent(ctx context.Context, client agent.Streamer, cfg agent.RunConfig, i
 		})
 	}
 	res, err := agent.Run(runCtx, client, cfg, initial)
+	if observeSoft != nil && err != nil {
+		roleID := strings.TrimSpace(cfg.SessionID)
+		if roleID == "" {
+			roleID = fmt.Sprintf("worker-%d", softWorkerSeq.Add(1))
+		}
+		evID := fmt.Sprintf("%s#end-%d", roleID, softSeq.Add(1))
+		observeSoft(endpointName, roleID, evID, err)
+	}
 	if denied != nil && isUnauthorized(err) {
 		denied()
 		err = &ReportedAuthError{err}

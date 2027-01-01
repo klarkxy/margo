@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/klarkxy/margo/internal/gh"
@@ -102,6 +103,7 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 		pr.summaries = append(pr.summaries, policy.AttemptSummary{
 			ID: view.ID, Head: view.Head, Trigger: view.Trigger, Retry: view.Retry,
 			RequestID: view.RequestID, FreshPending: ev.FreshPending, RetryNotBefore: ev.RetryNotBefore,
+			RetryScope: ev.RetryScope, Model: view.Model,
 			Outcome: view.Outcome, UserCanceled: ev.UserCanceled, ErrorClass: view.ErrorClass,
 			StartedAt: view.StartedAt, FinishedAt: view.FinishedAt, JobTimeout: view.jobTimeout,
 		})
@@ -268,6 +270,7 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 	}
 
 	e.reloadConfig()
+	e.restoreRecoveredCooldowns(now)
 	e.restoreDeferredPublications()
 
 	if readiness != "recovery_failed" && e.publisher != nil {
@@ -284,6 +287,44 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 	}
 	store.CleanupLogs(now, e.settings.Logs)
 	return readiness
+}
+
+// restoreRecoveredCooldowns normalizes replayed model names against the active
+// config and re-hydrates still-unexpired endpoint cooldowns before first
+// dispatch so a restart never triggers an immediate stampede into a cooling
+// endpoint. Dead-process worker tickets, PR lanes, and half-open probe leases
+// are never restored.
+func (e *Engine) restoreRecoveredCooldowns(now time.Time) {
+	if !e.haveConfig || e.breakers == nil {
+		return
+	}
+	for _, pr := range e.prs {
+		for i := range pr.summaries {
+			s := &pr.summaries[i]
+			if m := strings.TrimSpace(s.Model); m != "" && !store.IsPoolSyntax(m) {
+				s.Model = store.CanonicalModelEndpoint(e.cfg, m)
+			}
+			if s.RetryScope != nil && len(s.RetryScope.Endpoints) > 0 {
+				for _, ep := range s.RetryScope.Endpoints {
+					if !ep.NotBefore.After(now) || strings.TrimSpace(ep.Model) == "" || store.IsPoolSyntax(ep.Model) {
+						continue
+					}
+					key := breakerKeyFor(e.cfg, ep.Model)
+					if ep.TargetHash != "" && shortTargetHash(key) != "" && ep.TargetHash != shortTargetHash(key) {
+						continue
+					}
+					e.breakers.RestoreCooldown(key, ep.NotBefore, ep.ErrorClass, now)
+				}
+				continue
+			}
+			if s.RetryNotBefore.After(now) && s.Model != "" && !store.IsPoolSyntax(s.Model) {
+				switch s.ErrorClass {
+				case policy.ErrClassProviderTransient, policy.ErrClassProviderStreamBreaker:
+					e.breakers.RestoreCooldown(breakerKeyFor(e.cfg, s.Model), s.RetryNotBefore, string(s.ErrorClass), now)
+				}
+			}
+		}
+	}
 }
 
 type pendingReconcile struct {
@@ -499,6 +540,10 @@ func (e *Engine) loop(ctx context.Context) {
 	defer func() {
 		if e.shutdownGraceTimer != nil {
 			e.shutdownGraceTimer.Stop()
+		}
+		if e.degradeTimer != nil {
+			e.degradeTimer()
+			e.degradeTimer = nil
 		}
 		close(e.loopDone)
 		e.replies.clearCompletedWrites()

@@ -100,6 +100,16 @@ func WithEndpointLimit(ctx context.Context, observe func(endpoint string, err er
 	return context.WithValue(ctx, endpointLimitKey{}, observe)
 }
 
+type endpointSoftKey struct{}
+
+// WithEndpointSoftSignal reports request-level transient/stream failures
+// (502/503/504, transport, stream idle/drop) with a stable per-role sourceID
+// and unique per-event ID so early soft degradation reacts before full review
+// settlement without double-counting into hard breakers.
+func WithEndpointSoftSignal(ctx context.Context, observe func(endpoint, sourceID, eventID string, err error)) context.Context {
+	return context.WithValue(ctx, endpointSoftKey{}, observe)
+}
+
 // ReportedAuthError preserves the original rejection for classification and
 // failover without counting it a second time when the review finishes.
 type ReportedAuthError struct{ error }

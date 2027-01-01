@@ -27,7 +27,7 @@ func matchBatchContinuation(all []AttemptSummary, request *state.Request, lastFi
 	if !found || last.UserCanceled {
 		return nil, AttemptSummary{}, false, 0, false
 	}
-	handoff = last.Outcome == state.OutcomeInterrupted && last.ErrorClass == ErrClassHandoff
+	handoff = last.Outcome == state.OutcomeInterrupted && (last.ErrorClass == ErrClassHandoff || last.ErrorClass == ErrClassModelCapacity)
 	if !handoff && (last.Outcome != state.OutcomeFailed || last.Retry >= EffectiveMaxRetries(settings) || !last.resumableModelFailure()) {
 		return nil, AttemptSummary{}, false, 0, false
 	}
@@ -70,7 +70,7 @@ func pendingBatch(in Input, initial Decision) (Decision, bool) {
 	}
 	decision.Retry++
 	decision.FailedAttemptID = last.ID
-	due := last.retryDue(decision.Retry)
+	due := last.retryDueForCandidates(decision.Retry, in.TargetCandidates)
 	if due.After(in.Now) && (decision.Action == ActionRun || !decision.At.IsZero() && due.After(decision.At)) {
 		decision.Action, decision.Reason, decision.At = ActionWait, ReasonRetryBackoff, due
 	}

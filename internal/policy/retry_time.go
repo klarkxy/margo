@@ -2,9 +2,11 @@ package policy
 
 import (
 	"math"
+	"strings"
 	"time"
 
 	"github.com/klarkxy/margo/internal/state"
+	"github.com/klarkxy/margo/internal/store"
 )
 
 func ProviderRetryTime(class ErrorClass, err error, retry int, at time.Time) time.Time {
@@ -37,6 +39,130 @@ func (last AttemptSummary) retryDue(next int) time.Time {
 		return last.RetryNotBefore
 	}
 	return due
+}
+
+func (last AttemptSummary) isEndpointScopedError() bool {
+	if last.RetryScope != nil {
+		switch last.RetryScope.Kind {
+		case "endpoint":
+			return true
+		case "shared", "pr":
+			return false
+		}
+	}
+	switch last.ErrorClass {
+	case ErrClassProviderTransient, ErrClassProviderStreamBreaker, ErrClassIncompleteRetry:
+		return true
+	default:
+		return false
+	}
+}
+
+// retryDueForCandidates evaluates retry wait time against the PR's current
+// target candidates. Endpoint-specific cooldowns apply only to matching
+// candidates; switching to a healthy alternative does not inherit another
+// model's cooldown, while PR/shared constraints remain enforced.
+func (last AttemptSummary) retryDueForCandidates(next int, candidates []string) time.Time {
+	if len(candidates) == 0 || !last.isEndpointScopedError() {
+		return last.retryDue(next)
+	}
+	baseDue := last.FinishedAt.Add(retryBackoff(last, next))
+	var prFloor time.Time
+	var endpointDeadlines []state.EndpointRetryDeadline
+	if last.RetryScope != nil {
+		prFloor = last.RetryScope.PRNotBefore
+		endpointDeadlines = last.RetryScope.Endpoints
+	}
+	if len(endpointDeadlines) == 0 {
+		// Legacy journal record without explicit RetryScope: attribute only if
+		// the failed concrete model can be identified unambiguously; otherwise
+		// conservatively preserve the legacy deadline.
+		m := strings.TrimSpace(last.Model)
+		if m == "" || store.IsPoolSyntax(m) {
+			return last.retryDue(next)
+		}
+		endpointDeadlines = []state.EndpointRetryDeadline{{
+			Model:     m,
+			NotBefore: last.retryDue(next),
+		}}
+	}
+	var earliest time.Time
+	for _, cand := range candidates {
+		cand = strings.TrimSpace(cand)
+		candDue := prFloor
+		for _, ep := range endpointDeadlines {
+			if strings.EqualFold(strings.TrimSpace(ep.Model), cand) {
+				if ep.NotBefore.After(candDue) {
+					candDue = ep.NotBefore
+				}
+				if baseDue.After(candDue) {
+					candDue = baseDue
+				}
+			}
+		}
+		if candDue.IsZero() {
+			return time.Time{}
+		}
+		if earliest.IsZero() || candDue.Before(earliest) {
+			earliest = candDue
+		}
+	}
+	return earliest
+}
+
+// explicitFailureDueForCandidates evaluates the first-watch delay caused by a
+// prior manual/batch failure against the current target candidates.
+func (last AttemptSummary) explicitFailureDueForCandidates(candidates []string) time.Time {
+	var legacyDue time.Time
+	if delay := longFailureDelay(last); delay > 0 {
+		legacyDue = last.FinishedAt.Add(delay)
+	}
+	if last.RetryNotBefore.After(legacyDue) {
+		legacyDue = last.RetryNotBefore
+	}
+	if legacyDue.IsZero() || len(candidates) == 0 || !last.isEndpointScopedError() {
+		return legacyDue
+	}
+	var prFloor time.Time
+	if delay := longFailureDelay(last); delay > 0 {
+		// Long-failure cost protection stays at PR scope so switching models
+		// cannot bypass costly-failure cooldown.
+		prFloor = last.FinishedAt.Add(delay)
+	}
+	var endpointDeadlines []state.EndpointRetryDeadline
+	if last.RetryScope != nil {
+		if last.RetryScope.PRNotBefore.After(prFloor) {
+			prFloor = last.RetryScope.PRNotBefore
+		}
+		endpointDeadlines = last.RetryScope.Endpoints
+	}
+	if len(endpointDeadlines) == 0 {
+		m := strings.TrimSpace(last.Model)
+		if m == "" || store.IsPoolSyntax(m) {
+			return legacyDue
+		}
+		endpointDeadlines = []state.EndpointRetryDeadline{{
+			Model:     m,
+			NotBefore: last.RetryNotBefore,
+		}}
+	}
+	var earliest time.Time
+	for _, cand := range candidates {
+		cand = strings.TrimSpace(cand)
+		candDue := prFloor
+		for _, ep := range endpointDeadlines {
+			if strings.EqualFold(strings.TrimSpace(ep.Model), cand) && ep.NotBefore.After(candDue) {
+				candDue = ep.NotBefore
+			}
+		}
+		if candDue.IsZero() {
+			return time.Time{}
+		}
+		if earliest.IsZero() || candDue.Before(earliest) {
+			earliest = candDue
+		}
+	}
+	return earliest
 }
 
 // A short failure keeps the ordinary schedule. A long failure waits for

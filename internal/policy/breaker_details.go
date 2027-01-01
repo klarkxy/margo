@@ -139,6 +139,14 @@ func (s *BreakerSet) EndpointStatuses(keys []string, now time.Time) []EndpointHe
 			}
 			continue
 		}
+		if b.degradedUntil.After(now) {
+			out[i] = EndpointHealth{
+				State: "degraded",
+				Until: b.degradedUntil,
+				Cause: b.degradedCause,
+			}
+			continue
+		}
 		out[i] = EndpointHealth{State: "healthy"}
 	}
 	return out

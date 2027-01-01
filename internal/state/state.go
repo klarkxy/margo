@@ -235,6 +235,22 @@ const (
 	OutcomeTimedOut    = "timed_out"
 )
 
+type EndpointRetryDeadline struct {
+	Model      string    `json:"model"`
+	TargetHash string    `json:"target_hash,omitempty"`
+	NotBefore  time.Time `json:"not_before,omitzero"`
+	ErrorClass string    `json:"error_class,omitempty"`
+}
+
+// RetryScope attributes retry deadlines to specific model endpoints vs PR/shared
+// constraints so switching a PR to a healthy model does not inherit another
+// model's endpoint-specific cooldown while preserving shared/PR limits.
+type RetryScope struct {
+	Kind        string                  `json:"kind,omitempty"`
+	PRNotBefore time.Time               `json:"pr_not_before,omitzero"`
+	Endpoints   []EndpointRetryDeadline `json:"endpoints,omitempty"`
+}
+
 type AttemptEvent struct {
 	Login          string           `json:"login,omitempty"`
 	Ev             string           `json:"ev"`
@@ -246,6 +262,7 @@ type AttemptEvent struct {
 	Trigger        string           `json:"trigger,omitempty"`
 	Retry          int              `json:"retry,omitempty"`
 	RetryNotBefore time.Time        `json:"retry_not_before,omitzero"`
+	RetryScope     *RetryScope      `json:"retry_scope,omitempty"`
 	JobTimeout     time.Duration    `json:"job_timeout_ns,omitempty"`
 	RequestID      string           `json:"request_id,omitempty"`
 	Params         *ReviewParams    `json:"params,omitempty"`

@@ -1001,6 +1001,28 @@ func (p *WorkerPool) InUse() int {
 	return p.total
 }
 
+// InUsePRFor returns the number of currently admitted primary-model lanes
+// pinned or referencing endpoint's canonical bucket.
+func (p *WorkerPool) InUsePRFor(endpoint string) int {
+	if p == nil {
+		return 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	target := p.bucketLocked(strings.TrimSpace(endpoint))
+	if target == "" {
+		return 0
+	}
+	count := 0
+	for lane := range p.lanes {
+		buckets := p.normalizedBucketsLocked(lane.endpoints)
+		if buckets[target] {
+			count++
+		}
+	}
+	return count
+}
+
 func (p *WorkerPool) InUseFor(endpoint string) int {
 	p.mu.Lock()
 	defer p.mu.Unlock()

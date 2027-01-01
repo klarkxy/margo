@@ -15,7 +15,7 @@ import (
 var (
 	retryBaseDelay          = 2 * time.Second
 	retryRateLimitBaseDelay = 5 * time.Second
-	retryMaxDelay           = 60 * time.Second
+	retryMaxDelay           = 30 * time.Second
 	retryJitter             = func(maxExtra time.Duration) time.Duration {
 		if maxExtra <= 0 {
 			return 0
