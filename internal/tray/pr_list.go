@@ -4,12 +4,14 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/ELY-Open-Source/CrychicUI/input"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/engine"
+	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -375,6 +377,15 @@ func (a *App) prReason(it PRItem, includeTime bool) string {
 	if r == "" {
 		r = string(it.View.Reason)
 	}
+	var recheckAt time.Time
+	if dv := it.View.Dispatch; it.View.Running == nil && dv != nil {
+		if dv.WaitReason != "" && dv.WaitReason != engine.WaitReasonReady && (r == "" || r == string(policy.ReasonReady) || r == string(policy.ReasonManualRequest)) {
+			r = dv.WaitReason
+		}
+		if dv.RecheckAt.After(a.nowTime()) {
+			recheckAt = dv.RecheckAt
+		}
+	}
 	k := "why." + r
 	if _, ok := catalog[k]; ok {
 		r = a.T(k)
@@ -386,8 +397,13 @@ func (a *App) prReason(it PRItem, includeTime bool) string {
 	if rule := it.View.MatchedRuleName; rule != "" {
 		r += " · " + rule
 	}
-	if cur := it.View.Current; includeTime && cur != nil && cur.NextAt.After(a.nowTime()) {
-		r = strings.TrimSpace(r + "  " + a.Tf("queue.next", a.fmtClock(cur.NextAt)))
+	if includeTime {
+		if cur := it.View.Current; cur != nil && cur.NextAt.After(a.nowTime()) {
+			recheckAt = cur.NextAt
+		}
+		if !recheckAt.IsZero() {
+			r = strings.TrimSpace(r + "  " + a.Tf("queue.next", a.fmtClock(recheckAt)))
+		}
 	}
 	return strings.TrimSpace(r)
 }
@@ -574,39 +590,51 @@ func init() {
 
 func init() {
 	register(map[string]msg{
-		"why.verification_pending": {"等待核实 PR 状态", "Verifying PR state", "PR の状態を確認中"},
-		"why.checks_pending":       {"等待检查完成", "Waiting for checks", "チェック完了待ち"},
-		"why.checks_failed":        {"有检查未通过", "Checks failed", "チェック失敗"},
-		"why.checks_unknown":       {"无法获取检查结果", "Checks unavailable", "チェック結果を取得できません"},
-		"why.rule_skip":            {"规则跳过", "Skipped by rule", "ルールでスキップ"},
-		"why.rule_review":          {"命中审查规则", "Matched a review rule", "レビュールールに一致"},
-		"why.no_rule_matched":      {"没有命中审查规则", "No matching rule", "一致するルールなし"},
-		"why.quota_hour":           {"每小时额度已用完", "Hourly limit reached", "時間上限に到達"},
-		"why.quota_day":            {"今日额度已用完", "Daily limit reached", "本日の上限に到達"},
-		"why.token_budget_global":  {"已达每日 Token 预算", "Daily token limit reached", "一日のトークン上限に到達"},
-		"why.token_budget_repo":    {"已达仓库 Token 预算", "Repository token limit reached", "リポジトリのトークン上限に到達"},
-		"why.token_budget_owner":   {"已达用户或组织共享 Token 预算", "Owner token limit reached", "所有者の共有トークン上限に到達"},
-		"why.debounce":             {"等待推送稳定", "Waiting after push", "プッシュ後の待機"},
-		"why.manual_request":       {"手动请求", "Manual request", "手動リクエスト"},
-		"why.access_blocked":       {"检查仓库访问权限", "Check repository permissions", "リポジトリの権限を確認"},
-		"why.draft_pr":             {"草稿 PR", "Draft PR", "下書き PR"},
-		"why.not_watched":          {"未监控", "Not monitored", "監視対象外"},
-		"why.retry_backoff":        {"等待重试", "Waiting to retry", "再試行待ち"},
-		"why.already_reviewed":     {"已审查当前版本", "Current revision reviewed", "現在のリビジョンをレビュー済み"},
-		"why.ready":                {"等待空闲名额", "Waiting for a slot", "空き待ち"},
-		"why.paused":               {"监控已暂停", "Monitoring paused", "監視を停止中"},
-		"why.closed":               {"已关闭或合并", "Closed or merged", "終了またはマージ済み"},
-		"why.canceled":             {"已取消", "Canceled", "キャンセル済み"},
-		"why.identity_unknown":     {"等待核实账号", "Verifying account", "アカウント確認中"},
-		"why.reviewers_unknown":    {"等待核实审查人", "Verifying reviewers", "レビュアーを確認中"},
-		"why.scan_unverified":      {"等待重新扫描", "Waiting for another scan", "再スキャン待ち"},
-		"why.partial_discovery":    {"仓库发现尚未完成", "Discovery is incomplete", "リポジトリ検出が未完了"},
-		"why.persistence_failed":   {"保存失败", "Could not save", "保存に失敗"},
-		"why.held":                 {"已暂缓", "On hold", "保留中"},
-		"why.breaker_open":         {"供应商暂不可用", "Provider unavailable", "プロバイダーを利用できません"},
-		"why.who_mismatch":         {"不符合审查范围", "Outside review scope", "レビュー対象外"},
-		"why.author_not_allowed":   {"作者不在审查范围内", "Author outside scope", "対象外の作成者"},
-		"why.locked_no_access":     {"无权访问", "Access denied", "アクセス権がありません"},
+		"why.verification_pending":   {"等待核实 PR 状态", "Verifying PR state", "PR の状態を確認中"},
+		"why.checks_pending":         {"等待检查完成", "Waiting for checks", "チェック完了待ち"},
+		"why.checks_failed":          {"有检查未通过", "Checks failed", "チェック失敗"},
+		"why.checks_unknown":         {"无法获取检查结果", "Checks unavailable", "チェック結果を取得できません"},
+		"why.rule_skip":              {"规则跳过", "Skipped by rule", "ルールでスキップ"},
+		"why.rule_review":            {"命中审查规则", "Matched a review rule", "レビュールールに一致"},
+		"why.no_rule_matched":        {"没有命中审查规则", "No matching rule", "一致するルールなし"},
+		"why.quota_hour":             {"每小时额度已用完", "Hourly limit reached", "時間上限に到達"},
+		"why.quota_day":              {"今日额度已用完", "Daily limit reached", "本日の上限に到達"},
+		"why.token_budget_global":    {"已达每日 Token 预算", "Daily token limit reached", "一日のトークン上限に到達"},
+		"why.token_budget_repo":      {"已达仓库 Token 预算", "Repository token limit reached", "リポジトリのトークン上限に到達"},
+		"why.token_budget_owner":     {"已达用户或组织共享 Token 预算", "Owner token limit reached", "所有者の共有トークン上限に到達"},
+		"why.debounce":               {"等待推送稳定", "Waiting after push", "プッシュ後の待機"},
+		"why.manual_request":         {"手动请求", "Manual request", "手動リクエスト"},
+		"why.access_blocked":         {"检查仓库访问权限", "Check repository permissions", "リポジトリの権限を確認"},
+		"why.draft_pr":               {"草稿 PR", "Draft PR", "下書き PR"},
+		"why.not_watched":            {"未监控", "Not monitored", "監視対象外"},
+		"why.retry_backoff":          {"等待重试", "Waiting to retry", "再試行待ち"},
+		"why.already_reviewed":       {"已审查当前版本", "Current revision reviewed", "現在のリビジョンをレビュー済み"},
+		"why.ready":                  {"等待空闲名额", "Waiting for a slot", "空き待ち"},
+		"why.paused":                 {"监控已暂停", "Monitoring paused", "監視を停止中"},
+		"why.closed":                 {"已关闭或合并", "Closed or merged", "終了またはマージ済み"},
+		"why.canceled":               {"已取消", "Canceled", "キャンセル済み"},
+		"why.identity_unknown":       {"等待核实账号", "Verifying account", "アカウント確認中"},
+		"why.reviewers_unknown":      {"等待核实审查人", "Verifying reviewers", "レビュアーを確認中"},
+		"why.scan_unverified":        {"等待重新扫描", "Waiting for another scan", "再スキャン待ち"},
+		"why.partial_discovery":      {"仓库发现尚未完成", "Discovery is incomplete", "リポジトリ検出が未完了"},
+		"why.persistence_failed":     {"保存失败", "Could not save", "保存に失敗"},
+		"why.held":                   {"已暂缓", "On hold", "保留中"},
+		"why.breaker_open":           {"供应商暂不可用", "Provider unavailable", "プロバイダーを利用できません"},
+		"why.model_probe":            {"正在恢复探测", "Recovery probe active", "回復プローブ中"},
+		"why.model_degraded":         {"模型降级限流中", "Model degraded", "モデル縮退中"},
+		"why.model_pr_capacity":      {"单模型 PR 并发已满", "Model PR limit reached", "モデル別 PR 上限に達しました"},
+		"why.model_worker_capacity":  {"单模型工作并发已满", "Model worker limit reached", "モデル別ワーカー上限に達しました"},
+		"why.global_pr_capacity":     {"全局 PR 并发已满", "Global PR limit reached", "全体の PR 上限に達しました"},
+		"why.global_worker_capacity": {"全局工作并发已满", "Global worker limit reached", "全体のワーカー上限に達しました"},
+		"why.model_resolve_error":    {"模型配置无效", "Invalid model configuration", "モデル設定が無効です"},
+		"why.priority_queue":         {"等待高优先级任务", "Waiting behind priority review", "優先レビュー完了待ち"},
+		"why.preflight":              {"正在预检 PR", "Preflight check in progress", "事前確認中"},
+		"why.batch_pacing":           {"批量重试限速等待", "Waiting for batch pacing", "一括再試行の間隔待ち"},
+		"why.publishing":             {"正在发布审查", "Publishing review", "レビュー公開中"},
+		"why.reply_writing":          {"正在写入回复", "Writing reply", "返信書き込み中"},
+		"why.who_mismatch":           {"不符合审查范围", "Outside review scope", "レビュー対象外"},
+		"why.author_not_allowed":     {"作者不在审查范围内", "Author outside scope", "対象外の作成者"},
+		"why.locked_no_access":       {"无权访问", "Access denied", "アクセス権がありません"},
 	})
 }
 

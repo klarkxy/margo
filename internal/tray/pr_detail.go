@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -235,6 +236,8 @@ type prHeaderKey struct {
 	receiptURL       string
 	receiptErr       string
 	receiptWarn      string
+	dispatchVer      uint64
+	dispatchSig      string
 }
 
 type prLiveKey struct {
@@ -269,6 +272,7 @@ type prTimelineKey struct {
 	loading         bool
 	hasErr          bool
 	timelineRev     uint64
+	dispatchCount   int
 	attemptCacheRev uint64
 	draftID         string
 	hasOpenPath     bool
@@ -395,6 +399,25 @@ func (a *App) headerKey(st prDetailState) prHeaderKey {
 		if len(r.result.Warnings) > 0 {
 			k.receiptWarn = strings.Join(r.result.Warnings, "\x00")
 		}
+	}
+	if dv := it.View.Dispatch; dv != nil {
+		k.dispatchVer = dv.Version
+		var sb strings.Builder
+		sb.WriteString(dv.Selection)
+		sb.WriteByte('|')
+		sb.WriteString(dv.Source)
+		sb.WriteByte('|')
+		sb.WriteString(dv.PreferredModel)
+		sb.WriteByte('|')
+		sb.WriteString(dv.ActiveModel)
+		sb.WriteByte('|')
+		sb.WriteString(dv.WaitReason)
+		sb.WriteByte('|')
+		sb.WriteString(dv.Error)
+		for _, c := range dv.Candidates {
+			fmt.Fprintf(&sb, "|%s:%s:%d/%d:%d/%d:%d", c.Model, c.Health, c.PRInUse, c.PRLimit, c.WorkerInUse, c.WorkerLimit, c.Until.Unix())
+		}
+		k.dispatchSig = sb.String()
 	}
 	return k
 }
@@ -589,7 +612,7 @@ func (a *App) timelineKey(st prDetailState) prTimelineKey {
 		}
 	}
 	var localDay int
-	if len(d.timeline.Events) > 0 {
+	if len(d.timeline.Events) > 0 || len(d.timeline.Dispatch) > 0 {
 		localDay = localDayKey(a.nowTime())
 	}
 	return prTimelineKey{
@@ -597,6 +620,7 @@ func (a *App) timelineKey(st prDetailState) prTimelineKey {
 		loading:         d.loading,
 		hasErr:          d.timelineErr != nil,
 		timelineRev:     d.timelineRev,
+		dispatchCount:   len(d.timeline.Dispatch),
 		attemptCacheRev: d.cache.attemptRev,
 		draftID:         d.draftID,
 		hasOpenPath:     a.OpenPath != nil,
@@ -688,6 +712,7 @@ func (a *App) prDetail(key string) {
 				a.publicationStatus(it, d)
 				a.reviewGuidance(it, d)
 				a.prActions(it, d)
+				a.prDispatchSummary(it)
 				a.prCacheSummary(it, d)
 				a.showReceipt(it)
 			})
@@ -953,8 +978,33 @@ func (a *App) timeline(d *prDetails, it PRItem) {
 	if d.timelineErr != nil {
 		ui.Text(firstLine(errText(d.timelineErr))).Style(fillW, s.TextColor(colDangerInk))
 	}
-	if len(d.timeline.Events) == 0 && !d.loading && d.timelineErr == nil {
+	if len(d.timeline.Events) == 0 && len(d.timeline.Dispatch) == 0 && !d.loading && d.timelineErr == nil {
 		muted(a.T("pr.noEvents"))
+	}
+	for i := len(d.timeline.Dispatch) - 1; i >= 0; i-- {
+		dev := d.timeline.Dispatch[i]
+		ui.Column().Key("disp-"+strconv.Itoa(i)).Style(fillW, s.Padding(sp1, 0), s.Gap(sp1),
+			s.BorderWidth(1, 0, 0, 0), s.BorderColor(colDivider)).Children(func() {
+			reasonText := dev.WaitReason
+			if reasonText == "" {
+				reasonText = dev.Reason
+			}
+			if rk := "why." + reasonText; catalog[rk] != (msg{}) {
+				reasonText = a.T(rk)
+			}
+			line := a.fmtClock(dev.At) + "  " + a.T("dispatch.event")
+			if reasonText != "" {
+				line += " · " + reasonText
+			}
+			if dev.ActiveModel != "" {
+				line += " · " + dev.ActiveModel
+			} else if dev.PreferredModel != "" {
+				line += " · " + dev.PreferredModel
+			} else if dev.Selection != "" {
+				line += " · " + dev.Selection
+			}
+			muted(line).Style(fillW).Selectable()
+		})
 	}
 	for i, ev := range d.timeline.Events {
 		e := ev
@@ -1084,6 +1134,103 @@ func (d *prDetails) drops() []string {
 	}
 	slices.Sort(ids)
 	return ids
+}
+
+func (a *App) dispatchHealthTone(health string) tone {
+	switch health {
+	case "healthy":
+		return toneSuccess
+	case "degraded", "half_open", "probing":
+		return toneWarning
+	case "open":
+		return toneDanger
+	default:
+		return toneNeutral
+	}
+}
+
+func (a *App) dispatchHealthLabel(health string) string {
+	k := "dispatch.health." + health
+	if catalog[k] != (msg{}) {
+		return a.T(k)
+	}
+	return health
+}
+
+func (a *App) prDispatchSummary(it PRItem) {
+	dv := it.View.Dispatch
+	if dv == nil || (dv.Selection == "" && dv.Error == "" && dv.WaitReason == "" && len(dv.Candidates) == 0) {
+		return
+	}
+	ui.Column().Style(fillW, s.Gap(sp1), s.Padding(sp2), s.Radius(radius),
+		s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(colDivider)).Children(func() {
+		var parts []string
+		if dv.Selection != "" {
+			src := dv.SourceLabel
+			if src == "" {
+				src = dv.Source
+			}
+			if src != "" {
+				parts = append(parts, a.Tf("dispatch.targetWithSource", dv.Selection, src))
+			} else {
+				parts = append(parts, a.Tf("dispatch.target", dv.Selection))
+			}
+		}
+		if it.View.Running != nil {
+			if dv.ActiveModel != "" {
+				parts = append(parts, a.Tf("dispatch.active", dv.ActiveModel))
+			} else {
+				parts = append(parts, a.T("dispatch.unbound"))
+			}
+		} else if dv.PreferredModel != "" && dv.PreferredModel != dv.Selection {
+			parts = append(parts, a.Tf("dispatch.preferred", dv.PreferredModel))
+		}
+		if it.View.Last != nil && it.View.Last.Model != "" && it.View.Last.Model != dv.Selection && it.View.Last.Model != dv.ActiveModel {
+			parts = append(parts, a.Tf("dispatch.historyModel", it.View.Last.Model))
+		}
+		if len(parts) > 0 {
+			muted(strings.Join(parts, "  ·  ")).Style(fillW).Selectable()
+		}
+		if dv.Error != "" {
+			ui.Text(dv.Error).Style(fillW, s.TextColor(colDangerInk)).Selectable()
+		}
+		if len(dv.Candidates) > 0 {
+			ui.Row().Style(fillW, s.Wrap(true), s.Gap(sp1), s.Align(s.Center)).Children(func() {
+				for i, c := range dv.Candidates {
+					label := c.Model + " · " + a.dispatchHealthLabel(c.Health)
+					if c.PRLimit > 0 {
+						label += fmt.Sprintf(" · PR %d/%d", c.PRInUse, c.PRLimit)
+					}
+					if c.WorkerLimit > 0 {
+						label += fmt.Sprintf(" · W %d/%d", c.WorkerInUse, c.WorkerLimit)
+					}
+					if !c.Until.IsZero() && c.Until.After(a.nowTime()) {
+						label += " · " + a.fmtClock(c.Until)
+					}
+					chip(label, a.dispatchHealthTone(c.Health)).Key("cand-" + strconv.Itoa(i)).Tooltip(label)
+				}
+			})
+		}
+	})
+}
+
+func init() {
+	register(map[string]msg{
+		"dispatch.target":           {"目标模型：%s", "Target: %s", "対象モデル: %s"},
+		"dispatch.targetWithSource": {"目标模型：%s（%s）", "Target: %s (%s)", "対象モデル: %s（%s）"},
+		"dispatch.active":           {"执行中：%s", "Active: %s", "実行中: %s"},
+		"dispatch.unbound":          {"执行模型：未绑定", "Active: unbound", "実行モデル: 未確定"},
+		"dispatch.preferred":        {"首选：%s", "Preferred: %s", "優先候補: %s"},
+		"dispatch.historyModel":     {"上次历史：%s", "Last run: %s", "前回履歴: %s"},
+		"dispatch.event":            {"调度", "Dispatch", "ディスパッチ"},
+		"dispatch.health.healthy":   {"健康", "Healthy", "正常"},
+		"dispatch.health.degraded":  {"降级", "Degraded", "縮退中"},
+		"dispatch.health.open":      {"熔断", "Cooling down", "冷却中"},
+		"dispatch.health.half_open": {"待探测", "Half-open", "プローブ待ち"},
+		"dispatch.health.probing":   {"探测中", "Probing", "プローブ中"},
+		"manual.followRules":        {"沿用规则（不覆盖）", "Follow rules (no override)", "ルールに従う（上書きなし）"},
+		"manual.followRuleModel":    {"沿用规则（%s）", "Follow rules (%s)", "ルールに従う（%s）"},
+	})
 }
 
 func init() {

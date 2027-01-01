@@ -79,6 +79,8 @@ type Status struct {
 	Concurrency      int                    `json:"concurrency"`
 	Running          int                    `json:"running"`
 	Ready            int                    `json:"ready"`
+	WaitingPRs       int                    `json:"waiting_prs,omitempty"`
+	Models           []engine.ModelStatus   `json:"models,omitempty"`
 	Workers          *review.PoolSnapshot   `json:"workers,omitempty"`
 	BreakerOpenUntil *time.Time             `json:"breaker_open_until,omitempty"`
 	BreakerDetails   []policy.BreakerDetail `json:"breaker_details,omitempty"`

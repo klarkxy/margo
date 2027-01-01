@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/serve"
 	"github.com/klarkxy/margo/internal/store"
@@ -136,6 +137,9 @@ func runServeStatus(ctx context.Context, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "Running: %d/%d, ready: %d\n", status.Running, status.Concurrency, status.Ready)
 	if w := status.Workers; w != nil {
 		printWorkerSlots(stdout, *w)
+	}
+	if len(status.Models) > 0 {
+		printModelStatuses(stdout, status.Models, status.WaitingPRs)
 	}
 	hasLiveActivity := status.Running > 0 || (status.Workers != nil && (status.Workers.Active > 0 || status.Workers.Waiting > 0))
 	if hasLiveActivity {
@@ -280,6 +284,37 @@ func printWorkerSlots(w io.Writer, pool review.PoolSnapshot) {
 		line += " (" + strings.Join(parts, ", ") + ")"
 	}
 	fmt.Fprintln(w, line)
+}
+
+func formatCap(inUse, limit int) string {
+	if limit > 0 {
+		return fmt.Sprintf("%d/%d", inUse, limit)
+	}
+	return fmt.Sprintf("%d/unlimited", inUse)
+}
+
+func printModelStatuses(w io.Writer, models []engine.ModelStatus, uniqueWaiting int) {
+	header := fmt.Sprintf("Models (%d)", len(models))
+	if uniqueWaiting > 0 {
+		header += fmt.Sprintf(", waiting PRs: %d", uniqueWaiting)
+	}
+	fmt.Fprintln(w, header+":")
+	for _, m := range models {
+		line := fmt.Sprintf("  %s [%s] PR %s, workers %s", m.Model, m.Health, formatCap(m.PRInUse, m.PRLimit), formatCap(m.WorkerInUse, m.WorkerLimit))
+		if m.WorkerReserved > 0 {
+			line += fmt.Sprintf(" (+%d reserved)", m.WorkerReserved)
+		}
+		if m.WaitingPRs > 0 {
+			line += fmt.Sprintf(", waiting %d", m.WaitingPRs)
+		}
+		if m.Cause != "" && m.Health != "healthy" {
+			line += fmt.Sprintf(", cause=%s", m.Cause)
+		}
+		if !m.Until.IsZero() {
+			line += fmt.Sprintf(", recheck %s", m.Until.Local().Format("15:04:05"))
+		}
+		fmt.Fprintln(w, line)
+	}
 }
 
 func printLiveRuntime(w io.Writer, live api.LiveSnapshot) {
