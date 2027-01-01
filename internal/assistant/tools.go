@@ -166,6 +166,7 @@ func toolDefs() []llm.ToolDef {
 				"delete_pool":{"type":"string","description":"Pool name to remove (without @). Requires confirmation."},
 				"upsert_model_settings":{"type":"object","properties":{
 					"model":{"type":"string","description":"Model reference (provider/model or model ID)."},
+					"max_pr_concurrency":{"type":"integer","minimum":0},
 					"max_concurrency":{"type":"integer","minimum":0},
 					"effort":{"type":"string","enum":["","low","medium","high"]},
 					"idle_timeout":{"type":"string"},

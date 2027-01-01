@@ -2,11 +2,20 @@ package review
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"slices"
 	"strings"
 	"sync"
 	"time"
+)
+
+var (
+	// ErrModelCapacity reports that none of the candidate models currently has
+	// primary PR or worker capacity for binding or switching.
+	ErrModelCapacity = errors.New("model concurrency limit reached")
+	// ErrLaneReleased reports that a lane was already released before binding.
+	ErrLaneReleased = errors.New("worker pool lane already released")
 )
 
 type slotPriority int
@@ -80,6 +89,7 @@ type WorkerPool struct {
 	defaultBuckets []string
 	keyFor         func(endpoint string) string
 	limitFor       func(endpoint string) int
+	prLimitFor     func(endpoint string) int
 	onAvailable    func()
 	inUse          map[string]int
 	total          int
@@ -123,6 +133,14 @@ func (p *WorkerPool) SetPolicy(globalLimit int, keyFor func(endpoint string) str
 	p.scheduleAndUnlock(true)
 }
 
+// SetPRLimitPolicy configures optional per-model primary PR concurrency caps
+// (prLimitFor <= 0 means unlimited for that model).
+func (p *WorkerPool) SetPRLimitPolicy(prLimitFor func(endpoint string) int) {
+	p.mu.Lock()
+	p.prLimitFor = prLimitFor
+	p.scheduleAndUnlock(true)
+}
+
 func (p *WorkerPool) SetDefaultBuckets(buckets []string) {
 	p.mu.Lock()
 	p.defaultBuckets = append([]string(nil), buckets...)
@@ -154,6 +172,15 @@ func (p *WorkerPool) bucketLocked(endpoint string) string {
 func (p *WorkerPool) modelLimitLocked(bucket string) int {
 	if p.limitFor != nil {
 		if n := p.limitFor(bucket); n > 0 {
+			return n
+		}
+	}
+	return 0
+}
+
+func (p *WorkerPool) modelPRLimitLocked(bucket string) int {
+	if p.prLimitFor != nil {
+		if n := p.prLimitFor(bucket); n > 0 {
 			return n
 		}
 	}
@@ -207,7 +234,68 @@ func (p *WorkerPool) canReserveLaneLocked(endpoints []string, urgent bool) bool 
 	if p.availableSlotsLocked(urgent) == 0 || !urgent && len(p.priorityCapacityLocked(nil).pending) > 0 {
 		return false
 	}
+	if !p.canReserveModelPRLocked(endpoints, nil, nil) {
+		return false
+	}
 	return p.canReserveModelLocked(endpoints, urgent, nil)
+}
+
+func (p *WorkerPool) prMatcherLocked() func(modelBuckets) bool {
+	owners := make(map[string][]modelBuckets)
+	var place func(modelBuckets, modelBuckets) bool
+	place = func(choices, visited modelBuckets) bool {
+		for b := range choices {
+			if visited[b] {
+				continue
+			}
+			visited[b] = true
+			limit := p.modelPRLimitLocked(b)
+			if len(owners[b]) < limit {
+				owners[b] = append(owners[b], choices)
+				return true
+			}
+			for i, other := range owners[b] {
+				if place(other, visited) {
+					owners[b][i] = choices
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return func(choices modelBuckets) bool {
+		if len(choices) == 0 {
+			return true
+		}
+		for b := range choices {
+			if p.modelPRLimitLocked(b) == 0 {
+				return true
+			}
+		}
+		return place(choices, make(modelBuckets))
+	}
+}
+
+func (p *WorkerPool) canReserveModelPRLocked(endpoints []string, except *PoolLane, pending [][]string) bool {
+	incoming := p.normalizedBucketsLocked(endpoints)
+	if len(incoming) == 0 {
+		return true
+	}
+	for bucket := range incoming {
+		if p.modelPRLimitLocked(bucket) == 0 {
+			return true
+		}
+	}
+	match := p.prMatcherLocked()
+	for lane := range p.lanes {
+		if lane != except {
+			match(p.normalizedBucketsLocked(lane.endpoints))
+		}
+	}
+	for _, prep := range pending {
+		match(p.normalizedBucketsLocked(prep))
+	}
+	return match(incoming)
 }
 
 func (p *WorkerPool) canReserveModelLocked(endpoints []string, urgent bool, except *PoolLane) bool {
@@ -272,23 +360,77 @@ func (p *WorkerPool) modelMatcherLocked(afterBucket string) func(modelBuckets) b
 }
 
 // BindLaneEndpoint chooses a home in runner preference order and narrows the
-// admission to that model before client setup. A flexible lane may move to
-// preserve another start or a ready PR. Failover never renews the grace timer.
+// admission to that model before client setup. Callers that must handle
+// capacity exhaustion on failover/switch should call TryBindLaneEndpoint.
 func (p *WorkerPool) BindLaneEndpoint(ctx context.Context, choices []string) string {
+	home, err := p.TryBindLaneEndpoint(ctx, choices)
+	if err != nil && len(choices) > 0 {
+		return choices[0]
+	}
+	return home
+}
+
+// TryBindLaneEndpoint atomically binds or switches a lane's primary model under
+// the pool lock, enforcing max_pr_concurrency, worker availability, and priority
+// preservation. Rebinding to the same canonical bucket is idempotent. When
+// switching to a different model that is at capacity, it leaves the lane
+// unchanged and returns ErrModelCapacity instead of oversubscribing or blocking.
+func (p *WorkerPool) TryBindLaneEndpoint(ctx context.Context, choices []string) (string, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return "", ctx.Err()
+	}
 	if len(choices) == 0 {
-		return ""
+		return "", ErrModelCapacity
 	}
 	lane := poolLaneFromContext(ctx)
 	p.mu.Lock()
 	_, admitted := p.lanes[lane]
-	if len(choices) == 1 && (!admitted || slices.Equal(lane.endpoints, choices)) {
+	if lane != nil && lane.owner == p && !admitted {
 		p.mu.Unlock()
-		return choices[0]
+		return "", ErrLaneReleased
 	}
+	var curBucket string
+	var oldEndpoints []string
+	var switching bool
+	if admitted {
+		oldEndpoints = lane.endpoints
+		oldBuckets := p.normalizedBucketsLocked(oldEndpoints)
+		if len(oldBuckets) == 1 {
+			for b := range oldBuckets {
+				curBucket = b
+			}
+		}
+		if len(choices) == 1 && curBucket != "" && p.bucketLocked(choices[0]) == curBucket {
+			p.mu.Unlock()
+			return choices[0], nil
+		}
+		if curBucket != "" {
+			switching = true
+			for _, ep := range choices {
+				if p.bucketLocked(ep) == curBucket {
+					switching = false
+					break
+				}
+			}
+		}
+	} else if len(choices) == 1 && p.canReserveModelPRLocked(choices, nil, nil) {
+		p.mu.Unlock()
+		return choices[0], nil
+	}
+
 	keep := p.priorityCapacityLocked(nil)
 	home := ""
 	var best priorityCapacity
+	prAllowed := func(ep string) bool {
+		if admitted && curBucket != "" && p.bucketLocked(ep) == curBucket {
+			return true
+		}
+		return p.canReserveModelPRLocked([]string{ep}, lane, nil)
+	}
 	for _, ep := range choices {
+		if !prAllowed(ep) {
+			continue
+		}
 		if !p.modelFreeLocked(ep) {
 			continue
 		}
@@ -309,22 +451,68 @@ func (p *WorkerPool) BindLaneEndpoint(ctx context.Context, choices []string) str
 		}
 	}
 	if home == "" {
-		// All choices are busy. Queue on the preferred member as usual.
-		home = choices[0]
+		if admitted {
+			lane.endpoints = oldEndpoints
+		}
+		if switching {
+			p.mu.Unlock()
+			return "", ErrModelCapacity
+		}
+		// Initial bind of an admitted lane whose workers just became busy:
+		// pick the first choice that still respects max_pr_concurrency.
+		for _, ep := range choices {
+			if prAllowed(ep) {
+				home = ep
+				break
+			}
+		}
+		if home == "" {
+			p.mu.Unlock()
+			return "", ErrModelCapacity
+		}
 	}
 	if !admitted {
 		p.mu.Unlock()
-		return home
+		return home, nil
 	}
 	lane.endpoints = []string{home}
 	p.scheduleAndUnlock(true)
-	return home
+	return home, nil
 }
 
-// CanPrepare checks model capacity, including idle lanes. GETs do not
-// consume workers, so they can overlap a protected opening. The engine
-// budgets reads against global slots, with one interactive read-ahead.
+// CanPrepare checks per-model PR and worker capacity, including idle lanes.
 func (p *WorkerPool) CanPrepare(urgent bool, endpoints ...string) bool {
+	if p == nil {
+		return true
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.canReserveModelPRLocked(endpoints, nil, nil) && p.canReserveModelLocked(endpoints, urgent, nil)
+}
+
+// CanPreparePR checks only per-model primary PR capacity (max_pr_concurrency).
+func (p *WorkerPool) CanPreparePR(endpoints ...string) bool {
+	if p == nil {
+		return true
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.canReserveModelPRLocked(endpoints, nil, nil)
+}
+
+// CanReservePRWithPending checks per-model primary PR capacity accounting for
+// both admitted lanes and in-flight preflight reads without mutating pool state.
+func (p *WorkerPool) CanReservePRWithPending(pending [][]string, endpoints ...string) bool {
+	if p == nil {
+		return true
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.canReserveModelPRLocked(endpoints, nil, pending)
+}
+
+// CanPrepareWorkers checks only per-model worker capacity (max_concurrency).
+func (p *WorkerPool) CanPrepareWorkers(urgent bool, endpoints ...string) bool {
 	if p == nil {
 		return true
 	}
@@ -545,12 +733,14 @@ func (p *WorkerPool) priorityCapacityLocked(grant *slotRequest) (capacity priori
 	// extra ready PR cannot use a slot that belongs to a refresh, even
 	// when that PR's model becomes available before the actor can rescan.
 	limit, offset := min(free, q.Limit), 0
+	var assignedPR [][]string
 	cover := func(group [][]string, slots int) int {
 		for i, endpoints := range group {
 			if slots <= 0 || len(capacity.pending) >= limit {
 				break
 			}
-			if match(p.normalizedBucketsLocked(endpoints)) {
+			if p.canReserveModelPRLocked(endpoints, nil, assignedPR) && match(p.normalizedBucketsLocked(endpoints)) {
+				assignedPR = append(assignedPR, endpoints)
 				capacity.pending = append(capacity.pending, offset+i)
 				slots--
 			}
@@ -953,7 +1143,7 @@ func (p *WorkerPool) EndpointCapacities(endpoints []string) (globalWorkerInUse, 
 		byEndpoint[i] = EndpointCapacity{
 			Canonical:      bucket,
 			PRInUse:        prCount[bucket],
-			PRLimit:        0,
+			PRLimit:        p.modelPRLimitLocked(bucket),
 			WorkerInUse:    p.inUse[bucket],
 			WorkerReserved: reservedCount[bucket],
 			WorkerLimit:    p.modelLimitLocked(bucket),

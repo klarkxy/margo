@@ -71,6 +71,7 @@ func (e *Engine) reloadConfig() {
 		func(endpoint string) string { return store.CanonicalModelEndpoint(cfg, endpoint) },
 		func(endpoint string) int { return store.ModelConcurrency(cfg, endpoint) },
 	)
+	e.pool.SetPRLimitPolicy(func(endpoint string) int { return store.ModelPRConcurrency(cfg, endpoint) })
 	e.pool.SetDefaultBuckets(store.DefaultWorkerBuckets(cfg))
 	if e.onPriority != nil {
 		e.onPriority(cfg)
@@ -489,6 +490,7 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 			(preparing < workerSlots || len(e.preparingPriority) < expressConcurrency)
 		var priorityReads, prepared []*prState
 		var pick *prState
+		inFlightPrep := e.preparingEndpoints()
 		for _, k := range keys {
 			pr := e.prs[k]
 			if !pr.ready || pr.running != nil || pr.publishing || e.replies.isWriting(k.FullName()) || skipped[k] {
@@ -498,6 +500,7 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 			if target.ResolveError != "" {
 				continue
 			}
+			endpoints := e.admissionEndpointsForTarget(target, now)
 			prio := e.isPriorityPR(pr)
 			needsRead := preflight && pr.preparedDetail() == nil
 			if prio {
@@ -505,7 +508,7 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 					continue
 				}
 				if needsRead {
-					if canPreparePriority && e.preparingPriority[k] == nil {
+					if canPreparePriority && e.preparingPriority[k] == nil && e.pool.CanReservePRWithPending(inFlightPrep, endpoints...) {
 						priorityReads = append(priorityReads, pr)
 					}
 					continue
@@ -530,7 +533,10 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 			if e.breakerProbeBlocksTarget(target, now) {
 				continue
 			}
-			if !e.pool.CanPrepare(false, e.admissionEndpointsForTarget(target, now)...) {
+			if needsRead && !e.pool.CanReservePRWithPending(inFlightPrep, endpoints...) {
+				continue
+			}
+			if !e.pool.CanPrepare(false, endpoints...) {
 				continue
 			}
 			if pick == nil || e.beforeCandidate(pr, pick) {
@@ -659,9 +665,11 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 						e.preparingPriority = make(map[state.PRKey]*detailRead)
 					}
 					decision := pick.decision
-					e.preparingPriority[pick.key] = e.readDetail(pick, client, false, &decision)
+					r := e.readDetail(pick, client, false, &decision)
+					r.endpoints = e.admissionEndpointsForPR(pick)
+					e.preparingPriority[pick.key] = r
 					if pick.preflight != nil {
-						e.protectPriorityRefresh(pick.key, e.preparingPriority[pick.key])
+						e.protectPriorityRefresh(pick.key, r)
 					}
 					pick.ready = false
 					continue
@@ -679,7 +687,9 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 					}
 					e.markBatchStart(now)
 				}
-				e.preparing[repo] = e.readDetail(pick, client, false, &decision)
+				r := e.readDetail(pick, client, false, &decision)
+				r.endpoints = e.admissionEndpointsForPR(pick)
+				e.preparing[repo] = r
 				pick.ready = false
 				e.lastRepo = repo
 				continue
@@ -717,6 +727,9 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 			continue
 		}
 		e.lastRepo = repo
+		if modelKey := e.modelFairnessKey(pick, now); modelKey != "" {
+			e.lastModel = modelKey
+		}
 		if d.Trigger == policy.TriggerBatchRetry {
 			watchStarted = true
 		}

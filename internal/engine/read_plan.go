@@ -203,6 +203,7 @@ type detailRead struct {
 	batch        bool
 	priority     bool
 	refreshing   bool
+	endpoints    []string
 	updatedTitle string
 	waiters      []context.Context
 	stops        []func() bool

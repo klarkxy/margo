@@ -346,6 +346,7 @@ type Engine struct {
 	preparing         map[string]*detailRead
 	preparingPriority map[state.PRKey]*detailRead
 	lastRepo          string
+	lastModel         string
 	preferFresh       bool
 	scopeRevision     uint64
 	draftMetaRev      atomic.Uint64

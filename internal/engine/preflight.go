@@ -105,10 +105,40 @@ func (pr *prState) preparedDetail() *gh.PR {
 	return pr.preflight.detail
 }
 
+func (e *Engine) preparingEndpoints() [][]string {
+	if len(e.preparing) == 0 && len(e.preparingPriority) == 0 {
+		return nil
+	}
+	out := make([][]string, 0, len(e.preparing)+len(e.preparingPriority))
+	for _, r := range e.preparing {
+		if r != nil && !r.canceled && len(r.endpoints) > 0 {
+			out = append(out, r.endpoints)
+		}
+	}
+	for _, r := range e.preparingPriority {
+		if r != nil && !r.canceled && len(r.endpoints) > 0 {
+			out = append(out, r.endpoints)
+		}
+	}
+	return out
+}
+
+func (e *Engine) modelFairnessKey(pr *prState, now time.Time) string {
+	eps := e.admissionEndpointsForTarget(e.resolveTargetForPR(pr), now)
+	if len(eps) == 0 {
+		return ""
+	}
+	if len(eps) == 1 {
+		return eps[0]
+	}
+	return strings.Join(eps, ",")
+}
+
 // Consume completed reads before allocating their vacancies to new preflights
 // so a transitioning preflight slot cannot be double-allocated beyond
 // concurrency + expressConcurrency. Within each group keep direct local manual
-// requests first in FIFO order, and rotate background work across repositories.
+// requests first in FIFO order, rotate background work fairly across canonical
+// models, and within each model rotate across repositories.
 func (e *Engine) beforeCandidate(a, b *prState) bool {
 	if (a.preparedDetail() != nil) != (b.preparedDetail() != nil) {
 		return a.preparedDetail() != nil
@@ -119,6 +149,14 @@ func (e *Engine) beforeCandidate(a, b *prState) bool {
 	}
 	if xa == 0 {
 		return e.comparePriority(a, b) < 0
+	}
+	now := e.clock.Now()
+	ma, mb := e.modelFairnessKey(a, now), e.modelFairnessKey(b, now)
+	if ma != mb {
+		if (ma > e.lastModel) != (mb > e.lastModel) {
+			return ma > e.lastModel
+		}
+		return ma < mb
 	}
 	x, y := a.key.FullName(), b.key.FullName()
 	if x == y {

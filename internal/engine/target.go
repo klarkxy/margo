@@ -165,10 +165,11 @@ func (e *Engine) dispatchRechecks(keys []state.PRKey, now time.Time) {
 					continue
 				}
 			}
-			if e.breakerProbeBlocksPR(pr, now) {
+			target := e.resolveTargetForPR(pr)
+			if target.ResolveError != "" || e.breakerProbeBlocksTarget(target, now) {
 				break
 			}
-			lane := e.pool.TryReserveLane(e.admissionEndpointsForPR(pr)...)
+			lane := e.pool.TryReserveLane(e.admissionEndpointsForTarget(target, now)...)
 			if lane == nil {
 				break
 			}

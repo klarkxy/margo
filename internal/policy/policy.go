@@ -99,6 +99,7 @@ const (
 	ErrClassTooLarge              ErrorClass = "too_large"
 	ErrClassCanceled              ErrorClass = "canceled"
 	ErrClassHandoff               ErrorClass = "handoff"
+	ErrClassModelCapacity         ErrorClass = "model_capacity"
 	ErrClassInternal              ErrorClass = "internal"
 )
 
@@ -949,6 +950,9 @@ func ClassifyError(err error) ErrorClass {
 	}
 	if errors.Is(err, review.ErrEndpointProbeBlocked) {
 		return ErrClassIncompleteRetry
+	}
+	if errors.Is(err, review.ErrModelCapacity) {
+		return ErrClassModelCapacity
 	}
 	if errors.Is(err, runner.ErrRefused) || errors.Is(err, runner.ErrUsage) {
 		return ErrClassRefused

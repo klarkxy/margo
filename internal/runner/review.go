@@ -153,6 +153,7 @@ func executeReviewPasses(ctx context.Context, cfg store.Config, opts ReviewOptio
 			canonical,
 			func(endpoint string) int { return store.ModelConcurrency(cfg, endpoint) },
 		)
+		pool.SetPRLimitPolicy(func(endpoint string) int { return store.ModelPRConcurrency(cfg, endpoint) })
 	}
 	roundRobin := poolCfg != nil && poolCfg.EffectiveStrategy() == store.PoolStrategyRoundRobin
 	overflowEnabled := poolCfg != nil && poolCfg.Overflow
@@ -218,10 +219,17 @@ func executeReviewPasses(ctx context.Context, cfg store.Config, opts ReviewOptio
 	// home. Only round-robin pools allow capacity to change that order.
 	// When a probe gate is active, home binding atomically checks and claims
 	// any half-open probe lease scoped strictly to the bound endpoint.
-	bindHome := func(i int, preAdmitted string) bool {
+	bindHome := func(i int, preAdmitted string) error {
 		tail := candidates[i:]
 		if len(tail) == 0 {
-			return false
+			return review.ErrModelCapacity
+		}
+		promote := func(home string) {
+			if j := slices.Index(tail, home); j > 0 {
+				// Leave the other members in order for overflow and failover.
+				copy(tail[1:j+1], tail[:j])
+				tail[0] = home
+			}
 		}
 		if probeGate == nil {
 			choices := tail[:1]
@@ -235,82 +243,98 @@ func executeReviewPasses(ctx context.Context, cfg store.Config, opts ReviewOptio
 					choices = tail
 				}
 			}
-			home := pool.BindLaneEndpoint(ctx, choices)
-			if j := slices.Index(tail, home); j > 0 {
-				// Leave the other members in order for overflow and failover.
-				copy(tail[1:j+1], tail[:j])
-				tail[0] = home
+			home, berr := pool.TryBindLaneEndpoint(ctx, choices)
+			if berr != nil {
+				return berr
 			}
-			return true
+			promote(home)
+			return nil
 		}
 
 		available := slices.DeleteFunc(slices.Clone(tail), func(ep string) bool { return !healthy(ep) })
+		capacityBlocked := false
 		if roundRobin && len(available) > 1 {
 			remaining := slices.Clone(available)
 			for len(remaining) > 0 {
-				home := pool.BindLaneEndpoint(ctx, remaining)
+				home, berr := pool.TryBindLaneEndpoint(ctx, remaining)
+				if berr != nil {
+					if errors.Is(berr, review.ErrModelCapacity) {
+						capacityBlocked = true
+						break
+					}
+					return berr
+				}
 				if home == preAdmitted {
 					probeGate.ReleaseOthers(home)
-					if j := slices.Index(tail, home); j > 0 {
-						copy(tail[1:j+1], tail[:j])
-						tail[0] = home
-					}
-					return true
+					promote(home)
+					return nil
 				}
 				if adm := probeGate.Admit(home); adm.Allowed {
 					probeGate.ReleaseOthers(home)
-					if j := slices.Index(tail, home); j > 0 {
-						copy(tail[1:j+1], tail[:j])
-						tail[0] = home
-					}
-					return true
+					promote(home)
+					return nil
 				}
 				remaining = slices.DeleteFunc(remaining, func(ep string) bool { return ep == home })
 			}
 		} else if preAdmitted != "" {
-			probeGate.ReleaseOthers(preAdmitted)
-			if j := slices.Index(tail, preAdmitted); j > 0 {
-				copy(tail[1:j+1], tail[:j])
-				tail[0] = preAdmitted
+			if _, berr := pool.TryBindLaneEndpoint(ctx, []string{preAdmitted}); berr == nil {
+				probeGate.ReleaseOthers(preAdmitted)
+				promote(preAdmitted)
+				return nil
+			} else if !errors.Is(berr, review.ErrModelCapacity) {
+				probeGate.Release(preAdmitted)
+				return berr
+			} else {
+				probeGate.Release(preAdmitted)
+				capacityBlocked = true
 			}
-			pool.BindLaneEndpoint(ctx, tail[:1])
-			return true
 		} else {
 			for _, ep := range available {
 				if adm := probeGate.Admit(ep); adm.Allowed {
-					probeGate.ReleaseOthers(ep)
-					if j := slices.Index(tail, ep); j > 0 {
-						copy(tail[1:j+1], tail[:j])
-						tail[0] = ep
+					if _, berr := pool.TryBindLaneEndpoint(ctx, []string{ep}); berr == nil {
+						probeGate.ReleaseOthers(ep)
+						promote(ep)
+						return nil
+					} else if !errors.Is(berr, review.ErrModelCapacity) {
+						probeGate.Release(ep)
+						return berr
+					} else {
+						probeGate.Release(ep)
+						capacityBlocked = true
 					}
-					pool.BindLaneEndpoint(ctx, tail[:1])
-					return true
 				}
 			}
 		}
-		if preAdmitted != "" {
-			probeGate.ReleaseOthers(preAdmitted)
-			if j := slices.Index(tail, preAdmitted); j > 0 {
-				copy(tail[1:j+1], tail[:j])
-				tail[0] = preAdmitted
+		if preAdmitted != "" && !capacityBlocked {
+			if _, berr := pool.TryBindLaneEndpoint(ctx, []string{preAdmitted}); berr == nil {
+				probeGate.ReleaseOthers(preAdmitted)
+				promote(preAdmitted)
+				return nil
+			} else if !errors.Is(berr, review.ErrModelCapacity) {
+				probeGate.Release(preAdmitted)
+				return berr
+			} else {
+				probeGate.Release(preAdmitted)
+				capacityBlocked = true
 			}
-			pool.BindLaneEndpoint(ctx, tail[:1])
-			return true
 		}
-		if i == 0 && opts.Priority {
+		if i == 0 && opts.Priority && !capacityBlocked {
 			choices := tail[:1]
 			if roundRobin && len(tail) > 1 {
 				choices = tail
 			}
-			home := pool.BindLaneEndpoint(ctx, choices)
-			probeGate.ReleaseOthers("")
-			if j := slices.Index(tail, home); j > 0 {
-				copy(tail[1:j+1], tail[:j])
-				tail[0] = home
+			home, berr := pool.TryBindLaneEndpoint(ctx, choices)
+			if berr != nil {
+				return berr
 			}
-			return true
+			probeGate.ReleaseOthers("")
+			promote(home)
+			return nil
 		}
-		return false
+		if capacityBlocked {
+			return review.ErrModelCapacity
+		}
+		return review.ErrEndpointProbeBlocked
 	}
 	nextHealthyCandidate := func(after int) int {
 		for j := after + 1; j < len(candidates); j++ {
@@ -334,8 +358,10 @@ func executeReviewPasses(ctx context.Context, cfg store.Config, opts ReviewOptio
 		jobWindow = func() time.Duration { return serviceReviewWindow(deadline) }
 	}
 
-	if len(candidates) > 0 && !bindHome(0, "") {
-		return review.Result{}, review.ErrEndpointProbeBlocked
+	if len(candidates) > 0 {
+		if berr := bindHome(0, ""); berr != nil {
+			return review.Result{}, berr
+		}
 	}
 	for i := 0; i < len(candidates); i++ {
 		candidate := candidates[i]
@@ -358,7 +384,13 @@ func executeReviewPasses(ctx context.Context, cfg store.Config, opts ReviewOptio
 					if opts.OnFailover != nil {
 						opts.OnFailover(candidate, err)
 					}
-					bindHome(nextIdx, admitted)
+					if berr := bindHome(nextIdx, admitted); berr != nil {
+						res := review.Result{Model: candidate, ModelSource: activeSource, Usage: cumulativeUsage, ActiveTime: activeTime}
+						if opts.shareTimeout {
+							res.ActiveTimeRemaining = passTimeout
+						}
+						return res, berr
+					}
 					fmt.Fprintf(stderr, "warning: pool @%s member %s unavailable (%s); failing over to %s\n",
 						poolKey, candidate, llm.SanitizeErrorText(err.Error()), candidates[nextIdx])
 					i = nextIdx - 1
@@ -534,7 +566,9 @@ func executeReviewPasses(ctx context.Context, cfg store.Config, opts ReviewOptio
 								opts.OnFailover(candidate, homeCause)
 							}
 						}
-						bindHome(nextIdx, admitted)
+						if berr := bindHome(nextIdx, admitted); berr != nil {
+							return res, berr
+						}
 						fmt.Fprintf(stderr, "warning: pool @%s member %s failed (%s); failing over to %s\n",
 							poolKey, candidate, llm.SanitizeErrorText(err.Error()), candidates[nextIdx])
 						i = nextIdx - 1

@@ -359,12 +359,13 @@ type LabelsConfig struct {
 }
 
 type ModelSettings struct {
-	Protocol       string `json:"protocol,omitempty"`
-	Effort         string `json:"effort,omitempty"`
-	IdleTimeout    string `json:"idle_timeout,omitempty"`
-	MaxConcurrency int    `json:"max_concurrency,omitempty"`
-	ContextWindow  int    `json:"context_window,omitempty"`
-	MaxOutput      int    `json:"max_output,omitempty"`
+	Protocol         string `json:"protocol,omitempty"`
+	Effort           string `json:"effort,omitempty"`
+	IdleTimeout      string `json:"idle_timeout,omitempty"`
+	MaxPRConcurrency int    `json:"max_pr_concurrency,omitempty"`
+	MaxConcurrency   int    `json:"max_concurrency,omitempty"`
+	ContextWindow    int    `json:"context_window,omitempty"`
+	MaxOutput        int    `json:"max_output,omitempty"`
 }
 
 const DefaultWorkerConcurrency = 8
@@ -1504,6 +1505,9 @@ func validateConfig(cfg Config) error {
 		if _, err := parseRunDuration(settings.IdleTimeout, fmt.Sprintf("models[%q].idle_timeout", model)); err != nil {
 			return err
 		}
+		if settings.MaxPRConcurrency < 0 {
+			return fmt.Errorf("models[%q]: max_pr_concurrency must not be negative", model)
+		}
 		if settings.MaxConcurrency < 0 {
 			return fmt.Errorf("models[%q]: max_concurrency must not be negative", model)
 		}
@@ -1513,8 +1517,8 @@ func validateConfig(cfg Config) error {
 		if settings.MaxOutput < 0 {
 			return fmt.Errorf("models[%q]: max_output must not be negative", model)
 		}
-		if IsPoolSyntax(model) && (settings.Protocol != "" || settings.MaxConcurrency != 0 || settings.ContextWindow != 0 || settings.MaxOutput != 0) {
-			return fmt.Errorf("models[%q]: protocol, max_concurrency, context_window, and max_output apply to concrete models, not @pool references", model)
+		if IsPoolSyntax(model) && (settings.Protocol != "" || settings.MaxPRConcurrency != 0 || settings.MaxConcurrency != 0 || settings.ContextWindow != 0 || settings.MaxOutput != 0) {
+			return fmt.Errorf("models[%q]: protocol, max_pr_concurrency, max_concurrency, context_window, and max_output apply to concrete models, not @pool references", model)
 		}
 	}
 	if cfg.Timeout != "" {

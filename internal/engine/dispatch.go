@@ -555,8 +555,12 @@ func (e *Engine) evaluateDispatch(pr *prState, now time.Time, cache *dispatchSna
 		if !prio && len(target.Candidates) > 0 && allBlockedByProbe && anyProbing {
 			reasons = append(reasons, WaitReasonModelProbe)
 		}
-		if len(endpoints) > 0 && !e.pool.CanPrepare(prio, endpoints...) {
-			reasons = append(reasons, WaitReasonModelWorkerCapacity)
+		if len(endpoints) > 0 {
+			if !e.pool.CanPreparePR(endpoints...) || !e.pool.CanReservePRWithPending(e.preparingEndpoints(), endpoints...) {
+				reasons = append(reasons, WaitReasonModelPRCapacity)
+			} else if !e.pool.CanPrepareWorkers(prio, endpoints...) {
+				reasons = append(reasons, WaitReasonModelWorkerCapacity)
+			}
 		}
 		if prio && !canRunPriority || !prio && !canRunNormal {
 			reasons = append(reasons, WaitReasonGlobalPRCapacity)

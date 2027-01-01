@@ -69,14 +69,14 @@ func pendingReviewPolicy(cfg store.Config) store.Config {
 	bareNonTuning := make(map[string]bool)
 	for k, m := range models {
 		m.Effort, m.IdleTimeout = "", ""
-		m.MaxConcurrency, m.ContextWindow, m.MaxOutput = 0, 0, 0
+		m.MaxPRConcurrency, m.MaxConcurrency, m.ContextWindow, m.MaxOutput = 0, 0, 0, 0
 		if m != (store.ModelSettings{}) {
 			bareNonTuning[k] = true
 		}
 	}
 	for k, m := range models {
 		m.Effort, m.IdleTimeout = "", ""
-		m.MaxConcurrency, m.ContextWindow, m.MaxOutput = 0, 0, 0
+		m.MaxPRConcurrency, m.MaxConcurrency, m.ContextWindow, m.MaxOutput = 0, 0, 0, 0
 		shadows := false
 		if m == (store.ModelSettings{}) {
 			// A full selection entry in models takes precedence over a bare

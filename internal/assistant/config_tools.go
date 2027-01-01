@@ -570,11 +570,12 @@ func (s *toolSession) toolManageModels(ctx context.Context, msgID, toolID string
 		} `json:"upsert_pool"`
 		DeletePool          string `json:"delete_pool"`
 		UpsertModelSettings *struct {
-			Model          string  `json:"model"`
-			MaxConcurrency *int    `json:"max_concurrency"`
-			Effort         *string `json:"effort"`
-			IdleTimeout    *string `json:"idle_timeout"`
-			Protocol       *string `json:"protocol"`
+			Model            string  `json:"model"`
+			MaxPRConcurrency *int    `json:"max_pr_concurrency"`
+			MaxConcurrency   *int    `json:"max_concurrency"`
+			Effort           *string `json:"effort"`
+			IdleTimeout      *string `json:"idle_timeout"`
+			Protocol         *string `json:"protocol"`
 		} `json:"upsert_model_settings"`
 		RemoveModelSettings string `json:"remove_model_settings"`
 	}
@@ -633,9 +634,12 @@ func (s *toolSession) toolManageModels(ctx context.Context, msgID, toolID string
 		if m == "" || store.IsPoolSyntax(m) {
 			return errOutcome(fmt.Errorf("invalid model reference %q", p.Model))
 		}
-		hasEdits := p.MaxConcurrency != nil || p.Effort != nil || p.IdleTimeout != nil || p.Protocol != nil
+		hasEdits := p.MaxPRConcurrency != nil || p.MaxConcurrency != nil || p.Effort != nil || p.IdleTimeout != nil || p.Protocol != nil
 		base := next.Models[m]
 		settings := base
+		if p.MaxPRConcurrency != nil {
+			settings.MaxPRConcurrency = *p.MaxPRConcurrency
+		}
 		if p.MaxConcurrency != nil {
 			settings.MaxConcurrency = *p.MaxConcurrency
 		}
@@ -651,6 +655,11 @@ func (s *toolSession) toolManageModels(ctx context.Context, msgID, toolID string
 		}
 		if remove != "" {
 			delete(next.Models, remove)
+		}
+		if p.MaxPRConcurrency != nil && *p.MaxPRConcurrency == 0 {
+			if limit, source := store.ModelPRConcurrencyFallback(next, m); limit > 0 {
+				return errOutcome(fmt.Errorf("cannot clear max_pr_concurrency for %q: models[%q] would still limit it to %d; changing that key may affect other models", m, source, limit))
+			}
 		}
 		if p.MaxConcurrency != nil && *p.MaxConcurrency == 0 {
 			// For qualified/escaped selections, block clearing when another active
