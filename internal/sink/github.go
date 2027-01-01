@@ -1038,7 +1038,7 @@ func renderFinding(f finding.Finding, labels reportLabels, blobBase string, with
 	// Historical drafts can contain a proposed fix. Only publish the
 	// observation, reproduction and supporting evidence.
 	if example := strings.TrimSpace(f.Example); example != "" && example != strings.TrimSpace(f.Scenario) {
-		fmt.Fprintf(&b, "\n**%s** %s\n", labels.reproduction, example)
+		fmt.Fprintf(&b, "\n%s\n", reviewDetails(labels.reproduction, example))
 	}
 	if len(f.Evidence) == 0 {
 		return strings.TrimSpace(b.String())
@@ -1292,6 +1292,9 @@ func reviewSummaryLine(d store.Draft, posted []finding.Finding, inlineCount, res
 	if resolvedCount > 0 {
 		details = append(details, fmt.Sprintf(labels.resolvedCount, resolvedCount))
 	}
+	if len(posted) == 0 && pending == 0 {
+		return strings.Join(details, labels.detailSep)
+	}
 	if len(details) == 0 {
 		return headline
 	}
@@ -1343,18 +1346,40 @@ func recheckHistory(d store.Draft, commentIDs map[string]int64, labels reportLab
 		if inline := resolvedCount - len(resolved); inline > 0 {
 			title += fmt.Sprintf(ReportLanguage(d.Language).Text(" · %d more in threads", " · 另有 %d 条见行内讨论", " · ほか %d 件はスレッド内"), inline)
 		}
-		sections = append(sections, "#### "+title+"\n\n"+strings.Join(resolved, "\n"))
+		sections = append(sections, reviewDetails(title, strings.Join(resolved, "\n")))
 	}
 	if len(rebutted) > 0 {
-		sections = append(sections, fmt.Sprintf("#### %s (%d)\n\n%s", labels.rebutted, len(rebutted), strings.Join(rebutted, "\n")))
+		sections = append(sections, reviewDetails(fmt.Sprintf("%s (%d)", labels.rebutted, len(rebutted)), strings.Join(rebutted, "\n")))
 	}
 	return sections
 }
 
-func reviewContext(l ReportLanguage, labels reportLabels, summary string, history []string) string {
-	details := append([]string{summary}, history...)
-	details = append(details, "> "+labels.disclaimer)
-	return reviewDetails(l.Text("Review details", "审查详情", "レビューの詳細"), strings.Join(details, "\n\n"))
+// The assessment prompt puts scope first, followed by verification and limits.
+// Keep older single-paragraph assessments intact.
+func reviewOverview(l ReportLanguage, summary string) string {
+	lead, rest, _ := strings.Cut(summary, "\n")
+	if strings.HasPrefix(lead, "- ") {
+		plain := strings.TrimPrefix(lead, "- ")
+		lower := strings.ToLower(plain)
+		if !strings.HasPrefix(lower, "review:") && !strings.HasPrefix(lower, "reviewer:") {
+			lead = plain
+		}
+	}
+	if rest = strings.TrimSpace(rest); rest != "" {
+		return lead + "\n\n**" + l.Text("Review summary", "审查摘要", "レビュー概要") + "**\n\n" + rest
+	}
+	return lead
+}
+
+// Folded findings are already sorted by descending severity. Keep blockers
+// visible even when the repository disables inline comments.
+func visibleBlockers(findings []finding.Finding) int {
+	for i, f := range findings {
+		if f.Severity.Rank() < finding.SeverityError.Rank() {
+			return i
+		}
+	}
+	return len(findings)
 }
 
 func reviewDetails(title, content string) string {
@@ -1471,25 +1496,9 @@ func buildGitHubReview(d store.Draft, drop map[string]bool, commentIDs map[strin
 	// Keep the localized heading independent from the automation verdict.
 	incomplete := reviewHasGaps(d)
 	display := mergeRecommendation(language, verdict, len(posted) > 0, incomplete)
-	var headline []string
-	if len(posted) > 0 {
-		format := labels.findingPlural
-		if len(posted) == 1 {
-			format = labels.findingSingular
-		}
-		headline = append(headline, fmt.Sprintf(format, len(posted)))
-	}
-	if pending > 0 {
-		headline = append(headline, fmt.Sprintf(language.Text("%d pending", "%d 条待处理", "要対応 %d 件"), pending))
-	}
-	if resolvedCount > 0 {
-		headline = append(headline, fmt.Sprintf(labels.resolvedCount, resolvedCount))
-	}
 	// Label workflows strip HTML comments before reading the first two lines.
 	header := fmt.Sprintf("Review: %s\n%s\n<!-- margo %s -->\n\n## %s", verdict, reviewer, headMetadata(d.HeadSHA), display)
-	if len(headline) > 0 {
-		header += "\n\n" + strings.Join(headline, " · ")
-	}
+	header += "\n\n> [!NOTE]\n> " + labels.disclaimer
 	sections := []string{header}
 	if verdict != VerdictApproved && incomplete {
 		sections = append(sections, language.Text("Review incomplete. Some changes or previous findings remain unverified.", "审查未完成，部分改动或历史意见尚未核实。", "レビュー未完了。一部の変更または過去の指摘は未確認です。"))
@@ -1503,10 +1512,17 @@ func buildGitHubReview(d store.Draft, drop map[string]bool, commentIDs map[strin
 			assessmentDirection = rest
 		}
 	}
+	actions := sections[1:]
+	overview := reviewOverview(language, assessmentSummary)
+	if overview != "" {
+		sections = append(sections, overview)
+	}
+	if summary != "" {
+		sections = append(sections, summary)
+	}
 	if blockers != "" {
 		sections = append(sections, blockers)
 	}
-	beforeFindings := len(sections)
 	if len(nonInline) > 0 {
 		parts := make([]string, 0, len(nonInline))
 		for _, f := range nonInline {
@@ -1523,24 +1539,23 @@ func buildGitHubReview(d store.Draft, drop map[string]bool, commentIDs map[strin
 		for _, f := range folded {
 			parts = append(parts, renderFinding(f, labels, blobBase, true))
 		}
-		sections = append(sections, reviewDetails(fmt.Sprintf(title, len(folded)), strings.Join(parts, "\n\n---\n\n")))
+		n := visibleBlockers(folded)
+		if n > 0 {
+			sections = append(sections, strings.Join(parts[:n], "\n\n---\n\n"))
+		}
+		if n < len(parts) {
+			sections = append(sections, reviewDetails(fmt.Sprintf(title, len(parts)-n), strings.Join(parts[n:], "\n\n---\n\n")))
+		}
 	}
 	history := recheckHistory(d, commentIDs, labels, resolvedCount)
-	recheckSections := len(history)
-	if assessmentSummary != "" {
-		history = append(history, assessmentSummary)
-	}
+	background := ""
 	if assessmentDirection != "" {
-		history = append(history, "#### "+labels.directionAssessment+"\n\n"+assessmentDirection)
+		background = reviewDetails(labels.directionAssessment, assessmentDirection)
+		history = append(history, background)
 	}
-	context := reviewContext(language, labels, summary, history)
-	body = strings.Join(append(sections, context), "\n\n") + "\n"
+	body = strings.Join(append(sections, history...), "\n\n") + "\n"
 	if threshold == store.InlineMinSeverityNone && utf8.RuneCountInString(body) > summaryOnlyBudget {
-		actions := sections[1:beforeFindings]
-		if blockers != "" {
-			actions = actions[:len(actions)-1]
-		}
-		body = compactSummary(header, summary, folded, labels, language, blobBase, actions, history[recheckSections:], d, commentIDs, resolvedCount)
+		body = compactSummary(header, summary, folded, labels, language, blobBase, actions, overview, background, d, commentIDs, resolvedCount)
 	}
 	return body, items, posted, skipped
 }

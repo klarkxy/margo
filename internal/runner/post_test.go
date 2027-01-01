@@ -730,7 +730,7 @@ func testPostRebuttedFindingRecordsExplainedApprovalBody(t *testing.T, lf ledger
 	if err := json.Unmarshal(ts.requestPayload(), &payload); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"Review: approved", "#### Verified rebuttals (", f.Title, note} {
+	for _, want := range []string{"Review: approved", "<summary>Verified rebuttals (", f.Title, note} {
 		if !strings.Contains(payload.Body, want) {
 			t.Errorf("review body missing %q:\n%s", want, payload.Body)
 		}
@@ -918,7 +918,7 @@ func testPostResolvedWithoutCommentIDGoesInBodyBody(t *testing.T, lf ledgerFacto
 	if err := json.Unmarshal(ts.requestPayload(), &payload); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(payload.Body, "#### Resolved (") || !strings.Contains(payload.Body, "old title") {
+	if !strings.Contains(payload.Body, "<summary>Resolved (") || !strings.Contains(payload.Body, "old title") {
 		t.Fatalf("resolved missing from body:\n%s", payload.Body)
 	}
 	ts.mu.Lock()
@@ -1246,7 +1246,7 @@ func testPostZeroFindingsPostsBodyOnlyApprovedReviewBody(t *testing.T, lf ledger
 	if len(payload.Comments) != 0 {
 		t.Fatalf("unexpected comments %#v", payload.Comments)
 	}
-	for _, part := range []string{"Review: approved", "Reviewer: [Margo](https://github.com/klarkxy/margo) (model) @ `aaaaaaa`", "0 findings"} {
+	for _, part := range []string{"Review: approved", "Reviewer: [Margo](https://github.com/klarkxy/margo) (model) @ `aaaaaaa`", "> [!NOTE]"} {
 		if !strings.Contains(payload.Body, part) {
 			t.Fatalf("body missing %q:\n%s", part, payload.Body)
 		}

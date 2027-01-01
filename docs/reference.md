@@ -149,7 +149,7 @@ With a global limit of 100, an owner limit of 500 and a repository limit of 5000
 
 GitHub shows five headings for three automation verdicts. `approved` displays “Ready to merge” or “Ready to merge with non-blocking comments” when the review publishes findings. `needs-decision` displays “Needs confirmation before merging” or “Unable to assess yet” for incomplete reviews. `changes-requested` always displays “Changes needed before merging”, even when coverage is incomplete.
 
-The first two lines expose `Review:` and `Reviewer:` for automation. The localized recommendation follows. Each finding describes the trigger, actual behavior and available reproduction steps in its inline thread or the review body. Review details contain counts and resolution history. Resolutions in existing threads count toward the total.
+The first two lines expose `Review:` and `Reviewer:` for automation. The localized recommendation follows. Each finding describes the trigger, actual behavior and available reproduction steps in its inline thread or the review body. An always-visible AI notice follows the recommendation. The overview and severity counts stay visible. Reproduction steps and past resolutions expand separately. Resolutions in existing threads count toward the total.
 
 Set `inline_min_severity` to `none` to put all publishable findings, including critical ones, in a single review body per run. No inline threads are created for `/margo recheck`.
 

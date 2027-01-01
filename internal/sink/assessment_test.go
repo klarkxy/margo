@@ -16,18 +16,18 @@ func TestGitHubReviewRendersAssessmentAndIncrementalSinceAcrossLanguages(t *test
 	}{
 		{
 			lang:        "zh",
-			wantSince:   "**0 条意见**（增量复核自 `1234567`）",
-			wantHeading: "#### 方向评估",
+			wantSince:   "增量复核自 `1234567`",
+			wantHeading: "<summary>方向评估",
 		},
 		{
 			lang:        "en",
-			wantSince:   "**0 findings** (incremental since `1234567`)",
-			wantHeading: "#### Direction assessment",
+			wantSince:   "incremental since `1234567`",
+			wantHeading: "<summary>Direction assessment",
 		},
 		{
 			lang:        "ja",
-			wantSince:   "**0 件の指摘**（`1234567` からの差分）",
-			wantHeading: "#### 方向評価",
+			wantSince:   "`1234567` からの差分",
+			wantHeading: "<summary>方向評価",
 		},
 	}
 	for _, tc := range tests {
@@ -54,7 +54,7 @@ func TestGitHubReviewRendersAssessmentAndIncrementalSinceAcrossLanguages(t *test
 				"Review: approved",
 				tc.wantSince,
 				"Verified `internal/sink/github.go` rendering and `store.Draft` persistence.",
-				tc.wantHeading + "\n\nKeeping `Assessment` at full-view boundaries avoids extra serial model turns.",
+				tc.wantHeading + "</summary>\n\nKeeping `Assessment` at full-view boundaries avoids extra serial model turns.",
 			} {
 				if !strings.Contains(body, want) {
 					t.Errorf("%s body missing %q:\n%s", tc.lang, want, body)
