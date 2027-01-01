@@ -442,26 +442,6 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 	return out
 }
 
-// A missing primary is not evidence of rejection. Ordinary recovery can
-// expire an intent or finalize a partial batch when its resume gate refuses.
-// Neither transition is valid for an automatic receipt check.
-type receiptLedger struct{ runner.Ledger }
-
-func (receiptLedger) MarkPublishRejectedWithoutReview(id, token, publishID string) error {
-	return store.ErrPublishPending
-}
-
-func (receiptLedger) CancelPublish(id, token, publishID string) error {
-	return store.ErrPublishPending
-}
-
-func (l receiptLedger) FinishPublish(id, token string, record store.PostRecord, entries []store.PRFinding, keepIntent bool) error {
-	if record.Partial {
-		return store.ErrPublishPending
-	}
-	return l.Ledger.FinishPublish(id, token, record, entries, keepIntent)
-}
-
 func (p RunnerPublisher) reconcileReceipt(ctx context.Context, draftID, intentID string) error {
 	return p.reconcile(ctx, draftID, intentID, true)
 }
@@ -492,13 +472,13 @@ func (p RunnerPublisher) reconcile(ctx context.Context, draftID, intentID string
 	if ghClient != nil {
 		ctx = ghClient.BindPublication(ctx)
 	}
-	var ledger runner.Ledger = p.Book
+	reconcile := runner.Reconcile
 	if receiptOnly {
-		ledger = receiptLedger{ledger}
-		allow = nil // Never send a missing primary or resume a partial batch.
+		reconcile = runner.ReconcileReceipt
+		allow = nil
 	}
-	_, err = runner.Reconcile(ctx, runner.Deps{
-		Config: cfg, Ledger: ledger, GitHub: ghClient, NewGitHub: p.NewGitHub,
+	_, err = reconcile(ctx, runner.Deps{
+		Config: cfg, Ledger: p.Book, GitHub: ghClient, NewGitHub: p.NewGitHub,
 		SkipDraft: true, AllowAutoPost: allow,
 		CanWriteReview: p.CanWriteReview, WriteReviewAvailable: p.WriteReviewAvailable, Now: p.Now,
 	}, draftID, intentID)

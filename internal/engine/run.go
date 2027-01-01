@@ -375,7 +375,7 @@ func (e *Engine) queuePendingReconciles(receiptsOnly bool) {
 			continue
 		}
 		job := pendingReconcile{draftID: id, intentID: draft.PublishIntent.ID, repo: draft.Owner + "/" + draft.Repo}
-		if v := e.attempts[e.lastByDraft[id]]; v != nil && v.Publish != nil && v.Publish.Reconcile {
+		if v := e.attempts[e.lastByDraft[id]]; draft.Posted == nil && draft.Reply == nil && v != nil && v.Publish != nil && v.Publish.Reconcile {
 			job.receiptDelay = firstReceiptDelay
 		}
 		e.reconciles = append(e.reconciles, job)
@@ -437,12 +437,15 @@ func (e *Engine) reconcilePending(job pendingReconcile) {
 		}
 		callCtx, cancel := context.WithTimeout(gh.WithReadLimits(e.readContext(e.pubCtx), 2*time.Minute, e.clock.Now), 2*time.Minute)
 		var err error
-		if p, ok := e.publisher.(interface {
+		if job.receiptDelay == 0 {
+			err = e.publisher.Reconcile(callCtx, draftID, intentID)
+		} else if p, ok := e.publisher.(interface {
 			reconcileReceipt(context.Context, string, string) error
-		}); ok && job.receiptDelay > 0 {
+		}); ok {
 			err = p.reconcileReceipt(callCtx, draftID, intentID)
 		} else {
-			err = e.publisher.Reconcile(callCtx, draftID, intentID)
+			// Never fall back to a publisher that can resume writes.
+			err = store.ErrPublishPending
 		}
 		cancel()
 		lastErr = err
@@ -494,7 +497,9 @@ finish:
 		// worker released its claim. Check the book at actor delivery.
 		draft, loadErr := e.book.LoadDraft(draftID)
 		var held *heldRead
-		if !e.shutdown && !e.recoveryFailed && loadErr == nil && draft.PublishIntent != nil && draft.PublishIntent.ID == intentID &&
+		confirmed := loadErr == nil && draft.Posted != nil && draft.Posted.PublishID == intentID && !draft.Posted.Partial
+		receiptDone := confirmed && job.receiptDelay > 0 && lastErr == nil
+		if !e.shutdown && !e.recoveryFailed && loadErr == nil && !receiptDone && draft.PublishIntent != nil && draft.PublishIntent.ID == intentID &&
 			(errors.As(lastErr, &held) || !job.notBefore.IsZero() || job.receiptDelay > 0) {
 			if job.receiptDelay > 0 {
 				job.receiptDelay = min(2*job.receiptDelay, maxReceiptDelay)
@@ -510,10 +515,12 @@ finish:
 		}
 		if lastErr != nil {
 			e.logf("reconcile publish %s: %v", draftID, lastErr)
-		} else if loadErr == nil && draft.Status == store.DraftPosted && draft.PublishIntent == nil &&
-			draft.Posted != nil && draft.Posted.PublishID == intentID {
+		} else if receiptDone || (loadErr == nil && draft.Status == store.DraftPosted && draft.PublishIntent == nil &&
+			draft.Posted != nil && draft.Posted.PublishID == intentID) {
 			e.recordReconciledPublish(draftID, *draft.Posted)
-			e.enqueueAutoReplies(draftID)
+			if job.receiptDelay == 0 {
+				e.enqueueAutoReplies(draftID)
+			}
 		}
 		if e.shutdown {
 			return

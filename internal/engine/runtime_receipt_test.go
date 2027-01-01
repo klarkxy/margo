@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -16,7 +17,16 @@ import (
 )
 
 func TestRuntimeAutoPostReceipt(t *testing.T) {
+	for _, labels := range []bool{false, true} {
+		t.Run(fmt.Sprintf("labels=%t", labels), func(t *testing.T) { testRuntimeAutoPostReceipt(t, labels) })
+	}
+}
+
+func testRuntimeAutoPostReceipt(t *testing.T, labels bool) {
 	h := newHarness(t)
+	if labels {
+		h.cfg.Labels = store.LabelsConfig{Approved: "approved", NeedsDecision: "needs-decision"}
+	}
 	h.cfg.GitHub.User = "me"
 	h.cfg.Watch.AutoPost = true
 	h.cfg.Watch.Debounce = "1ms"
@@ -105,9 +115,18 @@ func TestRuntimeAutoPostReceipt(t *testing.T) {
 	before := lists.Load()
 	h.advance(time.Hour)
 	h.waitPubsIdle()
-	if lists.Load() != before || writes.Load() != 1 || len(h.book.PendingIntents()) != 0 {
+	// Only ordinary reconciliation may perform pending label writes.
+	wantPending := 0
+	if labels {
+		wantPending = 1
+	}
+	if lists.Load() != before || writes.Load() != 1 || len(h.book.PendingIntents()) != wantPending {
 		t.Fatalf("after completion: lists %d, writes %d", lists.Load(), writes.Load())
 	}
+}
+
+func (p *fakePublisher) reconcileReceipt(ctx context.Context, draftID, intentID string) error {
+	return p.Reconcile(ctx, draftID, intentID)
 }
 
 func TestRuntimeReceiptBackoffAndStop(t *testing.T) {
