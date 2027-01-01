@@ -108,6 +108,19 @@ func (e *Engine) publishSnapshot(readiness string) {
 	if len(e.deferred) > 0 && (previous == nil || previous.Me != snap.Me || prevReadiness != readiness) {
 		e.draftMetaRev.Add(1)
 	}
+	if previous != nil {
+		snap.metrics = previous.metrics
+	}
+	// API reporting uses wall time independently of the scheduler clock.
+	snap.PublishedAt = time.Now()
+	at := snap.PublishedAt
+	if m := snap.metrics; m == nil || e.metricsDirty || at.Before(m.at) || !at.Before(m.nextDay) {
+		_, nextDay := policy.DayWindow(at)
+		m := &statusMetrics{at: at, nextDay: nextDay}
+		m.summary = e.collectStatusSummary(at, &m.watchStarts)
+		snap.metrics = m
+		e.metricsDirty = false
+	}
 	e.snapshot.Store(snap)
 }
 
@@ -329,6 +342,7 @@ func (e *Engine) evictAttemptAt(pos int) {
 // indexStartedAttempt maintains the position of the newest occurrence so
 // history cursors keep their original newest-start-first meaning.
 func (e *Engine) indexStartedAttempt(view *AttemptView) {
+	e.metricsDirty = true
 	if e.attemptPositions == nil {
 		e.attemptPositions = make(map[string]int)
 	}
@@ -394,6 +408,7 @@ func (e *Engine) indexStartedAttempt(view *AttemptView) {
 // metric-time day buckets after any mutation to view.Outcome, view.FinishedAt,
 // or view.Publish. It is idempotent because it diffs against e.attemptMeta.
 func (e *Engine) syncAttemptIndex(view *AttemptView) {
+	e.metricsDirty = true
 	if view == nil {
 		return
 	}
@@ -550,7 +565,59 @@ func (e *Engine) attemptByID(id string) (AttemptView, bool) {
 	return view.displayAttempt(), true
 }
 
+// statusMetrics is immutable after publication. Only journal changes and day
+// boundaries require rebuilding the aggregates, not each progress update.
+type statusMetrics struct {
+	at, nextDay time.Time
+	summary     StatusSummary
+	watchStarts []time.Time
+}
+
+// StatusSummary returns read-only counters without entering the actor queue.
+// Rolling quotas must age even while the actor has stopped publishing.
+func (s *Snapshot) StatusSummary(now time.Time) StatusSummary {
+	m := s.metrics
+	if m == nil {
+		return StatusSummary{}
+	}
+	out := m.summary
+	out.OwnerDayTokenLimits = ownerLimits(s.config)
+	out.WatchHour, out.WatchDay = 0, 0
+	for _, start := range m.watchStarts {
+		age := now.Sub(start)
+		if age < time.Hour {
+			out.WatchHour++
+		}
+		if age < 24*time.Hour {
+			out.WatchDay++
+		}
+	}
+	if !now.Before(m.nextDay) {
+		out.DayTokens, out.RepoDayTokens, out.OwnerDayTokens = 0, nil, nil
+	}
+	return out
+}
+
+func ownerLimits(cfg store.Config) map[string]int64 {
+	var limits map[string]int64
+	for _, owner := range cfg.Owners {
+		if owner.TokensPerDay > 0 {
+			if limits == nil {
+				limits = make(map[string]int64)
+			}
+			limits[store.RepoKey(owner.Name)] = owner.TokensPerDay
+		}
+	}
+	return limits
+}
+
+func (e *Engine) EventBacklog() int { return len(e.events) }
+
 func (e *Engine) statusSummary(now time.Time) StatusSummary {
+	return e.collectStatusSummary(now, nil)
+}
+
+func (e *Engine) collectStatusSummary(now time.Time, starts *[]time.Time) StatusSummary {
 	counts := make(map[string]int, len(e.outcomeCounts))
 	maps.Copy(counts, e.outcomeCounts)
 	publish := make(map[string]int, len(e.publishCounts))
@@ -571,6 +638,9 @@ func (e *Engine) statusSummary(now time.Time) StatusSummary {
 				}
 				if age < 24*time.Hour {
 					watchDay++
+					if starts != nil {
+						*starts = append(*starts, view.StartedAt)
+					}
 				}
 			}
 		}
@@ -592,15 +662,8 @@ func (e *Engine) statusSummary(now time.Time) StatusSummary {
 	dayStart, nextDay := policy.DayWindow(now)
 	var dayTokens int64
 	var repoDayTokens map[string]int64
-	var ownerDayTokens, ownerDayTokenLimits map[string]int64
-	for _, owner := range e.cfg.Owners {
-		if owner.TokensPerDay > 0 {
-			if ownerDayTokenLimits == nil {
-				ownerDayTokenLimits = make(map[string]int64)
-			}
-			ownerDayTokenLimits[store.RepoKey(owner.Name)] = owner.TokensPerDay
-		}
-	}
+	var ownerDayTokens map[string]int64
+	ownerDayTokenLimits := ownerLimits(e.cfg)
 	if len(e.metricByDay) > 0 {
 		tokenStartDay := unixDay(dayStart)
 		tokenEndDay := unixDay(nextDay)

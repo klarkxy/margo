@@ -21,6 +21,47 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
+func TestStatusAndAlertsWhileActorBusy(t *testing.T) {
+	f := newAPIFixtureOpts(t, enginetest.Options{}, stubRepoInfo{})
+	f.harness.Barrier()
+	entered, release := make(chan struct{}), make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- f.harness.Engine.BeginHandoffIf(t.Context(), func() error {
+			close(entered)
+			select {
+			case <-release:
+			case <-time.After(5 * time.Second):
+				return fmt.Errorf("status read waited for the actor")
+			}
+			return context.Canceled // Reject the handoff without draining.
+		})
+	}()
+	defer close(release)
+	select {
+	case <-entered:
+	case err := <-done:
+		t.Fatalf("failed to occupy actor: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("actor did not start")
+	}
+	for _, path := range []string{"/api/status", "/api/alerts"} {
+		w := f.request(t, "GET", path, "Bearer "+f.token, f.addr, "")
+		var got Status
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &got) != nil {
+			t.Fatalf("%s: %d %s", path, w.Code, w.Body)
+		}
+		if path == "/api/status" && (got.SnapshotAt == nil || got.Attempts == nil) {
+			t.Fatalf("missing published status: %s", w.Body)
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("%s blocked: %v", path, err)
+		default:
+		}
+	}
+}
+
 func TestStatusEndpointByteEquivalentParity(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	dayStart, _ := policy.DayWindow(now)

@@ -17,7 +17,9 @@ func (a *App) MenuStatus() (string, string) {
 	s, lang := a.summary, a.lang
 	a.mu.Unlock()
 	key := "service.online"
-	if !s.online {
+	if s.reconnecting {
+		key = "service.reconnecting"
+	} else if !s.online {
 		key = "service.offline"
 	} else if s.paused {
 		key = "service.paused"

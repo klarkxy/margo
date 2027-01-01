@@ -31,6 +31,9 @@ func TestWorkbenchShots(t *testing.T) {
 		lang    string
 		prepare func(*App)
 	}{
+		{"status-timeout", PagePRs, "zh", func(a *App) {
+			a.snap = &Snapshot{Err: context.DeadlineExceeded, lastStatusAt: time.Now().Add(-time.Minute), accountPending: true}
+		}},
 		{"breaker", PagePRs, "zh", func(a *App) {
 			now := time.Now()
 			until := now.Add(5 * time.Minute)
