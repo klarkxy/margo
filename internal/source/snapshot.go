@@ -16,6 +16,7 @@ import (
 
 	"github.com/gofrs/flock"
 	"github.com/klarkxy/margo/internal/layerfs"
+	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -467,7 +468,7 @@ func (c *snapshotCache) save() error {
 	if closeErr != nil {
 		return closeErr
 	}
-	return os.Rename(tmp.Name(), c.indexPath)
+	return state.RenameFile(tmp.Name(), c.indexPath)
 }
 
 func (c *snapshotCache) exists(ctx context.Context, name string) (bool, error) {

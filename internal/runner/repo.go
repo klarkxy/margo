@@ -15,6 +15,7 @@ import (
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/gitx"
 	"github.com/klarkxy/margo/internal/perf"
+	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -213,7 +214,7 @@ func ensureCachedRepoClone(ctx context.Context, owner, repo string) (string, err
 		}
 		return "", cloneErr
 	}
-	if err := os.Rename(tmp, dir); err != nil {
+	if err := state.RenameFile(tmp, dir); err != nil {
 		_ = os.RemoveAll(tmp)
 		return "", err
 	}

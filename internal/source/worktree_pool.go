@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/gofrs/flock"
+	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -75,7 +76,7 @@ func (s poolSlot) save(path string) error {
 	if writeErr != nil {
 		return writeErr
 	}
-	return os.Rename(f.Name(), path+".json")
+	return state.RenameFile(f.Name(), path+".json")
 }
 
 // Validate both directions of the linked-worktree registration before

@@ -5,14 +5,17 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/klarkxy/margo/internal/state"
 )
+
+var renameFile = state.RenameFile
 
 const (
 	conversationFileName      = "assistant.json"
@@ -317,15 +320,7 @@ func writeAtomic(dir, name string, data []byte) error {
 		return err
 	}
 	target := filepath.Join(dir, name)
-	if err := os.Rename(tmpName, target); err != nil {
-		// Windows os.Rename may fail if target exists on some filesystems/locks; remove and retry.
-		if _, statErr := os.Stat(target); statErr == nil || !errors.Is(statErr, os.ErrNotExist) {
-			_ = os.Remove(target)
-			if err2 := os.Rename(tmpName, target); err2 == nil {
-				cleanup = false
-				return nil
-			}
-		}
+	if err := renameFile(tmpName, target); err != nil {
 		return err
 	}
 	cleanup = false

@@ -142,3 +142,50 @@ func TestLoadRejectsInconsistentDesktopApproval(t *testing.T) {
 		}
 	})
 }
+
+func TestWriteAtomicPreservesExistingOnRenameError(t *testing.T) {
+	dir := t.TempDir()
+	initial := []byte(`{"version":1,"session_id":"asst-keep","messages":[]}` + "\n")
+	if err := writeAtomic(dir, conversationFileName, initial); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(dir, conversationFileName)
+
+	origRename := renameFile
+	t.Cleanup(func() { renameFile = origRename })
+	wantErr := errors.New("simulated rename failure")
+	var called int
+	renameFile = func(src, dst string) error {
+		called++
+		if dst != target {
+			t.Errorf("rename dst = %q, want %q", dst, target)
+		}
+		if _, err := os.Stat(src); err != nil {
+			t.Errorf("temp file missing before rename: %v", err)
+		}
+		return wantErr
+	}
+
+	err := writeAtomic(dir, conversationFileName, []byte(`{"version":1,"session_id":"asst-new","messages":[]}`+"\n"))
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("writeAtomic err = %v, want %v", err, wantErr)
+	}
+	if called != 1 {
+		t.Fatalf("renameFile called %d times, want 1", called)
+	}
+
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("existing conversation file lost: %v", err)
+	}
+	if string(got) != string(initial) {
+		t.Fatalf("conversation file = %q, want %q", got, initial)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != conversationFileName {
+		t.Fatalf("unexpected files left in dir: %v", entries)
+	}
+}

@@ -678,6 +678,29 @@ func TestRenameFile(t *testing.T) {
 	}
 }
 
+func TestRenameFileDirectory(t *testing.T) {
+	dir := t.TempDir()
+	srcDir := filepath.Join(dir, "clone-tmp")
+	dstDir := filepath.Join(dir, "repo")
+	nested := filepath.Join(srcDir, "sub", "file.txt")
+	if err := os.MkdirAll(filepath.Dir(nested), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(nested, []byte("cloned"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := RenameFile(srcDir, dstDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(srcDir); !os.IsNotExist(err) {
+		t.Fatalf("srcDir still exists: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(dstDir, "sub", "file.txt"))
+	if err != nil || string(data) != "cloned" {
+		t.Fatalf("dstDir nested file = %q, %v", data, err)
+	}
+}
+
 func TestConcurrentSaveAndAppend(t *testing.T) {
 	s := openTestStore(t)
 	at := time.Date(2024, 1, 15, 10, 0, 0, 0, time.UTC)
