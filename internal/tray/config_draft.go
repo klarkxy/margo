@@ -49,10 +49,15 @@ func cloneConfig(cfg store.Config) store.Config {
 	return out
 }
 
+// A read sharing the save's clock tick may have started before the write.
+func (d *configDraft) staleRead(fetchedAt time.Time) bool {
+	return !d.savedAt.IsZero() && !fetchedAt.After(d.savedAt)
+}
+
 // sync takes a new snapshot. Pending edits are never overwritten; a newer
 // server revision is remembered so saving reports the conflict.
 func (d *configDraft) sync(s *Snapshot) {
-	if !s.ConfigLoaded || s.ConfigErr != nil || !d.savedAt.IsZero() && s.FetchedAt.Before(d.savedAt) {
+	if !s.ConfigLoaded || s.ConfigErr != nil || d.staleRead(s.FetchedAt) {
 		return
 	}
 	rev := s.Config.Revision

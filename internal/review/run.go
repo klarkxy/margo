@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/klarkxy/margo/internal/agent"
@@ -29,6 +30,12 @@ import (
 // DefaultServiceTurnTimeout is the default wall-time ceiling for a single
 // logical model turn in service-managed reviews.
 const DefaultServiceTurnTimeout = 10 * time.Minute
+
+var softWorkerSeq atomic.Uint64
+
+// The model session is shared across roles. The engine scopes this role name
+// to the current attempt, including any in-pass restarts of the same worker.
+type softRoleKey struct{}
 
 type Options struct {
 	RefreshPrior             func(context.Context) ([]source.PriorFinding, error)
@@ -243,12 +250,36 @@ func runAgent(ctx context.Context, client agent.Streamer, cfg agent.RunConfig, i
 	}
 	observeAuth, _ := ctx.Value(endpointAuthKey{}).(func(string, bool))
 	observeLimit, _ := ctx.Value(endpointLimitKey{}).(func(string, error))
+	observeSoft, _ := ctx.Value(endpointSoftKey{}).(func(string, string, string, error))
 	probeGate := EndpointProbeFromContext(ctx)
-	if probeGate != nil {
-		endpoint := strings.TrimSpace(cfg.CheckpointModel)
-		if endpoint == "" {
-			endpoint = strings.TrimSpace(cfg.Model)
+	endpointName := strings.TrimSpace(cfg.CheckpointModel)
+	if endpointName == "" {
+		endpointName = strings.TrimSpace(cfg.Model)
+	}
+	var reportSoft func(error)
+	if observeSoft != nil {
+		if cfg.MaxRetryDelay <= 0 {
+			cfg.MaxRetryDelay = managedRetryMaxDelay
 		}
+		roleID, _ := ctx.Value(softRoleKey{}).(string)
+		if roleID == "" {
+			roleID = fmt.Sprintf("worker-%d", softWorkerSeq.Add(1))
+		}
+		reportSoft = func(err error) {
+			observeSoft(endpointName, roleID, fmt.Sprintf("%s#%d", roleID, softWorkerSeq.Add(1)), err)
+		}
+		prevRetry := cfg.OnStreamRetry
+		cfg.OnStreamRetry = func(retryErr error) {
+			if prevRetry != nil {
+				prevRetry(retryErr)
+			}
+			if retryErr != nil {
+				reportSoft(retryErr)
+			}
+		}
+	}
+	if probeGate != nil {
+		endpoint := endpointName
 		prevBeforeTurn := cfg.BeforeTurn
 		cfg.BeforeTurn = func(turnCtx context.Context) (func(bool), error) {
 			var prevRelease func(bool)
@@ -274,7 +305,7 @@ func runAgent(ctx context.Context, client agent.Streamer, cfg agent.RunConfig, i
 			}, nil
 		}
 	}
-	if observeAuth == nil && observeLimit == nil {
+	if observeAuth == nil && observeLimit == nil && observeSoft == nil {
 		return agent.Run(ctx, client, cfg, initial)
 	}
 	runCtx := ctx
@@ -301,6 +332,9 @@ func runAgent(ctx context.Context, client agent.Streamer, cfg agent.RunConfig, i
 		})
 	}
 	res, err := agent.Run(runCtx, client, cfg, initial)
+	if reportSoft != nil && err != nil {
+		reportSoft(err)
+	}
 	if denied != nil && isUnauthorized(err) {
 		denied()
 		err = &ReportedAuthError{err}

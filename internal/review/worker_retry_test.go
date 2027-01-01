@@ -3,6 +3,7 @@ package review
 import (
 	"context"
 	"errors"
+	"iter"
 	"net/http"
 	"strings"
 	"sync"
@@ -16,6 +17,81 @@ import (
 	"github.com/klarkxy/margo/internal/source"
 	"github.com/klarkxy/margo/internal/store"
 )
+
+type softFailureStream struct{ calls int }
+
+func (s *softFailureStream) Stream(context.Context, llm.Request) iter.Seq2[llm.Event, error] {
+	return func(yield func(llm.Event, error) bool) {
+		s.calls++
+		// An elapsed server deadline makes the first replay immediate.
+		err := &llm.HTTPError{StatusCode: http.StatusServiceUnavailable, RetryAfterAt: time.Now().Add(-time.Second)}
+		if s.calls > 1 {
+			err.RetryAfterAt = time.Time{}
+			err.RetryAfter = 31 * time.Second
+		}
+		if yield(llm.Event{Kind: llm.EventUsage, Usage: &llm.Usage{Output: 7}}, nil) {
+			yield(llm.Event{}, err)
+		}
+	}
+}
+
+func TestManagedWorkerSoftSignalIdentityAndUsage(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var roles, events []string
+	ctx = WithEndpointSoftSignal(ctx, func(endpoint, role, event string, err error) {
+		roles = append(roles, role)
+		events = append(events, event)
+	})
+	stream := &softFailureStream{}
+	res, err := runAgent(ctx, stream, agent.RunConfig{Model: "p/model"}, []llm.Part{{Kind: llm.PartText, Text: "test"}})
+	var httpErr *llm.HTTPError
+	if !errors.As(err, &httpErr) || httpErr.RetryAfter != 31*time.Second || stream.calls != 2 || res.Usage.Output != 14 {
+		t.Fatalf("calls=%d usage=%+v err=%v", stream.calls, res.Usage, err)
+	}
+	if len(roles) != 2 || roles[0] == "" || roles[0] != roles[1] || events[0] == events[1] {
+		t.Fatalf("expected two unique failures from one role, got roles=%v events=%v", roles, events)
+	}
+}
+
+func TestManagedWorkerSoftSignalDistinctRolesInOneSession(t *testing.T) {
+	var roles []string
+	ctx := WithEndpointSoftSignal(t.Context(), func(_, role, _ string, _ error) {
+		roles = append(roles, role)
+	})
+	cfg := agent.RunConfig{Model: "p/model", SessionID: "shared-review"}
+	var cp *checkpointCoordinator
+	for _, name := range []string{"reviewer-d1", "reviewer-d1", "reviewer-d2"} {
+		// Each invocation ends immediately with a long Retry-After.
+		_, err := cp.runAgent(ctx, name, &softFailureStream{calls: 1}, cfg, []llm.Part{{Kind: llm.PartText, Text: "test"}}, nil)
+		if !errors.As(err, new(*llm.HTTPError)) {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	if len(roles) != 3 || roles[0] == "" || roles[0] != roles[1] || roles[1] == roles[2] {
+		t.Fatalf("same-role retries must share a source, distinct reviewers must differ: %v", roles)
+	}
+}
+
+func TestManagedWorkerYieldsLongRetryAfter(t *testing.T) {
+	defer SetWorkerRetryDelaysForTest([]time.Duration{5 * time.Second})()
+	managed := WithEndpointSoftSignal(t.Context(), func(string, string, string, error) {})
+	for _, tc := range []struct {
+		ctx   context.Context
+		delay time.Duration
+		retry bool
+	}{
+		{managed, 30 * time.Second, true},
+		{managed, 31 * time.Second, false},
+		{t.Context(), 31 * time.Second, true},
+	} {
+		err := &llm.HTTPError{StatusCode: http.StatusServiceUnavailable, RetryAfter: tc.delay}
+		delay, retry := shouldRetryWorkerInPass(tc.ctx, Options{WorkerRetries: 1}, agentSlot{}, err, agent.Stats{}, 1)
+		if retry != tc.retry || retry && delay != tc.delay {
+			t.Errorf("Retry-After %v = %v, %v, want retry %v", tc.delay, delay, retry, tc.retry)
+		}
+	}
+}
 
 func TestWorkerRetryPolicyExclusionsAndBackoff(t *testing.T) {
 	restore := SetWorkerRetryDelaysForTest([]time.Duration{5 * time.Second, 15 * time.Second, 30 * time.Second})

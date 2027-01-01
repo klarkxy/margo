@@ -2,9 +2,11 @@ package policy
 
 import (
 	"math"
+	"strings"
 	"time"
 
 	"github.com/klarkxy/margo/internal/state"
+	"github.com/klarkxy/margo/internal/store"
 )
 
 func ProviderRetryTime(class ErrorClass, err error, retry int, at time.Time) time.Time {
@@ -31,18 +33,100 @@ func (last AttemptSummary) resumableModelFailure() bool {
 		last.ErrorClass == ErrClassProviderStreamBreaker && last.RetryNotBefore.After(last.FinishedAt)
 }
 
-func (last AttemptSummary) retryDue(next int) time.Time {
-	due := last.FinishedAt.Add(retryBackoff(last, next))
-	if last.RetryNotBefore.After(due) {
-		return last.RetryNotBefore
+func (last AttemptSummary) isEndpointScopedError() bool {
+	if last.RetryScope != nil {
+		switch last.RetryScope.Kind {
+		case "endpoint":
+			return true
+		case "shared", "pr":
+			return false
+		}
 	}
-	return due
+	switch last.ErrorClass {
+	case ErrClassProviderTransient, ErrClassProviderStreamBreaker, ErrClassIncompleteRetry:
+		return true
+	default:
+		return false
+	}
 }
 
-// A short failure keeps the ordinary schedule. A long failure waits for
-// one sixth of its duration, up to a quarter hour.
-func retryBackoff(last AttemptSummary, next int) time.Duration {
-	return max(Backoff(next), longFailureDelay(last))
+// retryDeadline combines all deadlines for each candidate before choosing the
+// earliest alternative. Only the pending retry incurs ordinary backoff. Older
+// failures retain their explicit deadlines and PR-wide cost protection.
+func retryDeadline(history []AttemptSummary, pending *AttemptSummary, next int, candidates []string) (time.Time, string) {
+	if len(candidates) == 0 {
+		candidates = []string{""} // Unknown target keeps the conservative legacy wait.
+	}
+	var earliest time.Time
+	var failureID string
+	for _, candidate := range candidates {
+		candidate = strings.TrimSpace(candidate)
+		var due time.Time
+		var id string
+		for _, a := range history {
+			if a.Trigger != TriggerWatch && a.Trigger != TriggerManual && a.Trigger != TriggerBatchRetry {
+				continue
+			}
+			if a.Outcome != state.OutcomeFailed && a.Outcome != state.OutcomeTimedOut {
+				continue
+			}
+			var backoff time.Time
+			if pending != nil && pending.ID == a.ID && pending.Trigger == a.Trigger && pending.FinishedAt.Equal(a.FinishedAt) {
+				backoff = a.FinishedAt.Add(Backoff(next))
+			}
+			if at := a.deadlineForCandidate(candidate, backoff); at.After(due) {
+				due, id = at, a.ID
+			}
+		}
+		if due.IsZero() {
+			return time.Time{}, ""
+		}
+		if earliest.IsZero() || due.Before(earliest) {
+			earliest, failureID = due, id
+		}
+	}
+	return earliest, failureID
+}
+
+func (a AttemptSummary) deadlineForCandidate(candidate string, backoff time.Time) time.Time {
+	var due time.Time
+	apply := func(at time.Time) {
+		if at.After(due) {
+			due = at
+		}
+	}
+	if delay := longFailureDelay(a); delay > 0 {
+		apply(a.FinishedAt.Add(delay))
+	}
+	if a.RetryScope != nil {
+		apply(a.RetryScope.PRNotBefore)
+	}
+	if candidate == "" || !a.isEndpointScopedError() {
+		apply(a.RetryNotBefore)
+		apply(backoff)
+		if a.RetryScope != nil {
+			for _, ep := range a.RetryScope.Endpoints {
+				apply(ep.NotBefore)
+			}
+		}
+		return due
+	}
+	if a.RetryScope != nil && len(a.RetryScope.Endpoints) > 0 {
+		for _, ep := range a.RetryScope.Endpoints {
+			if strings.EqualFold(strings.TrimSpace(ep.Model), candidate) {
+				apply(ep.NotBefore)
+				apply(backoff)
+			}
+		}
+		return due
+	}
+	// Only a concrete legacy model can safely exempt a different candidate.
+	model := strings.TrimSpace(a.Model)
+	if model == "" || store.IsPoolSyntax(model) || strings.EqualFold(model, candidate) {
+		apply(a.RetryNotBefore)
+		apply(backoff)
+	}
+	return due
 }
 
 func longFailureDelay(a AttemptSummary) time.Duration {

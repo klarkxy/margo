@@ -81,6 +81,7 @@ type RunConfig struct {
 	WrapUpSignal              <-chan WrapUpHint
 	IdleTimeout               time.Duration
 	TurnTimeout               time.Duration // Optional wall-time ceiling per logical model turn (0 = unbounded beyond ctx).
+	MaxRetryDelay             time.Duration // Optional cap on in-request retry delay before yielding to outer scheduler (0 = default 60s).
 	CanFailover               func() bool   // Recheck availability before cutting short a slow retry.
 	MaxConsecutiveStreamDrops int
 	RemainingTime             func() (remaining time.Duration, total time.Duration, ok bool)
@@ -95,6 +96,7 @@ type RunConfig struct {
 	OnReadPage                func(ReadPage)
 	OnToolResults             func(prior []llm.Message, calls []*llm.ToolUse, results []llm.Part)
 	OnLiveEvent               func(LiveEvent)
+	OnStreamRetry             func(err error)
 }
 
 // WrapUpHint is a soft request to finish. It never disables tools or
@@ -478,7 +480,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 				emitLive(cfg.OnLiveEvent, LiveEvent{Kind: LiveEventFailedUsage, Turn: turn, Usage: &u})
 			}
 		}
-		if cfg.OnLiveEvent != nil || cfg.Logger != nil {
+		if cfg.OnLiveEvent != nil || cfg.Logger != nil || cfg.OnStreamRetry != nil {
 			currentTurn := turn
 			if cfg.OnLiveEvent != nil {
 				onStreamEvent = func(ev llm.Event) {
@@ -507,6 +509,9 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 				if cfg.Logger != nil {
 					log(cfg.Logger, "stream_retry", info.fields(currentTurn, retryErr))
 				}
+				if cfg.OnStreamRetry != nil && retryErr != nil {
+					cfg.OnStreamRetry(retryErr)
+				}
 				if cfg.OnLiveEvent != nil {
 					errText := ""
 					if retryErr != nil {
@@ -533,7 +538,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			observer: streamObserver, remainingTime: cfg.RemainingTime, turnTimeout: cfg.TurnTimeout,
 			canFailover: cfg.CanFailover, first: fireFirstResp, event: onStreamEvent, retry: onStreamRetry,
 			failedUsage: onFailedUsage, logger: cfg.Logger, totalDrops: &stats.StreamDrops,
-			maxConsecutiveDrops: cfg.MaxConsecutiveStreamDrops, degradedEffortCap: &degradedEffortCap,
+			maxConsecutiveDrops: cfg.MaxConsecutiveStreamDrops, maxRetryDelay: cfg.MaxRetryDelay, degradedEffortCap: &degradedEffortCap,
 			keepEffort: effortScoped,
 		})
 		wireFPMu.Lock()

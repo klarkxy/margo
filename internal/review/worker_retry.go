@@ -17,6 +17,9 @@ import (
 // recheck worker before marking it failed and releasing its pool slot.
 const DefaultWorkerRetries = 3
 
+// Longer waits yield to the service scheduler at both request and worker boundaries.
+const managedRetryMaxDelay = 30 * time.Second
+
 // workerNoProgressFailureLimit caps consecutive in-pass transient endpoint
 // failures of a single worker without intervening checkpoint advancement so
 // one broken worker stops local replay without poisoning healthy siblings.
@@ -218,6 +221,11 @@ func shouldRetryWorkerInPass(ctx context.Context, opts Options, slot agentSlot, 
 	}
 
 	base, maxDelay, jitter := workerRetryDelay(retryNum)
+	// Match runAgent's service-managed limit. A yielded request must not
+	// start another long wait at the worker layer.
+	if observe, _ := ctx.Value(endpointSoftKey{}).(func(string, string, string, error)); observe != nil {
+		maxDelay = min(maxDelay, managedRetryMaxDelay)
+	}
 	var serverDelay time.Duration
 	var httpErr *llm.HTTPError
 	if errors.As(err, &httpErr) {

@@ -155,6 +155,7 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 	}
 	candidates := resolvedTarget.breakerKeys()
 	ra.admissionGens = e.breakers.Generations(candidates)
+	ra.admissionSoftGens = e.breakers.SoftGenerations(candidates)
 	var initialLease policy.ProbeLease
 	if adm := e.breakers.AdmitFirstCandidate(candidates, attempt.ID, now); adm.Lease.Valid() {
 		initialLease = adm.Lease
@@ -182,7 +183,12 @@ func (e *Engine) startAttemptWithLane(pr *prState, now time.Time, target *target
 			e.send(func() { e.decideAndDispatch(nil) })
 		}
 	})
-	execCtx = review.WithEndpointProbe(execCtx, e.newEndpointProbeController(cfg, attempt.ID, initialLease))
+	execCtx = review.WithEndpointSoftSignal(execCtx, func(name, sourceID, eventID string, err error) {
+		if e.breakers.RecordSoftSignal(breakerKeyFor(cfg, name), attempt.ID+":"+sourceID, eventID, err, e.clock.Now()) {
+			e.send(func() { e.decideAndDispatch(nil) })
+		}
+	})
+	execCtx = review.WithEndpointProbe(execCtx, e.newEndpointProbeController(cfg, attempt.ID, initialLease, ra.admissionSoftGens))
 	if target != nil {
 		go e.executeTarget(execCtx, cfg, attempt, target)
 		return true
@@ -466,6 +472,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		!errors.Is(result.Err, context.Canceled) && !errors.Is(result.Err, runner.ErrRefused) && !errors.Is(result.Err, runner.ErrUsage) {
 		failoverFailures := ra.groupEndpointErrors(result.failoverLimits)
 		ev.RetryNotBefore = ra.providerRetryTime(errClass, endpoint, failures, failoverFailures, e.breakers, now)
+		ev.RetryScope = ra.buildRetryScope(errClass, endpoint, result.Model, failures, failoverFailures, e.breakers, ev.RetryNotBefore, now)
 	}
 	if err := e.store.AppendAttempt(ev); err != nil {
 		e.logf("finish attempt %s: %v", id, err)
@@ -508,6 +515,9 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	}
 	if outcome == state.OutcomeSucceeded && !result.SkippedNoOp && failures[endpoint] == nil && (result.Draft == nil || !result.Draft.HasReviewFailures()) {
 		if e.breakers.RecordReviewSuccessForGeneration(endpoint, ra.admissionGen(endpoint), now) {
+			breakerChanged = true
+		}
+		if e.breakers.ClearSoftDegradeForGeneration(endpoint, ra.admissionSoftGen(endpoint), now) {
 			breakerChanged = true
 		}
 	}
@@ -582,9 +592,14 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		return
 	}
 	e.indexFinishedAttempt(pr, view)
+	summaryModel := store.CanonicalModelEndpoint(ra.endpointConfig, strings.TrimSpace(result.Model))
+	if summaryModel == "" {
+		summaryModel = store.CanonicalModelEndpoint(ra.endpointConfig, ra.selection)
+	}
 	pr.summaries = append(pr.summaries, policy.AttemptSummary{
 		ID: id, Head: head, Trigger: ra.attempt.Trigger, Retry: ra.attempt.Retry,
 		RequestID: ra.attempt.RequestID, FreshPending: ev.FreshPending, RetryNotBefore: ev.RetryNotBefore,
+		RetryScope: ev.RetryScope, Model: summaryModel,
 		Outcome: outcome, UserCanceled: userCanceled, ErrorClass: errClass,
 		StartedAt: ra.startedAt, FinishedAt: now, JobTimeout: ra.attempt.JobTimeout,
 	})
@@ -708,6 +723,101 @@ func (ra *runningAttempt) admissionGen(endpoint string) uint64 {
 		key = "(default)"
 	}
 	return ra.admissionGens[key]
+}
+
+func (ra *runningAttempt) admissionSoftGen(endpoint string) uint64 {
+	if ra == nil || ra.admissionSoftGens == nil {
+		return 0
+	}
+	key := strings.TrimSpace(endpoint)
+	if key == "" {
+		key = "(default)"
+	}
+	return ra.admissionSoftGens[key]
+}
+
+func shortTargetHash(breakerKey string) string {
+	_, hash, ok := strings.Cut(breakerKey, "\x00")
+	if !ok || len(hash) == 0 {
+		return ""
+	}
+	if len(hash) > 12 {
+		return hash[:12]
+	}
+	return hash
+}
+
+func (ra *runningAttempt) buildRetryScope(class policy.ErrorClass, endpoint, resultModel string, failures, failoverFailures map[string]error, breakers *policy.BreakerSet, retryNotBefore, now time.Time) *state.RetryScope {
+	switch class {
+	case policy.ErrClassProviderTransient, policy.ErrClassProviderStreamBreaker, policy.ErrClassIncompleteRetry:
+	default:
+		if retryNotBefore.IsZero() {
+			return nil
+		}
+		return &state.RetryScope{Kind: "pr", PRNotBefore: retryNotBefore}
+	}
+	addEndpoint := func(dst *[]state.EndpointRetryDeadline, modelName, bKey string, due time.Time, errClass policy.ErrorClass) {
+		canon := store.CanonicalModelEndpoint(ra.endpointConfig, strings.TrimSpace(modelName))
+		if canon == "" || store.IsPoolSyntax(canon) {
+			return
+		}
+		for i := range *dst {
+			if strings.EqualFold((*dst)[i].Model, canon) {
+				if due.After((*dst)[i].NotBefore) {
+					(*dst)[i].NotBefore = due
+				}
+				return
+			}
+		}
+		*dst = append(*dst, state.EndpointRetryDeadline{
+			Model:      canon,
+			TargetHash: shortTargetHash(bKey),
+			NotBefore:  due,
+			ErrorClass: string(errClass),
+		})
+	}
+	var endpoints []state.EndpointRetryDeadline
+	if store.IsPoolSyntax(ra.selection) {
+		if members, _, _, err := store.ExpandModelCandidates(ra.endpointConfig, ra.selection); err == nil {
+			for _, name := range members {
+				key := breakerKeyFor(ra.endpointConfig, name)
+				candErr := errors.Join(failures[key], failoverFailures[key])
+				if candErr == nil {
+					continue
+				}
+				candClass := policy.ClassifyError(candErr)
+				due := policy.ProviderRetryTime(candClass, candErr, ra.attempt.Retry, now)
+				if breakers != nil {
+					if openUntil := breakers.OpenUntil(key, now); openUntil.After(due) {
+						due = openUntil
+					}
+				}
+				addEndpoint(&endpoints, name, key, due, candClass)
+			}
+		}
+	}
+	if len(endpoints) == 0 {
+		m := strings.TrimSpace(resultModel)
+		if m == "" {
+			m = ra.selection
+		}
+		if m != "" && !store.IsPoolSyntax(m) {
+			due := retryNotBefore
+			if breakers != nil {
+				if openUntil := breakers.OpenUntil(endpoint, now); openUntil.After(due) {
+					due = openUntil
+				}
+			}
+			addEndpoint(&endpoints, m, endpoint, due, class)
+		}
+	}
+	if len(endpoints) == 0 {
+		return nil
+	}
+	return &state.RetryScope{
+		Kind:      "endpoint",
+		Endpoints: endpoints,
+	}
 }
 
 func (ra *runningAttempt) groupEndpointErrors(errs map[string]error) map[string]error {

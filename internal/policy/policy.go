@@ -145,6 +145,8 @@ type AttemptSummary struct {
 	Trigger        Trigger
 	Retry          int
 	RetryNotBefore time.Time
+	RetryScope     *state.RetryScope
+	Model          string
 	RequestID      string
 	Outcome        string
 	UserCanceled   bool
@@ -185,6 +187,7 @@ type Input struct {
 
 	WatchStarts      []time.Time
 	BreakerOpenUntil time.Time
+	TargetCandidates []string
 	TokenBudget      TokenBudget
 }
 
@@ -355,7 +358,6 @@ type seqAnalysis struct {
 	outcome      string
 	retryPending bool
 	nextRetry    int
-	due          time.Time
 }
 
 func analyzeSequence(seq []AttemptSummary, maxRetries int) seqAnalysis {
@@ -373,7 +375,7 @@ func analyzeSequence(seq []AttemptSummary, maxRetries int) seqAnalysis {
 		// retried, and a new head is judged again.
 		if !last.UserCanceled && (last.resumableModelFailure() || last.ErrorClass == ErrClassGitHubTransient || last.ErrorClass == ErrClassUnverified) && last.Retry < maxRetries {
 			next := last.Retry + 1
-			return seqAnalysis{retryPending: true, nextRetry: next, due: last.retryDue(next)}
+			return seqAnalysis{retryPending: true, nextRetry: next}
 		}
 		return seqAnalysis{terminal: true, outcome: last.Outcome}
 	case state.OutcomeTimedOut:
@@ -528,14 +530,15 @@ func Decide(in Input) Decision {
 			d.Trigger = TriggerManual
 			d.RequestID = in.Request.ID
 			d.Params = params
-			if in.BreakerOpenUntil.After(in.Now) && in.BreakerOpenUntil.After(seq.due) {
+			due, _ := retryDeadline(manualSeq, &manualSeq[len(manualSeq)-1], seq.nextRetry, in.TargetCandidates)
+			if in.BreakerOpenUntil.After(in.Now) && in.BreakerOpenUntil.After(due) {
 				d.Action, d.Reason, d.At = ActionWait, ReasonBreakerOpen, in.BreakerOpenUntil
 				d.Retry = seq.nextRetry
 				return d
 			}
-			if in.Now.Before(seq.due) {
+			if in.Now.Before(due) {
 				d.Action, d.Reason = ActionWait, ReasonRetryBackoff
-				d.At = seq.due
+				d.At = due
 				d.Retry = seq.nextRetry
 				return d
 			}
@@ -692,34 +695,18 @@ func Decide(in Input) Decision {
 			d.Action, d.Reason, d.At, d.NeedChecks = ActionWait, reason, at, false
 		}
 	}
+	var pending *AttemptSummary
 	if watchSeq.retryPending {
 		d.Trigger, d.Retry = TriggerWatch, watchSeq.nextRetry
-		waitUntil(watchSeq.due, ReasonRetryBackoff)
+		pending = &watched[len(watched)-1]
 	} else {
 		waitUntil(in.Pull.HeadSeenAt.Add(in.Settings.Debounce), ReasonDebounce)
 	}
-	// A costly explicit failure delays even the first watch after a PR
-	// reopens. It does not advance the automatic retry ordinal.
-	for _, a := range onHead {
-		if a.Trigger != TriggerBatchRetry && a.Trigger != TriggerManual {
-			continue
-		}
-		if a.Outcome != state.OutcomeFailed && a.Outcome != state.OutcomeTimedOut {
-			continue
-		}
-		var due time.Time
-		if delay := longFailureDelay(a); delay > 0 {
-			due = a.FinishedAt.Add(delay)
-		}
-		if a.RetryNotBefore.After(due) {
-			due = a.RetryNotBefore
-		}
-		if !due.IsZero() {
-			waitUntil(due, ReasonRetryBackoff)
-			if !watchSeq.retryPending && d.Reason == ReasonRetryBackoff && d.At.Equal(due) {
-				d.FailedAttemptID = a.ID
-			}
-		}
+	// Explicit failures also delay the first watch, without advancing its ordinal.
+	due, failedID := retryDeadline(onHead, pending, watchSeq.nextRetry, in.TargetCandidates)
+	waitUntil(due, ReasonRetryBackoff)
+	if !watchSeq.retryPending && d.Reason == ReasonRetryBackoff && d.At.Equal(due) {
+		d.FailedAttemptID = failedID
 	}
 	watchLimits(in, waitUntil)
 	if d.Action == ActionWait {
@@ -1103,6 +1090,11 @@ type Breaker struct {
 	authHalfOpen       bool
 	probeID            string
 	probeGen           uint64
+
+	softSignals   []softSignalEntry
+	softGen       uint64
+	degradedUntil time.Time
+	degradedCause BreakerCause
 }
 
 func NewBreaker() *Breaker {

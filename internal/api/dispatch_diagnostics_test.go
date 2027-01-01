@@ -46,6 +46,7 @@ func TestPullsAndTimelineExposeDispatchDiagnosticsWithoutSensitiveData(t *testin
 
 	attA := h.AwaitStarted()
 	defer h.Executor.Finish(attA.ID, engine.ExecResult{Model: "p1/model-a"})
+	h.Barrier()
 
 	handler := NewServer(Backend{Engine: h.Engine})
 	handler.addr, handler.token = "127.0.0.1:0", "test"

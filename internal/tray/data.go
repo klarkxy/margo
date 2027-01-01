@@ -407,7 +407,7 @@ func (a *App) publish(s *Snapshot) []Event {
 		if s.accountEpoch == a.snap.accountEpoch && s.authSequence < a.snap.authSequence {
 			next = s.withAuth(a.snap)
 		}
-		if s.accountEpoch == a.snap.accountEpoch && !a.cfg.savedAt.IsZero() && s.FetchedAt.Before(a.cfg.savedAt) {
+		if s.accountEpoch == a.snap.accountEpoch && a.cfg.staleRead(s.FetchedAt) {
 			copy := *next
 			copy.Config = a.snap.Config
 			copy.ConfigLoaded = a.snap.ConfigLoaded

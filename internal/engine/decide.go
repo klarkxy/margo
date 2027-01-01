@@ -211,6 +211,7 @@ func (e *Engine) input(pr *prState, now time.Time) policy.Input {
 	if e.discovery.awaitingCoverage && scope.AutoHoldReason == "" {
 		scope.AutoHoldReason = "scan_unverified"
 	}
+	target := e.resolveTargetForPR(pr)
 	in := policy.Input{
 		RecheckRetryCI:      e.preflightClient() != nil,
 		VerificationPending: pr.verificationPending,
@@ -234,7 +235,8 @@ func (e *Engine) input(pr *prState, now time.Time) policy.Input {
 		Attempts:         pr.summaries,
 		Request:          e.book.Request(pr.key),
 		WatchStarts:      watchStarts,
-		BreakerOpenUntil: e.breakerOpenUntilForTarget(e.resolveTargetForPR(pr), now),
+		BreakerOpenUntil: e.breakerOpenUntilForTarget(target, now),
+		TargetCandidates: target.canonicalCandidates(),
 		TokenBudget:      e.dailyTokenBudget(now, pr.key.FullName()),
 	}
 	return in
@@ -533,6 +535,10 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 			if e.breakerProbeBlocksTarget(target, now) {
 				continue
 			}
+			if degradedBlocked, until := e.breakerSoftDegradedBlocksTarget(target, now); degradedBlocked {
+				e.armDegradeTimer(until)
+				continue
+			}
 			if needsRead && !e.pool.CanReservePRWithPending(inFlightPrep, endpoints...) {
 				continue
 			}
@@ -713,7 +719,10 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 			skipped[pick.key] = true
 			continue
 		}
-		lane := e.pool.TryReserveLane(e.admissionEndpointsForTarget(target, now)...)
+		// Keep the exact candidates used for admission. The new lane may
+		// change which degraded endpoints are available to the next PR.
+		endpoints := e.admissionEndpointsForTarget(target, now)
+		lane := e.pool.TryReserveLane(endpoints...)
 		if lane == nil {
 			// This PR's target model could not reserve a lane; keep scanning
 			// remaining PRs so healthy models with available capacity proceed.
@@ -733,7 +742,7 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 			continue
 		}
 		e.lastRepo = repo
-		if modelKey := e.modelFairnessKey(pick, now); modelKey != "" {
+		if modelKey := strings.Join(endpoints, "\x00"); modelKey != "" {
 			e.lastModel = modelKey
 		}
 		if d.Trigger == policy.TriggerBatchRetry {
@@ -815,4 +824,32 @@ func (e *Engine) breakerOpenUntilForSelection(selection string, now time.Time) t
 
 func (e *Engine) breakerProbeBlocksPR(pr *prState, now time.Time) bool {
 	return e.breakerProbeBlocksTarget(e.resolveTargetForPR(pr), now)
+}
+
+func (e *Engine) armDegradeTimer(at time.Time) {
+	if e.shutdown || at.IsZero() {
+		return
+	}
+	now := e.clock.Now()
+	if !at.After(now) {
+		return
+	}
+	if e.degradeTimer != nil && !e.degradeTimerAt.IsZero() && !at.Before(e.degradeTimerAt) {
+		return
+	}
+	if e.degradeTimer != nil {
+		e.degradeTimer()
+		e.degradeTimer = nil
+	}
+	e.degradeTimerAt = at
+	e.degradeTimer = e.clock.AfterFunc(at.Sub(now), func() {
+		e.send(func() {
+			if e.shutdown {
+				return
+			}
+			e.degradeTimer = nil
+			e.degradeTimerAt = time.Time{}
+			e.decideAndDispatch(nil)
+		})
+	})
 }
