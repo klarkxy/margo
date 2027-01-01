@@ -433,4 +433,17 @@ func TestResolveModelForRoutesAndPendingContext(t *testing.T) {
 	if gotAuthorOnly.Selection != "prov/model-b" || gotAuthorOnly.RuleIndex != 1 {
 		t.Fatalf("OR author-only = %+v, want prov/model-b rule 1", gotAuthorOnly)
 	}
+
+	// Verify ResolveModelFor and ResolveRunFor always agree on Model and ModelSource.
+	for _, sc := range []RunScope{
+		{RepoName: "acme/app", Author: "alice", Me: "reviewer", ReviewersKnown: true, RepoIndex: -1, PersonIndex: -1},
+		{RepoName: "acme/other", Author: "bob", Me: "reviewer", ReviewersKnown: true, RepoIndex: -1, PersonIndex: -1},
+		{RepoName: "acme/other", Author: "bob", Flags: RunFlags{Model: "prov/manual"}, RepoIndex: -1, PersonIndex: -1},
+	} {
+		rm, rmErr := ResolveModelFor(cfg, sc)
+		rr, rrErr := ResolveRunFor(cfg, sc)
+		if (rmErr == nil) != (rrErr == nil) || rm.Selection != rr.Model || rm.SourceLabel != rr.ModelSource {
+			t.Fatalf("parity mismatch for %+v: model=%+v (%v) run=%+v (%v)", sc, rm, rmErr, rr, rrErr)
+		}
+	}
 }

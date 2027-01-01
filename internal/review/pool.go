@@ -915,7 +915,8 @@ type EndpointCapacity struct {
 }
 
 // EndpointCapacities inspects global and per-endpoint capacity under one lock
-// without consuming slots or invoking callbacks.
+// without mutating pool state or invoking onAvailable. Policy lookup functions
+// (keyFor, limitFor) are called under the lock, matching CanPrepare and InUseFor.
 func (p *WorkerPool) EndpointCapacities(endpoints []string) (globalWorkerInUse, globalWorkerReserved, globalWorkerLimit int, byEndpoint []EndpointCapacity) {
 	byEndpoint = make([]EndpointCapacity, len(endpoints))
 	if p == nil {

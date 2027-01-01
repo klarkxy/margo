@@ -54,19 +54,10 @@ func (e *Engine) publishSnapshot(readiness string) {
 			})
 		}
 		prev, hasPrev := prevByKey[key]
-		recheckDispatch := pr.dirty || !hasPrev || pr.view != prev || previous.Me != e.me ||
-			pr.dispatchScopeRev != e.scopeRevision || pr.running != nil ||
-			pr.decision.Action == policy.ActionRun || pr.decision.Action == policy.ActionWait
-		var dv *DispatchView
-		if recheckDispatch {
-			dv = e.evaluateDispatch(pr, now, dispatchCache)
-		}
-		if hasPrev && pr.view == prev && !pr.dirty && previous.Me == e.me && (!recheckDispatch || dv.Equal(prev.Dispatch)) {
+		dv := e.evaluateDispatch(pr, now, dispatchCache)
+		if hasPrev && pr.view == prev && !pr.dirty && previous.Me == e.me && pr.dispatchScopeRev == e.scopeRevision && dv.Equal(prev.Dispatch) {
 			views = append(views, prev)
 		} else {
-			if !recheckDispatch {
-				dv = e.evaluateDispatch(pr, now, dispatchCache)
-			}
 			view := e.buildPRViewWithDispatch(pr, dv)
 			pr.view = view
 			pr.dirty = false

@@ -212,8 +212,8 @@ func (m *mockLLMServer) handle(w http.ResponseWriter, r *http.Request) {
 
 // TestLocalHTTPWorkerIsolationHealthyBCompletesWhileAHangs verifies via real
 // local HTTP/SSE mock services and RunnerExecutor that when model-a hangs
-// (no error, no breaker trip) at its worker cap, model-b still dispatches,
-// executes through the real HTTP server, updates live ActiveModel, and finishes
+// (no error, no breaker trip) at its worker cap while reporting live ActiveModel,
+// model-b still dispatches, executes through the real HTTP server, and finishes
 // BEFORE model-a's blocking barrier is released.
 func TestLocalHTTPWorkerIsolationHealthyBCompletesWhileAHangs(t *testing.T) {
 	store.IsolateUserDirsForTest(t)
