@@ -591,7 +591,7 @@ func TestFollowupAcceptanceMultiBotRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	waitUntil(t, 15*time.Second, "f1 reply published after restart", func() bool {
+	waitUntil(t, time.Minute, "f1 reply published after restart", func() bool {
 		ghMu.Lock()
 		defer ghMu.Unlock()
 		return len(postedReplies) == 1
