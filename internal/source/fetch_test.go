@@ -37,7 +37,10 @@ func captureLogs(t *testing.T) func() []string {
 		lines = append(lines, fmt.Sprintf(format, args...))
 		mu.Unlock()
 	}
-	t.Cleanup(func() { logf = old })
+	t.Cleanup(func() {
+		waitWorktreeTrims()
+		logf = old
+	})
 	return func() []string {
 		mu.Lock()
 		defer mu.Unlock()
@@ -85,7 +88,10 @@ func TestPreparePRInterruptedFetch(t *testing.T) {
 				opts.BaseSHA = strings.Repeat("a", 40) // Exercise the combined refspec.
 			}
 			orig := gitRun
-			t.Cleanup(func() { gitRun = orig })
+			t.Cleanup(func() {
+				waitWorktreeTrims()
+				gitRun = orig
+			})
 			var firstArgs []string
 			var firstDeadline time.Time
 			calls := 0
@@ -280,7 +286,10 @@ func TestPoolReleaseDoesNotWaitForBusyRepository(t *testing.T) {
 
 	old := cleanupLockTimeout
 	cleanupLockTimeout = 100 * time.Millisecond
-	t.Cleanup(func() { cleanupLockTimeout = old })
+	t.Cleanup(func() {
+		waitWorktreeTrims()
+		cleanupLockTimeout = old
+	})
 	logs := captureLogs(t)
 
 	started := time.Now()
@@ -288,6 +297,7 @@ func TestPoolReleaseDoesNotWaitForBusyRepository(t *testing.T) {
 	if elapsed := time.Since(started); elapsed > 10*time.Second {
 		t.Fatalf("cleanup blocked on the repository lock for %s", elapsed)
 	}
+	waitWorktreeTrims()
 	if lines := logs(); len(lines) != 0 {
 		t.Fatalf("unexpected cleanup warning: %v", lines)
 	}

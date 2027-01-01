@@ -237,7 +237,7 @@ func leaseWorktree(ctx context.Context, dir, sha string, pr int) (string, func()
 				s.Used = time.Now()
 				_ = s.save(path)
 				_ = lock.Unlock()
-				trimWorktrees(root)
+				scheduleTrimWorktrees(root)
 			}), reused, nil
 		}
 		if !busy {
@@ -307,6 +307,7 @@ func (s *poolSlot) prepare(ctx context.Context, root, path string) (bool, error)
 	} else {
 		_, err = gitRun(ctx, s.Repo, "-c", "core.longpaths=true", "worktree", "add", "--detach", path, s.SHA)
 	}
+	unlock()
 	if err == nil && (!registeredSlot(ctx, s.Repo, path) || !cleanSlot(ctx, path, s.SHA)) {
 		err = fmt.Errorf("checkout failed verification for %s", s.SHA)
 	}
@@ -323,6 +324,93 @@ func (s *poolSlot) prepare(ctx context.Context, root, path string) (bool, error)
 	s.Admin = slotAdmin(path)
 	s.Bytes = poolSize(path)
 	return exists, s.save(path)
+}
+
+type worktreeTrimState struct {
+	running bool
+	pending bool
+	done    chan struct{}
+}
+
+var (
+	worktreeTrimsMu sync.Mutex
+	worktreeTrims   = make(map[string]*worktreeTrimState)
+	trimWorktreesFn = trimWorktrees
+)
+
+func init() {
+	store.RegisterCacheCleanupForTest(waitWorktreeTrims)
+}
+
+func scheduleTrimWorktrees(root string) {
+	key := canonicalLockKey(root)
+	worktreeTrimsMu.Lock()
+	st := worktreeTrims[key]
+	if st != nil && st.running {
+		st.pending = true
+		worktreeTrimsMu.Unlock()
+		return
+	}
+	st = &worktreeTrimState{
+		running: true,
+		done:    make(chan struct{}),
+	}
+	worktreeTrims[key] = st
+	worktreeTrimsMu.Unlock()
+
+	go func() {
+		finished := false
+		defer func() {
+			if finished {
+				return
+			}
+			worktreeTrimsMu.Lock()
+			st.running = false
+			if worktreeTrims[key] == st {
+				delete(worktreeTrims, key)
+			}
+			close(st.done)
+			worktreeTrimsMu.Unlock()
+		}()
+		for {
+			trimWorktreesFn(root)
+			worktreeTrimsMu.Lock()
+			if !st.pending {
+				st.running = false
+				if worktreeTrims[key] == st {
+					delete(worktreeTrims, key)
+				}
+				close(st.done)
+				finished = true
+				worktreeTrimsMu.Unlock()
+				return
+			}
+			st.pending = false
+			worktreeTrimsMu.Unlock()
+		}
+	}()
+}
+
+// WaitWorktreeTrims waits for any active background worktree trim sweeps to finish.
+func WaitWorktreeTrims() {
+	waitWorktreeTrims()
+}
+
+func waitWorktreeTrims() {
+	for {
+		worktreeTrimsMu.Lock()
+		var waits []<-chan struct{}
+		for _, st := range worktreeTrims {
+			waits = append(waits, st.done)
+		}
+		worktreeTrimsMu.Unlock()
+		if len(waits) == 0 {
+			return
+		}
+		for _, ch := range waits {
+			<-ch
+		}
+	}
 }
 
 // Sweep idle metadata only. Re-read it under the lease before eviction.
@@ -403,11 +491,12 @@ func (r *reviewCheckout) get(ctx context.Context) (string, error) {
 
 func (r *reviewCheckout) close() {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.closed = true
-	if r.release != nil {
-		r.release()
-		r.release = nil
+	release := r.release
+	r.release = nil
+	r.mu.Unlock()
+	if release != nil {
+		release()
 	}
 }
 
