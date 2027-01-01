@@ -20,6 +20,7 @@ import (
 
 	"github.com/gofrs/flock"
 	"github.com/klarkxy/margo/internal/layerfs"
+	"github.com/klarkxy/margo/internal/pathx"
 	"github.com/klarkxy/margo/internal/providerurl"
 )
 
@@ -574,8 +575,7 @@ func testUserDirGuard(kind, dir string) {
 	if !testing.Testing() {
 		return
 	}
-	tmp := os.TempDir()
-	if rel, err := filepath.Rel(tmp, dir); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+	if pathx.IsWithin(os.TempDir(), dir) {
 		return
 	}
 	panic(fmt.Sprintf("test resolved the real user %s dir %s; isolate it with a test override or store.IsolateUserDirsForTest", kind, dir))

@@ -111,3 +111,169 @@ func samePath(t *testing.T, a, b string) bool {
 	}
 	return os.SameFile(ai, bi)
 }
+
+func makeDirLink(t *testing.T, target, link string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		out, err := exec.Command("cmd", "/c", "mklink", "/J", link, target).CombinedOutput()
+		if err != nil {
+			t.Fatalf("mklink /J %s -> %s: %v: %s", link, target, err, out)
+		}
+		return
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatalf("os.Symlink(%q, %q): %v", target, link, err)
+	}
+}
+
+func TestCanonicalizeResolvesLinksAndNonexistentDescendants(t *testing.T) {
+	realRoot := t.TempDir()
+	realSub := filepath.Join(realRoot, "RealSub")
+	if err := os.MkdirAll(realSub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkRoot := filepath.Join(t.TempDir(), "link-root")
+	makeDirLink(t, realRoot, linkRoot)
+
+	canonReal, err := Canonicalize(realRoot)
+	if err != nil {
+		t.Fatalf("Canonicalize(realRoot): %v", err)
+	}
+	canonLink, err := Canonicalize(linkRoot)
+	if err != nil {
+		t.Fatalf("Canonicalize(linkRoot): %v", err)
+	}
+	if canonLink != canonReal {
+		t.Fatalf("Canonicalize(linkRoot) = %q, want %q", canonLink, canonReal)
+	}
+
+	// Nonexistent descendant under a linked directory resolves the existing
+	// ancestor and preserves the original casing of trailing segments.
+	missingViaLink := filepath.Join(linkRoot, "RealSub", "MissingDir", "DeletedFile.Go")
+	gotMissing, err := Canonicalize(missingViaLink)
+	if err != nil {
+		t.Fatalf("Canonicalize(missingViaLink): %v", err)
+	}
+	wantMissing := filepath.Join(canonReal, "RealSub", "MissingDir", "DeletedFile.Go")
+	if gotMissing != wantMissing {
+		t.Fatalf("Canonicalize(missingViaLink) = %q, want %q", gotMissing, wantMissing)
+	}
+
+	if _, err := Canonicalize(""); err == nil {
+		t.Fatal("Canonicalize(\"\") succeeded, want error")
+	}
+	if _, err := Canonicalize("bad\x00path"); err == nil {
+		t.Fatal("Canonicalize with NUL byte succeeded, want error")
+	}
+}
+
+func TestRelWithinAndIsWithin(t *testing.T) {
+	base := t.TempDir()
+	outside := t.TempDir()
+	nested := filepath.Join(base, "Pkg", "SubDir")
+	if err := os.MkdirAll(nested, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	existingFile := filepath.Join(nested, "App.go")
+	if err := os.WriteFile(existingFile, []byte("package sub\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	linkToBase := filepath.Join(t.TempDir(), "base-link")
+	makeDirLink(t, base, linkToBase)
+
+	escapeLink := filepath.Join(base, "escape")
+	makeDirLink(t, outside, escapeLink)
+
+	// Exact match (direct and via link).
+	if rel, ok := RelWithin(base, base); !ok || rel != "." {
+		t.Fatalf("RelWithin(base, base) = (%q, %v), want (\".\", true)", rel, ok)
+	}
+	if rel, ok := RelWithin(base, linkToBase); !ok || rel != "." {
+		t.Fatalf("RelWithin(base, linkToBase) = (%q, %v), want (\".\", true)", rel, ok)
+	}
+
+	// Existing descendant via link preserves mixed casing.
+	wantRel := filepath.Join("Pkg", "SubDir", "App.go")
+	if rel, ok := RelWithin(base, filepath.Join(linkToBase, "Pkg", "SubDir", "App.go")); !ok || rel != wantRel {
+		t.Fatalf("RelWithin(existing via link) = (%q, %v), want (%q, true)", rel, ok, wantRel)
+	}
+	if rel, ok := RelWithin(linkToBase, existingFile); !ok || rel != wantRel {
+		t.Fatalf("RelWithin(linked base, existing) = (%q, %v), want (%q, true)", rel, ok, wantRel)
+	}
+
+	// Nonexistent descendant via link preserves mixed casing.
+	wantMissingRel := filepath.Join("Pkg", "SubDir", "DeletedFile.Go")
+	if rel, ok := RelWithin(base, filepath.Join(linkToBase, "Pkg", "SubDir", "DeletedFile.Go")); !ok || rel != wantMissingRel {
+		t.Fatalf("RelWithin(missing via link) = (%q, %v), want (%q, true)", rel, ok, wantMissingRel)
+	}
+	if !IsWithin(base, filepath.Join(linkToBase, "Pkg", "SubDir", "DeletedFile.Go")) {
+		t.Fatal("IsWithin(missing via link) = false, want true")
+	}
+
+	// Dangling directory link pointing to a nonexistent target inside base is
+	// still resolved as inside base, and one pointing outside is rejected.
+	danglingInside := filepath.Join(t.TempDir(), "dangling-inside")
+	makeDirLink(t, filepath.Join(base, "FutureDir"), danglingInside)
+	wantDanglingRel := filepath.Join("FutureDir", "NewFile.Go")
+	if rel, ok := RelWithin(base, filepath.Join(danglingInside, "NewFile.Go")); !ok || rel != wantDanglingRel {
+		t.Fatalf("RelWithin(dangling inside) = (%q, %v), want (%q, true)", rel, ok, wantDanglingRel)
+	}
+	danglingOutside := filepath.Join(base, "dangling-outside")
+	makeDirLink(t, filepath.Join(outside, "FutureOutside"), danglingOutside)
+	if IsWithin(base, danglingOutside) || IsWithin(base, filepath.Join(danglingOutside, "file.go")) {
+		t.Fatal("IsWithin allowed dangling link pointing outside base")
+	}
+
+	// Reject escapes, traversals, sibling prefixes, and invalid paths.
+	sibling := base + "-sibling"
+	for _, bad := range []string{
+		outside,
+		filepath.Join(outside, "file.go"),
+		escapeLink,
+		filepath.Join(escapeLink, "missing.go"),
+		filepath.Join(base, "..", filepath.Base(outside)),
+		filepath.Dir(base),
+		sibling,
+		filepath.Join(sibling, "file.go"),
+		"",
+		filepath.Join(base, "bad\x00file"),
+	} {
+		if rel, ok := RelWithin(base, bad); ok {
+			t.Errorf("RelWithin(%q, %q) = (%q, true), want outside", base, bad, rel)
+		}
+		if IsWithin(base, bad) {
+			t.Errorf("IsWithin(%q, %q) = true, want false", base, bad)
+		}
+	}
+	if IsWithin("", base) {
+		t.Error("IsWithin(\"\", base) = true, want false")
+	}
+}
+
+func TestRelWithinCanonicalCaseInsensitive(t *testing.T) {
+	base := filepath.Join(string(filepath.Separator), "Work", "Repo")
+	if runtime.GOOS == "windows" {
+		base = `C:\Work\Repo`
+	}
+	targetDiffCase := filepath.Join(strings.ToLower(base), "Pkg", "MixedCase.Go")
+
+	// Case-insensitive comparison matches differing prefix casing while
+	// preserving the original casing of the returned relative suffix.
+	wantRel := filepath.Join("Pkg", "MixedCase.Go")
+	if rel, ok := relWithinCanonical(base, targetDiffCase, true); !ok || rel != wantRel {
+		t.Fatalf("relWithinCanonical(caseInsensitive=true) = (%q, %v), want (%q, true)", rel, ok, wantRel)
+	}
+	if rel, ok := relWithinCanonical(base, strings.ToUpper(base), true); !ok || rel != "." {
+		t.Fatalf("relWithinCanonical(exact, caseInsensitive=true) = (%q, %v), want (\".\", true)", rel, ok)
+	}
+	if _, ok := relWithinCanonical(base, targetDiffCase, false); ok {
+		t.Fatalf("relWithinCanonical(caseInsensitive=false) unexpectedly matched %q under %q", targetDiffCase, base)
+	}
+	if _, ok := relWithinCanonical(base, strings.ToLower(base)+"2", true); ok {
+		t.Fatal("relWithinCanonical matched sibling prefix")
+	}
+	if _, ok := relWithinCanonical(base, filepath.Dir(base), true); ok {
+		t.Fatal("relWithinCanonical matched parent directory")
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -1107,5 +1108,47 @@ func TestModelSettingsContextWindowAndMaxOutputValidation(t *testing.T) {
 	}
 	if cw, mo := LookupModelLimits(aliasCfg, "//vendor/x", "vendor/x"); cw != 0 || mo != 0 {
 		t.Fatalf("LookupModelLimits(//vendor/x) crossed into vendor/x: (%d, %d)", cw, mo)
+	}
+}
+
+func makeStoreDirLink(t *testing.T, target, link string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		out, err := exec.Command("cmd", "/c", "mklink", "/J", link, target).CombinedOutput()
+		if err != nil {
+			t.Fatalf("mklink /J %s -> %s: %v: %s", link, target, err, out)
+		}
+		return
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatalf("os.Symlink(%q, %q): %v", target, link, err)
+	}
+}
+
+func TestUserDirGuardAllowsLinkedTempDirAndRejectsOutside(t *testing.T) {
+	target := t.TempDir()
+	linkDir := filepath.Join(t.TempDir(), "temp-link")
+	makeStoreDirLink(t, target, linkDir)
+
+	// Existing and nonexistent directories under a linked temp dir must not panic.
+	testUserDirGuard("cache", linkDir)
+	testUserDirGuard("config", filepath.Join(linkDir, "nonexistent", "margo"))
+
+	// Directory outside os.TempDir() must panic.
+	outside := filepath.Dir(os.TempDir())
+	if outside == os.TempDir() {
+		outside = filepath.Join(string(filepath.Separator), "nonexistent-user-home-for-test")
+	}
+	panicked := false
+	func() {
+		defer func() {
+			if recover() != nil {
+				panicked = true
+			}
+		}()
+		testUserDirGuard("config", outside)
+	}()
+	if !panicked {
+		t.Fatalf("testUserDirGuard(%q) did not panic for directory outside os.TempDir()", outside)
 	}
 }

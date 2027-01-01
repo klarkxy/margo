@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -615,4 +616,63 @@ func TestVerifyFindingsEvidenceWorktreeLayerFSFallbackDetectsBinary(t *testing.T
 			t.Fatalf("expected frozen layerfs text to verify without probing live disk binary, got %+v", rep.Findings[0].Refs[0])
 		}
 	})
+}
+
+func makeEvidenceDirLink(t *testing.T, target, link string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		out, err := exec.Command("cmd", "/c", "mklink", "/J", link, target).CombinedOutput()
+		if err != nil {
+			t.Fatalf("mklink /J %s -> %s: %v: %s", link, target, err, out)
+		}
+		return
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatalf("os.Symlink(%q, %q): %v", target, link, err)
+	}
+}
+
+func TestNormalizeEvidencePathForInputCanonicalizesLinksAndPreservesCase(t *testing.T) {
+	repo := t.TempDir()
+	outside := t.TempDir()
+	pkgDir := filepath.Join(repo, "Pkg", "SubDir")
+	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	existing := filepath.Join(pkgDir, "App.go")
+	if err := os.WriteFile(existing, []byte("package sub\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	linkedRepo := filepath.Join(t.TempDir(), "repo-link")
+	makeEvidenceDirLink(t, repo, linkedRepo)
+
+	escapeLink := filepath.Join(repo, "escape")
+	makeEvidenceDirLink(t, outside, escapeLink)
+
+	input := &source.ReviewInput{RepoDir: repo}
+
+	// Existing file through linked repo root preserves original relative casing.
+	if got := normalizeEvidencePathForInput(filepath.Join(linkedRepo, "Pkg", "SubDir", "App.go"), input); got != "Pkg/SubDir/App.go" {
+		t.Fatalf("existing via link = %q, want %q", got, "Pkg/SubDir/App.go")
+	}
+
+	// Nonexistent / deleted file through linked repo root still resolves and preserves casing.
+	if got := normalizeEvidencePathForInput(filepath.Join(linkedRepo, "Pkg", "SubDir", "DeletedFile.Go"), input); got != "Pkg/SubDir/DeletedFile.Go" {
+		t.Fatalf("deleted via link = %q, want %q", got, "Pkg/SubDir/DeletedFile.Go")
+	}
+
+	// Linked RepoDir with real target path.
+	linkedInput := &source.ReviewInput{RepoDir: linkedRepo}
+	if got := normalizeEvidencePathForInput(filepath.Join(repo, "Pkg", "SubDir", "DeletedFile.Go"), linkedInput); got != "Pkg/SubDir/DeletedFile.Go" {
+		t.Fatalf("deleted with linked RepoDir = %q, want %q", got, "Pkg/SubDir/DeletedFile.Go")
+	}
+
+	// Repo root itself and escaping links must be rejected.
+	if got := normalizeEvidencePathForInput(linkedRepo, input); got != "" {
+		t.Fatalf("repo root via link = %q, want empty", got)
+	}
+	if got := normalizeEvidencePathForInput(filepath.Join(escapeLink, "secret.go"), input); got != "" {
+		t.Fatalf("escaping link = %q, want empty", got)
+	}
 }
