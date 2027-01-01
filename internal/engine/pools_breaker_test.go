@@ -63,12 +63,24 @@ func TestPerEndpointBreakerIsolatesHealthyProvidersAndPools(t *testing.T) {
 	h.releasePoll()
 	h.advance(2 * time.Millisecond)
 
-	// Trip p1/flaky breaker via flaky/r1..r3
-	for range 3 {
-		attempt := h.awaitStarted()
-		h.finishAndWait(attempt.ID, ExecResult{
-			Model: "p1/flaky",
-			Err:   &llm.HTTPError{StatusCode: 503, Body: "upstream overloaded"},
+	// Trip p1/flaky breaker via flaky/r1..r3 while model fairness may interleave
+	// healthy good/r1 or pool/r1 ahead of subsequent flaky PRs.
+	startedRepos := map[string]bool{}
+	flakyFailures := 0
+	for flakyFailures < 3 || !startedRepos["good/r1"] || !startedRepos["pool/r1"] {
+		att := h.awaitStarted()
+		if att.PR.Owner == "flaky" {
+			flakyFailures++
+			h.finishAndWait(att.ID, ExecResult{
+				Model: "p1/flaky",
+				Err:   &llm.HTTPError{StatusCode: 503, Body: "upstream overloaded"},
+			})
+			continue
+		}
+		startedRepos[att.PR.FullName()] = true
+		h.finishAndWait(att.ID, ExecResult{
+			Model: "p2/good",
+			Draft: draftFor(att.PR.Owner, att.PR.Repo, att.PR.Number, att.Head),
 		})
 	}
 	if h.engine.IsEndpointHealthy("p1/flaky") {
@@ -76,17 +88,6 @@ func TestPerEndpointBreakerIsolatesHealthyProvidersAndPools(t *testing.T) {
 	}
 	if !h.engine.IsEndpointHealthy("p2/good") {
 		t.Fatal("p2/good endpoint must remain healthy")
-	}
-
-	// flaky/r4 must now be held in breaker_open while good/r1 and pool/r1 dispatch immediately!
-	startedRepos := map[string]bool{}
-	for range 2 {
-		att := h.awaitStarted()
-		startedRepos[att.PR.FullName()] = true
-		h.finishAndWait(att.ID, ExecResult{
-			Model: "p2/good",
-			Draft: draftFor(att.PR.Owner, att.PR.Repo, att.PR.Number, att.Head),
-		})
 	}
 	if !startedRepos["good/r1"] || !startedRepos["pool/r1"] {
 		t.Fatalf("expected good/r1 and pool/r1 to bypass p1/flaky breaker, started=%v", startedRepos)

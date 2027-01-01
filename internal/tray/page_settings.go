@@ -223,7 +223,7 @@ func (a *App) sections() []settingsSection {
 		{id: "models", title: "scope.providers", fields: []settingsField{
 			{"model.providers model.new model.name model.key model.url model.env model.protocol model.test model.fetch providers base_url api_key_env", func() { a.providersView() }},
 			{"model.pools model.newPool model.strategy model.overflow model.members pools", func() { a.poolsView() }},
-			{"model.individual model.concurrency models model.contextWindow model.maxOutput context_window max_output max_concurrency", func() { a.individualView() }},
+			{"model.individual model.prConcurrency model.concurrency models model.contextWindow model.maxOutput context_window max_output max_pr_concurrency max_concurrency", func() { a.individualView() }},
 		}},
 		{id: "limits", title: "overview.limits", fields: []settingsField{
 			{"service.hourStarts watch.limits.per_hour", func() {
