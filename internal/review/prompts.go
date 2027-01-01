@@ -594,10 +594,6 @@ func renderDiscussion(item source.LinkedIssue, budget int, prose func(string) st
 	return strings.Join(parts, ""), len(parts)
 }
 
-func renderRuleFiles(input *source.ReviewInput) string {
-	return renderRuleFilesWithCap(input, ruleFilesCap)
-}
-
 func renderRuleFilesWithCap(input *source.ReviewInput, maxCap int) string {
 	type renderedRule struct {
 		path   string

@@ -119,7 +119,7 @@ func (env Env) prepareFiles(ctx context.Context, a batchRangeArgs) ([]validatedB
 	outcomes := make([]batchItemOutcome, len(items))
 	var wg sync.WaitGroup
 	for i, item := range items {
-		release, err := readlimit.AcquireFile(ctx, len(items))
+		release, err := readlimit.Acquire(ctx)
 		if err != nil {
 			wg.Wait()
 			return nil, nil, err
@@ -311,7 +311,6 @@ func preloadGitBase(ctx context.Context, repoDir, baseRev string, rels []string,
 
 	errs := map[string]error{}
 	for _, rel := range rels {
-		readlimit.Record(ctx, false)
 		entry, err := batch.Next()
 		if err != nil {
 			return errs

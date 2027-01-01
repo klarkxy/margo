@@ -1245,10 +1245,6 @@ func renderRecheckBlockers(d store.Draft, commentIDs map[string]int64, labels re
 	return b.String(), count
 }
 
-func formatGitHubCoverageLine(cov *store.CoverageSummary, labels reportLabels, l ReportLanguage) string {
-	return fmt.Sprintf("%s: `%s` (%s)", labels.coverage, l.coverageStatus(cov.Status), coverageCountsText(cov, labels, false))
-}
-
 func severityBreakdown(findings []finding.Finding) string {
 	order := []finding.Severity{
 		finding.SeverityCritical,

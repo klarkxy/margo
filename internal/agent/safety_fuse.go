@@ -136,10 +136,6 @@ func effectiveMaxInputBudget(contextWindow, maxInputTokens int) int {
 	return budget
 }
 
-func checkWindowSafetyFuse(contextWindow, reportedPromptTokens int, system string, tools []llm.ToolDef, msgs []llm.Message, reportedMsgCount int) (int, bool) {
-	return checkWindowSafetyFuseWithCap(contextWindow, 0, reportedPromptTokens, system, tools, msgs, reportedMsgCount)
-}
-
 func checkWindowSafetyFuseWithCap(contextWindow, maxInputTokens, reportedPromptTokens int, system string, tools []llm.ToolDef, msgs []llm.Message, reportedMsgCount int) (int, bool) {
 	effective := reportedPromptTokens
 	if effective <= 0 {

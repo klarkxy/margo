@@ -322,13 +322,6 @@ func cachedRemoteProviderModel(provider Provider, modelID string) (ProviderModel
 	return lookupProviderModel(entry.models, modelID)
 }
 
-func cachedRemoteProviderContextWindow(provider Provider, modelID string) int {
-	if item, ok := cachedRemoteProviderModel(provider, modelID); ok && item.ContextWindow > 0 {
-		return item.ContextWindow
-	}
-	return 0
-}
-
 // LookupRemoteContextWindow returns the declared context window for a provider
 // model, populating the TTL cache via a singleflight best-effort
 // GET /v1/models request when the cache is cold or expired. When the provider

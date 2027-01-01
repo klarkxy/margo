@@ -259,11 +259,6 @@ func shouldRetryWorkerInPass(ctx context.Context, opts Options, slot agentSlot, 
 	return delay, true
 }
 
-func waitWorkerRetry(ctx context.Context, delay time.Duration) error {
-	err, _ := waitWorkerRetryOrAbort(ctx, delay, nil)
-	return err
-}
-
 func waitWorkerRetryOrAbort(ctx context.Context, delay time.Duration, abort <-chan struct{}) (error, bool) {
 	if err := ctx.Err(); err != nil {
 		return err, false
