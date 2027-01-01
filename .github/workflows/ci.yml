@@ -41,12 +41,12 @@ jobs:
         with:
           version: v2.16.0
           install-mode: goinstall
-          args: --new-from-rev=${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || 'HEAD~1' }} ./...
+          args: --new-from-rev=${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event.before != '0000000000000000000000000000000000000000' && github.event.before || 'HEAD~1') }} ./...
       - name: Run golangci-lint (Windows)
         env:
           GOOS: windows
           GOARCH: amd64
-          LINT_BASE_REV: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || 'HEAD~1' }}
+          LINT_BASE_REV: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event.before != '0000000000000000000000000000000000000000' && github.event.before || 'HEAD~1') }}
         run: golangci-lint run --new-from-rev="$LINT_BASE_REV" ./...
       - name: Vet Go packages
         run: go vet ./internal/... ./cmd/margo/... ./cmd/margo-eval/...
