@@ -138,7 +138,7 @@ func runServeStatus(ctx context.Context, stdout, stderr io.Writer) int {
 	if w := status.Workers; w != nil {
 		printWorkerSlots(stdout, *w)
 	}
-	if len(status.Models) > 0 {
+	if len(status.Models) > 0 || status.WaitingPRs > 0 {
 		printModelStatuses(stdout, status.Models, status.WaitingPRs)
 	}
 	hasLiveActivity := status.Running > 0 || (status.Workers != nil && (status.Workers.Active > 0 || status.Workers.Waiting > 0))
@@ -290,11 +290,11 @@ func formatCap(inUse, limit int) string {
 	if limit > 0 {
 		return fmt.Sprintf("%d/%d", inUse, limit)
 	}
-	return fmt.Sprintf("%d/unlimited", inUse)
+	return fmt.Sprintf("%d/global only", inUse)
 }
 
 func printModelStatuses(w io.Writer, models []engine.ModelStatus, uniqueWaiting int) {
-	header := fmt.Sprintf("Models (%d)", len(models))
+	header := fmt.Sprintf("Models (%d), per-model limits subject to global capacity", len(models))
 	if uniqueWaiting > 0 {
 		header += fmt.Sprintf(", waiting PRs: %d", uniqueWaiting)
 	}

@@ -1171,8 +1171,14 @@ func (p *WorkerPool) EndpointCapacitiesWithPending(endpoints []string, pending [
 		}
 		return len(pending)
 	}}
+	overflow := make(map[string]int)
 	for _, eps := range pending {
-		prep.add(p.normalizedBucketsLocked(eps))
+		buckets := p.normalizedBucketsLocked(eps)
+		if !prep.add(buckets) {
+			// A read may still be running after admission filled its bucket.
+			// Count it once without displacing an assignable reservation.
+			overflow[slices.Min(slices.Collect(maps.Keys(buckets)))]++
+		}
 	}
 	for lane := range p.lanes {
 		if lane.active == 0 {
@@ -1188,7 +1194,7 @@ func (p *WorkerPool) EndpointCapacitiesWithPending(endpoints []string, pending [
 		byEndpoint[i] = EndpointCapacity{
 			Canonical:      bucket,
 			PRInUse:        prCount[bucket],
-			PRPending:      len(prep.owners[bucket]),
+			PRPending:      len(prep.owners[bucket]) + overflow[bucket],
 			PRLimit:        p.modelPRLimitLocked(bucket),
 			WorkerInUse:    p.inUse[bucket],
 			WorkerReserved: reservedCount[bucket],

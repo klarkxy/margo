@@ -14,6 +14,8 @@ import (
 func TestModelStatusesKeepInFlightBreakerAcrossReload(t *testing.T) {
 	h := newHarness(t)
 	h.cfg.Model = "first/model-a"
+	h.cfg.Concurrency = 2
+	h.cfg.Models = map[string]store.ModelSettings{h.cfg.Model: {MaxPRConcurrency: 4}}
 	h.cfg.Providers = []store.ProviderConfig{{Name: "first", BaseURL: "https://old.example.invalid"}}
 	old := breakerKeyFor(h.cfg, h.cfg.Model)
 	h.watcher.results = []watch.Result{pullResult("acme/app", "acme", "app", openPull(1, "me", "head"))}
@@ -36,6 +38,9 @@ func TestModelStatusesKeepInFlightBreakerAcrossReload(t *testing.T) {
 	rows, _ := h.engine.ModelStatuses()
 	if len(rows) != 1 || rows[0].Health != "open" || rows[0].Model != h.cfg.Model {
 		t.Fatalf("old target omitted during reload: %+v", rows)
+	}
+	if got := viewByKey(h.engine.Snapshot(), att.PR).Dispatch.Candidates[0].PRLimit; got != 4 || got != rows[0].PRLimit {
+		t.Fatalf("model limit in dispatch=%d status=%d, want 4", got, rows[0].PRLimit)
 	}
 	data, err := json.Marshal(h.engine.Snapshot().PRs)
 	if err != nil || strings.Contains(string(data), "example.invalid") || strings.Contains(string(data), strings.Split(old, "\x00")[1]) {

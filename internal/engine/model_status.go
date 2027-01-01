@@ -110,10 +110,13 @@ func (e *Engine) ModelStatuses() ([]ModelStatus, int) {
 		}
 		isWaiting := pv.Running == nil && (pv.Action == policy.ActionWait ||
 			(pv.Action == policy.ActionRun && pv.Dispatch != nil && pv.Dispatch.WaitReason != "" && pv.Dispatch.WaitReason != WaitReasonReady))
-		if !isWaiting || pv.Dispatch == nil || len(pv.Dispatch.Candidates) == 0 {
+		if !isWaiting {
 			continue
 		}
 		uniqueWaiting++
+		if pv.Dispatch == nil || len(pv.Dispatch.Candidates) == 0 {
+			continue
+		}
 		counted := map[string]bool{}
 		for _, c := range pv.Dispatch.Candidates {
 			key := c.Canonical

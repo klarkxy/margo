@@ -354,6 +354,15 @@ func TestRoutingAndDiagnosticsMatrix(t *testing.T) {
 		if v.Dispatch == nil || v.Dispatch.WaitReason != WaitReasonModelResolveError || !strings.Contains(v.Dispatch.Error, "@missing") {
 			t.Fatalf("invalid pool dispatch = %+v, want error mentioning @missing", v.Dispatch)
 		}
+		rows, waiting := h.engine.ModelStatuses()
+		if waiting != 1 {
+			t.Fatalf("unresolved PR missing from queue total: %d", waiting)
+		}
+		for _, row := range rows {
+			if row.WaitingPRs != 0 {
+				t.Fatalf("unresolved PR attributed to a model: %+v", row)
+			}
+		}
 		if h.engine.pool.InUse() != 0 {
 			t.Fatalf("pool leaked slots on resolve error: inUse=%d", h.engine.pool.InUse())
 		}

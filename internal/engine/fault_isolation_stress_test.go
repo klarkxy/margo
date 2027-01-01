@@ -418,7 +418,7 @@ func TestFaultIsolationSoak(t *testing.T) {
 		}
 		t.Logf("cycle=%d elapsed=%s post-shutdown goroutines=%d heapMB=%.2f", cycle, time.Since(start), g, float64(ms.HeapAlloc)/(1024*1024))
 		if g > baseG+10 || ms.HeapAlloc > baseline.HeapAlloc+16<<20 {
-			t.Fatalf("post-shutdown growth since cycle 1: goroutines=%d heap=%d", baseG, baseline.HeapAlloc)
+			t.Fatalf("post-shutdown growth at cycle %d: goroutines=%d->%d heap=%d->%d", cycle, baseG, g, baseline.HeapAlloc, ms.HeapAlloc)
 		}
 		if time.Until(deadline) < time.Second {
 			time.Sleep(time.Until(deadline))
