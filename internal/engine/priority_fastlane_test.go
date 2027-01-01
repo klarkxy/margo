@@ -72,7 +72,7 @@ func TestDirectLocalManualUsesExpressSlotWhenBackgroundFull(t *testing.T) {
 
 			// Finishing both background tasks leaves only m2 (1/2). A third manual task
 			// takes the second normal slot, and a fourth must wait (no express slot when bgRunning==0).
-			h.finishAndWait(bg1.ID, successResult("h1"))
+			h.finishAndWait(bg1.ID, successResult(bg1.Head))
 			// Watch PR #3 could take the freed normal slot if no manual was ahead; finish bg2 first after queuing m3 & m4.
 			m3Key := state.NewPRKey("o", "manual3", 12)
 			if _, err := h.engine.Request(h.ctx, m3Key, state.ReviewParams{}, via); err != nil {
@@ -82,7 +82,7 @@ func TestDirectLocalManualUsesExpressSlotWhenBackgroundFull(t *testing.T) {
 			if m3.PR != m3Key || !m3.Priority {
 				t.Fatalf("third manual = %+v", m3)
 			}
-			h.finishAndWait(bg2.ID, successResult("h2"))
+			h.finishAndWait(bg2.ID, successResult(bg2.Head))
 			// Now m2 and m3 occupy 2/2 slots and bgRunning==0; m4 must NOT over-subscribe.
 			m4Key := state.NewPRKey("o", "manual4", 13)
 			if _, err := h.engine.Request(h.ctx, m4Key, state.ReviewParams{}, via); err != nil {

@@ -145,18 +145,47 @@ func (a *App) details(it PRItem) *prDetails {
 	if cur := it.View.Current; cur != nil {
 		sig += cur.NextAt.String()
 	}
+	var dispatchRevision uint64
+	if dv := it.View.Dispatch; dv != nil {
+		dispatchRevision = dv.Version
+	}
 	p := a.prs.detail
 	if p == nil || p.key != it.Key || p.head != it.View.Head || p.draftID != id || p.account != a.identity() || p.signature != sig || !p.cache.matches(a.snap) {
 		p = &prDetails{key: it.Key, head: it.View.Head, draftID: id, account: a.identity(), signature: sig, revision: it.View.AttemptsRevision, opened: map[string]*bool{}}
 		p.cache = prCacheState{key: it.View.Key, epoch: a.snap.accountEpoch, generation: a.snap.generation}
 		a.prs.detail = p
+		p.dispatchRevision = dispatchRevision
 		a.loadTimeline(p, it.View.Key, "")
+		a.loadDispatchCandidates(p, it.View)
 		a.loadDraft(p)
-	} else if !p.loading && it.View.AttemptsRevision != p.revision {
-		p.revision = it.View.AttemptsRevision
+	} else if !p.loading && (it.View.AttemptsRevision != p.revision || dispatchRevision != p.dispatchRevision) {
+		p.revision, p.dispatchRevision = it.View.AttemptsRevision, dispatchRevision
 		a.loadTimeline(p, it.View.Key, "")
+		a.loadDispatchCandidates(p, it.View)
 	}
 	return p
+}
+
+// Idle workbench rows omit the candidates. Fetch only the selected PR and
+// discard results that no longer describe this head and dispatch decision.
+func (a *App) loadDispatchCandidates(d *prDetails, view engine.PRView) {
+	d.fullDispatch = nil
+	client, ok := a.client.(interface {
+		PR(context.Context, state.PRKey) (engine.PRView, error)
+	})
+	if !ok || view.Dispatch == nil || len(view.Dispatch.Candidates) != 0 || view.Dispatch.Selection == "" || view.Dispatch.Error != "" {
+		return
+	}
+	var full engine.PRView
+	a.query("", func(ctx context.Context) error {
+		var err error
+		full, err = client.PR(ctx, view.Key)
+		return err
+	}, a.accountCallback(func(err error) {
+		if err == nil && a.prs.detail == d && d.cache.matches(a.snap) && full.Key == view.Key && full.Head == d.head && full.Dispatch != nil && full.Dispatch.Version == d.dispatchRevision && full.Dispatch.Compact().Equal(view.Dispatch) {
+			d.fullDispatch = full.Dispatch
+		}
+	}))
 }
 
 type prDetailState struct {
@@ -405,7 +434,13 @@ func (a *App) headerKey(st prDetailState) prHeaderKey {
 		var sb strings.Builder
 		sb.WriteString(dv.Selection)
 		sb.WriteByte('|')
-		sb.WriteString(dv.Source)
+		fmt.Fprintf(&sb, "%q|%q|%q|%q|%q|%d|%q|", dv.Source, dv.SourceLabel, dv.RuleName, dv.PoolStrategy, dv.ExtraReasons, dv.RecheckAt.Unix(), dv.PendingContext)
+		if dv.RuleIndex != nil {
+			fmt.Fprintf(&sb, "#%d|", *dv.RuleIndex)
+		}
+		if last := it.View.Last; last != nil {
+			sb.WriteString(last.Model)
+		}
 		sb.WriteByte('|')
 		sb.WriteString(dv.PreferredModel)
 		sb.WriteByte('|')
@@ -415,7 +450,7 @@ func (a *App) headerKey(st prDetailState) prHeaderKey {
 		sb.WriteByte('|')
 		sb.WriteString(dv.Error)
 		for _, c := range dv.Candidates {
-			fmt.Fprintf(&sb, "|%s:%s:%d/%d:%d/%d:%d", c.Model, c.Health, c.PRInUse, c.PRLimit, c.WorkerInUse, c.WorkerLimit, c.Until.Unix())
+			fmt.Fprintf(&sb, "|%q:%q:%q:%d/%d:%d/%d:%d:%d", c.Model, c.Health, c.Cause, c.PRInUse, c.PRLimit, c.WorkerInUse, c.WorkerLimit, c.WorkerReserved, c.Until.Unix())
 		}
 		k.dispatchSig = sb.String()
 	}
@@ -655,7 +690,11 @@ func (a *App) prDetail(key string) {
 			a.prs.detail = nil
 			return prDetailState{ok: true, removed: true, it: it}
 		}
-		return prDetailState{ok: true, it: it, detail: a.details(it)}
+		detail := a.details(it)
+		if full := detail.fullDispatch; full != nil && full.Compact().Equal(it.View.Dispatch) {
+			it.View.Dispatch = full
+		}
+		return prDetailState{ok: true, it: it, detail: detail}
 	}, func(_, _ prDetailState) bool { return false })
 
 	layout.ScrollArea(func() {
@@ -689,6 +728,9 @@ func (a *App) prDetail(key string) {
 				}
 				if it.View.Head != "" {
 					ref += " · " + shortHead(it.View.Head)
+				}
+				if it.View.Dispatch == nil && !st.removed {
+					ref += " · " + a.dispatchSummaryText(it)
 				}
 				muted(ref).Style(fillW).Selectable()
 				if st.removed {
@@ -989,19 +1031,22 @@ func (a *App) timeline(d *prDetails, it PRItem) {
 			if reasonText == "" {
 				reasonText = dev.Reason
 			}
-			if rk := "why." + reasonText; catalog[rk] != (msg{}) {
-				reasonText = a.T(rk)
-			}
 			line := a.fmtClock(dev.At) + "  " + a.T("dispatch.event")
-			if reasonText != "" {
-				line += " · " + reasonText
+			for _, r := range append([]string{reasonText}, dev.ExtraReasons...) {
+				if r != "" && !(r == engine.WaitReasonReady && dev.ActiveModel != "") {
+					line += " · " + a.dispatchReason(r)
+				}
+			}
+			if dev.Selection != "" {
+				line += " · " + a.Tf("dispatch.target", dev.Selection)
 			}
 			if dev.ActiveModel != "" {
-				line += " · " + dev.ActiveModel
+				line += " · " + a.Tf("dispatch.active", dev.ActiveModel)
 			} else if dev.PreferredModel != "" {
-				line += " · " + dev.PreferredModel
-			} else if dev.Selection != "" {
-				line += " · " + dev.Selection
+				line += " · " + a.Tf("dispatch.preferred", dev.PreferredModel)
+			}
+			if !dev.RecheckAt.IsZero() {
+				line += " · " + a.Tf("dispatch.recheck", breakerTime(dev.RecheckAt))
 			}
 			muted(line).Style(fillW).Selectable()
 		})
@@ -1154,64 +1199,83 @@ func (a *App) dispatchHealthLabel(health string) string {
 	if catalog[k] != (msg{}) {
 		return a.T(k)
 	}
-	return health
+	return a.T("common.unknown")
+}
+
+func (a *App) dispatchSummaryText(it PRItem) string {
+	dv := it.View.Dispatch
+	var parts []string
+	if dv == nil {
+		parts = append(parts, a.Tf("dispatch.target", a.T("common.unknown")))
+	} else {
+		src := a.T("common.unknown")
+		if key := "dispatch.source." + dv.Source; catalog[key] != (msg{}) {
+			src = a.T(key)
+		}
+		if dv.RuleIndex != nil {
+			src = a.Tf("dispatch.rule", *dv.RuleIndex+1)
+		}
+		if dv.RuleName != "" {
+			src += " · " + dv.RuleName
+		} else if label, ok := strings.CutPrefix(dv.SourceLabel, dv.Source+" "); ok && label != "" && dv.Source != "manual" {
+			src += " · " + label
+		}
+		if key := "model." + dv.PoolStrategy; dv.PoolStrategy != "" && catalog[key] != (msg{}) {
+			src += " · " + a.T(key)
+		}
+		parts = append(parts, a.Tf("dispatch.targetWithSource", fallback(dv.Selection, a.T("common.unknown")), src))
+		if dv.PreferredModel != "" {
+			parts = append(parts, a.Tf("dispatch.preferred", dv.PreferredModel))
+		}
+		if dv.ActiveModel != "" {
+			parts = append(parts, a.Tf("dispatch.active", dv.ActiveModel))
+		} else {
+			parts = append(parts, a.T("dispatch.unbound"))
+		}
+	}
+	if last := it.View.Last; last != nil && last.Model != "" {
+		parts = append(parts, a.Tf("dispatch.historyModel", last.Model))
+	}
+	return strings.Join(parts, " · ")
 }
 
 func (a *App) prDispatchSummary(it PRItem) {
 	dv := it.View.Dispatch
-	if dv == nil || (dv.Selection == "" && dv.Error == "" && dv.WaitReason == "" && len(dv.Candidates) == 0) {
+	if dv == nil {
 		return
 	}
 	ui.Column().Style(fillW, s.Gap(sp1), s.Padding(sp2), s.Radius(radius),
 		s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(colDivider)).Children(func() {
-		var parts []string
-		if dv.Selection != "" {
-			src := dv.SourceLabel
-			if src == "" {
-				src = dv.Source
-			}
-			if src != "" {
-				parts = append(parts, a.Tf("dispatch.targetWithSource", dv.Selection, src))
-			} else {
-				parts = append(parts, a.Tf("dispatch.target", dv.Selection))
+		ui.Text(a.dispatchSummaryText(it)).Style(fillW).Selectable()
+		var reasons []string
+		for _, reason := range append([]string{dv.WaitReason}, dv.ExtraReasons...) {
+			if reason != "" && reason != engine.WaitReasonReady {
+				reasons = append(reasons, a.dispatchReason(reason))
 			}
 		}
-		if it.View.Running != nil {
-			if dv.ActiveModel != "" {
-				parts = append(parts, a.Tf("dispatch.active", dv.ActiveModel))
-			} else {
-				parts = append(parts, a.T("dispatch.unbound"))
-			}
-		} else if dv.PreferredModel != "" && dv.PreferredModel != dv.Selection {
-			parts = append(parts, a.Tf("dispatch.preferred", dv.PreferredModel))
+		if !dv.RecheckAt.IsZero() {
+			reasons = append(reasons, a.Tf("dispatch.recheck", breakerTime(dv.RecheckAt)))
 		}
-		if it.View.Last != nil && it.View.Last.Model != "" && it.View.Last.Model != dv.Selection && it.View.Last.Model != dv.ActiveModel {
-			parts = append(parts, a.Tf("dispatch.historyModel", it.View.Last.Model))
+		if len(reasons) > 0 {
+			ui.Text(strings.Join(reasons, " · ")).Style(fillW).Selectable()
 		}
-		if len(parts) > 0 {
-			muted(strings.Join(parts, "  ·  ")).Style(fillW).Selectable()
+		if dv.Error != "" && dv.WaitReason != engine.WaitReasonModelResolveError {
+			ui.Text(a.T("why.model_resolve_error")).Style(fillW, s.TextColor(colDangerInk))
 		}
-		if dv.Error != "" {
-			ui.Text(dv.Error).Style(fillW, s.TextColor(colDangerInk)).Selectable()
-		}
-		if len(dv.Candidates) > 0 {
-			ui.Row().Style(fillW, s.Wrap(true), s.Gap(sp1), s.Align(s.Center)).Children(func() {
-				for i, c := range dv.Candidates {
-					label := c.Model + " · " + a.dispatchHealthLabel(c.Health)
-					if c.PRLimit > 0 {
-						label += fmt.Sprintf(" · PR %d/%d", c.PRInUse, c.PRLimit)
-					}
-					if c.WorkerLimit > 0 {
-						label += fmt.Sprintf(" · W %d/%d", c.WorkerInUse, c.WorkerLimit)
-					}
-					if !c.Until.IsZero() && c.Until.After(a.nowTime()) {
-						label += " · " + a.fmtClock(c.Until)
-					}
-					chip(label, a.dispatchHealthTone(c.Health)).Key("cand-" + strconv.Itoa(i)).Tooltip(label)
-				}
+		for i, c := range dv.Candidates {
+			ui.Column().Key("cand-"+strconv.Itoa(i)).Style(fillW, s.Gap(sp1)).Children(func() {
+				a.modelHealthRow(c.Model, c.Health, c.Cause, c.Until)
+				muted(a.capacityText(c.PRInUse, c.PRLimit, c.WorkerInUse, c.WorkerLimit, c.WorkerReserved)).Style(fillW).Selectable()
 			})
 		}
 	})
+}
+
+func (a *App) dispatchReason(reason string) string {
+	if key := "why." + reason; catalog[key] != (msg{}) {
+		return a.T(key)
+	}
+	return a.T("common.unknown")
 }
 
 func init() {

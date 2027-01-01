@@ -90,17 +90,23 @@ func (e *Engine) ModelStatuses() ([]ModelStatus, int) {
 
 	waitingByModel := map[string]int{}
 	uniqueWaiting := 0
+	inFlight := make(map[string][]string)
 	for _, pv := range snap.PRs {
 		if pv.Dispatch != nil {
-			if pv.Dispatch.ActiveModel != "" {
-				addSelection(pv.Dispatch.ActiveModel)
-			}
+			active := pv.Dispatch.ActiveModel
 			for _, c := range pv.Dispatch.Candidates {
+				if active == c.Model || active == c.Canonical {
+					active = ""
+				}
+				if pv.Running != nil && c.breakerKey != "" && !slices.Contains(inFlight[c.Canonical], c.breakerKey) {
+					inFlight[c.Canonical] = append(inFlight[c.Canonical], c.breakerKey)
+				}
 				if c.Canonical != "" && !seen[c.Canonical] {
 					seen[c.Canonical] = true
 					canonicals = append(canonicals, c.Canonical)
 				}
 			}
+			addSelection(active)
 		}
 		isWaiting := pv.Running == nil && (pv.Action == policy.ActionWait ||
 			(pv.Action == policy.ActionRun && pv.Dispatch != nil && pv.Dispatch.WaitReason != "" && pv.Dispatch.WaitReason != WaitReasonReady))
@@ -128,10 +134,26 @@ func (e *Engine) ModelStatuses() ([]ModelStatus, int) {
 	slices.Sort(canonicals)
 
 	bKeys := make([]string, len(canonicals))
+	var prior []int
 	for i, c := range canonicals {
 		bKeys[i] = breakerKeyFor(cfg, c)
+		for _, key := range inFlight[c] {
+			if key != bKeys[i] {
+				bKeys = append(bKeys, key)
+				prior = append(prior, i)
+			}
+		}
 	}
 	healths := e.breakers.EndpointStatuses(bKeys, now)
+	// During a reload a public model name can span several provider targets.
+	// Report the most restrictive live state until the old attempts leave.
+	rank := map[string]int{"degraded": 1, "half_open": 2, "probing": 3, "open": 4}
+	for j, i := range prior {
+		old, current := healths[len(canonicals)+j], healths[i]
+		if rank[old.State] > rank[current.State] || (old.State == current.State && old.Until.After(current.Until)) {
+			healths[i] = old
+		}
+	}
 	_, _, _, caps := e.pool.EndpointCapacities(canonicals)
 
 	out := make([]ModelStatus, len(canonicals))

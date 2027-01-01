@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -39,16 +41,15 @@ func TestF01AllFaultModesIsolatedToA(t *testing.T) {
 		{"http_503", mockLLMBehavior{statusCode: http.StatusServiceUnavailable}},
 		{"http_504", mockLLMBehavior{statusCode: http.StatusGatewayTimeout}},
 	}
+	// Reuse the two fixture repos. Each mode gets a fresh engine, book and checkpoints.
+	store.IsolateUserDirsForTest(t)
+	t.Cleanup(store.SetConfigDirForTest(t.TempDir()))
+	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
+	secret.UseMemoryForTest(t)
+	aBase, aHead := setupEngineMultiPRRepo(t, "a", "r1", 1)
+	bBase, bHead := setupEngineMultiPRRepo(t, "b", "r1", 2)
 	for _, tc := range modes {
 		t.Run(tc.name, func(t *testing.T) {
-			store.IsolateUserDirsForTest(t)
-			t.Cleanup(store.SetConfigDirForTest(t.TempDir()))
-			t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
-			secret.UseMemoryForTest(t)
-
-			aBase, aHead := setupEngineMultiPRRepo(t, "a", "r1", 1)
-			bBase, bHead := setupEngineMultiPRRepo(t, "b", "r1", 2)
-
 			ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/repos/a/r1/pulls/1":
@@ -80,6 +81,7 @@ func TestF01AllFaultModesIsolatedToA(t *testing.T) {
 				releaseA = func() { once.Do(func() { close(block) }) }
 				t.Cleanup(releaseA)
 				beh.block = block
+				beh.blocked = make(chan bool, 1)
 			}
 			llmSrv.SetBehavior("model-a", beh)
 
@@ -158,24 +160,38 @@ func TestF01AllFaultModesIsolatedToA(t *testing.T) {
 			case <-time.After(15 * time.Second):
 				t.Fatal("model-a never reached mock server")
 			}
+			if beh.blocked != nil {
+				select {
+				case flushed := <-beh.blocked:
+					if flushed != (tc.name == "hang_after_headers") {
+						t.Fatalf("unexpected SSE header state at barrier: flushed=%t", flushed)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("A did not reach the HTTP barrier")
+				}
+			}
 
 			if _, err := eng.Request(ctx, keyB, state.ReviewParams{Model: "p2/model-b"}, "api"); err != nil {
 				t.Fatal(err)
 			}
-			deadline := time.Now().Add(25 * time.Second)
-			for time.Now().Before(deadline) {
-				if bv := viewByKey(eng.Snapshot(), keyB); bv != nil && bv.Last != nil && bv.Last.Outcome == state.OutcomeSucceeded {
-					if !eng.IsEndpointHealthy("p2/model-b") {
-						t.Fatal("healthy model-b was polluted by model-a fault")
-					}
-					if releaseA != nil {
-						releaseA()
-					}
-					return
-				}
-				time.Sleep(15 * time.Millisecond)
+			b := waitForCheckpointAttempt(t, eng, keyB, "")
+			if b.Outcome != state.OutcomeSucceeded || b.Model != "p2/model-b" || b.DraftID == "" || llmSrv.RequestCount("model-b") == 0 || b.Retry != 0 {
+				t.Fatalf("B should complete on its first attempt via model-b: %+v", b)
 			}
-			t.Fatalf("model-b did not complete under model-a fault %s", tc.name)
+			if releaseA != nil {
+				av := viewByKey(eng.Snapshot(), keyA)
+				if av == nil || av.Running == nil || av.Last != nil || !eng.IsEndpointHealthy("p1/model-a") || llmSrv.RequestCount("model-a") != 1 {
+					t.Fatalf("A must still be blocked on its first request when B finishes: %+v", av)
+				}
+				if err := eng.Cancel(ctx, keyA); err != nil {
+					t.Fatal(err)
+				}
+			}
+			a := waitForCheckpointAttempt(t, eng, keyA, "")
+			assertHTTPFault(t, tc.name, a, llmSrv.RequestCount("model-a"))
+			if !eng.IsEndpointHealthy("p2/model-b") {
+				t.Fatal("healthy model-b was polluted by model-a fault")
+			}
 		})
 	}
 }
@@ -223,7 +239,41 @@ func TestT04AndS01ShutdownPublishIdempotencyAndRepeatedFaultSwitchStress(t *test
 		})
 		h.waitPubsIdle()
 
-		// External publisher must have been called exactly once.
+		h.stop()
+		restarted := newHarness(t)
+		restarted.cfg = h.cfg
+		restarted.clock = h.clock
+		restarted.publisher = h.publisher
+		restarted.watcher.results = []watch.Result{pullResult("o/r1", "o", "r1", openPull(1, "me", "sha1"))}
+		st, err := state.Open(h.dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		book, err := state.OpenBook(st, h.clock.Now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		restarted.engine, err = New(Options{
+			Store: st, Book: book, Watcher: restarted.watcher, Executor: restarted.exec,
+			Publisher: restarted.publisher, Clock: h.clock,
+			LoadConfig: func() (store.Config, error) { return restarted.cfg, nil },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		restarted.start()
+		defer restarted.stop()
+		restarted.releasePoll()
+		restarted.advance(time.Minute)
+		decideAll(restarted)
+		restarted.waitPubsIdle()
+		if got := restarted.engine.StatusSummary(h.clock.Now()).DayTokens; got != 625 {
+			t.Fatalf("replayed usage = %d, want 625", got)
+		}
+		if v := viewByKey(restarted.engine.Snapshot(), att2.PR); v == nil || v.Last == nil || v.Last.ID != att2.ID || v.Last.Publish == nil || v.Last.Publish.Status != "posted" || len(restarted.exec.started) != 0 {
+			t.Fatalf("published attempt not preserved across restart: %+v", v)
+		}
+		// Both engine instances share one external publisher.
 		if got := len(h.publisher.posts); got != 1 {
 			t.Fatalf("publish count = %d, want exactly 1", got)
 		}
@@ -264,20 +314,18 @@ func TestT04AndS01ShutdownPublishIdempotencyAndRepeatedFaultSwitchStress(t *test
 		h.releasePoll()
 		h.advance(2 * time.Millisecond)
 
-		var peakA, peakB atomic.Int32
-		var activeA, activeB atomic.Int32
+		var peakA, peakB int
+		fault := 0
 		completedB := 0
 		for round := range 18 {
 			att := h.awaitStarted()
+			h.barrier()
+			_, _, _, live := h.engine.pool.EndpointCapacities([]string{"p1/model-a", "p2/model-b"})
+			peakA = max(peakA, live[0].PRInUse)
+			peakB = max(peakB, live[1].PRInUse)
 			if att.PR.Owner == "a" {
-				cur := activeA.Add(1)
-				for {
-					p := peakA.Load()
-					if cur <= p || peakA.CompareAndSwap(p, cur) {
-						break
-					}
-				}
-				switch round % 4 {
+				fault++
+				switch fault % 4 {
 				case 0:
 					h.finishAndWait(att.ID, ExecResult{Model: "p1/model-a", Err: &llm.HTTPError{StatusCode: 503}})
 				case 1:
@@ -289,25 +337,18 @@ func TestT04AndS01ShutdownPublishIdempotencyAndRepeatedFaultSwitchStress(t *test
 				default:
 					h.finishAndWait(att.ID, ExecResult{Model: "p1/model-a", Draft: draftFor(att.PR.Owner, att.PR.Repo, att.PR.Number, att.Head)})
 				}
-				activeA.Add(-1)
 			} else {
-				cur := activeB.Add(1)
-				for {
-					p := peakB.Load()
-					if cur <= p || peakB.CompareAndSwap(p, cur) {
-						break
-					}
-				}
 				h.finishAndWait(att.ID, ExecResult{Model: "p2/model-b", Draft: draftFor(att.PR.Owner, att.PR.Repo, att.PR.Number, att.Head)})
-				activeB.Add(-1)
 				completedB++
 			}
 			// Hot-adjust model-a cap mid-stress and advance clock across cooldown windows.
 			if round == 6 {
+				h.cfg.Models = maps.Clone(h.cfg.Models)
 				h.cfg.Models["p1/model-a"] = store.ModelSettings{MaxPRConcurrency: 2, MaxConcurrency: 8}
 				h.engine.ConfigChanged()
 			}
 			if round == 10 {
+				h.cfg.Models = maps.Clone(h.cfg.Models)
 				h.cfg.Models["p1/model-a"] = store.ModelSettings{MaxPRConcurrency: 3, MaxConcurrency: 12}
 				h.engine.ConfigChanged()
 				h.advance(6 * time.Minute)
@@ -328,8 +369,8 @@ func TestT04AndS01ShutdownPublishIdempotencyAndRepeatedFaultSwitchStress(t *test
 		}
 	drained:
 		h.barrier()
-		if peakA.Load() > 3 || peakB.Load() > 3 {
-			t.Fatalf("oversubscription detected: peakA=%d peakB=%d (cap=3)", peakA.Load(), peakB.Load())
+		if peakA != 3 || peakB != 3 || completedB != 6 {
+			t.Fatalf("want both models saturated at 3 and six B completions, got A=%d B=%d completed=%d", peakA, peakB, completedB)
 		}
 		gIn, gRes, _, caps := h.engine.pool.EndpointCapacities([]string{"p1/model-a", "p2/model-b"})
 		if gIn != 0 || gRes != 0 {
@@ -341,4 +382,217 @@ func TestT04AndS01ShutdownPublishIdempotencyAndRepeatedFaultSwitchStress(t *test
 			}
 		}
 	})
+}
+
+// TestFaultIsolationSoak runs a time-bounded local soak test when
+// MARGO_SOAK_DURATION (e.g. "2m" or "30m") is set, periodically injecting
+// slow/503/429/capacity-yield/cancel/hot-reload events and asserting bounded
+// goroutines, bounded memory trend, zero oversubscription, and zero residual slots.
+func TestFaultIsolationSoak(t *testing.T) {
+	rawDur := strings.TrimSpace(os.Getenv("MARGO_SOAK_DURATION"))
+	if rawDur == "" {
+		t.Skip("set MARGO_SOAK_DURATION (e.g. 2m or 30m) to run sustained soak test")
+	}
+	dur, err := time.ParseDuration(rawDur)
+	if err != nil || dur <= 0 {
+		t.Fatalf("invalid MARGO_SOAK_DURATION=%q: %v", rawDur, err)
+	}
+	start := time.Now()
+	deadline := start.Add(dur)
+	var baseline runtime.MemStats
+	var baseG int
+	for cycle := 1; time.Now().Before(deadline); cycle++ {
+		// Bound the test event history and compare post-shutdown live memory
+		// at the same workload, including all engine and fixture cleanup.
+		if !t.Run(fmt.Sprintf("cycle-%d", cycle), func(t *testing.T) {
+			runFaultIsolationCycle(t, deadline)
+		}) {
+			t.FailNow()
+		}
+		runtime.GC()
+		var ms runtime.MemStats
+		runtime.ReadMemStats(&ms)
+		g := runtime.NumGoroutine()
+		if cycle == 1 {
+			baseline, baseG = ms, g
+		}
+		t.Logf("cycle=%d elapsed=%s post-shutdown goroutines=%d heapMB=%.2f", cycle, time.Since(start), g, float64(ms.HeapAlloc)/(1024*1024))
+		if g > baseG+10 || ms.HeapAlloc > baseline.HeapAlloc+16<<20 {
+			t.Fatalf("post-shutdown growth since cycle 1: goroutines=%d heap=%d", baseG, baseline.HeapAlloc)
+		}
+		if time.Until(deadline) < time.Second {
+			time.Sleep(time.Until(deadline))
+			break
+		}
+	}
+}
+
+func runFaultIsolationCycle(t *testing.T, deadline time.Time) {
+	h := newHarness(t)
+	h.cfg.Concurrency = 10
+	h.cfg.WorkerConcurrency = 40
+	h.cfg.Watch.Debounce = "1ms"
+	h.cfg.Watch.Limits.PerHour = 100000
+	h.cfg.Watch.Limits.PerDay = 100000
+	h.cfg.Model = "p1/model-a"
+	h.cfg.Models = map[string]store.ModelSettings{
+		"p1/model-a": {MaxPRConcurrency: 8, MaxConcurrency: 32},
+		"p2/model-b": {MaxPRConcurrency: 8, MaxConcurrency: 32},
+	}
+	h.cfg.Routes = []store.RouteConfig{
+		{Name: "b", Repos: []string{"b/*"}, Action: store.RouteActionReview, Model: "p2/model-b"},
+		{Name: "a", Action: store.RouteActionReview},
+	}
+	h.watcher.results = []watch.Result{{Me: "me", Outcome: &watch.PollOutcome{}}}
+	h.start()
+	defer h.stop()
+	h.releasePoll()
+
+	start := time.Now()
+	warmupAt := start.Add(min(10*time.Second, time.Until(deadline)/5))
+	var warmupRecorded bool
+	var warmupGoroutines int
+	var warmupHeapMB float64
+	var peakA, peakB, totalRounds, completedB int
+
+	var faults [5]int
+	capA := 8
+	for totalRounds < 250 && (totalRounds == 0 || time.Now().Before(deadline)) {
+		totalRounds++
+		head := fmt.Sprintf("sha-%d", totalRounds)
+		if err := h.engine.call(h.ctx, func() error {
+			now := h.clock.Now()
+			for i := range 10 {
+				owner := "a"
+				if i >= 8 {
+					owner = "b"
+				}
+				key := state.NewPRKey(owner, fmt.Sprintf("r%d", i), i+1)
+				h.engine.observeOpenPull(key, openPull(key.Number, "me", head), now)
+			}
+			h.engine.decideAndDispatch(nil)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		h.advance(2 * time.Millisecond)
+
+		// Drain started attempts for this wave with mixed fault injection.
+		drained := 0
+		for drained < 10 {
+			select {
+			case att := <-h.exec.started:
+				drained++
+				_, _, _, caps := h.engine.pool.EndpointCapacities([]string{"p1/model-a", "p2/model-b"})
+				if caps[0].PRInUse > peakA {
+					peakA = caps[0].PRInUse
+				}
+				if caps[1].PRInUse > peakB {
+					peakB = caps[1].PRInUse
+				}
+				if caps[0].PRInUse > capA || caps[1].PRInUse > 8 || caps[0].PRInUse+caps[1].PRInUse > 10 {
+					t.Fatalf("round=%d oversubscription: A=%d B=%d", totalRounds, caps[0].PRInUse, caps[1].PRInUse)
+				}
+				if att.PR.Owner == "a" {
+					mode := (totalRounds + att.PR.Number) % len(faults)
+					faults[mode]++
+					if mode == 4 {
+						time.Sleep(40 * time.Millisecond)
+					}
+					switch mode {
+					case 0:
+						h.finishAndWait(att.ID, ExecResult{Model: "p1/model-a", Err: &llm.HTTPError{StatusCode: 503}})
+					case 1:
+						h.finishAndWait(att.ID, ExecResult{Model: "p1/model-a", Err: &llm.HTTPError{StatusCode: 429, RetryAfter: time.Minute}})
+					case 2:
+						_ = h.engine.Cancel(h.ctx, att.PR)
+						h.exec.waitCanceled(t, att.ID)
+						h.finishAndWait(att.ID, ExecResult{Err: context.Canceled})
+					case 3:
+						h.finishAndWait(att.ID, ExecResult{Model: "p1/model-a", Err: review.ErrModelCapacity})
+					default:
+						h.finishAndWait(att.ID, ExecResult{Model: "p1/model-a", Draft: draftFor(att.PR.Owner, att.PR.Repo, att.PR.Number, att.Head)})
+					}
+				} else {
+					h.finishAndWait(att.ID, ExecResult{Model: "p2/model-b", Draft: draftFor(att.PR.Owner, att.PR.Repo, att.PR.Number, att.Head)})
+					completedB++
+				}
+			case <-time.After(150 * time.Millisecond):
+				drained = 10
+			}
+		}
+		if totalRounds%5 == 0 {
+			// A lower limit applies to new admissions only. Settle old lanes
+			// first so the next sample measures only post-reload admissions.
+			for {
+				h.barrier()
+				_, _, _, live := h.engine.pool.EndpointCapacities([]string{"p1/model-a", "p2/model-b"})
+				if live[0].PRInUse+live[1].PRInUse == 0 {
+					break
+				}
+				att := h.awaitStarted()
+				h.finishAndWait(att.ID, ExecResult{Model: att.Params.Model, Draft: draftFor(att.PR.Owner, att.PR.Repo, att.PR.Number, att.Head)})
+			}
+			if err := h.engine.call(h.ctx, func() error {
+				capA = 12 - capA
+				h.cfg.Models = maps.Clone(h.cfg.Models)
+				h.cfg.Models["p1/model-a"] = store.ModelSettings{MaxPRConcurrency: capA, MaxConcurrency: capA * 4}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			h.engine.ConfigChanged()
+			h.barrier()
+		}
+		h.advance(6 * time.Minute)
+		if totalRounds%250 == 0 {
+			runtime.GC()
+			var sample runtime.MemStats
+			runtime.ReadMemStats(&sample)
+			t.Logf("round=%d elapsed=%v goroutines=%d heapMB=%.2f tracked=%d queuedStarts=%d completedB=%d", totalRounds, time.Since(start), runtime.NumGoroutine(), float64(sample.HeapAlloc)/(1024*1024), len(h.engine.Snapshot().PRs), len(h.exec.started), completedB)
+		}
+		if !warmupRecorded && time.Now().After(warmupAt) {
+			runtime.GC()
+			var ms runtime.MemStats
+			runtime.ReadMemStats(&ms)
+			warmupGoroutines = runtime.NumGoroutine()
+			warmupHeapMB = float64(ms.HeapAlloc) / (1024 * 1024)
+			warmupRecorded = true
+		}
+	}
+
+	// Drain any stragglers and inspect residuals.
+	for {
+		select {
+		case att := <-h.exec.started:
+			h.finishAndWait(att.ID, ExecResult{Model: "p1/model-a", Draft: draftFor(att.PR.Owner, att.PR.Repo, att.PR.Number, att.Head)})
+		case <-time.After(100 * time.Millisecond):
+			goto doneDrain
+		}
+	}
+doneDrain:
+	h.barrier()
+	runtime.GC()
+	var endMS runtime.MemStats
+	runtime.ReadMemStats(&endMS)
+	endGoroutines := runtime.NumGoroutine()
+	endHeapMB := float64(endMS.HeapAlloc) / (1024 * 1024)
+
+	gIn, gRes, _, caps := h.engine.pool.EndpointCapacities([]string{"p1/model-a", "p2/model-b"})
+	t.Logf("SOAK SUMMARY modes=%v duration=%s rounds=%d completedB=%d peakA=%d peakB=%d residualGlobal=(%d,%d) goroutines=(warmup=%d,end=%d) heapMB=(warmup=%.2f,end=%.2f)",
+		faults, time.Since(start), totalRounds, completedB, peakA, peakB, gIn, gRes, warmupGoroutines, endGoroutines, warmupHeapMB, endHeapMB)
+	if completedB == 0 || peakA < 2 || peakB < 1 {
+		t.Fatal("soak did not exercise concurrent traffic on both models")
+	}
+	if gIn != 0 || gRes != 0 {
+		t.Fatalf("residual global pool slots: in=%d res=%d", gIn, gRes)
+	}
+	for _, c := range caps {
+		if c.PRInUse != 0 || c.WorkerInUse != 0 || c.WorkerReserved != 0 {
+			t.Fatalf("residual model slot: %+v", c)
+		}
+	}
+	if warmupRecorded && endGoroutines > warmupGoroutines+25 {
+		t.Fatalf("goroutine growth detected: warmup=%d end=%d", warmupGoroutines, endGoroutines)
+	}
 }

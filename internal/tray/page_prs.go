@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -40,7 +41,8 @@ type prDetails struct {
 	cache prCacheState
 
 	key, head, draftID, account, signature string
-	revision                               uint64
+	revision, dispatchRevision             uint64
+	fullDispatch                           *engine.DispatchView
 	draftRev, timelineRev                  uint64
 	timeline                               api.Timeline
 	timelineErr, draftErr                  error

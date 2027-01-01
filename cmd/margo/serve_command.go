@@ -311,7 +311,7 @@ func printModelStatuses(w io.Writer, models []engine.ModelStatus, uniqueWaiting 
 			line += fmt.Sprintf(", cause=%s", m.Cause)
 		}
 		if !m.Until.IsZero() {
-			line += fmt.Sprintf(", recheck %s", m.Until.Local().Format("15:04:05"))
+			line += fmt.Sprintf(", recheck %s", m.Until.Local().Format(time.RFC3339))
 		}
 		fmt.Fprintln(w, line)
 	}

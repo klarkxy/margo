@@ -379,9 +379,7 @@ func (a *App) prReason(it PRItem, includeTime bool) string {
 	}
 	var recheckAt time.Time
 	if dv := it.View.Dispatch; it.View.Running == nil && dv != nil {
-		if dv.WaitReason != "" && dv.WaitReason != engine.WaitReasonReady && (r == "" || r == string(policy.ReasonReady) || r == string(policy.ReasonManualRequest)) {
-			r = dv.WaitReason
-		}
+		r = dispatchWaitReason(it, r)
 		if dv.RecheckAt.After(a.nowTime()) {
 			recheckAt = dv.RecheckAt
 		}
@@ -398,7 +396,7 @@ func (a *App) prReason(it PRItem, includeTime bool) string {
 		r += " · " + rule
 	}
 	if includeTime {
-		if cur := it.View.Current; cur != nil && cur.NextAt.After(a.nowTime()) {
+		if cur := it.View.Current; recheckAt.IsZero() && cur != nil && cur.NextAt.After(a.nowTime()) {
 			recheckAt = cur.NextAt
 		}
 		if !recheckAt.IsZero() {
@@ -406,6 +404,15 @@ func (a *App) prReason(it PRItem, includeTime bool) string {
 		}
 	}
 	return strings.TrimSpace(r)
+}
+
+func dispatchWaitReason(it PRItem, reason string) string {
+	dv := it.View.Dispatch
+	if dv != nil && it.View.Running == nil && dv.WaitReason != "" && dv.WaitReason != engine.WaitReasonReady &&
+		(reason == "" || reason == string(policy.ReasonReady) || reason == string(policy.ReasonManualRequest)) {
+		return dv.WaitReason
+	}
+	return reason
 }
 
 func (a *App) stage(s string) string {

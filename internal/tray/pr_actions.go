@@ -226,18 +226,8 @@ func (a *App) manualDialog() {
 			layout.ScrollArea(func() {
 				ui.Column().Style(fillW, s.Gap(sp2), s.Padding(0, sp2, 0, 0)).Children(func() {
 					fieldRow(a.T("pr.model"), "", func() {
-						followHint := a.T("manual.followRules")
-						repo, num, _, _ := resolveTarget()
-						if repo != "" && num > 0 {
-							targetKey := prRef(repo, num)
-							for _, it := range a.snap.PRs {
-								if it.Key.String() == targetKey && it.Dispatch != nil && it.Dispatch.Selection != "" {
-									followHint = a.Tf("manual.followRuleModel", it.Dispatch.Selection)
-									break
-								}
-							}
-						}
-						a.modelPicker("manual.model", &m.params.Model, followHint)
+						// A previous manual selection may differ from the rule for this request.
+						a.modelPicker("manual.model", &m.params.Model, a.T("manual.followRules"))
 					})
 					effortField(a, &m.params.Effort, a.cfg.base.Effort)
 					optText(a, "manual.timeout", a.T("field.timeout"), a.T("pr.timeoutHint"), &m.params.Timeout, "")

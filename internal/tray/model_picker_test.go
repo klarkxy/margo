@@ -125,24 +125,30 @@ func TestModelSettingsLimits(t *testing.T) {
 	}
 	edit("model.contextWindow", "128037")
 	edit("model.maxOutput", "8193")
+	edit("model.prConcurrency", "2")
 	edit("model.concurrency", "3")
 	if f.called("save config") || a.cfg.dirty() {
 		t.Fatal("dialog edits leaked before Done")
 	}
 	click(t, tt, a.T("common.done"))
 	waitForApplied(t, a, tt)
-	want := store.ModelSettings{ContextWindow: 128037, MaxOutput: 8193, MaxConcurrency: 3}
+	want := store.ModelSettings{ContextWindow: 128037, MaxOutput: 8193, MaxPRConcurrency: 2, MaxConcurrency: 3}
 	if got := a.cfg.base.Models["gateway/custom"]; got != want {
 		t.Fatalf("settings=%+v, want %+v, error=%s", got, want, a.cfg.saveErr)
 	}
 	a.openSingle("gateway/custom")
 	syncFrame(a, tt)
 	for _, bad := range []string{"-4", "8.5", "99999999999999999999999999"} {
+		edit("model.prConcurrency", bad)
+		if a.models.single.MaxPRConcurrency != want.MaxPRConcurrency {
+			t.Fatalf("accepted invalid PR limit %q", bad)
+		}
 		edit("model.maxOutput", bad)
 		if a.models.single.MaxOutput != want.MaxOutput {
 			t.Fatalf("accepted %q", bad)
 		}
 	}
+	edit("model.prConcurrency", "0")
 	edit("model.contextWindow", "")
 	edit("model.maxOutput", "")
 	click(t, tt, a.T("common.done"))

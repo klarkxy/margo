@@ -375,6 +375,39 @@ func (a *App) modelDialogs() {
 			optInt(a, "model.max_output", a.T("model.maxOutput"), "", a.T("model.tokens"), &m.single.MaxOutput, a.T("set.automatic"))
 			optInt(a, "model.pr_concurrency", a.T("model.prConcurrency"), "", "", &m.single.MaxPRConcurrency, a.T("set.automatic"))
 			optInt(a, "model.concurrency", a.T("model.concurrency"), "", "", &m.single.MaxConcurrency, a.T("set.automatic"))
+			ui.Dynamic(func() {
+				a.watch()
+				if m.name == "" || store.IsPoolSyntax(m.name) {
+					return
+				}
+				base := *cfg
+				base.Models = maps.Clone(cfg.Models)
+				delete(base.Models, m.name)
+				pr, workers := base.Concurrency, store.EffectiveWorkerConcurrency(base)
+				if pr <= 0 {
+					pr = store.DefaultConfig().Concurrency
+				}
+				inherited := store.ResolveModelSettings(base, m.name)
+				effective := func(n, global int) int {
+					if n <= 0 {
+						return global
+					}
+					return min(n, global)
+				}
+				resetPR := effective(inherited.MaxPRConcurrency, pr)
+				resetWorkers := effective(inherited.MaxConcurrency, workers)
+				limits := a.Tf("model.cleared", resetPR, resetWorkers)
+				if m.single.MaxPRConcurrency > pr || m.single.MaxConcurrency > workers {
+					if m.single.MaxPRConcurrency > 0 {
+						resetPR = min(m.single.MaxPRConcurrency, pr)
+					}
+					if m.single.MaxConcurrency > 0 {
+						resetWorkers = min(m.single.MaxConcurrency, workers)
+					}
+					limits += " · " + a.Tf("model.effective", resetPR, resetWorkers)
+				}
+				muted(limits).Style(fillW)
+			})
 		})
 		effortField(a, &m.single.Effort, cfg.Effort)
 		optText(a, "model.idle", a.T("field.idle"), a.T("field.duration"), &m.single.IdleTimeout, cfg.IdleTimeout)
@@ -428,7 +461,9 @@ func init() {
 		"model.emptySingle":       {"所有模型使用默认配置", "All models use defaults", "全モデルで既定値を使用"},
 		"model.maxPR":             {"PR 上限 %d", "PR cap %d", "PR上限 %d"},
 		"model.prConcurrency":     {"单模型 PR 上限", "Max PR concurrency", "モデル別 PR 上限"},
-		"model.max":               {"并发 %d", "Concurrency %d", "同時実行 %d"},
-		"model.concurrency":       {"最大并发", "Max concurrency", "最大同時実行数"},
+		"model.max":               {"工作线程 %d", "Workers %d", "ワーカー %d"},
+		"model.concurrency":       {"工作线程上限", "Max workers", "ワーカー上限"},
+		"model.cleared":           {"清除后生效的上限：PR %d，工作线程 %d", "Limits after reset: %d PRs, %d workers", "リセット後の上限は PR %d 件、ワーカー %d 個"},
+		"model.effective":         {"当前有效上限：PR %d，工作线程 %d", "Effective limits: %d PRs, %d workers", "実効上限は PR %d 件、ワーカー %d 個"},
 	})
 }

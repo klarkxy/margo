@@ -27,7 +27,7 @@ func TestWorkbenchShotsModelPicker(t *testing.T) {
 			t.Run(lang+"-"+theme, func(t *testing.T) {
 				f := modelTestClient()
 				f.config.Config.Providers = append(f.config.Config.Providers, store.ProviderConfig{Name: "second", BaseURL: "https://second.example.org/v1"})
-				f.config.Config.Models = map[string]store.ModelSettings{"gateway/alpha": {ContextWindow: 128037, MaxOutput: 8193, MaxConcurrency: 2}}
+				f.config.Config.Models = map[string]store.ModelSettings{"gateway/alpha": {ContextWindow: 128037, MaxOutput: 8193, MaxPRConcurrency: 8, MaxConcurrency: 32}}
 				a := newTestApp(f)
 				a.drain()
 				t.Cleanup(a.stopAssistantStream)

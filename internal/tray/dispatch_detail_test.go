@@ -1,13 +1,13 @@
 package tray
 
 import (
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/state"
-	"github.com/klarkxy/margo/internal/store"
 )
 
 func TestDispatchTranslationsAndWaitReasonsAllThreeLanguages(t *testing.T) {
@@ -82,18 +82,60 @@ func TestPRReasonUsesDispatchWaitReasonForQueuedPR(t *testing.T) {
 
 	for _, lang := range []string{"zh", "en", "ja"} {
 		a.lang = lang
+		if waitBucketFor(it) == waitReady {
+			t.Fatal("capacity-blocked PR shown as ready")
+		}
 		got := a.prReason(it, false)
 		want := a.T("why.model_pr_capacity")
 		if got != want {
 			t.Fatalf("lang=%s prReason = %q, want %q", lang, got, want)
 		}
 	}
+}
 
-	// Verify manual review dialog keeps Model empty (follow rules) rather than
-	// copying cfg.base.Model as an explicit override.
-	a.cfg.base = store.Config{Model: "provider/default-a"}
-	a.prs.manual = manualForm{open: true, repo: "acme/app", number: "42"}
-	if a.prs.manual.params.Model != "" {
-		t.Fatalf("manual dialog unexpectedly pre-populated Model override: %q", a.prs.manual.params.Model)
+func TestManualDispatchFollowsRulesAfterOverride(t *testing.T) {
+	f := &manualReviewClient{fakeClient: sampleClient()}
+	if f.config.Config.Model == "" {
+		t.Fatal("fixture needs a configured default model")
+	}
+	for i := range f.prs {
+		f.prs[i].Dispatch = &engine.DispatchView{Source: "manual", Selection: "provider/previous"}
+	}
+	a, tt := newWindow(t, f.fakeClient)
+	a.client = f
+	click(t, tt, a.T("pr.manual"))
+	a.prs.manual.repo = "example/cli#12"
+	syncFrame(a, tt)
+	if tt.HasText(a.Tf("manual.followRuleModel", "provider/previous")) {
+		t.Fatal("previous override shown as inherited model")
+	}
+	click(t, tt, a.T("pr.start"))
+	framesUntil(t, tt, func() bool { return !a.isBusy("pr.action") })
+	if len(f.requests) != 1 || f.requests[0].Model != "" {
+		t.Fatalf("manual request should inherit model: %+v", f.requests)
+	}
+}
+
+func TestDispatchUpdatesHeaderAndTimeline(t *testing.T) {
+	a := newTestApp(sampleClient())
+	a.drain()
+	it := PRItem{Key: "example/cli#12", Kind: kindQueued, View: engine.PRView{Key: mustKey("example/cli#12"), Dispatch: &engine.DispatchView{Version: 1, Source: "manual", Selection: "provider/model-a"}}}
+	d := a.details(it)
+	settle(t, a, func() bool { return !d.loading })
+	st := prDetailState{ok: true, it: it, detail: d}
+	if text := a.dispatchSummaryText(it); !strings.Contains(text, a.T("dispatch.source.manual")) || !strings.Contains(text, a.T("dispatch.unbound")) {
+		t.Fatal(text)
+	}
+	key := a.headerKey(st)
+	it.View.Dispatch.SourceLabel = "updated"
+	if a.headerKey(st) == key {
+		t.Fatal("source label did not invalidate the header")
+	}
+	rev := d.timelineRev
+	it.View.Dispatch.Version++
+	a.details(it)
+	settle(t, a, func() bool { return !d.loading })
+	if d.timelineRev <= rev {
+		t.Fatal("dispatch-only transition left the timeline stale")
 	}
 }
