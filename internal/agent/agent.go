@@ -81,6 +81,7 @@ type RunConfig struct {
 	WrapUpSignal              <-chan WrapUpHint
 	IdleTimeout               time.Duration
 	TurnTimeout               time.Duration // Optional wall-time ceiling per logical model turn (0 = unbounded beyond ctx).
+	MaxRetryDelay             time.Duration // Optional cap on in-request retry delay before yielding to outer scheduler (0 = default 60s).
 	CanFailover               func() bool   // Recheck availability before cutting short a slow retry.
 	MaxConsecutiveStreamDrops int
 	RemainingTime             func() (remaining time.Duration, total time.Duration, ok bool)
@@ -537,7 +538,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			observer: streamObserver, remainingTime: cfg.RemainingTime, turnTimeout: cfg.TurnTimeout,
 			canFailover: cfg.CanFailover, first: fireFirstResp, event: onStreamEvent, retry: onStreamRetry,
 			failedUsage: onFailedUsage, logger: cfg.Logger, totalDrops: &stats.StreamDrops,
-			maxConsecutiveDrops: cfg.MaxConsecutiveStreamDrops, degradedEffortCap: &degradedEffortCap,
+			maxConsecutiveDrops: cfg.MaxConsecutiveStreamDrops, maxRetryDelay: cfg.MaxRetryDelay, degradedEffortCap: &degradedEffortCap,
 			keepEffort: effortScoped,
 		})
 		wireFPMu.Lock()
