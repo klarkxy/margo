@@ -719,7 +719,10 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 			skipped[pick.key] = true
 			continue
 		}
-		lane := e.pool.TryReserveLane(e.admissionEndpointsForTarget(target, now)...)
+		// Keep the exact candidates used for admission. The new lane may
+		// change which degraded endpoints are available to the next PR.
+		endpoints := e.admissionEndpointsForTarget(target, now)
+		lane := e.pool.TryReserveLane(endpoints...)
 		if lane == nil {
 			// This PR's target model could not reserve a lane; keep scanning
 			// remaining PRs so healthy models with available capacity proceed.
@@ -739,7 +742,7 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 			continue
 		}
 		e.lastRepo = repo
-		if modelKey := e.modelFairnessKey(pick, now); modelKey != "" {
+		if modelKey := strings.Join(endpoints, "\x00"); modelKey != "" {
 			e.lastModel = modelKey
 		}
 		if d.Trigger == policy.TriggerBatchRetry {

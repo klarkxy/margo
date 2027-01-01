@@ -54,7 +54,7 @@ func (c *checkpointCoordinator) runAgentWithOwnership(ctx context.Context, name 
 	if name == "survey" {
 		run = runSurveyWithCompletion
 	}
-	res, err := run(ctx, client, cfg, initial)
+	res, err := run(context.WithValue(ctx, softRoleKey{}, name), client, cfg, initial)
 	if ownsTurn {
 		c.clearExhaustedProgress(name, err)
 		switch res.Stats.StopReason {

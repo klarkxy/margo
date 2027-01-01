@@ -1235,7 +1235,7 @@ func runConservativeFilter(
 	cfg.PreferStableToolChoice = len(cfg.History) > 0 && len(cfg.Tools) > 0
 	obs.SetModel(slotMetricsModel(slot), cfg.Effort, slot.spilled)
 	activeStart := time.Now()
-	res, err := runAgent(ctx, slot.Client, cfg, initial)
+	res, err := runAgent(context.WithValue(ctx, softRoleKey{}, "conservative-filter"), slot.Client, cfg, initial)
 	obs.RecordTiming(activeStart, time.Now())
 	report.Stats = res.Stats
 	addUsage("conservative-filter", res.Usage)
