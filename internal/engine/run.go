@@ -518,7 +518,13 @@ finish:
 		} else if receiptDone || (loadErr == nil && draft.Status == store.DraftPosted && draft.PublishIntent == nil &&
 			draft.Posted != nil && draft.Posted.PublishID == intentID) {
 			e.recordReconciledPublish(draftID, *draft.Posted)
-			if job.receiptDelay == 0 {
+			if receiptDone && draft.PublishIntent != nil {
+				// Only the saved primary permits normal reconciliation. It checks
+				// the publishing account again before completing remote effects.
+				if !e.shutdown && !e.recoveryFailed && draft.PublishIntent.ID == intentID {
+					e.reconciles = append(e.reconciles, pendingReconcile{draftID: draftID, intentID: intentID, repo: job.repo})
+				}
+			} else {
 				e.enqueueAutoReplies(draftID)
 			}
 		}

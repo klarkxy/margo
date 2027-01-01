@@ -31,7 +31,7 @@ func testRuntimeAutoPostReceipt(t *testing.T, labels bool) {
 	h.cfg.Watch.AutoPost = true
 	h.cfg.Watch.Debounce = "1ms"
 	h.watcher.results = []watch.Result{pullResult("o/r", "o", "r", openPull(1, "me", "aaa111"))}
-	var writes, lists atomic.Int32
+	var writes, lists, labelDeletes atomic.Int32
 	var marker atomic.Value
 	marker.Store("")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -50,6 +50,14 @@ func testRuntimeAutoPostReceipt(t *testing.T, labels bool) {
 			} else {
 				fmt.Fprint(w, `[]`)
 			}
+		case "DELETE /repos/o/r/issues/1/labels/needs-decision":
+			labelDeletes.Add(1)
+			fmt.Fprint(w, `[]`)
+		case "GET /repos/o/r/labels", "GET /repos/o/r/issues/1/labels", "POST /repos/o/r/issues/1/labels":
+			if !labels || marker.Load().(string) == "" {
+				t.Error("premature label sync")
+			}
+			fmt.Fprint(w, `[{"name":"approved"},{"name":"needs-decision"}]`)
 		case "GET /repos/o/r/pulls/1/reviews/42/comments":
 			fmt.Fprint(w, `[]`)
 		default:
@@ -105,6 +113,9 @@ func testRuntimeAutoPostReceipt(t *testing.T, labels bool) {
 	if pending() != id || lists.Load() < 2 || writes.Load() != 1 {
 		t.Fatalf("partial receipt: lists %d, writes %d", lists.Load(), writes.Load())
 	}
+	if labelDeletes.Load() != 0 {
+		t.Fatal("changed labels before confirming the primary")
+	}
 	marker.Store(sink.PublishMarker(id))
 	h.advance(4 * firstReceiptDelay)
 	h.waitPubsIdle()
@@ -112,15 +123,13 @@ func testRuntimeAutoPostReceipt(t *testing.T, labels bool) {
 	if v.Publish == nil || v.Publish.Status != "posted" || v.Publish.ReviewID != 42 || v.Publish.Reconcile {
 		t.Fatalf("late receipt: %+v", v.Publish)
 	}
+	if labels && labelDeletes.Load() != 1 {
+		t.Fatalf("label deletes = %d", labelDeletes.Load())
+	}
 	before := lists.Load()
 	h.advance(time.Hour)
 	h.waitPubsIdle()
-	// Only ordinary reconciliation may perform pending label writes.
-	wantPending := 0
-	if labels {
-		wantPending = 1
-	}
-	if lists.Load() != before || writes.Load() != 1 || len(h.book.PendingIntents()) != wantPending {
+	if lists.Load() != before || writes.Load() != 1 || len(h.book.PendingIntents()) != 0 {
 		t.Fatalf("after completion: lists %d, writes %d", lists.Load(), writes.Load())
 	}
 }
