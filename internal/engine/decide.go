@@ -552,7 +552,7 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 		slices.SortFunc(prepared, e.comparePriority)
 		var waiting, expectedEndpoints [][]string
 		for _, pr := range prepared {
-			eps := e.admissionEndpointsForPR(pr)
+			eps := e.admissionEndpointsForTarget(e.resolveTargetForPR(pr), now)
 			waiting = append(waiting, eps)
 			expectedEndpoints = append(expectedEndpoints, slices.Clone(eps))
 		}
@@ -565,18 +565,22 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 		}
 		for _, pr := range priorityReads {
 			if pr.preflight != nil {
-				queue.Expired = append(queue.Expired, e.admissionEndpointsForPR(pr))
+				queue.Expired = append(queue.Expired, e.admissionEndpointsForTarget(e.resolveTargetForPR(pr), now))
 			}
 		}
 		if i, lane := e.pool.TryAdmitPriorityQueue(queue); lane != nil {
 			pr := prepared[i]
 			e.applyDecision(pr, policy.Decide(e.input(pr, now)), now)
 			target := e.resolveTargetForPR(pr)
-			if pr.decision.Action != policy.ActionRun || !e.isPriorityPR(pr) || !e.detailReady(pr) || target.ResolveError != "" || !slices.Equal(expectedEndpoints[i], e.admissionEndpointsForTarget(target, now)) {
+			endpointsChanged := !slices.Equal(expectedEndpoints[i], e.admissionEndpointsForTarget(target, now))
+			if pr.decision.Action != policy.ActionRun || !e.isPriorityPR(pr) || !e.detailReady(pr) || target.ResolveError != "" || endpointsChanged {
 				if pr.preflight != nil && pr.preflight.detail == nil {
 					e.pool.RequeueExpiredPriority(lane)
 				} else {
 					e.pool.RollbackPriority(lane)
+				}
+				if endpointsChanged {
+					skipped[pr.key] = true
 				}
 				continue
 			}

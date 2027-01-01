@@ -157,6 +157,7 @@ var settingsEditorSpecs = []settingsEditorSpec{
 		{"models[*].protocol", "model.protocol"},
 		{"models[*].effort", "field.effort"},
 		{"models[*].idle_timeout", "field.idle"},
+		{"models[*].max_pr_concurrency", "model.prConcurrency"},
 		{"models[*].max_concurrency", "model.concurrency"},
 	}},
 	{"review", "", []settingsControlSpec{

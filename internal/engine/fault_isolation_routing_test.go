@@ -46,7 +46,7 @@ func TestBaselinePRAndWorkerSaturationDiagnostics(t *testing.T) {
 			{Name: "default-a", Action: store.RouteActionReview},
 		}
 
-		repos := make([]watch.RepoPulls, 0, 11)
+		repos := make([]watch.RepoPulls, 0, 10)
 		for i := 1; i <= 10; i++ {
 			name := fmt.Sprintf("a/r%02d", i)
 			repos = append(repos, watch.RepoPulls{
@@ -54,10 +54,6 @@ func TestBaselinePRAndWorkerSaturationDiagnostics(t *testing.T) {
 				Pulls: []gh.Pull{openPull(i, "me", fmt.Sprintf("sha-a-%d", i))},
 			})
 		}
-		repos = append(repos, watch.RepoPulls{
-			Repo: "z/b1", Owner: "z", RepoName: "b1",
-			Pulls: []gh.Pull{openPull(1, "me", "sha-b-1")},
-		})
 		h.watcher.results = []watch.Result{{Me: "me", Outcome: &watch.PollOutcome{}, Repos: repos}}
 		h.start()
 		defer h.stop()
@@ -72,10 +68,19 @@ func TestBaselinePRAndWorkerSaturationDiagnostics(t *testing.T) {
 			}
 			startedA = append(startedA, att)
 		}
+		// Now B arrives after A's 10 hanging tasks have saturated global concurrency=10.
+		bKey := state.NewPRKey("z", "b1", 1)
+		if err := h.engine.call(h.ctx, func() error {
+			h.engine.observeOpenPull(bKey, openPull(1, "me", "sha-b-1"), h.clock.Now())
+			h.engine.decideAndDispatch(nil)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		h.advance(2 * time.Millisecond)
 		h.expectNoStart()
 
 		// B has never started; verify exact dispatch diagnostics and bounded timeline.
-		bKey := state.NewPRKey("z", "b1", 1)
 		snap := h.engine.Snapshot()
 		bv := viewByKey(snap, bKey)
 		if bv == nil || bv.Dispatch == nil {
@@ -415,5 +420,61 @@ func TestRoutingAndDiagnosticsMatrix(t *testing.T) {
 		h.finishAndWait(probe.ID, ExecResult{Model: "p1/flaky", Draft: draftFor("o", "r1", 1, "h1")})
 		att2 := h.awaitStarted()
 		h.finishAndWait(att2.ID, ExecResult{Model: "p1/flaky", Draft: draftFor("o", "r2", 2, "h2")})
+	})
+
+	t.Run("idle_pr_dispatch_refreshes_on_breaker_change_and_priority_recheck_uses_consistent_now", func(t *testing.T) {
+		h := newHarness(t)
+		h.cfg.Concurrency = 2
+		h.cfg.Watch.Debounce = "1ms"
+		h.cfg.Model = "p1/model-a"
+		h.cfg.Pools = map[string]store.PoolConfig{
+			"resilient": {Strategy: store.PoolStrategyFailover, Models: []string{"p1/model-a", "p2/model-b"}},
+		}
+		h.cfg.Routes = []store.RouteConfig{
+			{Name: "skip-idle", Repos: []string{"idle/*"}, Action: store.RouteActionSkip, Model: "@resilient"},
+			{Name: "review-all", Action: store.RouteActionReview, Model: "@resilient"},
+		}
+		h.watcher.results = []watch.Result{{
+			Me:      "me",
+			Outcome: &watch.PollOutcome{},
+			Repos: []watch.RepoPulls{
+				{Repo: "idle/r1", Owner: "idle", RepoName: "r1", Pulls: []gh.Pull{openPull(1, "me", "hi1")}},
+			},
+		}}
+		h.start()
+		defer h.stop()
+		h.barrier()
+		h.releasePoll()
+		h.advance(2 * time.Millisecond)
+
+		idleKey := state.NewPRKey("idle", "r1", 1)
+		vBefore := viewByKey(h.engine.Snapshot(), idleKey)
+		if vBefore == nil || vBefore.Action != policy.ActionIdle || vBefore.Dispatch == nil ||
+			vBefore.Dispatch.PreferredModel != "p1/model-a" || len(vBefore.Dispatch.Candidates) != 2 ||
+			vBefore.Dispatch.Candidates[0].Health != "healthy" {
+			t.Fatalf("initial idle PR view = %+v", vBefore)
+		}
+
+		// Open p1/model-a breaker; idle PR's dispatch view must refresh live!
+		for range 3 {
+			h.engine.RecordEndpointFailure("p1/model-a", &llm.HTTPError{StatusCode: http.StatusServiceUnavailable})
+		}
+		h.barrier()
+		vAfter := viewByKey(h.engine.Snapshot(), idleKey)
+		if vAfter == nil || vAfter.Dispatch == nil ||
+			vAfter.Dispatch.PreferredModel != "p2/model-b" ||
+			vAfter.Dispatch.Candidates[0].Health != "open" {
+			t.Fatalf("idle PR dispatch did not refresh after breaker open: %+v", vAfter.Dispatch)
+		}
+
+		// Advance clock past breaker expiry and dispatch a priority request with an earlier fixed now:
+		// dispatchReady must terminate cleanly without spinning.
+		openUntil := vAfter.Dispatch.Candidates[0].Until
+		h.advance(openUntil.Sub(h.clock.Now()) + time.Second)
+		if _, err := h.engine.Request(h.ctx, idleKey, state.ReviewParams{}, "cli"); err != nil {
+			t.Fatal(err)
+		}
+		att := h.awaitStarted()
+		h.finishAndWait(att.ID, ExecResult{Model: "p1/model-a", Draft: draftFor("idle", "r1", 1, "hi1")})
 	})
 }
