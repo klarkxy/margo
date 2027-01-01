@@ -56,6 +56,8 @@ type Status struct {
 	Alerts           []Alert       `json:"alerts,omitempty"`
 	InventoryVersion string        `json:"inventory_version,omitempty"`
 	SnapshotVersion  uint64        `json:"snapshot_version,omitempty"`
+	SnapshotAt       *time.Time    `json:"snapshot_at,omitempty"`
+	EventBacklog     int           `json:"event_backlog,omitempty"`
 	Version          string        `json:"version"`
 	APIVersion       int           `json:"api_version,omitempty"`
 	FormatVersion    int           `json:"format_version,omitempty"`

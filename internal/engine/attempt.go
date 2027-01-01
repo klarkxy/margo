@@ -1002,6 +1002,9 @@ func (e *Engine) startAutoPost(pr *prState, attemptID, draftID, head string, tri
 				e.settleAutoPost(pr, attemptID, draftID, head, trigger, autoPostGate{reason: policy.Reason(ReasonCanceledHead)}, state.Publication{Status: "skipped"})
 			default:
 				e.recordPublication(pr, attemptID, draftID, publication)
+				if publication.Reconcile && !e.shutdown && !e.recoveryFailed {
+					e.queueAutoReceipt(draftID)
+				}
 				if publication.Status == "skipped" {
 					e.markObsoleteDraftStale(draftID, publication.Reason)
 				}

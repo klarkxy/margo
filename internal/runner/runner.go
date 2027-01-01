@@ -59,6 +59,7 @@ func (d Deps) newGitHub(ctx context.Context) (*gh.Client, error) {
 }
 
 type Deps struct {
+	receiptOnly      bool
 	NewGitHub        func(context.Context, string) (*gh.Client, error)
 	Config           store.Config
 	Ledger           Ledger
@@ -1292,6 +1293,9 @@ func reconcileReview(ctx context.Context, d Deps, client *gh.Client, draft, publ
 	if err != nil {
 		return reviewReceipt{}, err
 	}
+	if d.receiptOnly && found.primary.ID == 0 {
+		return reviewReceipt{}, store.ErrPublishPending
+	}
 	var missing []int64
 	if found.primary.ID == 0 && len(found.parts) > 0 {
 		// A lost primary response can become visible in the cleanup read.
@@ -1545,6 +1549,13 @@ func Post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 	return post(ctx, d, draftID, drops, confirm, "")
 }
 
+// ReconcileReceipt records a confirmed primary locally. It must not resume a
+// batch, discard an uncertain intent or perform remote follow-up writes.
+func ReconcileReceipt(ctx context.Context, d Deps, draftID, intentID string) (PostResult, error) {
+	d.receiptOnly = true
+	return Reconcile(ctx, d, draftID, intentID)
+}
+
 func Reconcile(ctx context.Context, d Deps, draftID, intentID string) (PostResult, error) {
 	if intentID == "" {
 		return PostResult{}, usageErrorf("publish intent ID is required")
@@ -1604,6 +1615,9 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 		}
 	}
 	if draft.Reply != nil {
+		if d.receiptOnly {
+			return PostResult{}, store.ErrPublishPending
+		}
 		return postReply(ctx, d, client, draft, token, confirm)
 	}
 	ctx = client.BindPublication(ctx)
@@ -1956,6 +1970,12 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 	}
 	if record.cleanupErr != nil {
 		return result, reconciliationError(draftID, errors.Join(commentsErr, record.cleanupErr))
+	}
+	if d.receiptOnly {
+		if commentsErr != nil {
+			return result, reconciliationError(draftID, commentsErr)
+		}
+		return result, nil
 	}
 	for len(record.PendingReviewIDs) > 0 {
 		id := record.PendingReviewIDs[0]

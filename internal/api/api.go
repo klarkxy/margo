@@ -450,7 +450,11 @@ func NewServer(b Backend) *Handler {
 		var dayTokens int64
 		var repoDayTokens map[string]int64
 		if snap.Readiness != "starting" {
-			summary := eng.StatusSummary(now)
+			if !snap.PublishedAt.IsZero() {
+				status.SnapshotAt = &snap.PublishedAt
+			}
+			status.EventBacklog = eng.EventBacklog()
+			summary := snap.StatusSummary(now)
 			if summary.Attempts != nil {
 				counts = summary.Attempts
 			}

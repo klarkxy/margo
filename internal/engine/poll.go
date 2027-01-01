@@ -678,8 +678,12 @@ func (e *Engine) applyRepoPulls(res watch.RepoPulls, now time.Time, versions map
 }
 
 type closeCleanup struct {
+	key                  state.PRKey
 	drafts, request, ref bool
+	queued               bool
 	cancelRef            context.CancelFunc
+	refFailures          int
+	refRetryAt           time.Time
 }
 
 // Called only with confirmed, version-matched closure. Retry failed operations
@@ -704,7 +708,7 @@ func (e *Engine) closePull(key state.PRKey) error {
 		pr.running.cause = causeStopped
 		pr.running.cancel()
 	}
-	pr.cleanup = &closeCleanup{drafts: true, request: e.book.Request(key) != nil, ref: true}
+	pr.cleanup = &closeCleanup{key: key, drafts: true, request: e.book.Request(key) != nil, ref: true}
 	return e.retryCloseCleanup(pr)
 }
 
@@ -730,28 +734,8 @@ func (e *Engine) retryCloseCleanup(pr *prState) error {
 			pr.dirty = true
 		}
 	}
-	if c.ref && c.cancelRef == nil {
-		ctx, cancel := context.WithTimeout(e.bgCtx, 5*time.Second)
-		c.cancelRef = cancel
-		e.bgWG.Add(1)
-		go func() {
-			defer e.bgWG.Done()
-			defer cancel()
-			err := removePullRef(ctx, key)
-			e.send(func() {
-				if pr.cleanup != c {
-					return
-				}
-				c.cancelRef = nil
-				c.ref = err != nil
-				if err != nil {
-					e.logf("remove pull ref %s: %v", key, err)
-				}
-				if !c.drafts && !c.request && !c.ref {
-					pr.cleanup = nil
-				}
-			})
-		}()
+	if c.ref && !c.queued && !c.refRetryAt.After(e.clock.Now()) {
+		e.queuePullRef(c)
 	} else if !c.drafts && !c.request && !c.ref {
 		pr.cleanup = nil
 	}

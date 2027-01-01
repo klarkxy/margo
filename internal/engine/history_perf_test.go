@@ -12,6 +12,24 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
+func TestPublishedCountersAgeWhileActorIsBusy(t *testing.T) {
+	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.Local)
+	e := seedEngineHistory(0, 0, now)
+	view := &AttemptView{ID: "watch", PR: "acme/app#1", Trigger: policy.TriggerWatch,
+		StartedAt: now.Add(-30 * time.Minute), FinishedAt: now, Outcome: state.OutcomeSucceeded,
+		Usage: &state.Usage{Output: 37}}
+	e.indexStartedAttempt(view)
+	_, midnight := policy.DayWindow(now)
+	m := &statusMetrics{at: now, nextDay: midnight}
+	m.summary = e.collectStatusSummary(now, &m.watchStarts)
+	snap := &Snapshot{metrics: m}
+	for _, at := range []time.Time{now, view.StartedAt.Add(time.Hour), midnight, view.StartedAt.Add(24 * time.Hour), now} {
+		if got, want := snap.StatusSummary(at), e.statusSummary(at); !reflect.DeepEqual(got, want) {
+			t.Fatalf("at %v: got %+v, want %+v", at, got, want)
+		}
+	}
+}
+
 func seedEngineHistory(n, recent int, now time.Time) *Engine {
 	e := &Engine{
 		attempts: make(map[string]*AttemptView, n),

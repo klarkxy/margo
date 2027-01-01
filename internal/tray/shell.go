@@ -65,11 +65,30 @@ func (a *App) shell() {
 			ui.Column().Style(growV, fillW).Children(func() {
 				ui.DynamicOn(func() string {
 					a.watch()
+					if !a.snap.Online && a.snap.Err != nil && (Page(a.page) == PagePRs || Page(a.page) == PageHistory) {
+						if Page(a.page) == PageHistory {
+							return "history.unavailable"
+						}
+						return "pr.unavailable"
+					}
 					if a.setupNeeded() {
 						return "setup"
 					}
 					return a.page
 				}, func(dest string) {
+					if dest == "pr.unavailable" || dest == "history.unavailable" {
+						ui.DynamicOn(func() time.Time {
+							a.watch()
+							return a.snap.lastStatusAt
+						}, func(at time.Time) {
+							body := ""
+							if !at.IsZero() {
+								body = a.Tf("service.lastStatus", a.fmtClock(at))
+							}
+							emptyStateWith("cloud-off", a.T(dest), body, "", nil)
+						})
+						return
+					}
 					if dest == "setup" {
 						a.setupView()
 						return
@@ -167,6 +186,8 @@ func (a *App) serviceStatusInfo() (tone, string) {
 	switch {
 	case !snap.Online && starting:
 		return toneInfo, a.T("service.starting")
+	case snap.reconnecting():
+		return toneWarning, a.T("service.reconnecting")
 	case !snap.Online:
 		return toneDanger, a.T("service.offline")
 	case snap.Status.Readiness == api.DaemonStopping:
@@ -282,7 +303,7 @@ func (a *App) serviceBlock() {
 			ui.Show(func() bool {
 				a.watch()
 				starting, _ := a.serviceStartState()
-				return !starting && a.StartService != nil
+				return !starting && !a.snap.reconnecting() && a.StartService != nil
 			}, func() {
 				primaryButton(a.T("service.start"), func() {
 					a.startService()
@@ -444,6 +465,8 @@ func (a *App) collectAlerts() []alert {
 		switch {
 		case starting:
 			out = append(out, alert{tone: toneInfo, text: a.T("service.starting")})
+		case s.reconnecting():
+			out = append(out, alert{tone: toneWarning, text: a.T("alert.statusTimeout"), action: a.T("common.retry"), run: a.wake})
 		case failed:
 			out = append(out, alert{tone: toneDanger, text: a.T("alert.startFailed"), action: a.T("service.start"), run: a.startService})
 		case s.Err != nil:
@@ -609,6 +632,11 @@ func init() {
 		"alert.view":             {"查看", "View", "表示"},
 		"alert.fix":              {"去处理", "Fix", "対応する"},
 		"alert.adjust":           {"调整", "Adjust", "調整"},
+		"service.reconnecting":   {"正在重连", "Reconnecting", "再接続中"},
+		"service.lastStatus":     {"上次成功获取服务状态 %s", "Last service update at %s", "前回のサービス状態の取得 %s"},
+		"history.unavailable":    {"暂时无法获取执行历史", "Execution history temporarily unavailable", "現在実行履歴を取得できません"},
+		"pr.unavailable":         {"暂时无法获取 PR 列表", "PR list temporarily unavailable", "現在 PR 一覧を取得できません"},
+		"alert.statusTimeout":    {"获取服务状态超时，正在重连。评审可能仍在运行。", "Status request timed out. Reconnecting. Reviews may still be running.", "状態の取得がタイムアウトしたため再接続しています。レビューは続いている可能性があります。"},
 		"alert.offline":          {"无法连接后台服务，任务可能仍在运行。", "Can't reach the service. Reviews may still be running.", "サービスと通信できません。レビューが続いている可能性があります。"},
 		"queue.workers":          {"工作线程 %d/%d", "Workers %d/%d", "ワーカー %d/%d"},
 		"queue.extra":            {"审查 %d + %d", "Reviewing %d + %d", "レビュー中 %d + %d"},

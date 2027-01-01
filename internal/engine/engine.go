@@ -229,6 +229,8 @@ type previewPR struct {
 }
 
 type Snapshot struct {
+	PublishedAt    time.Time
+	metrics        *statusMetrics
 	Watch          WatchInventory
 	config         store.Config
 	openPRs        []previewPR
@@ -358,6 +360,7 @@ type Engine struct {
 	watcher           Watcher
 	executor          Executor
 	checkpointGC      checkpointCleanup
+	refGC             pullRefCleanup
 	publisher         Publisher
 	loadConfig        func() (store.Config, error)
 	pool              *review.WorkerPool
@@ -382,6 +385,7 @@ type Engine struct {
 	attemptPositions     map[string]int
 	attemptsByPR         map[string][]int
 	attemptMeta          []attemptIndexMeta
+	metricsDirty         bool
 	outcomeCounts        map[string]int
 	publishCounts        map[string]int
 	metricByDay          map[int64][]int
@@ -477,6 +481,7 @@ func New(opts Options) (*Engine, error) {
 		poolReady:     make(chan struct{}, 1),
 		clock:         opts.Clock,
 		reads:         policy.NewGitHubReadGate(opts.Clock.Now, nil),
+		refGC:         pullRefCleanup{queues: make(map[string][]*closeCleanup), remove: removePullRef},
 		logf:          opts.Logf,
 		onPriority:    opts.OnPriority,
 		shutdownGrace: shutdownGrace,

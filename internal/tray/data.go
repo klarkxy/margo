@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -32,6 +34,7 @@ type Snapshot struct {
 	Online         bool
 	Err            error // why the service is unreachable, when offline
 	FetchedAt      time.Time
+	lastStatusAt   time.Time // last successful status read, never advanced on timeout
 	removalSeq     uint64
 
 	Status api.Status
@@ -96,8 +99,20 @@ type reloadFlags struct {
 	config, inventory, auth, providers, metrics bool
 }
 
+func statusTimeout(err error) bool {
+	var transport net.Error
+	var response *api.Error
+	return errors.As(err, &transport) && transport.Timeout() ||
+		errors.As(err, &response) && (response.Status == http.StatusRequestTimeout || response.Status == http.StatusGatewayTimeout)
+}
+
+func (s *Snapshot) reconnecting() bool {
+	return !s.Online && statusTimeout(s.Err)
+}
+
 type traySummary struct {
 	online        bool
+	reconnecting  bool
 	paused        bool
 	state         State
 	running       int
@@ -159,13 +174,20 @@ func (a *App) Refresh(ctx context.Context) ([]Event, error) {
 	statusCtx, cancelStatus := context.WithTimeout(ctx, refreshTimeout)
 	status, err := a.client.Status(statusCtx)
 	// Retry a transient transport timeout once inside the original refresh budget.
-	if prev.Online && errors.Is(err, context.DeadlineExceeded) && statusCtx.Err() == nil {
+	if prev.Online && statusTimeout(err) && statusCtx.Err() == nil {
 		status, err = a.client.Status(statusCtx)
 	}
 	cancelStatus()
 	if err != nil || status.Draining() {
-		next.Online = err == nil
-		next.Err = err
+		if statusTimeout(err) {
+			// The daemon's identity is unknown. Keep only the reconciliation
+			// counters and last contact time, never account or repository data.
+			next = Snapshot{generation: prev.generation, accountEpoch: prev.accountEpoch, authSequence: prev.authSequence,
+				FetchedAt: now, removalSeq: removalSeq, lastStatusAt: prev.lastStatusAt}
+		} else {
+			next.lastStatusAt = time.Time{}
+		}
+		next.Online, next.Err = err == nil, err
 		if err == nil {
 			next.Status = status
 		}
@@ -186,6 +208,7 @@ func (a *App) Refresh(ctx context.Context) ([]Event, error) {
 		next.removalSeq = removalSeq
 	}
 	next.Online, next.Err = true, nil
+	next.lastStatusAt = time.Now()
 	if !prev.Online {
 		next.generation++
 		reload = reloadFlags{config: true, inventory: true, auth: true, providers: true, metrics: true}
@@ -476,6 +499,7 @@ func summarize(s *Snapshot) traySummary {
 	sum := traySummary{online: s.Online, paused: s.Status.Paused, running: s.Status.Running}
 	if !s.Online {
 		sum.state = StateOffline
+		sum.reconnecting = s.reconnecting()
 		return sum
 	}
 	sum.readiness = s.Status.Readiness
@@ -553,6 +577,8 @@ func (a *App) Tooltip() string {
 		switch {
 		case starting:
 			return "Margo: " + tr(lang, "service.starting")
+		case sum.reconnecting:
+			return "Margo: " + tr(lang, "service.reconnecting")
 		case failed:
 			return "Margo: " + tr(lang, "service.startFailed")
 		}

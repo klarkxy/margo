@@ -370,7 +370,7 @@ func (a *App) runAction(key string, fn func(ctx context.Context) error, done fun
 			timeout = 125 * time.Second
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
-		err := fn(ctx)
+		err := a.runConnected(ctx, fn)
 		cancel()
 		a.post(func() {
 			if key != "" {
@@ -384,6 +384,17 @@ func (a *App) runAction(key string, fn func(ctx context.Context) error, done fun
 			a.wake()
 		}
 	}()
+}
+
+// A menu or frame can still be visible after the poller reports a disconnect.
+func (a *App) runConnected(ctx context.Context, fn func(context.Context) error) error {
+	a.mu.Lock()
+	last := a.last
+	a.mu.Unlock()
+	if last != nil && !last.Online && last.Err != nil {
+		return last.Err
+	}
+	return fn(ctx)
 }
 
 // isBusy reports whether the action with this key is running.
@@ -506,7 +517,7 @@ func (a *App) Resume(ctx context.Context) error { return a.client.Resume(ctx) }
 func (a *App) Run(fn func(ctx context.Context) error) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), actionTimeout)
-		err := fn(ctx)
+		err := a.runConnected(ctx, fn)
 		cancel()
 		if err != nil {
 			a.post(func() { a.toastErr(err) })

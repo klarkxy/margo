@@ -116,6 +116,9 @@ func runServeStatus(ctx context.Context, stdout, stderr io.Writer) int {
 	if status.FormatVersion > 0 {
 		fmt.Fprintf(stdout, "State format: %d\n", status.FormatVersion)
 	}
+	if status.SnapshotAt != nil {
+		fmt.Fprintf(stdout, "Engine snapshot: %s, queued events: %d\n", status.SnapshotAt.Format(time.RFC3339), status.EventBacklog)
+	}
 	if snapshot, err := client.Perf(ctx); err == nil {
 		system := "n/a"
 		if snapshot.Live.SystemCPU >= 0 {

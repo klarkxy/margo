@@ -442,7 +442,15 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 	return out
 }
 
+func (p RunnerPublisher) reconcileReceipt(ctx context.Context, draftID, intentID string) error {
+	return p.reconcile(ctx, draftID, intentID, true)
+}
+
 func (p RunnerPublisher) Reconcile(ctx context.Context, draftID, intentID string) error {
+	return p.reconcile(ctx, draftID, intentID, false)
+}
+
+func (p RunnerPublisher) reconcile(ctx context.Context, draftID, intentID string, receiptOnly bool) error {
 	cfg, err := p.loadForPost()
 	if err != nil {
 		return err
@@ -464,7 +472,12 @@ func (p RunnerPublisher) Reconcile(ctx context.Context, draftID, intentID string
 	if ghClient != nil {
 		ctx = ghClient.BindPublication(ctx)
 	}
-	_, err = runner.Reconcile(ctx, runner.Deps{
+	reconcile := runner.Reconcile
+	if receiptOnly {
+		reconcile = runner.ReconcileReceipt
+		allow = nil
+	}
+	_, err = reconcile(ctx, runner.Deps{
 		Config: cfg, Ledger: p.Book, GitHub: ghClient, NewGitHub: p.NewGitHub,
 		SkipDraft: true, AllowAutoPost: allow,
 		CanWriteReview: p.CanWriteReview, WriteReviewAvailable: p.WriteReviewAvailable, Now: p.Now,
