@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/secret"
 	"github.com/klarkxy/margo/internal/state"
@@ -331,6 +332,17 @@ func TestDualLayerCapacityFairnessAndLifecycle(t *testing.T) {
 		a1View, ok := h.engine.Attempt(att1.ID)
 		if !ok || a1View.Outcome != state.OutcomeInterrupted || a1View.Usage == nil || a1View.Usage.Total() != 125 {
 			t.Fatalf("yielded attempt view = %+v, want interrupted with preserved 125 tokens", a1View)
+		}
+
+		// Verify batch_retry continuation also preserves pending batch after ErrClassModelCapacity yield!
+		now := h.clock.Now()
+		req := &state.Request{ID: "batch-1", Head: "h1", Via: string(policy.TriggerBatchRetry), BatchAccount: "me", BatchAttemptID: "prev-fail"}
+		summaries := []policy.AttemptSummary{
+			{ID: "prev-fail", Head: "h1", Trigger: policy.TriggerManual, Outcome: state.OutcomeFailed, ErrorClass: policy.ErrClassProviderTransient},
+			{ID: "batch-att-1", Head: "h1", Trigger: policy.TriggerBatchRetry, RequestID: "batch-1", Outcome: state.OutcomeInterrupted, ErrorClass: policy.ErrClassModelCapacity, StartedAt: now.Add(-time.Second), FinishedAt: now},
+		}
+		if !policy.BatchAttemptPending(summaries, req, "batch-att-1", store.WatchSettings{MaxRetries: 3, MaxRetriesSet: true}) {
+			t.Fatal("BatchAttemptPending returned false after ErrClassModelCapacity yield")
 		}
 	})
 
