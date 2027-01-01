@@ -228,25 +228,32 @@ func applyConcreteModelSettings(cfg *store.Config, model, protocol string, effor
 		// Keep explicitly stored //ID overrides addressable for removal even
 		// when canon carries a different limit field.
 		canonEntry := cfg.Models[canon]
-		canonHasRequestedLimit := model != canon && ((maxConcurrency != nil && canonEntry.MaxConcurrency > 0) ||
-			(maxPRConcurrency != nil && canonEntry.MaxPRConcurrency > 0))
-		msHasRequestedLimit := (maxConcurrency != nil && ms.MaxConcurrency > 0) ||
-			(maxPRConcurrency != nil && ms.MaxPRConcurrency > 0)
-		clearingExplicitOverride := (maxConcurrency != nil && *maxConcurrency == 0 && ms.MaxConcurrency > 0) ||
-			(maxPRConcurrency != nil && *maxPRConcurrency == 0 && ms.MaxPRConcurrency > 0)
-		if isDoubleSlash && !bareCollides && model != canon && !clearingExplicitOverride &&
-			((settingsKey == model && !msHasRequestedLimit) || canonHasRequestedLimit) {
-			if settingsKey != canon {
-				putModelSettings(cfg, settingsKey, ms)
-			}
-			settingsKey = canon
-			ms = cfg.Models[canon]
+		// Each limit may live on a different key, even in one invocation.
+		useCanon := func(value, local, canonical int) bool {
+			return isDoubleSlash && !bareCollides && settingsKey != canon &&
+				!(value == 0 && local > 0) && (canonical > 0 || (settingsKey == model && local == 0))
 		}
+		wroteCanon := false
 		if maxConcurrency != nil {
-			ms.MaxConcurrency = *maxConcurrency
+			if useCanon(*maxConcurrency, ms.MaxConcurrency, canonEntry.MaxConcurrency) {
+				canonEntry.MaxConcurrency = *maxConcurrency
+				wroteCanon = true
+			} else {
+				ms.MaxConcurrency = *maxConcurrency
+			}
 		}
 		if maxPRConcurrency != nil {
-			ms.MaxPRConcurrency = *maxPRConcurrency
+			if useCanon(*maxPRConcurrency, ms.MaxPRConcurrency, canonEntry.MaxPRConcurrency) {
+				canonEntry.MaxPRConcurrency = *maxPRConcurrency
+				wroteCanon = true
+			} else {
+				ms.MaxPRConcurrency = *maxPRConcurrency
+			}
+		}
+		if wroteCanon {
+			putModelSettings(cfg, settingsKey, ms)
+			putModelSettings(cfg, canon, canonEntry)
+			return canon
 		}
 	}
 	putModelSettings(cfg, settingsKey, ms)

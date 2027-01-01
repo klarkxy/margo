@@ -1326,7 +1326,7 @@ func TestStreamBreakerErrorClassificationNoAutoRetryAndTripsBreaker(t *testing.T
 		Retry:      0,
 		StartedAt:  testNow.Add(-time.Minute),
 		FinishedAt: testNow,
-	}}, MaxRetries, nil)
+	}}, MaxRetries)
 	if !seq.terminal || seq.retryPending {
 		t.Fatalf("analyzeSequence(ErrClassProviderStreamBreaker) = %+v, want terminal without retry", seq)
 	}

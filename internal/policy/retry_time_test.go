@@ -8,6 +8,46 @@ import (
 	"github.com/klarkxy/margo/internal/state"
 )
 
+func TestScopedRetryCombinesHistoryAndCostFloor(t *testing.T) {
+	for _, trigger := range []Trigger{TriggerWatch, TriggerManual, TriggerBatchRetry} {
+		t.Run(string(trigger), func(t *testing.T) {
+			in := baseInput()
+			in.Settings.JobTimeout = time.Hour
+			in.Settings.MaxRetries, in.Settings.MaxRetriesSet = 3, true
+			if trigger != TriggerWatch {
+				in.Request = &state.Request{ID: "req", Via: string(trigger), Head: in.Pull.HeadSHA, BatchAccount: in.Me, BatchAttemptID: "old"}
+			}
+			fail := func(model string, retry int, until time.Time) AttemptSummary {
+				return AttemptSummary{
+					ID: model, Head: in.Pull.HeadSHA, RequestID: "req", Trigger: trigger, Retry: retry,
+					Model: model, Outcome: state.OutcomeFailed, ErrorClass: ErrClassProviderTransient,
+					FinishedAt: in.Now, RetryNotBefore: until,
+					RetryScope: &state.RetryScope{Kind: "endpoint", Endpoints: []state.EndpointRetryDeadline{{Model: model, NotBefore: until}}},
+				}
+			}
+			a := fail("p/a", 0, in.Now.Add(12*time.Minute))
+			b := fail("p/b", 1, in.Now.Add(8*time.Minute))
+			in.Attempts, in.LastFinishedID = []AttemptSummary{a, b}, b.ID
+			in.TargetCandidates = []string{a.Model, b.Model}
+			if d := Decide(in); d.Reason != ReasonRetryBackoff || !d.At.Equal(b.RetryNotBefore) || d.Retry != 2 {
+				t.Errorf("split deadlines = %+v, want B after 8m", d)
+			}
+			in.TargetCandidates = []string{"p/c"}
+			if d := Decide(in); d.Action != ActionRun || d.Retry != 2 {
+				t.Errorf("healthy C = %+v, want immediate retry 2", d)
+			}
+			in.Attempts[1].StartedAt = in.Now.Add(-36 * time.Minute)
+			if d := Decide(in); d.Reason != ReasonRetryBackoff || !d.At.Equal(in.Now.Add(6*time.Minute)) || d.RetryTimeLimit != 54*time.Minute {
+				t.Errorf("costly failure on B = %+v, want PR delay 6m and remaining 54m", d)
+			}
+			in.Attempts[1].RetryScope = &state.RetryScope{Kind: "shared", PRNotBefore: in.Now.Add(15 * time.Minute)}
+			if d := Decide(in); d.Reason != ReasonRetryBackoff || !d.At.Equal(in.Now.Add(15*time.Minute)) {
+				t.Errorf("shared floor = %+v, want 15m", d)
+			}
+		})
+	}
+}
+
 func TestReviewRetriesSpendOneHeadBudget(t *testing.T) {
 	in := baseInput()
 	in.Settings.JobTimeout = 90 * time.Minute

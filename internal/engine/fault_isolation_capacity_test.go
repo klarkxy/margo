@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/klarkxy/margo/internal/gh"
@@ -143,7 +145,13 @@ func TestC01HangingModelAWith10x40And8x32AllowsHealthyBToFinishEndToEnd(t *testi
 					Pulls: []gh.Pull{openPull(i, "me", sha.head)},
 				})
 			}
-			watcher.results = []watch.Result{{Me: "me", Outcome: &watch.PollOutcome{}, Repos: repos}}
+			withB := append(repos, watch.RepoPulls{
+				Repo: "z/b01", Owner: "z", RepoName: "b01", Pulls: []gh.Pull{openPull(1, "me", bHead)},
+			})
+			watcher.results = []watch.Result{
+				{Me: "me", Outcome: &watch.PollOutcome{}, Repos: repos},
+				{Me: "me", Outcome: &watch.PollOutcome{}, Repos: withB},
+			}
 
 			ghClient := &gh.Client{BaseURL: ghSrv.URL, Token: "gh-token", HTTP: ghSrv.Client()}
 			eng, err := New(Options{
@@ -174,14 +182,9 @@ func TestC01HangingModelAWith10x40And8x32AllowsHealthyBToFinishEndToEnd(t *testi
 				<-done
 			})
 
-			watcher.release <- struct{}{}
-			// Wait for initial poll to land, then advance past debounce.
-			select {
-			case <-watcher.recorded:
-			case <-time.After(5 * time.Second):
-				t.Fatal("initial poll did not complete")
-			}
-			clock.Advance(2 * time.Millisecond)
+			h := &harness{t: t, engine: eng, watcher: watcher, clock: clock}
+			h.releasePoll()
+			h.advance(2 * time.Millisecond)
 
 			// Wait until ALL 8 allowed A requests arrive at mock LLM server and are hanging!
 			arrA := srvA.Arrivals("model-a")
@@ -207,10 +210,15 @@ func TestC01HangingModelAWith10x40And8x32AllowsHealthyBToFinishEndToEnd(t *testi
 				t.Fatalf("9th A PR should wait on model_pr_capacity, got %+v", a9v)
 			}
 
-			// Now submit PR explicitly targeting B while all 8 A requests remain permanently blocked!
+			// Discover B through the normal watch queue, with no express slot or model override.
 			bKey := state.NewPRKey("z", "b01", 1)
-			if _, err := eng.Request(ctx, bKey, state.ReviewParams{Model: "p2/model-b"}, "api"); err != nil {
-				t.Fatal(err)
+			eng.events <- func() { eng.startPoll(ctx) }
+			h.releasePoll()
+			h.advance(2 * time.Millisecond)
+			select {
+			case <-srvB.Arrivals("model-b"):
+			case <-time.After(30 * time.Second):
+				t.Fatalf("B did not reach the server: %+v", viewByKey(eng.Snapshot(), bKey))
 			}
 
 			// Wait for B to COMPLETE its entire review BEFORE releasing A's barrier!
@@ -244,6 +252,39 @@ func TestC01HangingModelAWith10x40And8x32AllowsHealthyBToFinishEndToEnd(t *testi
 	}
 }
 
+func TestDispatchPendingAndAdmittedCapacity(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newPriorityHarness(t)
+		h.cfg.Concurrency, h.cfg.WorkerConcurrency = 3, 4
+		h.cfg.Providers = []store.ProviderConfig{{Name: "up"}}
+		h.cfg.Models = map[string]store.ModelSettings{"up/a": {MaxPRConcurrency: 1, MaxConcurrency: 8}}
+		reads := slowPriorityReads(h)
+		h.start()
+		defer h.stop()
+		h.releasePoll()
+		first := queuedManual(t, h, "a", "up/a")
+		second := queuedManual(t, h, "b", "up/a")
+		snap := h.engine.Snapshot()
+		reading, waiting := viewByKey(snap, first).Dispatch, viewByKey(snap, second).Dispatch
+		if reading.WaitReason != WaitReasonPreflight || slices.Contains(reading.ExtraReasons, WaitReasonModelPRCapacity) {
+			t.Fatalf("preflight counted its own budget twice: %+v", reading)
+		}
+		c := waiting.Candidates[0]
+		if reads[1].Load() != 0 || waiting.WaitReason != WaitReasonModelPRCapacity || c.PRPending != 1 || c.PRInUse != 0 || c.WorkerLimit != 4 {
+			t.Fatalf("waiting behind preflight: %+v", waiting)
+		}
+		time.Sleep(6 * time.Second)
+		synctest.Wait()
+		att := h.awaitStarted()
+		waiting = viewByKey(h.engine.Snapshot(), second).Dispatch
+		c = waiting.Candidates[0]
+		if att.PR != first || waiting.WaitReason != WaitReasonModelPRCapacity || c.PRPending != 0 || c.PRInUse != 1 {
+			t.Fatalf("waiting behind admitted PR: %+v", waiting)
+		}
+		h.finishAndWait(att.ID, ExecResult{Model: "up/a", Draft: draftFor("o", "a", 1, att.Head)})
+	})
+}
+
 // TestDualLayerCapacityFairnessAndLifecycle covers C04, C06 (engine yield), C07, C08, C09.
 func TestDualLayerCapacityFairnessAndLifecycle(t *testing.T) {
 	t.Run("C04_round_robin_fairness_across_N_models_with_concurrency_1", func(t *testing.T) {
@@ -262,7 +303,9 @@ func TestDualLayerCapacityFairnessAndLifecycle(t *testing.T) {
 			Me:      "me",
 			Outcome: &watch.PollOutcome{},
 			Repos: []watch.RepoPulls{
-				{Repo: "m1/r1", Owner: "m1", RepoName: "r1", Pulls: []gh.Pull{openPull(1, "me", "h1"), openPull(2, "me", "h2")}},
+				// Plain repository rotation would admit both m1 repos before m2.
+				{Repo: "m1/r1", Owner: "m1", RepoName: "r1", Pulls: []gh.Pull{openPull(1, "me", "h1")}},
+				{Repo: "m1/r2", Owner: "m1", RepoName: "r2", Pulls: []gh.Pull{openPull(2, "me", "h2")}},
 				{Repo: "m2/r1", Owner: "m2", RepoName: "r1", Pulls: []gh.Pull{openPull(1, "me", "h3"), openPull(2, "me", "h4")}},
 				{Repo: "m3/r1", Owner: "m3", RepoName: "r1", Pulls: []gh.Pull{openPull(1, "me", "h5"), openPull(2, "me", "h6")}},
 			},
