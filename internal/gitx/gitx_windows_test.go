@@ -4,7 +4,10 @@ package gitx
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -69,5 +72,20 @@ func TestCommandHidesWindow(t *testing.T) {
 	}
 	if cmd.SysProcAttr == nil || cmd.SysProcAttr.CreationFlags&0x08000000 == 0 {
 		t.Fatalf("CREATE_NO_WINDOW missing from git command in a console-less process: %#v", cmd.SysProcAttr)
+	}
+}
+
+func TestIsCachedCloneDirWindowsCaseInsensitive(t *testing.T) {
+	cache := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(cache, "repos", "acme", "app"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	upperCache := strings.ToUpper(cache)
+	lowerClone := filepath.Join(strings.ToLower(cache), "repos", "acme", "app")
+	if !isCachedCloneDir(upperCache, lowerClone) {
+		t.Fatalf("isCachedCloneDir(%q, %q) = false, want true", upperCache, lowerClone)
+	}
+	if env := credentialEnv(context.Background(), upperCache, lowerClone, false); len(env) == 0 {
+		t.Fatal("credentialEnv returned nil for case-differing cached clone dir")
 	}
 }

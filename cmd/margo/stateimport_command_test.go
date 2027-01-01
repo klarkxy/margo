@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -194,5 +195,41 @@ func TestStateImportHappyPathJSON(t *testing.T) {
 		if !check.OK {
 			t.Errorf("check %s not ok", check.Name)
 		}
+	}
+}
+
+func makeStateImportDirLink(t *testing.T, target, link string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		out, err := exec.Command("cmd", "/c", "mklink", "/J", link, target).CombinedOutput()
+		if err != nil {
+			t.Fatalf("mklink /J %s -> %s: %v: %s", link, target, err, out)
+		}
+		return
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatalf("os.Symlink(%q, %q): %v", target, link, err)
+	}
+}
+
+func TestCheckStateImportOutRejectsLinkedStateDir(t *testing.T) {
+	stateDir := t.TempDir()
+	linkedState := filepath.Join(t.TempDir(), "state-link")
+	makeStateImportDirLink(t, stateDir, linkedState)
+
+	if err := checkStateImportOut(linkedState, stateDir); err == nil || !strings.Contains(err.Error(), "is the state directory") {
+		t.Fatalf("checkStateImportOut(linkedState) = %v, want exact state directory error", err)
+	}
+	nestedViaLink := filepath.Join(linkedState, "nested", "out")
+	if err := checkStateImportOut(nestedViaLink, stateDir); err == nil || !strings.Contains(err.Error(), "is inside the state directory") {
+		t.Fatalf("checkStateImportOut(nestedViaLink) = %v, want inside state directory error", err)
+	}
+
+	// Link to an outside empty directory is allowed.
+	outside := t.TempDir()
+	outsideLink := filepath.Join(t.TempDir(), "outside-link")
+	makeStateImportDirLink(t, outside, outsideLink)
+	if err := checkStateImportOut(filepath.Join(outsideLink, "new-out"), stateDir); err != nil {
+		t.Fatalf("checkStateImportOut(outside link) = %v, want nil", err)
 	}
 }

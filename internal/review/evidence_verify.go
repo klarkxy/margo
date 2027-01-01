@@ -21,6 +21,7 @@ import (
 	"github.com/klarkxy/margo/internal/codefs"
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/pathx"
 	"github.com/klarkxy/margo/internal/repopath"
 	"github.com/klarkxy/margo/internal/source"
 	"github.com/klarkxy/margo/internal/tools"
@@ -102,22 +103,8 @@ func normalizeEvidencePathForInput(raw string, input *source.ReviewInput) string
 	if !isAbs {
 		return ""
 	}
-	rootAbs, err := filepath.Abs(input.RepoDir)
-	if err != nil {
-		return ""
-	}
-	targetAbs, err := filepath.Abs(filepath.FromSlash(slashed))
-	if err != nil {
-		return ""
-	}
-	if resolvedRoot, err := filepath.EvalSymlinks(rootAbs); err == nil {
-		rootAbs = resolvedRoot
-	}
-	if resolvedTarget, err := filepath.EvalSymlinks(targetAbs); err == nil {
-		targetAbs = resolvedTarget
-	}
-	rel, err := filepath.Rel(rootAbs, targetAbs)
-	if err != nil {
+	rel, ok := pathx.RelWithin(input.RepoDir, filepath.FromSlash(slashed))
+	if !ok {
 		return ""
 	}
 	relSlash := filepath.ToSlash(rel)

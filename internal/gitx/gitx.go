@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/klarkxy/margo/internal/pathx"
 	"github.com/klarkxy/margo/internal/perf"
 	"github.com/klarkxy/margo/internal/proc"
 	"github.com/klarkxy/margo/internal/secret"
@@ -217,9 +218,11 @@ func IsCachedCloneDir(dir string) bool {
 }
 
 func isCachedCloneDir(cache, dir string) bool {
+	if strings.TrimSpace(cache) == "" || strings.TrimSpace(dir) == "" {
+		return false
+	}
 	repos := filepath.Join(cache, "repos")
-	rel, err := filepath.Rel(repos, dir)
-	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+	return pathx.IsWithin(repos, dir)
 }
 
 func hasCoreLongpathsArg(args []string) bool {

@@ -9,11 +9,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/klarkxy/margo/internal/pathx"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/state/legacy"
 	"github.com/klarkxy/margo/internal/store"
@@ -111,12 +111,10 @@ func checkStateImportDB(dbPath string) error {
 }
 
 func checkStateImportOut(out, stateDir string) error {
-	resolvedOut := normalizeStateImportPath(out)
-	resolvedState := normalizeStateImportPath(stateDir)
-	if resolvedOut == resolvedState {
-		return fmt.Errorf("--out %s is the state directory", out)
-	}
-	if rel, err := filepath.Rel(resolvedState, resolvedOut); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+	if rel, ok := pathx.RelWithin(stateDir, out); ok {
+		if rel == "." {
+			return fmt.Errorf("--out %s is the state directory", out)
+		}
 		return fmt.Errorf("--out %s is inside the state directory %s", out, stateDir)
 	}
 	entries, err := os.ReadDir(out)
@@ -130,46 +128,6 @@ func checkStateImportOut(out, stateDir string) error {
 		return fmt.Errorf("--out %s exists and is not empty", out)
 	}
 	return nil
-}
-
-func normalizeStateImportPath(p string) string {
-	resolved := filepath.Clean(resolveStateImportPath(p))
-	if runtime.GOOS == "windows" {
-		return strings.ToLower(resolved)
-	}
-	return resolved
-}
-
-func resolveStateImportPath(p string) string {
-	abs, err := filepath.Abs(p)
-	if err != nil {
-		return filepath.Clean(p)
-	}
-	abs = filepath.Clean(abs)
-	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
-		return filepath.Clean(resolved)
-	}
-	// Walk up to the deepest existing ancestor so symlinks, Windows 8.3 short
-	// paths (such as RUNNER~1 -> runneradmin), and on-disk casing resolve
-	// consistently even when the target path does not exist yet.
-	cur := abs
-	var tail []string
-	for {
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return abs
-		}
-		tail = append(tail, filepath.Base(cur))
-		cur = parent
-		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
-			parts := make([]string, 0, 1+len(tail))
-			parts = append(parts, resolved)
-			for i := len(tail) - 1; i >= 0; i-- {
-				parts = append(parts, tail[i])
-			}
-			return filepath.Clean(filepath.Join(parts...))
-		}
-	}
 }
 
 type stateImportCheck struct {

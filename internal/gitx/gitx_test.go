@@ -2,6 +2,10 @@ package gitx
 
 import (
 	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -173,5 +177,52 @@ func TestHasCoreLongpathsArg(t *testing.T) {
 		if got := hasCoreLongpathsArg(tc.args); got != tc.want {
 			t.Errorf("hasCoreLongpathsArg(%v) = %v, want %v", tc.args, got, tc.want)
 		}
+	}
+}
+
+func makeDirLinkForTest(t *testing.T, target, link string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		out, err := exec.Command("cmd", "/c", "mklink", "/J", link, target).CombinedOutput()
+		if err != nil {
+			t.Fatalf("mklink /J %s -> %s: %v: %s", link, target, err, out)
+		}
+		return
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatalf("os.Symlink(%q, %q): %v", target, link, err)
+	}
+}
+
+func TestIsCachedCloneDirResolvesLinksAndNonexistentPaths(t *testing.T) {
+	cache := t.TempDir()
+	repos := filepath.Join(cache, "repos")
+	if err := os.MkdirAll(repos, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkedCache := filepath.Join(t.TempDir(), "cache-link")
+	makeDirLinkForTest(t, cache, linkedCache)
+
+	// Existing and nonexistent clone paths accessed via linked cache dir.
+	cloneViaLink := filepath.Join(linkedCache, "repos", "acme", "app")
+	if !isCachedCloneDir(cache, cloneViaLink) {
+		t.Fatalf("isCachedCloneDir(%q, %q) = false, want true", cache, cloneViaLink)
+	}
+	if !isCachedCloneDir(linkedCache, filepath.Join(cache, "repos", "acme", "app")) {
+		t.Fatalf("isCachedCloneDir(linkedCache, real clone) = false, want true")
+	}
+	if env := credentialEnv(context.Background(), cache, cloneViaLink, false); len(env) == 0 {
+		t.Fatal("credentialEnv returned nil for linked cached clone dir")
+	}
+
+	// Link inside repos pointing outside must be rejected.
+	outside := t.TempDir()
+	escape := filepath.Join(repos, "escape")
+	makeDirLinkForTest(t, outside, escape)
+	if isCachedCloneDir(cache, escape) {
+		t.Fatalf("isCachedCloneDir allowed escaping link %q", escape)
+	}
+	if isCachedCloneDir(cache, filepath.Join(escape, "sub")) {
+		t.Fatalf("isCachedCloneDir allowed descendant of escaping link %q", escape)
 	}
 }
