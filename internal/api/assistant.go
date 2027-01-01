@@ -1,12 +1,10 @@
 package api
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"slices"
 	"strings"
@@ -770,56 +768,21 @@ func (h *Handler) registerAssistant(configFile *ConfigFile, stateDir string, str
 	})
 
 	h.mux.HandleFunc(assistantStreamPattern, func(w http.ResponseWriter, r *http.Request) {
-		flusher, ok := w.(http.Flusher)
+		sw, ok := newSSEWriter(w)
 		if !ok {
-			writeError(w, errors.New("streaming unsupported"))
 			return
 		}
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.Header().Set("Cache-Control", "no-cache")
-		w.Header().Set("Connection", "keep-alive")
-		w.Header().Set("X-Accel-Buffering", "no")
-		w.WriteHeader(http.StatusOK)
 
 		snap, ch, unsub := h.assistant.Subscribe()
 		defer unsub()
 
-		send := func(ev assistant.StreamEvent) error {
-			data, err := json.Marshal(ev)
-			if err != nil {
-				return err
-			}
-			if _, err := fmt.Fprintf(w, "data: %s\n\n", data); err != nil {
-				return err
-			}
-			flusher.Flush()
-			return nil
-		}
-
-		if err := send(assistant.StreamEvent{Op: "snapshot", Snapshot: &snap}); err != nil {
+		if err := sw.send(assistant.StreamEvent{Op: "snapshot", Snapshot: &snap}); err != nil {
 			return
 		}
 
-		keepalive := time.NewTicker(15 * time.Second)
-		defer keepalive.Stop()
-		for {
-			select {
-			case <-r.Context().Done():
-				return
-			case ev, open := <-ch:
-				if !open {
-					return
-				}
-				if err := send(ev); err != nil {
-					return
-				}
-			case <-keepalive.C:
-				if _, err := io.WriteString(w, ": keepalive\n\n"); err != nil {
-					return
-				}
-				flusher.Flush()
-			}
-		}
+		serveSSE(r.Context(), sw, ch, func(ev assistant.StreamEvent) (bool, error) {
+			return false, sw.send(ev)
+		}, nil)
 	})
 }
 
@@ -856,55 +819,10 @@ func (c *Client) SetAssistantModel(ctx context.Context, model string) (assistant
 }
 
 func (c *Client) StreamAssistant(ctx context.Context, onEvent func(assistant.StreamEvent)) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+"/api/assistant/stream", nil)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+c.token)
-	req.Header.Set("Accept", "text/event-stream")
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		var failure struct {
-			Error string `json:"error"`
-		}
-		_ = json.Unmarshal(data, &failure)
-		if failure.Error == "" {
-			failure.Error = http.StatusText(resp.StatusCode)
-		}
-		return &Error{Status: resp.StatusCode, Message: failure.Error}
-	}
-	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 0, 64<<10), 2<<20)
-	for scanner.Scan() {
-		line := scanner.Text()
-		if !strings.HasPrefix(line, "data:") {
-			continue
-		}
-		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if payload == "" {
-			continue
-		}
-		var ev assistant.StreamEvent
-		if err := json.Unmarshal([]byte(payload), &ev); err != nil {
-			continue
-		}
+	return streamSSE(ctx, c, "/api/assistant/stream", 2<<20, func(ev assistant.StreamEvent) bool {
 		if onEvent != nil {
 			onEvent(ev)
 		}
-	}
-	if err := scanner.Err(); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return err
-	}
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	return io.ErrUnexpectedEOF
+		return false
+	})
 }
