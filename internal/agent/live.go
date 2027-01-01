@@ -12,6 +12,7 @@ import (
 type LiveEventKind string
 
 const (
+	LiveEventHandoff        LiveEventKind = "handoff"
 	LiveEventTurnStart      LiveEventKind = "turn_start"
 	LiveEventTurnRetry      LiveEventKind = "turn_retry"
 	LiveEventReasoningDelta LiveEventKind = "reasoning_delta"

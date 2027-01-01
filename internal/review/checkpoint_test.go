@@ -56,13 +56,13 @@ func (s *checkpointTestStreamer) Stream(ctx context.Context, req llm.Request) it
 		s.d1Calls++
 		out := `{"findings":[{"kind":"bug","severity":"error","path":"x.go","start_line":1,"end_line":1,"title":"d1 bug","scenario":"broken x","evidence":[]}]}`
 		events = terminalEvents("", out)
-	case strings.Contains(text, "review direction 2") || (hasToolResult && s.d2Turns > 0):
+	case strings.Contains(text, "review direction 2") || hasToolResult:
 		s.d2Turns++
 		if !hasToolResult {
 			events = []llm.Event{
 				{Kind: llm.EventReasoningDelta, Reasoning: &llm.ReasoningBlock{Index: 0, Protocol: s.protocol, Text: "d2-think", Signature: "sig-d2", Complete: true}},
-				{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{Index: 0, ID: "d2-read", Name: "list_dir"}},
-				{Kind: llm.EventToolCallArgsDelta, ToolCall: &llm.ToolCallDelta{Index: 0, Args: `{"path":"."}`}},
+				{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{Index: 0, ID: "d2-read", Name: "read_file"}},
+				{Kind: llm.EventToolCallArgsDelta, ToolCall: &llm.ToolCallDelta{Index: 0, Args: `{"path":"caller.go"}`}},
 				{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{Index: 0}},
 				{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 40, Output: 10}},
 				{Kind: llm.EventDone, StopReason: "tool_use"},
@@ -197,6 +197,10 @@ func TestCheckpointCrossModelFailoverReusesCompletedStagesAndSanitizesSurveyHist
 	cpStore := NewCheckpointStore(cpDir)
 	input := surveyTestInput(t)
 
+	if err := os.WriteFile(filepath.Join(input.RepoDir, "caller.go"), []byte("package caller\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
 	// Run 1 on Anthropic primary: survey (with Anthropic thinking signature), planner, d1 succeed; d2 turn 2 fails 503.
 	s1 := &checkpointTestStreamer{failD2Turn2: true, protocol: llm.ProtocolAnthropic}
 	_, err := Run(context.Background(), Options{
@@ -215,7 +219,7 @@ func TestCheckpointCrossModelFailoverReusesCompletedStagesAndSanitizesSurveyHist
 	// Run 2 fails over to OpenAI backup ("openai/gpt-5"):
 	// - Must NOT re-run survey, planner, or d1!
 	// - Must NOT send Anthropic PartReasoning blocks to OpenAI!
-	// - Must restart d2 cleanly from Turn 1 using the protocol-neutral survey summary handoff!
+	// - Must continue d2 from its completed tool round on the new survey summary.
 	s2 := &checkpointTestStreamer{failD2Turn2: false, protocol: llm.ProtocolOpenAIResponses}
 	res2, err := Run(context.Background(), Options{
 		Input:           input,
@@ -232,8 +236,12 @@ func TestCheckpointCrossModelFailoverReusesCompletedStagesAndSanitizesSurveyHist
 	if s2.surveyCalls != 0 || s2.planCalls != 0 || s2.d1Calls != 0 {
 		t.Fatalf("cross-model failover re-ran completed stages: survey=%d plan=%d d1=%d", s2.surveyCalls, s2.planCalls, s2.d1Calls)
 	}
-	if len(s2.requests) != 2 {
-		t.Fatalf("expected d2 to run 2 clean turns on backup model, got %d requests", len(s2.requests))
+	if len(s2.requests) != 1 {
+		t.Fatalf("expected only d2 turn 2 on backup model, got %d requests", len(s2.requests))
+	}
+	msgs := s2.requests[0].Messages
+	if result := msgs[len(msgs)-1].Parts[0].ToolResult; result == nil || result.IsError || !strings.Contains(result.Content, "package caller") {
+		t.Fatalf("backup did not receive the completed tool result: %+v", result)
 	}
 	for _, msg := range s2.requests[0].Messages {
 		for _, p := range msg.Parts {

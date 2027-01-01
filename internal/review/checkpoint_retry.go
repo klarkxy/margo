@@ -21,12 +21,22 @@ func (c *checkpointCoordinator) runAgent(ctx context.Context, name string, clien
 // ownership decision for validation failures and stream failures.
 func (c *checkpointCoordinator) runAgentWithOwnership(ctx context.Context, name string, client agent.Streamer, cfg agent.RunConfig, initial []llm.Part, seed func(*agent.TurnCheckpoint)) (agent.Result, bool, error) {
 	cfg.Resume, cfg.OnCheckpoint = c.agentHooks(name, cfg)
+	var handoff string
+	if cfg.Resume == nil {
+		cfg.Resume, handoff = c.handoff(name, cfg, initial)
+	}
 	// A fallback endpoint can hit its own fuse before it has produced any
 	// checkpoint. It must not erase another endpoint's resumable history.
 	ownsTurn := false
 	onStart := cfg.OnStart
 	cfg.OnStart = func(accepted *agent.TurnCheckpoint) {
-		ownsTurn = accepted != nil
+		ownsTurn = accepted != nil && handoff == ""
+		if handoff != "" && cfg.OnLiveEvent != nil {
+			if accepted == nil {
+				handoff = "restarted"
+			}
+			cfg.OnLiveEvent(agent.LiveEvent{Kind: agent.LiveEventHandoff, Text: handoff})
+		}
 		if onStart != nil {
 			onStart(accepted)
 		}
@@ -38,6 +48,9 @@ func (c *checkpointCoordinator) runAgentWithOwnership(ctx context.Context, name 
 		cfg.OnCheckpoint = func(turn agent.TurnCheckpoint) {
 			// An accounting-only fallback has no evidence of its own. Neither
 			// its refusal nor its expiry may displace an unaccepted snapshot.
+			if !ownsTurn && handoff != "" && cfg.Resume != nil && turn.CompletedTurns <= cfg.Resume.CompletedTurns {
+				return
+			}
 			if !ownsTurn && turn.CompletedTurns == 0 {
 				c.mu.Lock()
 				_, pinned := c.cp.InProgressAgents[name]
