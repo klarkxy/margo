@@ -311,7 +311,7 @@ func parseReadHeader(content string) (prefix string, first, last, total int, ok 
 		if strings.HasPrefix(line, "[adjusted:") {
 			continue
 		}
-		if strings.HasPrefix(line, "[Unchanged in context:") {
+		if strings.HasPrefix(line, dedupReceiptPrefix) {
 			return "", 0, 0, 0, false
 		}
 		marker := " (lines "
