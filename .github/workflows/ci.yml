@@ -16,10 +16,11 @@ jobs:
   check:
     name: Go checks
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-go@v7
         with:
@@ -33,6 +34,20 @@ jobs:
             printf 'Run gofmt on:\n%s\n' "$unformatted"
             exit 1
           fi
+      - name: Run golangci-lint (Linux)
+        uses: golangci/golangci-lint-action@v7
+        env:
+          GOTOOLCHAIN: local
+        with:
+          version: v2.16.0
+          install-mode: goinstall
+          args: --new-from-rev=${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event.before != '0000000000000000000000000000000000000000' && github.event.before || 'HEAD~1') }} ./...
+      - name: Run golangci-lint (Windows)
+        env:
+          GOOS: windows
+          GOARCH: amd64
+          LINT_BASE_REV: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event.before != '0000000000000000000000000000000000000000' && github.event.before || 'HEAD~1') }}
+        run: golangci-lint run --new-from-rev="$LINT_BASE_REV" ./...
       - name: Vet Go packages
         run: go vet ./internal/... ./cmd/margo/... ./cmd/margo-eval/...
       - name: Run race tests with coverage
