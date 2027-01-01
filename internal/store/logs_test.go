@@ -3,8 +3,11 @@ package store
 import (
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/gofrs/flock"
 )
 
 func TestResolveLogsDefaultsAndEnvOverride(t *testing.T) {
@@ -310,5 +313,159 @@ func TestCleanupLogsRemovesOrphanCheckpointTmpFiles(t *testing.T) {
 		if _, err := os.Stat(kept); err != nil {
 			t.Fatalf("expected %s retained, err = %v", filepath.Base(kept), err)
 		}
+	}
+}
+
+func TestAcquireLogDirOverlappingRefCountKeepsLock(t *testing.T) {
+	dir := t.TempDir()
+	lockPath := filepath.Join(dir, activeLogLockName)
+
+	r1 := AcquireLogDir(dir)
+	r2 := AcquireLogDir(dir)
+
+	if !isLogDirActive(dir) {
+		r2()
+		r1()
+		t.Fatal("expected log dir active while both references are held")
+	}
+
+	// Releasing r2 first (and even twice) must keep .active.lock present and locked.
+	r2()
+	r2()
+
+	if _, err := os.Stat(lockPath); err != nil {
+		r1()
+		t.Fatalf("expected %s to remain present after releasing second ref: %v", activeLogLockName, err)
+	}
+	if !isLogDirActive(dir) {
+		r1()
+		t.Fatal("expected log dir to remain active while r1 is still held")
+	}
+
+	probe := flock.New(lockPath)
+	locked, err := probe.TryLock()
+	if err != nil {
+		r1()
+		t.Fatalf("probe TryLock error: %v", err)
+	}
+	if locked {
+		_ = probe.Unlock()
+		r1()
+		t.Fatal("expected .active.lock to remain exclusively locked while r1 is held")
+	}
+
+	// Releasing r1 drops refs to 0 and unlocks the flock without unlinking .active.lock.
+	r1()
+	r1()
+
+	if _, err := os.Stat(lockPath); err != nil {
+		t.Fatalf("expected %s to remain on disk after release: %v", activeLogLockName, err)
+	}
+	if isLogDirActive(dir) {
+		t.Fatal("expected log dir inactive after all references are released")
+	}
+
+	locked, err = probe.TryLock()
+	if err != nil {
+		t.Fatalf("probe TryLock after release error: %v", err)
+	}
+	if !locked {
+		t.Fatal("expected external TryLock to succeed after all references are released")
+	}
+	_ = probe.Unlock()
+}
+
+func TestAcquireLogDirConcurrentAcquireRelease(t *testing.T) {
+	dir := t.TempDir()
+	lockPath := filepath.Join(dir, activeLogLockName)
+
+	const workers = 16
+	acquired := make(chan struct{}, workers)
+	proceed := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(workers)
+
+	for i := 0; i < workers; i++ {
+		go func() {
+			defer wg.Done()
+			release := AcquireLogDir(dir)
+			acquired <- struct{}{}
+			<-proceed
+			release()
+			release() // idempotent double release
+		}()
+	}
+
+	for i := 0; i < workers; i++ {
+		<-acquired
+	}
+
+	if !isLogDirActive(dir) {
+		close(proceed)
+		wg.Wait()
+		t.Fatal("expected log dir active while all workers hold references")
+	}
+	probe := flock.New(lockPath)
+	locked, err := probe.TryLock()
+	if err != nil {
+		close(proceed)
+		wg.Wait()
+		t.Fatalf("probe TryLock error: %v", err)
+	}
+	if locked {
+		_ = probe.Unlock()
+		close(proceed)
+		wg.Wait()
+		t.Fatal("expected .active.lock held while workers are active")
+	}
+
+	close(proceed)
+	wg.Wait()
+
+	if isLogDirActive(dir) {
+		t.Fatal("expected log dir inactive after all workers released")
+	}
+	locked, err = probe.TryLock()
+	if err != nil {
+		t.Fatalf("probe TryLock after workers released error: %v", err)
+	}
+	if !locked {
+		t.Fatal("expected external TryLock to succeed after all workers released")
+	}
+	_ = probe.Unlock()
+}
+
+func TestAcquireLogDirDoesNotUnlinkExternalLock(t *testing.T) {
+	dir := t.TempDir()
+	lockPath := filepath.Join(dir, activeLogLockName)
+
+	external := flock.New(lockPath)
+	locked, err := external.TryLock()
+	if err != nil || !locked {
+		t.Fatalf("external TryLock failed: locked=%v err=%v", locked, err)
+	}
+	defer func() { _ = external.Unlock() }()
+
+	release := AcquireLogDir(dir)
+	release()
+
+	if _, err := os.Stat(lockPath); err != nil {
+		t.Fatalf("expected external %s to remain present: %v", activeLogLockName, err)
+	}
+	if !isLogDirActive(dir) {
+		t.Fatal("expected log dir to remain active while external process holds flock")
+	}
+}
+
+func TestAcquireLogDirMissingDirHandledGracefully(t *testing.T) {
+	missingDir := filepath.Join(t.TempDir(), "does-not-exist")
+	release := AcquireLogDir(missingDir)
+	if !isLogDirActive(missingDir) {
+		release()
+		t.Fatal("expected missing dir to be tracked as active in-process until released")
+	}
+	release()
+	if isLogDirActive(missingDir) {
+		t.Fatal("expected missing dir to be inactive after release")
 	}
 }
