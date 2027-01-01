@@ -19,6 +19,61 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
+func TestPRMoreActionsRecheckAvailability(t *testing.T) {
+	a, tt := newWindow(t, sampleGuidedClient())
+	click(t, tt, a.T("common.more"))
+	check := func(key string, disabled bool) {
+		t.Helper()
+		for _, node := range tt.AccessAll() {
+			if node.Name == a.T(key) && node.Disabled == disabled {
+				return
+			}
+		}
+		t.Fatalf("missing menu item %q with disabled=%v: %v", key, disabled, tt.Texts())
+	}
+	check("trial.effective", false)
+	check("remove.action", false)
+	a.cfg.remoteRev = "changed"
+	syncFrame(a, tt)
+	check("trial.effective", true)
+	check("remove.action", false)
+	a.busy["pr.action"] = true
+	syncFrame(a, tt)
+	check("remove.action", true)
+	delete(a.busy, "pr.action")
+	a.snap.Online = false
+	syncFrame(a, tt)
+	if !tt.HasText(a.T("remove.action")) {
+		click(t, tt, a.T("common.more"))
+	}
+	check("remove.action", true)
+}
+
+func TestPRUsageTracksCurrentAttempt(t *testing.T) {
+	a, tt := newWindow(t, sampleClient())
+	showManyDirections(a)
+	syncFrame(a, tt)
+	click(t, tt, a.T("pr.usage"))
+	for _, n := range []int64{1234, 9876, 0} {
+		for i := range a.snap.Items {
+			if it := &a.snap.Items[i]; it.Key == sampleStreamPR {
+				at := *it.View.Running
+				at.Usage = &state.Usage{Output: int(n)}
+				it.View.Running = &at
+			}
+		}
+		syncFrame(a, tt)
+		if n == 0 {
+			for _, w := range a.snap.Live.Workers {
+				n += int64(w.Usage.Total())
+			}
+		}
+		if !tt.HasText(a.Tf("pr.liveTokens", fmtTokens(n))) {
+			t.Fatalf("missing current usage %d: %v", n, tt.Texts())
+		}
+	}
+}
+
 func TestDraftOpensWithFindingsVisible(t *testing.T) {
 	f := sampleClient()
 	draft := f.full["draft-chat-7"]
@@ -61,9 +116,9 @@ func TestDraftOpensWithFindingsVisible(t *testing.T) {
 	}
 	publish, ok := tt.Find(a.T("pr.publish"))
 	link, okLink := tt.Find(a.T("common.openGH"))
-	discard, okDiscard := tt.Find(a.T("pr.discard"))
-	if !ok || !okLink || !okDiscard || publish.X >= link.X || link.X >= discard.X || tt.HasText(a.T("common.more")) {
-		t.Fatalf("expected a direct GitHub link between publish and discard: %q", tt.Texts())
+	more, okMore := tt.Find(a.T("common.more"))
+	if !ok || !okLink || !okMore || publish.X >= link.X || link.X >= more.X || tt.HasText(a.T("pr.discard")) {
+		t.Fatalf("expected direct publish and GitHub actions before More: %q", tt.Texts())
 	}
 }
 
@@ -314,6 +369,7 @@ func TestPRDetailStateTransitionsUpdateSections(t *testing.T) {
 	// 2. Loading older timeline pages updates timeline without re-invoking conclusion renderMD.
 	mdCalls.Store(0)
 	prevTimelineRev := a.prs.detail.timelineRev
+	click(t, tt, a.T("pr.timeline"))
 	click(t, tt, a.T("pr.history"))
 	framesUntil(t, tt, func() bool {
 		return tt.HasText("older-page-model")
@@ -577,6 +633,7 @@ func TestPRDetailClockUpdatesRunningWorkerAndTimelineMidnight(t *testing.T) {
 			syncFrame(a, tt)
 			settleFrames(tt)
 
+			click(t, tt, a.T("pr.directionDetails"))
 			click(t, tt, "Clock Check Worker")
 			settleFrames(tt)
 			if a.prs.detail == nil || a.prs.detail.liveRow == "" {
@@ -621,6 +678,8 @@ func TestPRDetailClockUpdatesRunningWorkerAndTimelineMidnight(t *testing.T) {
 
 		sameDay := eventAt.Format("15:04") + " · " + a.stage(state.OutcomeSucceeded) + " · " + a.cacheHit(api.PRCacheDetail{})
 		nextDay := eventAt.Format("01-02 15:04") + " · " + a.stage(state.OutcomeSucceeded) + " · " + a.cacheHit(api.PRCacheDetail{})
+		syncFrame(a, tt)
+		click(t, tt, a.T("pr.timeline"))
 		framesUntil(t, tt, func() bool { return tt.HasText(sameDay) })
 		settleFrames(tt)
 		if tt.HasText(nextDay) {
@@ -651,6 +710,7 @@ func TestLiveDirectionsExpandedGroupRebuildSkipsRedundantBump(t *testing.T) {
 	syncFrame(a, tt)
 	settleFrames(tt)
 
+	click(t, tt, a.T("pr.directionDetails"))
 	finished := a.Tf("stream.finished", 9)
 	click(t, tt, finished)
 	settleFrames(tt)

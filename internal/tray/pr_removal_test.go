@@ -24,11 +24,13 @@ func TestRemoveRestoreAcrossRefreshAndRestart(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "tray.json")
 	app.BindPrefsFile(path)
 	item, _ := app.selectedPR()
+	click(t, window, app.T("common.more"))
 	click(t, window, app.T("remove.action"))
 	click(t, window, app.T("common.cancel"))
 	if app.snap.isRemoved(item) {
 		t.Fatal("cancel moved a row")
 	}
+	click(t, window, app.T("common.more"))
 	click(t, window, app.T("remove.action"))
 	click(t, window, app.T("remove.confirm"))
 	if !app.snap.isRemoved(item) || app.prs.selected != client.prs[2].Key.String() || len(failedIDs(app.visiblePRs())) != 0 {
@@ -114,6 +116,7 @@ func TestRemoveEveryPRStateWithoutServiceWrites(t *testing.T) {
 	for _, item := range app.snap.Items {
 		app.openPR(item.Repo, item.Number)
 		syncFrame(app, window)
+		click(t, window, app.T("common.more"))
 		click(t, window, app.T("remove.action"))
 		click(t, window, app.T("remove.confirm"))
 		if !app.snap.isRemoved(item) {
@@ -188,6 +191,7 @@ func TestRemoveHistoricalAndRestoreFromDirectOpen(t *testing.T) {
 	app.prs.history.generation = app.snap.generation
 	app.prs.selected = past.Key
 	syncFrame(app, window)
+	click(t, window, app.T("common.more"))
 	click(t, window, app.T("remove.action"))
 	click(t, window, app.T("remove.confirm"))
 	if !app.snap.isRemoved(past) {
@@ -222,6 +226,7 @@ func TestRemoveDraftAndStopOnlyOnOptIn(t *testing.T) {
 			showScope(app, tc.scope)
 			syncFrame(app, window)
 			item, _ := app.selectedPR()
+			click(t, window, app.T("common.more"))
 			click(t, window, app.T("remove.action"))
 			if app.prs.removal.stop || app.prs.removal.discard {
 				t.Fatal("destructive option was checked by default")
@@ -306,6 +311,7 @@ func TestRemoveSaveFailurePreservesCurrentSelection(t *testing.T) {
 	app.BindPrefs(func() (Prefs, error) { return saved, nil }, func(Prefs) error { return errors.New("read only") })
 	syncFrame(app, window)
 	item, _ := app.selectedPR()
+	click(t, window, app.T("common.more"))
 	click(t, window, app.T("remove.action"))
 	click(t, window, app.T("remove.confirm"))
 	if app.snap.isRemoved(item) || app.prs.selected != item.Key || len(saved.Removed["reviewer"]) != 1 {
@@ -351,6 +357,7 @@ func TestRemoveFilteredFailuresAndNeighbor(t *testing.T) {
 	}
 	app.prs.selected = rows[1].Key
 	syncFrame(app, window)
+	click(t, window, app.T("common.more"))
 	click(t, window, app.T("remove.action"))
 	click(t, window, app.T("remove.confirm"))
 	if app.prs.selected != rows[2].Key {

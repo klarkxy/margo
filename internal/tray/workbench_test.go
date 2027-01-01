@@ -179,6 +179,7 @@ func TestDiscardNeedsConfirmation(t *testing.T) {
 	a, tt := newWindow(t, f)
 	a.OpenNotification(EventDraftReady{Repo: "example/chat", Number: 7})
 	tt.Frame()
+	click(t, tt, a.T("common.more"))
 	click(t, tt, a.T("pr.discard"))
 	if !a.prs.dialog.open || f.called("discard draft-chat-7") {
 		t.Fatal("missing confirmation")

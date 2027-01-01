@@ -85,6 +85,7 @@ func TestWorkerStreamDirectionsAndSwitch(t *testing.T) {
 	defer app.closeWorkerStream()
 	showSampleDirections(app)
 	syncFrame(app, tester)
+	click(t, tester, app.T("pr.directionDetails"))
 	if !tester.HasText("审查方向 1/4") || tester.HasText("配置向后兼容性") || !tester.HasText(app.Tf("stream.finished", 1)) || tester.HasText("Unrelated job") {
 		t.Fatal(tester.Texts())
 	}
@@ -171,6 +172,7 @@ func TestWorkerStreamThroughLocalAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 	tester.Frame()
+	click(t, tester, app.T("pr.directionDetails"))
 	click(t, tester, "1. Stream cleanup")
 	click(t, tester, app.T("stream.view"))
 	framesUntil(t, tester, func() bool { return tester.HasText("partial response") })
@@ -350,6 +352,7 @@ func TestWorkerRetryingDisplayAndWaitingCount(t *testing.T) {
 			app.mu.Unlock()
 			showSampleRetryingWorkers(app)
 			syncFrame(app, tester)
+			click(t, tester, app.T("pr.directionDetails"))
 			wantChip := app.Tf("pr.workerTurn", 4, tc.status)
 			if !tester.HasText(wantChip) {
 				t.Fatalf("missing retrying chip %q in %v", wantChip, tester.Texts())

@@ -119,6 +119,31 @@ func TestManualDispatchFollowsRulesAfterOverride(t *testing.T) {
 	}
 }
 
+func TestPRDispatchDetailsAndRepeatedTransitions(t *testing.T) {
+	f := sampleClient()
+	for i := range f.prs {
+		if f.prs[i].Key == mustKey("acme/web-app#4616") {
+			f.prs[i].Dispatch = &engine.DispatchView{Selection: "@pool", Error: "invalid selection"}
+		}
+	}
+	a, tt := newWindow(t, f)
+	framesUntil(t, tt, func() bool { return a.prs.detail != nil && !a.prs.detail.loading })
+	d := a.prs.detail
+	x := engine.DispatchEvent{At: time.Now(), Selection: "provider/one", ActiveModel: "provider/one"}
+	y := engine.DispatchEvent{At: x.At, ActiveModel: "provider/two"}
+	d.timeline.Dispatch = []engine.DispatchEvent{x, y, x, x}
+	d.timelineRev++
+	syncFrame(a, tt)
+	if !tt.HasText(a.T("why.model_resolve_error")) || tt.HasText("@pool") || tt.HasText("provider/one") {
+		t.Fatal(tt.Texts())
+	}
+	click(t, tt, a.T("pr.timeline"))
+	text := strings.Join(tt.Texts(), "\n")
+	if strings.Count(text, "provider/one") != 2 || strings.Count(text, "provider/two") != 1 {
+		t.Fatal(text)
+	}
+}
+
 func TestDispatchUpdatesHeaderAndTimeline(t *testing.T) {
 	a := newTestApp(sampleClient())
 	a.drain()

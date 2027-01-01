@@ -109,6 +109,9 @@ func TestDispatchCompactRefresh(t *testing.T) {
 			t.Fatalf("expected %d detail reads, got %d", n, reads.Load())
 		}
 	}
+	settleFrames(tt)
+	click(t, tt, a.T("pr.dispatch"))
+	click(t, tt, a.T("pr.timeline"))
 	wait(1, a.T("dispatch.candidatesUnknown"))
 	click(t, tt, a.T("common.refresh"))
 	wait(2, a.capacityText(0, 8, 0, 32, 0))

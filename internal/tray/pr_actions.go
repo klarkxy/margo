@@ -21,7 +21,7 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
-func (a *App) prActions(it PRItem, d *prDetails) {
+func (a *App) prActions(it PRItem, d *prDetails, menu *ui.Signal[bool]) {
 	disabled := func() bool {
 		a.watch()
 		return !a.canAct() || a.isBusy("pr.action") || a.isBusy("pr.preview")
@@ -29,9 +29,6 @@ func (a *App) prActions(it PRItem, d *prDetails) {
 	ui.Row().Style(fillW, s.Wrap(true), s.Gap(sp2), s.Align(s.Center)).Children(func() {
 		showDiscard := false
 		switch {
-		case a.snap.isRemoved(it):
-			a.removalAction(it)
-			return
 		case it.Attention == attnReconcile:
 			primaryButton(a.T("pr.reconcile"), func() {
 				a.askReview(it, "reconcile")
@@ -77,25 +74,40 @@ func (a *App) prActions(it PRItem, d *prDetails) {
 				a.reviewAgain(it)
 			}).Disabled(disabled)
 		}
-		if a.snap.Status.RulePreviews && a.cfg.loaded {
-			ghostButton(a.T("trial.effective"), func() { a.openTrial(it, false) }).Disabled(func() bool {
-				a.watch()
-				return !a.configReady() || !a.snap.workbenchCurrent()
-			})
-		}
 		ghostButton(a.T("common.openGH"), func() {
 			if a.OpenURL != nil && it.URL != "" {
 				a.toastErr(a.OpenURL(it.URL))
 			}
 		}).Disabled(func() bool { return a.OpenURL == nil || it.URL == "" })
-		if showDiscard {
-			dangerButton(a.T("pr.discard"), func() {
-				if !disabled() && a.prs.detail == d {
-					a.askReview(it, "discard")
+		type menuState struct{ busy, showTrial, canInspect, canRemove bool }
+		ui.DynamicOn(func() menuState {
+			return menuState{
+				busy: disabled(), showTrial: a.snap.Status.RulePreviews && a.cfg.loaded,
+				canInspect: a.configReady() && a.snap.workbenchCurrent(), canRemove: a.canRemove(),
+			}
+		}, func(state menuState) {
+			var actions []secondaryAction
+			if state.showTrial {
+				actions = append(actions, secondaryAction{label: a.T("trial.effective"), disabled: !state.canInspect, run: func() {
+					if a.configReady() && a.snap.workbenchCurrent() && a.prs.detail == d {
+						a.openTrial(it, false)
+					}
+				}})
+			}
+			if showDiscard {
+				actions = append(actions, secondaryAction{label: a.T("pr.discard"), danger: true, disabled: state.busy, run: func() {
+					if !disabled() && a.prs.detail == d {
+						a.askReview(it, "discard")
+					}
+				}})
+			}
+			actions = append(actions, secondaryAction{label: a.T("remove.action"), danger: true, disabled: !state.canRemove, run: func() {
+				if a.canRemove() && a.prs.detail == d {
+					a.askRemoval([]PRItem{it}, false)
 				}
-			}).Disabled(disabled)
-		}
-		a.removalAction(it)
+			}})
+			a.moreActions(menu, actions)
+		})
 	})
 }
 
