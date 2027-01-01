@@ -639,6 +639,21 @@ func TestModelsMaxPRConcurrencyCLI(t *testing.T) {
 	}
 }
 
+func TestMixedEscapedModelLimits(t *testing.T) {
+	for _, tc := range []struct{ worker, pr int }{{0, 8}, {32, 0}} {
+		cfg := store.Config{Providers: []store.ProviderConfig{{Name: "first"}}}
+		canonical, escaped := store.ModelSettings{MaxPRConcurrency: 6}, store.ModelSettings{MaxConcurrency: 10}
+		if tc.pr == 0 {
+			canonical, escaped = escaped, canonical
+		}
+		cfg.Models = map[string]store.ModelSettings{"first/vendor/m": canonical, "//vendor/m": escaped}
+		applyConcreteModelSettings(&cfg, "//vendor/m", "", nil, &tc.worker, &tc.pr)
+		if store.ModelConcurrency(cfg, "first/vendor/m") != tc.worker || store.ModelPRConcurrency(cfg, "first/vendor/m") != tc.pr || len(cfg.Models) != 1 {
+			t.Fatalf("want worker=%d pr=%d, got %+v", tc.worker, tc.pr, cfg.Models)
+		}
+	}
+}
+
 func initRepoWithRemote(t *testing.T, remote string) string {
 	t.Helper()
 	dir := t.TempDir()

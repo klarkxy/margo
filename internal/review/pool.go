@@ -1,6 +1,7 @@
 package review
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"maps"
@@ -234,10 +235,7 @@ func (p *WorkerPool) canReserveLaneLocked(endpoints []string, urgent bool) bool 
 	if p.availableSlotsLocked(urgent) == 0 || !urgent && len(p.priorityCapacityLocked(nil).pending) > 0 {
 		return false
 	}
-	if !p.canReserveModelPRLocked(endpoints, nil, nil) {
-		return false
-	}
-	return p.canReserveModelLocked(endpoints, urgent, nil)
+	return p.canReserveHomeLocked(endpoints, urgent, nil)
 }
 
 func (p *WorkerPool) prMatcherLocked() func(modelBuckets) bool {
@@ -308,7 +306,12 @@ func (p *WorkerPool) canReserveModelLocked(endpoints []string, urgent bool, exce
 			return true
 		}
 	}
-	match := p.modelMatcherLocked("")
+	match := (&homeMatcher{owners: make(map[string][][]string), free: func(b string) int {
+		if n := p.modelLimitLocked(b); n > 0 {
+			return n - p.inUse[b]
+		}
+		return p.globalLimit
+	}}).add
 	for lane := range p.lanes {
 		if lane != except && p.reservesLocked(lane, urgent) {
 			match(p.normalizedBucketsLocked(lane.endpoints))
@@ -317,56 +320,78 @@ func (p *WorkerPool) canReserveModelLocked(endpoints []string, urgent bool, exce
 	return match(incoming)
 }
 
-// modelMatcherLocked adds one lane at a time. Each occupied model slot
-// remembers the owner's alternatives so a later pinned lane can move it.
-// afterBucket charges a hypothetical worker without changing real counters.
-func (p *WorkerPool) modelMatcherLocked(afterBucket string) func(modelBuckets) bool {
-	owners := make(map[string][]modelBuckets)
-	var place func(modelBuckets, modelBuckets) bool
-	place = func(choices, visited modelBuckets) bool {
-		for b := range choices {
-			if visited[b] {
-				continue
-			}
-			visited[b] = true
-			free := p.modelLimitLocked(b) - p.inUse[b]
+// Match each idle lane to a single home that supplies both its PR and its
+// first worker. Active lanes already hold workers, so only debit their PRs.
+// A hypothetical grant moves its lane from idle to active for this scan.
+func (p *WorkerPool) homeMatcherLocked(urgent bool, except, active *PoolLane, afterBucket string) *homeMatcher {
+	charged := make(map[string]int)
+	for lane := range p.lanes {
+		if lane != except && (lane == active || !p.reservesLocked(lane, urgent)) && len(lane.endpoints) > 0 {
+			charged[p.bucketLocked(lane.endpoints[0])]++
+		}
+	}
+	return &homeMatcher{owners: make(map[string][][]string), free: func(b string) int {
+		free := p.globalLimit
+		if n := p.modelLimitLocked(b); n > 0 {
+			free = n - p.inUse[b]
 			if b == afterBucket {
 				free--
 			}
-			if len(owners[b]) < free {
-				owners[b] = append(owners[b], choices)
-				return true
-			}
-			for i, other := range owners[b] {
-				if place(other, visited) {
-					owners[b][i] = choices
-					return true
-				}
-			}
 		}
-		return false
+		if n := p.modelPRLimitLocked(b); n > 0 {
+			free = min(free, n-charged[b])
+		}
+		return free
+	}}
+}
+
+type homeMatcher struct {
+	owners map[string][][]string
+	free   func(string) int
+}
+
+func (m *homeMatcher) add(buckets modelBuckets) bool {
+	if len(buckets) == 0 {
+		return true
 	}
-	return func(choices modelBuckets) bool {
-		if len(choices) == 0 {
+	return m.place(slices.Sorted(maps.Keys(buckets)), make(modelBuckets))
+}
+
+func (m *homeMatcher) place(choices []string, visited modelBuckets) bool {
+	for _, b := range choices {
+		if visited[b] {
+			continue
+		}
+		visited[b] = true
+		if len(m.owners[b]) < m.free(b) {
+			m.owners[b] = append(m.owners[b], choices)
 			return true
 		}
-		for b := range choices {
-			if p.modelLimitLocked(b) == 0 {
+		for i, other := range m.owners[b] {
+			if m.place(other, visited) {
+				m.owners[b][i] = choices
 				return true
 			}
 		}
-		return place(choices, make(modelBuckets))
 	}
+	return false
+}
+
+func (p *WorkerPool) canReserveHomeLocked(endpoints []string, urgent bool, except *PoolLane) bool {
+	match := p.homeMatcherLocked(urgent, except, nil, "")
+	for lane := range p.lanes {
+		if lane != except && p.reservesLocked(lane, urgent) {
+			match.add(p.normalizedBucketsLocked(lane.endpoints))
+		}
+	}
+	return match.add(p.normalizedBucketsLocked(endpoints))
 }
 
 // BindLaneEndpoint chooses a home in runner preference order and narrows the
 // admission to that model before client setup. Callers that must handle
 // capacity exhaustion on failover/switch should call TryBindLaneEndpoint.
 func (p *WorkerPool) BindLaneEndpoint(ctx context.Context, choices []string) string {
-	home, err := p.TryBindLaneEndpoint(ctx, choices)
-	if err != nil && len(choices) > 0 {
-		return choices[0]
-	}
+	home, _ := p.TryBindLaneEndpoint(ctx, choices)
 	return home
 }
 
@@ -391,7 +416,6 @@ func (p *WorkerPool) TryBindLaneEndpoint(ctx context.Context, choices []string) 
 	}
 	var curBucket string
 	var oldEndpoints []string
-	var switching bool
 	if admitted {
 		oldEndpoints = lane.endpoints
 		oldBuckets := p.normalizedBucketsLocked(oldEndpoints)
@@ -404,34 +428,17 @@ func (p *WorkerPool) TryBindLaneEndpoint(ctx context.Context, choices []string) 
 			p.mu.Unlock()
 			return choices[0], nil
 		}
-		if curBucket != "" {
-			switching = true
-			for _, ep := range choices {
-				if p.bucketLocked(ep) == curBucket {
-					switching = false
-					break
-				}
-			}
-		}
-	} else if len(choices) == 1 && p.canReserveModelPRLocked(choices, nil, nil) {
-		p.mu.Unlock()
-		return choices[0], nil
 	}
 
 	keep := p.priorityCapacityLocked(nil)
 	home := ""
 	var best priorityCapacity
-	prAllowed := func(ep string) bool {
-		if admitted && curBucket != "" && p.bucketLocked(ep) == curBucket {
-			return true
-		}
-		return p.canReserveModelPRLocked([]string{ep}, lane, nil)
-	}
 	for _, ep := range choices {
-		if !prAllowed(ep) {
-			continue
+		if curBucket != "" && p.bucketLocked(ep) == curBucket {
+			home = ep
+			break
 		}
-		if !p.modelFreeLocked(ep) {
+		if !p.canReserveHomeLocked([]string{ep}, admitted && lane.urgent, lane) {
 			continue
 		}
 		if !admitted {
@@ -440,7 +447,7 @@ func (p *WorkerPool) TryBindLaneEndpoint(ctx context.Context, choices []string) 
 		}
 		lane.endpoints = []string{ep}
 		after := p.priorityCapacityLocked(nil)
-		if p.canReserveModelLocked(lane.endpoints, lane.urgent, lane) && after.preserves(keep) {
+		if after.preserves(keep) {
 			home = ep
 			break
 		}
@@ -454,22 +461,8 @@ func (p *WorkerPool) TryBindLaneEndpoint(ctx context.Context, choices []string) 
 		if admitted {
 			lane.endpoints = oldEndpoints
 		}
-		if switching {
-			p.mu.Unlock()
-			return "", ErrModelCapacity
-		}
-		// Initial bind of an admitted lane whose workers just became busy:
-		// pick the first choice that still respects max_pr_concurrency.
-		for _, ep := range choices {
-			if prAllowed(ep) {
-				home = ep
-				break
-			}
-		}
-		if home == "" {
-			p.mu.Unlock()
-			return "", ErrModelCapacity
-		}
+		p.mu.Unlock()
+		return "", ErrModelCapacity
 	}
 	if !admitted {
 		p.mu.Unlock()
@@ -487,7 +480,7 @@ func (p *WorkerPool) CanPrepare(urgent bool, endpoints ...string) bool {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.canReserveModelPRLocked(endpoints, nil, nil) && p.canReserveModelLocked(endpoints, urgent, nil)
+	return p.canReserveHomeLocked(endpoints, urgent, nil)
 }
 
 // CanPreparePR checks only per-model primary PR capacity (max_pr_concurrency).
@@ -711,7 +704,7 @@ func (p *WorkerPool) priorityCapacityLocked(grant *slotRequest) (capacity priori
 		active = grant.lane
 		bucket = p.bucketLocked(grant.home)
 	}
-	match := p.modelMatcherLocked(bucket)
+	match := p.homeMatcherLocked(true, nil, active, bucket).add
 	for lane := range p.starting {
 		if match(p.normalizedBucketsLocked(lane.endpoints)) {
 			capacity.starting++
@@ -733,14 +726,12 @@ func (p *WorkerPool) priorityCapacityLocked(grant *slotRequest) (capacity priori
 	// extra ready PR cannot use a slot that belongs to a refresh, even
 	// when that PR's model becomes available before the actor can rescan.
 	limit, offset := min(free, q.Limit), 0
-	var assignedPR [][]string
 	cover := func(group [][]string, slots int) int {
 		for i, endpoints := range group {
 			if slots <= 0 || len(capacity.pending) >= limit {
 				break
 			}
-			if p.canReserveModelPRLocked(endpoints, nil, assignedPR) && match(p.normalizedBucketsLocked(endpoints)) {
-				assignedPR = append(assignedPR, endpoints)
+			if match(p.normalizedBucketsLocked(endpoints)) {
 				capacity.pending = append(capacity.pending, offset+i)
 				slots--
 			}
@@ -1001,6 +992,53 @@ func (p *WorkerPool) InUse() int {
 	return p.total
 }
 
+// Count each unbound lane once using the same movable reservations as admission.
+// Stable lane and bucket ordering keeps independent snapshot reads consistent.
+func (p *WorkerPool) laneCountsLocked() (map[string]int, map[string]int) {
+	prs, reserved := make(map[string]int), make(map[string]int)
+	var idle []*PoolLane
+	for lane := range p.lanes {
+		if lane.active == 0 {
+			idle = append(idle, lane)
+		} else if len(lane.endpoints) > 0 {
+			prs[p.bucketLocked(lane.endpoints[0])]++
+		}
+	}
+	slices.SortFunc(idle, func(a, b *PoolLane) int {
+		return cmp.Compare(a.admittedSeq, b.admittedSeq)
+	})
+	match := p.homeMatcherLocked(false, nil, nil, "")
+	for _, lane := range idle {
+		buckets := p.normalizedBucketsLocked(lane.endpoints)
+		if !match.add(buckets) {
+			// A hot limit decrease cannot revoke a previously held ticket.
+			reserved[slices.Min(slices.Collect(maps.Keys(buckets)))]++
+		}
+	}
+	for b, owners := range match.owners {
+		reserved[b] += len(owners)
+	}
+	for b, n := range reserved {
+		prs[b] += n
+	}
+	return prs, reserved
+}
+
+// InUsePRFor returns the primary PR count for endpoint's canonical bucket.
+func (p *WorkerPool) InUsePRFor(endpoint string) int {
+	if p == nil {
+		return 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	target := p.bucketLocked(strings.TrimSpace(endpoint))
+	if target == "" {
+		return 0
+	}
+	prs, _ := p.laneCountsLocked()
+	return prs[target]
+}
+
 func (p *WorkerPool) InUseFor(endpoint string) int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -1098,6 +1136,7 @@ func (p *WorkerPool) Snapshot() PoolSnapshot {
 type EndpointCapacity struct {
 	Canonical      string
 	PRInUse        int
+	PRPending      int
 	PRLimit        int
 	WorkerInUse    int
 	WorkerReserved int
@@ -1108,6 +1147,12 @@ type EndpointCapacity struct {
 // without mutating pool state or invoking onAvailable. Policy lookup functions
 // (keyFor, limitFor) are called under the lock, matching CanPrepare and InUseFor.
 func (p *WorkerPool) EndpointCapacities(endpoints []string) (globalWorkerInUse, globalWorkerReserved, globalWorkerLimit int, byEndpoint []EndpointCapacity) {
+	return p.EndpointCapacitiesWithPending(endpoints, nil)
+}
+
+// EndpointCapacitiesWithPending separates temporary preflight budgets from
+// admitted PRs. A multi-model read contributes to just one candidate.
+func (p *WorkerPool) EndpointCapacitiesWithPending(endpoints []string, pending [][]string) (globalWorkerInUse, globalWorkerReserved, globalWorkerLimit int, byEndpoint []EndpointCapacity) {
 	byEndpoint = make([]EndpointCapacity, len(endpoints))
 	if p == nil {
 		for i, ep := range endpoints {
@@ -1119,20 +1164,19 @@ func (p *WorkerPool) EndpointCapacities(endpoints []string) (globalWorkerInUse, 
 	defer p.mu.Unlock()
 	globalWorkerInUse = p.total
 	globalWorkerLimit = p.globalLimit
-	prCount := make(map[string]int, len(p.lanes))
-	reservedCount := make(map[string]int, len(p.lanes))
+	prCount, reservedCount := p.laneCountsLocked()
+	prep := homeMatcher{owners: make(map[string][][]string), free: func(b string) int {
+		if n := p.modelPRLimitLocked(b); n > 0 {
+			return n - prCount[b]
+		}
+		return len(pending)
+	}}
+	for _, eps := range pending {
+		prep.add(p.normalizedBucketsLocked(eps))
+	}
 	for lane := range p.lanes {
 		if lane.active == 0 {
 			globalWorkerReserved++
-		}
-		buckets := p.normalizedBucketsLocked(lane.endpoints)
-		if len(buckets) == 1 {
-			for b := range buckets {
-				prCount[b]++
-				if lane.active == 0 {
-					reservedCount[b]++
-				}
-			}
 		}
 	}
 	for i, ep := range endpoints {
@@ -1144,6 +1188,7 @@ func (p *WorkerPool) EndpointCapacities(endpoints []string) (globalWorkerInUse, 
 		byEndpoint[i] = EndpointCapacity{
 			Canonical:      bucket,
 			PRInUse:        prCount[bucket],
+			PRPending:      len(prep.owners[bucket]),
 			PRLimit:        p.modelPRLimitLocked(bucket),
 			WorkerInUse:    p.inUse[bucket],
 			WorkerReserved: reservedCount[bucket],
