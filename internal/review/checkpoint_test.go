@@ -413,23 +413,27 @@ func TestRecheckTurnCheckpointPreservesDeduplicatedReadEvidence(t *testing.T) {
 		t.Fatal("expected run 1 to fail on recheck turn 2")
 	}
 
-	// A fallback can finish streaming but omit a decision. It must neither
-	// inherit the original endpoint's read nor discard it during validation.
+	// A fallback may reuse the read, but an incomplete decision must not
+	// displace the original endpoint's checkpoint during validation.
 	backup := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("", `{"rechecks":[]}`)}}
 	_, err = Run(ctx, Options{
 		Input: input, Client: backup, Model: "m2", EndpointModel: "p2/m2",
 		Plan: "groups", Checkpoints: cpStore, RetryIncomplete: true,
 	})
-	if !errors.Is(err, errIncompleteRecheck) || len(backup.requests) != 3 || !strings.Contains(lastText(backup.requests[0]), "rechecker") {
-		t.Fatalf("fallback did not start a fresh recheck: calls=%d err=%v", len(backup.requests), err)
+	if !errors.Is(err, errIncompleteRecheck) || len(backup.requests) != 3 {
+		t.Fatalf("unexpected fallback validation: calls=%d err=%v", len(backup.requests), err)
 	}
 	for _, req := range backup.requests {
+		reads := 0
 		for _, m := range req.Messages {
 			for _, p := range m.Parts {
-				if p.Kind == llm.PartToolResult {
-					t.Fatal("fallback correction inherited the original endpoint's read")
+				if r := p.ToolResult; r != nil && !r.IsError && strings.Contains(r.Content, "caller.go") {
+					reads++
 				}
 			}
+		}
+		if reads != 1 {
+			t.Fatalf("expected one inherited caller.go read during recheck, got %d", reads)
 		}
 	}
 
