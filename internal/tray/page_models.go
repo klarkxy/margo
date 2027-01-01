@@ -394,18 +394,13 @@ func (a *App) modelDialogs() {
 					}
 					return min(n, global)
 				}
-				resetPR := effective(inherited.MaxPRConcurrency, pr)
-				resetWorkers := effective(inherited.MaxConcurrency, workers)
-				limits := a.Tf("model.cleared", resetPR, resetWorkers)
-				if m.single.MaxPRConcurrency > pr || m.single.MaxConcurrency > workers {
-					if m.single.MaxPRConcurrency > 0 {
-						resetPR = min(m.single.MaxPRConcurrency, pr)
-					}
-					if m.single.MaxConcurrency > 0 {
-						resetWorkers = min(m.single.MaxConcurrency, workers)
-					}
-					limits += " · " + a.Tf("model.effective", resetPR, resetWorkers)
+				if base.Models == nil {
+					base.Models = make(map[string]store.ModelSettings)
 				}
+				base.Models[m.name] = m.single
+				current := store.ResolveModelSettings(base, m.name)
+				limits := a.Tf("model.effective", effective(current.MaxPRConcurrency, pr), effective(current.MaxConcurrency, workers))
+				limits += " · " + a.Tf("model.cleared", effective(inherited.MaxPRConcurrency, pr), effective(inherited.MaxConcurrency, workers))
 				muted(limits).Style(fillW)
 			})
 		})
@@ -464,6 +459,6 @@ func init() {
 		"model.max":               {"工作线程 %d", "Workers %d", "ワーカー %d"},
 		"model.concurrency":       {"工作线程上限", "Max workers", "ワーカー上限"},
 		"model.cleared":           {"清除后生效的上限：PR %d，工作线程 %d", "Limits after reset: %d PRs, %d workers", "リセット後の上限は PR %d 件、ワーカー %d 個"},
-		"model.effective":         {"当前有效上限：PR %d，工作线程 %d", "Effective limits: %d PRs, %d workers", "実効上限は PR %d 件、ワーカー %d 個"},
+		"model.effective":         {"普通任务有效上限：PR %d，工作线程 %d", "Standard limits: %d PRs, %d workers", "通常時の実効上限は PR %d 件、ワーカー %d 個"},
 	})
 }

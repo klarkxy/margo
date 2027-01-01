@@ -56,10 +56,27 @@ func (f *fakeClient) Workbench(ctx context.Context) ([]api.WorkbenchPull, string
 	prs, inv, err := f.PRsWithInventory(ctx)
 	var out []api.WorkbenchPull
 	for _, p := range prs {
+		if p.Action == policy.ActionIdle && p.Running == nil && p.Dispatch != nil && p.Dispatch.Error == "" {
+			p.Dispatch = p.Dispatch.Compact()
+		}
 		out = append(out, api.WorkbenchPull{PRView: p, Review: api.DescribePull(p, nil)})
 	}
 	return out, inv, err
 }
+
+func (f *fakeClient) PR(ctx context.Context, key state.PRKey) (engine.PRView, error) {
+	prs, _, err := f.PRsWithInventory(ctx)
+	if err != nil {
+		return engine.PRView{}, err
+	}
+	for _, p := range prs {
+		if p.Key == key {
+			return p, nil
+		}
+	}
+	return engine.PRView{}, &api.Error{Status: 404}
+}
+
 func (f *fakeClient) Timeline(ctx context.Context, key state.PRKey, before string) (api.Timeline, error) {
 	ats, err := f.PRAttempts(ctx, key, 40)
 	return api.BuildTimeline(nil, ats, 40), err

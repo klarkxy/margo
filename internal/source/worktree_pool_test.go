@@ -40,6 +40,9 @@ func TestPoolLeaseAndIsolation(t *testing.T) {
 	}
 	release()
 	release()
+	// The asynchronous trimmer briefly leases the same slot. Check reuse
+	// only after it is idle, since a busy slot must be skipped.
+	WaitWorktreeTrims()
 	next, release2, hit := acquire(b)
 	if !hit || first != next {
 		t.Fatal("failed to reuse clean checkout")

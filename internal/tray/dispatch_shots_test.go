@@ -9,6 +9,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/policy"
+	"github.com/klarkxy/margo/internal/review"
 )
 
 func TestWorkbenchShotsDispatch(t *testing.T) {
@@ -22,7 +23,13 @@ func TestWorkbenchShotsDispatch(t *testing.T) {
 	for _, lang := range []string{"zh", "en", "ja"} {
 		for _, theme := range []string{"light", "dark"} {
 			t.Run(lang+"-"+theme, func(t *testing.T) {
-				a := newTestApp(sampleClient())
+				f := sampleClient()
+				for i := range f.prs {
+					if f.prs[i].Key == mustKey("example/archive#8") {
+						f.prs[i].Dispatch = &engine.DispatchView{Selection: "@daily", Source: "config", PreferredModel: "provider/model-c", Candidates: []engine.DispatchCandidate{{Model: "provider/model-c", Health: "probing", PRInUse: 1, PRLimit: 15, WorkerInUse: 1}}}
+					}
+				}
+				a := newTestApp(f)
 				a.drain()
 				defer a.stopAssistantStream()
 				a.navigate(PagePRs)
@@ -31,10 +38,12 @@ func TestWorkbenchShotsDispatch(t *testing.T) {
 				a.mu.Unlock()
 				until := time.Now().Add(10 * time.Minute)
 				a.snap.Status.WaitingPRs = 3
+				a.snap.Status.Concurrency = 10
+				a.snap.Status.Workers = &review.PoolSnapshot{Active: 25, Limit: 40}
 				a.snap.Status.Models = []engine.ModelStatus{
 					{Model: "provider/model-a", Health: "open", Cause: "provider_transient", Until: until, WaitingPRs: 3},
 					{Model: "provider/model-b", Health: "healthy", PRInUse: 8, PRLimit: 8, WorkerInUse: 24, WorkerReserved: 2, WorkerLimit: 32, WaitingPRs: 2},
-					{Model: "provider/model-c", Health: "probing", PRInUse: 1, WorkerInUse: 1},
+					{Model: "provider/model-c", Health: "probing", PRInUse: 1, PRLimit: 15, WorkerInUse: 1},
 				}
 				for i := range a.snap.Items {
 					it := &a.snap.Items[i]
@@ -82,6 +91,13 @@ func TestWorkbenchShotsDispatch(t *testing.T) {
 				}
 				a.openPR("example/core", 414)
 				shot("active")
+				a.openPR("example/archive", 8)
+				syncFrame(a, tt)
+				framesUntil(t, tt, func() bool {
+					d := a.prs.detail
+					return d != nil && !d.loading && d.fullDispatch != nil && tt.HasText(a.capacityText(1, 15, 1, 0, 0))
+				})
+				shot("compact")
 			})
 		}
 	}

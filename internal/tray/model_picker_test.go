@@ -102,6 +102,35 @@ func TestModelPickerDirectInput(t *testing.T) {
 	}
 }
 
+func TestModelLimitPreviewResolvesDraftAliases(t *testing.T) {
+	f := modelTestClient()
+	cfg := &f.config.Config
+	cfg.Concurrency, cfg.WorkerConcurrency = 4, 32
+	cfg.Models = map[string]store.ModelSettings{
+		"gateway/alpha": {MaxPRConcurrency: 2},
+		"alpha":         {MaxPRConcurrency: 8, MaxConcurrency: 12},
+		"//alpha":       {MaxConcurrency: 6},
+	}
+	a, tt := modelWindow(t, f)
+	a.openSingle("alpha")
+	syncFrame(a, tt)
+	settleFrames(tt)
+	check := func(workers int) {
+		t.Helper()
+		want := a.Tf("model.effective", 2, workers) + " · " + a.Tf("model.cleared", 2, 6)
+		if !tt.HasText(want) {
+			t.Fatalf("missing %q in %q", want, tt.Texts())
+		}
+	}
+	check(12)
+	a.models.single.MaxConcurrency = 45
+	syncFrame(a, tt)
+	check(32)
+	if a.cfg.work.Models["alpha"].MaxConcurrency != 12 || a.cfg.dirty() {
+		t.Fatal("preview modified the saved model settings")
+	}
+}
+
 func TestModelSettingsLimits(t *testing.T) {
 	f := modelTestClient()
 	a, tt := modelWindow(t, f)

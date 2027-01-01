@@ -42,7 +42,9 @@ type prDetails struct {
 
 	key, head, draftID, account, signature string
 	revision, dispatchRevision             uint64
-	fullDispatch                           *engine.DispatchView
+	dispatchInput, fullDispatch            *engine.DispatchView
+	dispatchReadAt                         time.Time
+	dispatchLoading                        bool
 	draftRev, timelineRev                  uint64
 	timeline                               api.Timeline
 	timelineErr, draftErr                  error

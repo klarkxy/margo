@@ -24,6 +24,8 @@ func TestDispatchTranslationsAndWaitReasonsAllThreeLanguages(t *testing.T) {
 		"why.batch_pacing",
 		"why.publishing",
 		"why.reply_writing",
+		"dispatch.global",
+		"dispatch.candidatesUnknown",
 		"dispatch.target",
 		"dispatch.targetWithSource",
 		"dispatch.active",

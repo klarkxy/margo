@@ -378,6 +378,13 @@ func (h *clientHolder) Workbench(ctx context.Context) ([]api.WorkbenchPull, stri
 	}
 	return c.Workbench(ctx)
 }
+func (h *clientHolder) PR(ctx context.Context, key state.PRKey) (engine.PRView, error) {
+	c, e := h.get()
+	if e != nil {
+		return engine.PRView{}, e
+	}
+	return c.PR(ctx, key)
+}
 func (h *clientHolder) Timeline(ctx context.Context, key state.PRKey, before string) (api.Timeline, error) {
 	c, e := h.get()
 	if e != nil {

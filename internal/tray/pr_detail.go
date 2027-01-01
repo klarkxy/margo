@@ -156,36 +156,42 @@ func (a *App) details(it PRItem) *prDetails {
 		a.prs.detail = p
 		p.dispatchRevision = dispatchRevision
 		a.loadTimeline(p, it.View.Key, "")
-		a.loadDispatchCandidates(p, it.View)
 		a.loadDraft(p)
 	} else if !p.loading && (it.View.AttemptsRevision != p.revision || dispatchRevision != p.dispatchRevision) {
 		p.revision, p.dispatchRevision = it.View.AttemptsRevision, dispatchRevision
 		a.loadTimeline(p, it.View.Key, "")
-		a.loadDispatchCandidates(p, it.View)
 	}
+	a.loadDispatchCandidates(p, it.View)
 	return p
 }
 
-// Idle workbench rows omit the candidates. Fetch only the selected PR and
-// discard results that no longer describe this head and dispatch decision.
+// Idle rows omit candidates. Their health and capacity can change without a
+// dispatch revision, so refresh once per poll, never once per UI frame.
 func (a *App) loadDispatchCandidates(d *prDetails, view engine.PRView) {
-	d.fullDispatch = nil
-	client, ok := a.client.(interface {
-		PR(context.Context, state.PRKey) (engine.PRView, error)
-	})
-	if !ok || view.Dispatch == nil || len(view.Dispatch.Candidates) != 0 || view.Dispatch.Selection == "" || view.Dispatch.Error != "" {
+	dv := view.Dispatch
+	if dv == nil || len(dv.Candidates) != 0 || dv.Selection == "" || dv.Error != "" || !a.snap.Online || a.snap.accountPending {
+		d.dispatchInput, d.fullDispatch = nil, nil
 		return
 	}
+	if d.dispatchLoading || d.dispatchReadAt.Equal(a.snap.FetchedAt) && d.dispatchInput.Equal(dv) {
+		return
+	}
+	d.dispatchInput, d.dispatchReadAt, d.dispatchLoading = dv, a.snap.FetchedAt, true
 	var full engine.PRView
 	a.query("", func(ctx context.Context) error {
 		var err error
-		full, err = client.PR(ctx, view.Key)
+		full, err = a.client.PR(ctx, view.Key)
 		return err
-	}, a.accountCallback(func(err error) {
-		if err == nil && a.prs.detail == d && d.cache.matches(a.snap) && full.Key == view.Key && full.Head == d.head && full.Dispatch != nil && full.Dispatch.Version == d.dispatchRevision && full.Dispatch.Compact().Equal(view.Dispatch) {
+	}, func(err error) {
+		d.dispatchLoading = false
+		if a.prs.detail != d || !d.cache.matches(a.snap) || !a.currentAccount(d.cache.epoch) || d.dispatchInput != dv {
+			return
+		}
+		d.fullDispatch = nil
+		if err == nil && full.Key == view.Key && full.Head == d.head && full.Dispatch.Compact().Equal(dv) {
 			d.fullDispatch = full.Dispatch
 		}
-	}))
+	})
 }
 
 type prDetailState struct {
@@ -432,6 +438,10 @@ func (a *App) headerKey(st prDetailState) prHeaderKey {
 	if dv := it.View.Dispatch; dv != nil {
 		k.dispatchVer = dv.Version
 		var sb strings.Builder
+		if len(dv.Candidates) == 0 && d != nil && d.dispatchLoading {
+			sb.WriteByte('+')
+		}
+		sb.WriteString(a.globalCapacityText())
 		sb.WriteString(dv.Selection)
 		sb.WriteByte('|')
 		fmt.Fprintf(&sb, "%q|%q|%q|%q|%q|%d|%q|", dv.Source, dv.SourceLabel, dv.RuleName, dv.PoolStrategy, dv.ExtraReasons, dv.RecheckAt.Unix(), dv.PendingContext)
@@ -1009,6 +1019,9 @@ func (a *App) timeline(d *prDetails, it PRItem) {
 			// transient identity-check 404 marked it unsupported.
 			d.cache.unsupported = false
 			d.cache.summaryRev++
+			// Invalidate the compact read even if this callback captured an
+			// enriched row. The next frame uses the current workbench row.
+			d.dispatchInput = nil
 			a.loadTimeline(d, it.View.Key, "")
 			a.loadDraft(d)
 			a.bump()
@@ -1261,6 +1274,11 @@ func (a *App) prDispatchSummary(it PRItem) {
 		}
 		if dv.Error != "" && dv.WaitReason != engine.WaitReasonModelResolveError {
 			ui.Text(a.T("why.model_resolve_error")).Style(fillW, s.TextColor(colDangerInk))
+		}
+		if len(dv.Candidates) > 0 {
+			muted(a.globalCapacityText()).Style(fillW).Selectable()
+		} else if dv.Selection != "" && dv.Error == "" && a.prs.detail != nil && !a.prs.detail.dispatchLoading {
+			muted(a.T("dispatch.candidatesUnknown")).Style(fillW)
 		}
 		for i, c := range dv.Candidates {
 			ui.Column().Key("cand-"+strconv.Itoa(i)).Style(fillW, s.Gap(sp1)).Children(func() {
