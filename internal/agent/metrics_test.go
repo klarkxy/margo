@@ -292,10 +292,13 @@ func TestExtractToolCallRecordsBatchReadCompacted(t *testing.T) {
 }
 
 func TestExtractToolCallRecordsPathNormalizationParity(t *testing.T) {
-	spacedRaw := " pkg/spaced.go "
-	wantSpaced, ok := cleanDedupPath(spacedRaw)
-	if !ok {
-		t.Fatalf("cleanDedupPath(%q) unexpectedly failed", spacedRaw)
+	const spacedRaw = " pkg/spaced.go "
+	// cleanDedupPath intentionally preserves leading/trailing whitespace (unlike
+	// the removed normalizeMetricsPath); assert the exact literal so both the
+	// concrete normalization contract and parity with cleanDedupPath are locked in.
+	const wantSpaced = " pkg/spaced.go "
+	if gotDedup, ok := cleanDedupPath(spacedRaw); !ok || gotDedup != wantSpaced {
+		t.Fatalf("cleanDedupPath(%q) = (%q, %v), want (%q, true)", spacedRaw, gotDedup, ok, wantSpaced)
 	}
 
 	calls := []*llm.ToolUse{
