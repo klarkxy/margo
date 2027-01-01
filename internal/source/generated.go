@@ -505,7 +505,7 @@ func batchReadBlobHeaders(ctx context.Context, dir, rev string, paths []string, 
 	if err != nil {
 		return out
 	}
-	defer func() { _ = batch.Abort() }()
+	defer batch.Abort()
 	parsed := make(map[string][]byte, len(batchPaths))
 	for _, p := range batchPaths {
 		entry, err := batch.Next()

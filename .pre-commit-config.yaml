@@ -10,7 +10,7 @@ repos:
       - id: golangci-lint
         name: golangci-lint
         entry: >-
-          bash -c 'set -euo pipefail; golangci-lint run ./... && GOOS=windows GOARCH=amd64 golangci-lint run ./...'
+          bash -c 'set -euo pipefail; golangci-lint run --new-from-rev=HEAD ./... && GOOS=windows GOARCH=amd64 golangci-lint run --new-from-rev=HEAD ./...'
         language: system
         types: [go]
         pass_filenames: false

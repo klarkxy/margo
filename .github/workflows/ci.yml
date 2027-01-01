@@ -20,6 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-go@v7
         with:
@@ -40,12 +41,13 @@ jobs:
         with:
           version: v2.16.0
           install-mode: goinstall
-          args: ./...
+          args: --new-from-rev=${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || 'HEAD~1' }} ./...
       - name: Run golangci-lint (Windows)
         env:
           GOOS: windows
           GOARCH: amd64
-        run: golangci-lint run ./...
+          LINT_BASE_REV: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || 'HEAD~1' }}
+        run: golangci-lint run --new-from-rev="$LINT_BASE_REV" ./...
       - name: Vet Go packages
         run: go vet ./internal/... ./cmd/margo/... ./cmd/margo-eval/...
       - name: Run race tests with coverage

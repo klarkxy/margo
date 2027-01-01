@@ -28,12 +28,11 @@ func TestTargetObservedHeadChange(t *testing.T) {
 			next := old
 			next.HeadSHA = "next"
 			result := ExecResult{Pull: &next, Err: runner.ErrRefused, Usage: &state.Usage{Output: 17}}
-			switch phase {
-			case "final":
+			if phase == "final" {
 				scan(10) // The final GetPR now returns the new head.
 				result.Pull, result.Err = &old, nil
 				result.Rechecks = []finding.Recheck{{ID: "f2", Status: finding.RecheckRebutted}}
-			case "concurrent refresh":
+			} else if phase == "concurrent refresh" {
 				actor(func() { e.observeOpenPull(k, old, h.clock.Now()) })
 			}
 			v := h.finishAndWait(a.ID, result)

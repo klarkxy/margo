@@ -901,7 +901,7 @@ func TestImportWALModeCleanAndUncheckpointed(t *testing.T) {
 		if err := os.Chmod(dir, 0o500); err != nil {
 			t.Fatal(err)
 		}
-		defer func() { _ = os.Chmod(dir, 0o700) }()
+		defer os.Chmod(dir, 0o700)
 		probe := filepath.Join(dir, "probe")
 		if f, err := os.Create(probe); err == nil {
 			_ = f.Close()

@@ -277,11 +277,10 @@ func (s *Snapshot) PreviewWatch(next store.Config, revision string) (WatchPrevie
 				switch st {
 				case store.RouteMatchYes:
 					hit.OpenPRs++
-					switch r.Action {
-					case store.RouteActionReview:
+					if r.Action == store.RouteActionReview {
 						hit.Review++
 						rp.ReviewPRs++
-					case store.RouteActionSkip:
+					} else if r.Action == store.RouteActionSkip {
 						hit.Skip++
 						rp.SkipPRs++
 					}

@@ -24,7 +24,7 @@ func TestAllowanceStopsReplayAndOnlyFailsOverWithinSelectedPool(t *testing.T) {
 		case "/primary/v1/chat/completions":
 			primary.Add(1)
 			w.Header().Set("Retry-After-Ms", "1")
-			http.Error(w, `{"error":{"code":"usage_limit_reached","message":"ChatGPT: The usage limit has been reached"}}`, http.StatusTooManyRequests)
+			http.Error(w, `{"error":{"code":"usage_limit_reached","message":"ChatGPT: The usage limit has been reached"}}`, 429)
 		case "/backup/v1/chat/completions":
 			backup.Add(1)
 			writeChatContent(w, `{"findings":[]}`)

@@ -538,7 +538,7 @@ func isEnvAssignment(s string) (string, bool) {
 	}
 	for i := 0; i < len(name); i++ {
 		ch := name[i]
-		if ch != '_' && (ch < 'A' || ch > 'Z') && (ch < 'a' || ch > 'z') && (i == 0 || ch < '0' || ch > '9') {
+		if !(ch == '_' || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (i > 0 && ch >= '0' && ch <= '9')) {
 			return "", false
 		}
 	}

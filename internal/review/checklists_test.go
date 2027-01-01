@@ -289,7 +289,7 @@ func TestResolveForPathsDedupDeterministicOrderAndXMLWrapping(t *testing.T) {
 	if goIdx < 0 || sqlIdx < 0 || tsIdx < 0 {
 		t.Fatalf("missing expected <rules for=...> blocks:\n%s", multiA)
 	}
-	if goIdx >= sqlIdx || sqlIdx >= tsIdx {
+	if !(goIdx < sqlIdx && sqlIdx < tsIdx) {
 		t.Fatalf("expected deterministic block order a.go < db/001.sql < web/app.ts, got indices %d, %d, %d", goIdx, sqlIdx, tsIdx)
 	}
 

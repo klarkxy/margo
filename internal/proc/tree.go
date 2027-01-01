@@ -71,6 +71,13 @@ func CombinedOutput(ctx context.Context, cmd *exec.Cmd) ([]byte, error) {
 	return b.Bytes(), err
 }
 
+func effectiveWaitDelay(cmd *exec.Cmd) time.Duration {
+	if cmd != nil && cmd.WaitDelay > 0 {
+		return cmd.WaitDelay
+	}
+	return DefaultWaitDelay
+}
+
 func sameWriter(a, b io.Writer) bool {
 	if a == nil || b == nil {
 		return false

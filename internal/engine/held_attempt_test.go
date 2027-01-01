@@ -98,7 +98,7 @@ func TestHeldExecutorPreservesRetry(t *testing.T) {
 			h.cfg.Watch.Debounce = "1ms"
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Retry-After", "180")
-				http.Error(w, "limited", http.StatusTooManyRequests)
+				http.Error(w, "limited", 429)
 			}))
 			defer server.Close()
 			client := &gh.Client{BaseURL: server.URL, HTTP: server.Client()}

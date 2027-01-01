@@ -20,7 +20,7 @@ func TestUnknownChecksRetryDuringDetailCooldown(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		details.Add(1)
 		w.Header().Set("Retry-After", "3600")
-		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		http.Error(w, "unavailable", 503)
 	}))
 	defer srv.Close()
 	c := &gh.Client{BaseURL: srv.URL, HTTP: srv.Client()}
@@ -78,7 +78,7 @@ func TestPendingDeadlineOutlivesCheckReadNeed(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
 		w.Header().Set("Retry-After", "3600")
-		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		http.Error(w, "unavailable", 503)
 	}))
 	defer srv.Close()
 	c := &gh.Client{BaseURL: srv.URL, HTTP: srv.Client()}

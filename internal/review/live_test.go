@@ -117,8 +117,7 @@ func TestWorkerPoolSnapshotReportsBucketsAndWaiters(t *testing.T) {
 				t.Fatalf("bucket = %+v", b)
 			}
 			cancelWait()
-			err := <-waitErr
-			_ = err
+			<-waitErr
 			return
 		}
 		time.Sleep(5 * time.Millisecond)

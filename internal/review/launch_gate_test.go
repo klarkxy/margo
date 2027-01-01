@@ -323,8 +323,7 @@ func TestWarmPlannerDoesNotSerializeVerbatimReviewers(t *testing.T) {
 			t.Fatalf("review finished before both workers started: %v", err)
 		case <-ctx.Done():
 			close(st.release)
-			err := <-done
-			_ = err
+			<-done
 			t.Fatal("reviewers waited for a redundant warmup")
 		}
 	}

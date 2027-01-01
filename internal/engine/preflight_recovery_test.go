@@ -36,7 +36,7 @@ func TestRecoveryDetailDuringPoll(t *testing.T) {
 					<-release
 				}
 				if n > 2 || (scenario == "server" && n == 2) {
-					http.Error(w, "unavailable", http.StatusServiceUnavailable)
+					http.Error(w, "unavailable", 503)
 					return
 				}
 				fmt.Fprint(w, `{"number":1,"state":"open","head":{"sha":"abc"},"user":{"login":"me"},"author_association":"MEMBER","base":{"repo":{"full_name":"o/r"}}}`)

@@ -36,10 +36,9 @@ func TestChatToolIdentityCanArriveInSeparateDeltas(t *testing.T) {
 				writeSSE(w, `{"choices":[{"delta":{"tool_calls":[{"index":2,"type":"function"},{"index":0,"id":"x","function":{"arguments":"{"}},{"index":1,"function":{"name":"grep"}}]}}]}`)
 				writeSSE(w, `{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"y","function":{"arguments":"{}"}},{"index":0,"function":{"name":"read_file","arguments":"}"}}]}}]}`)
 				writeSSE(w, `{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"y","function":{"name":"grep"}}]}}]}`)
-				switch end {
-				case "finish":
+				if end == "finish" {
 					writeSSE(w, `{"choices":[{"finish_reason":"tool_calls"}]}`)
-				case "usage":
+				} else if end == "usage" {
 					writeSSE(w, `{"usage":{"completion_tokens":12}}`)
 				}
 				writeSSE(w, "[DONE]")

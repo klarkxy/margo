@@ -225,10 +225,12 @@ func TestPrefixSuffixSaverAndSameWriter(t *testing.T) {
 		t.Fatal("sameWriter with nil should be false")
 	}
 	// Non-comparable concrete writer type must not panic.
+	type fnWriter struct{ fn func([]byte) (int, error) }
 	w1 := funcWriter(func(p []byte) (int, error) { return len(p), nil })
 	w2 := funcWriter(func(p []byte) (int, error) { return len(p), nil })
 	_ = sameWriter(w1, w2)
 	var _ io.Writer = w1
+	_ = fnWriter{}
 }
 
 type funcWriter func([]byte) (int, error)

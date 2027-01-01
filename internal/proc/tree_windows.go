@@ -889,10 +889,3 @@ func buildEnvBlock(env []string) ([]uint16, error) {
 	block = append(block, 0)
 	return block, nil
 }
-
-func effectiveWaitDelay(cmd *exec.Cmd) time.Duration {
-	if cmd != nil && cmd.WaitDelay > 0 {
-		return cmd.WaitDelay
-	}
-	return DefaultWaitDelay
-}

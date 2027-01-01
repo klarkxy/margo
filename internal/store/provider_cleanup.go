@@ -120,7 +120,7 @@ func (k *ProviderKeyCleanup) Retry() error {
 	if err := lock.Lock(); err != nil {
 		return err
 	}
-	defer func() { _ = lock.Unlock() }()
+	defer lock.Unlock()
 	current, err := configFileIdentity(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return ErrConfigConflict

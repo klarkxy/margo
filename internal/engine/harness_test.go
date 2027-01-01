@@ -550,8 +550,7 @@ func (h *harness) stop() {
 	h.stopped = true
 	h.cancel()
 	select {
-	case err := <-h.done:
-		_ = err
+	case <-h.done:
 	case <-time.After(10 * time.Second):
 		h.t.Fatal("engine did not stop")
 	}

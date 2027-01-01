@@ -174,8 +174,7 @@ func TestRunMirrorsServiceLogsIntoStateDirServeLog(t *testing.T) {
 	go func() { done <- run(daemonCtx, io.Discard, newGitHub, enginetest.NewExecutor()) }()
 	t.Cleanup(func() {
 		cancelDaemon()
-		err := <-done
-		_ = err
+		<-done
 	})
 
 	logPath := filepath.Join(stateDir, "serve.log")

@@ -43,7 +43,7 @@ func TestDiscoverIssuesPartialAndLimit(t *testing.T) {
 }
 
 func TestDiscoverIssuesFallback(t *testing.T) {
-	client := issueTestClient(t, func(w http.ResponseWriter, r *http.Request) { http.Error(w, "secret", http.StatusForbidden) })
+	client := issueTestClient(t, func(w http.ResponseWriter, r *http.Request) { http.Error(w, "secret", 403) })
 	refs, warn := client.DiscoverIssues(context.Background(), "o", "r", 99, "fixes #4")
 	if !slices.Equal(refs, []IssueRef{{4, "requirement", "body"}}) || warn == "" || strings.Contains(warn, "secret") {
 		t.Fatalf("refs=%v warning=%q", refs, warn)

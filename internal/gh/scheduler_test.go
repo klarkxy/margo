@@ -200,11 +200,11 @@ func TestSharedReadLifecycle(t *testing.T) {
 					return
 				}
 				order <- k
-				_ = done(200, nil, nil)
+				done(200, nil, nil)
 			}()
 		}
 		synctest.Wait()
-		_ = release(200, nil, nil)
+		release(200, nil, nil)
 		var got []ReadClass
 		for range 6 {
 			got = append(got, <-order)
@@ -235,7 +235,7 @@ func TestSharedReadLifecycle(t *testing.T) {
 			cancel()
 			c = &Client{Scheduler: s}
 		}
-		_ = release(200, nil, nil)
+		release(200, nil, nil)
 	})
 }
 
@@ -369,10 +369,10 @@ func TestSharedReadLateSuccess(t *testing.T) {
 	}
 	s.mu.Lock()
 	g := s.group(readKey{"host", "bot"})
-	_ = g.observe("core", 429, http.Header{"Retry-After": {"70"}}, true, s.now())
+	g.observe("core", 429, http.Header{"Retry-After": {"70"}}, true, s.now())
 	g.notify()
 	s.mu.Unlock()
-	_ = finish(200, http.Header{"X-Ratelimit-Remaining": {"4985"}}, nil)
+	finish(200, http.Header{"X-Ratelimit-Remaining": {"4985"}}, nil)
 	if _, err := s.acquire(ctx, ctx, "host", "bot", "graphql"); err == nil {
 		t.Fatal("stale response cleared shared cooldown")
 	}
@@ -381,7 +381,7 @@ func TestSharedReadLateSuccess(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_ = release(200, nil, nil)
+		release(200, nil, nil)
 	}
 }
 
@@ -413,7 +413,7 @@ func TestObserveWriteSecondaryDoesNotBlockReads(t *testing.T) {
 		if err != nil {
 			t.Fatalf("write secondary rate limit blocked %s read: %v", resource, err)
 		}
-		_ = release(200, nil, nil)
+		release(200, nil, nil)
 		nowMu.Lock()
 		cur = cur.Add(2 * time.Second)
 		nowMu.Unlock()
@@ -445,7 +445,7 @@ func TestObserveWritePrimaryExhaustionPropagatesToReserve(t *testing.T) {
 	if err != nil {
 		t.Fatalf("core primary reserve unexpectedly blocked graphql: %v", err)
 	}
-	_ = release(200, nil, nil)
+	release(200, nil, nil)
 }
 
 func TestSecondaryBackoffDoesNotCompoundWithinActiveCooldown(t *testing.T) {
@@ -462,7 +462,7 @@ func TestSecondaryBackoffDoesNotCompoundWithinActiveCooldown(t *testing.T) {
 
 	// Multiple additional failures arriving inside the same active window must NOT compound.
 	for i := 1; i <= 10; i++ {
-		_ = g.observe("core", 403, h, true, cur.Add(time.Duration(i)*time.Second))
+		g.observe("core", 403, h, true, cur.Add(time.Duration(i)*time.Second))
 	}
 	if g.backoff != time.Minute || !g.secondary.Equal(cur.Add(time.Minute)) {
 		t.Fatalf("compounded within active window: backoff=%v secondary=%v", g.backoff, g.secondary)
@@ -473,14 +473,14 @@ func TestSecondaryBackoffDoesNotCompoundWithinActiveCooldown(t *testing.T) {
 	hRetry := http.Header{}
 	hRetry.Set("Retry-After", "180")
 	hRetry.Set("X-RateLimit-Remaining", "4500")
-	_ = g.observe("core", 429, hRetry, true, later)
+	g.observe("core", 429, hRetry, true, later)
 	if g.backoff != time.Minute || !g.secondary.Equal(later.Add(3*time.Minute)) {
 		t.Fatalf("explicit Retry-After: backoff=%v secondary=%v", g.backoff, g.secondary)
 	}
 
 	// Once the cooldown expires, a fresh failure without Retry-After escalates 1m -> 2m.
 	afterExpiry := g.secondary.Add(time.Second)
-	_ = g.observe("core", 403, h, true, afterExpiry)
+	g.observe("core", 403, h, true, afterExpiry)
 	if g.backoff != 2*time.Minute || !g.secondary.Equal(afterExpiry.Add(2*time.Minute)) {
 		t.Fatalf("post-expiry escalation: backoff=%v secondary=%v", g.backoff, g.secondary)
 	}
@@ -536,7 +536,7 @@ func TestSharedReadInteractiveStrictPriority(t *testing.T) {
 					return
 				}
 				order <- label
-				_ = done(200, nil, nil)
+				done(200, nil, nil)
 			}()
 		}
 		enqueue("followup", ReadFollowup)
@@ -548,7 +548,7 @@ func TestSharedReadInteractiveStrictPriority(t *testing.T) {
 		synctest.Wait()
 		enqueue("interactive-2", ReadInteractive)
 		synctest.Wait()
-		_ = release(200, nil, nil)
+		release(200, nil, nil)
 		var got []string
 		for range 6 {
 			got = append(got, <-order)
@@ -582,7 +582,7 @@ func TestSharedReadInteractiveYieldsAfterBurst(t *testing.T) {
 					return
 				}
 				order <- label
-				_ = done(200, nil, nil)
+				done(200, nil, nil)
 			}()
 		}
 		enqueue("prepare", ReadPrepare)
@@ -592,7 +592,7 @@ func TestSharedReadInteractiveYieldsAfterBurst(t *testing.T) {
 			enqueue(fmt.Sprintf("interactive-%d", i), ReadInteractive)
 			synctest.Wait()
 		}
-		_ = release(200, nil, nil)
+		release(200, nil, nil)
 		var got []string
 		for range 7 {
 			got = append(got, <-order)

@@ -76,7 +76,7 @@ func claimService(ctx context.Context, dir, predecessor string, newGitHub func(c
 	if !locked {
 		return nil, ErrAlreadyRunning
 	}
-	defer func() { _ = start.Unlock() }()
+	defer start.Unlock()
 	owner := flock.New(filepath.Join(dir, "serve.lock"))
 	locked, err = owner.TryLock()
 	if err != nil {

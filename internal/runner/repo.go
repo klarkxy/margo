@@ -150,7 +150,7 @@ func ensureCachedRepoClone(ctx context.Context, owner, repo string) (string, err
 	if !locked {
 		return "", fmt.Errorf("failed to acquire repo cache lock: %s", dir+".lock")
 	}
-	defer func() { _ = lock.Unlock() }()
+	defer lock.Unlock()
 	if _, err := os.Stat(gitDir); err == nil {
 		return dir, nil
 	}

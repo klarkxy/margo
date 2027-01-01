@@ -147,9 +147,9 @@ func TestHandoffFencesConfirmedManualPublication(t *testing.T) {
 		calls.Add(1)
 		switch r.Method + " " + r.URL.Path {
 		case "GET /user":
-			_, _ = io.WriteString(w, `{"login":"reviewer","id":123}`)
+			io.WriteString(w, `{"login":"reviewer","id":123}`)
 		case "GET /repos/o/r/pulls/7":
-			_, _ = io.WriteString(w, `{"number":7,"base":{"repo":{"full_name":"o/r"}},"state":"open","head":{"sha":"abc123"}}`)
+			io.WriteString(w, `{"number":7,"base":{"repo":{"full_name":"o/r"}},"state":"open","head":{"sha":"abc123"}}`)
 		case "POST /repos/o/r/pulls/7/reviews":
 			if posts.Add(1) == 1 {
 				close(started)
@@ -159,7 +159,7 @@ func TestHandoffFencesConfirmedManualPublication(t *testing.T) {
 					return
 				}
 			}
-			_, _ = io.WriteString(w, `{"id":41,"html_url":"https://example.test/reviews/41","submitted_at":"2026-01-03T03:04:05Z"}`)
+			io.WriteString(w, `{"id":41,"html_url":"https://example.test/reviews/41","submitted_at":"2026-01-03T03:04:05Z"}`)
 		default:
 			t.Errorf("unexpected mock request: %s %s", r.Method, r.URL.Path)
 			http.NotFound(w, r)

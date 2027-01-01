@@ -49,7 +49,7 @@ func (a *App) uiLanguage() {
 			a.uiLang = lang
 			a.lang = normalizeLanguage(fallback(lang, a.snap.Status.Language))
 			a.mu.Unlock()
-			_ = a.prefs.update(func(p *Prefs) { p.Language = lang })
+			a.prefs.update(func(p *Prefs) { p.Language = lang })
 			a.bump()
 		})
 	})
@@ -317,7 +317,7 @@ func (a *App) accountDialogs() {
 					a.bump()
 				}).Disabled(func() bool {
 					a.watch()
-					return strings.TrimSpace(g.token) == "" || a.cfg.dirty() || !a.canCheckAccount()
+					return !(strings.TrimSpace(g.token) != "" && !a.cfg.dirty() && a.canCheckAccount())
 				})
 			})
 		})

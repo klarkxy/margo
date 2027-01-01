@@ -39,7 +39,7 @@ func TestProviderCleanupUnderWriterLockAndAfterSave(t *testing.T) {
 		other := flock.New(path + ".lock")
 		locked, err := other.TryLock()
 		if locked {
-			_ = other.Unlock()
+			other.Unlock()
 		}
 		if locked || err != nil {
 			t.Fatalf("writer can re-add during cleanup: locked=%t err=%v", locked, err)

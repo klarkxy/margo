@@ -481,8 +481,10 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	}
 
 	prevBreaker := e.breakers.OpenUntil(endpoint, now)
-	breakerChanged := ra.initialLease.Valid() && e.breakers.ReleaseProbeLease(ra.initialLease)
-
+	breakerChanged := false
+	if ra.initialLease.Valid() && e.breakers.ReleaseProbeLease(ra.initialLease) {
+		breakerChanged = true
+	}
 	if e.breakers.ReleaseProbe(id) {
 		breakerChanged = true
 	}

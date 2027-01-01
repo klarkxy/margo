@@ -858,7 +858,7 @@ func isLowerHex(s string) bool {
 	}
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
 			return false
 		}
 	}
@@ -1325,7 +1325,7 @@ func batchReadBlobs(ctx context.Context, dir, rev string, paths []string) ([]Rul
 	if err != nil {
 		return nil, 0, err
 	}
-	defer func() { _ = batch.Abort() }()
+	defer batch.Abort()
 
 	rules, consumed, parseErr := readBatchBlobs(batch, paths)
 	if parseErr != nil {

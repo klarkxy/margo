@@ -947,16 +947,15 @@ func TestReconcileConfirmedPrimaryCleansOnlyItsPendingReviews(t *testing.T) {
 					ts.hiddenPrimaryReads = 1
 					ts.reviewLookupStatus = lookup
 				}
-				switch mode {
-				case "already deleted":
+				if mode == "already deleted" {
 					ts.reviews = slices.DeleteFunc(ts.reviews, func(r storedReview) bool { return r.ID == 101 })
-				case "changed before retry":
+				} else if mode == "changed before retry" {
 					for i, r := range ts.reviews {
 						if r.ID == 101 {
 							ts.reviews[i].Body = publishPartMarker("different")
 						}
 					}
-				default:
+				} else {
 					wantDeletes = append(wantDeletes, 101)
 				}
 				ts.reviews = append(ts.reviews,

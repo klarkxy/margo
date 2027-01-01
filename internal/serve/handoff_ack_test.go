@@ -38,8 +38,8 @@ func TestHandoffWithLostAcknowledgement(t *testing.T) {
 			if ok, err := owner.TryLock(); err != nil || !ok {
 				t.Fatalf("setup %t %v", ok, err)
 			}
-			defer func() { _ = owner.Unlock() }()
-			defer func() { _ = next.Unlock() }()
+			defer owner.Unlock()
+			defer next.Unlock()
 			var reached sync.Once
 			checked := make(chan struct{})
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

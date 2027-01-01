@@ -557,7 +557,7 @@ func TestIsTransient(t *testing.T) {
 
 func TestOversizedResponse(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write(make([]byte, (4<<20)+1))
+		w.Write(make([]byte, (4<<20)+1))
 	}))
 	defer server.Close()
 	err := testClient(server).do(context.Background(), http.MethodGet, "/x", nil, nil)
@@ -776,12 +776,12 @@ func TestListOwnerReposEndpointSelection(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		paths = append(paths, r.URL.Path)
 		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
-		case "/user":
+		switch {
+		case r.URL.Path == "/user":
 			fmt.Fprint(w, `{"login":"me"}`)
-		case "/users/someorg":
+		case r.URL.Path == "/users/someorg":
 			fmt.Fprint(w, `{"type":"Organization"}`)
-		case "/users/other":
+		case r.URL.Path == "/users/other":
 			fmt.Fprint(w, `{"type":"User"}`)
 		default:
 			fmt.Fprint(w, `[]`)

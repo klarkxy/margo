@@ -534,8 +534,7 @@ func TestShutdownFinishingReviewDefersForNextStart(t *testing.T) {
 	h.stopped = true
 	h.cancel()
 	select {
-	case err := <-h.done:
-		_ = err
+	case <-h.done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("engine did not stop")
 	}

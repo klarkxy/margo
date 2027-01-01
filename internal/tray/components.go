@@ -7,6 +7,7 @@ import (
 
 	"github.com/ELY-Open-Source/CrychicUI/button"
 	"github.com/ELY-Open-Source/CrychicUI/data"
+	"github.com/ELY-Open-Source/CrychicUI/display"
 	"github.com/ELY-Open-Source/CrychicUI/feedback"
 	"github.com/ELY-Open-Source/CrychicUI/icon"
 	"github.com/ELY-Open-Source/CrychicUI/kit"
@@ -139,6 +140,11 @@ func chipDyn(text func() string, t func() tone) ui.Element {
 		fg, _ := toneColors(t())
 		return fg
 	}))
+}
+
+// badge is a filled CrychicUI display.Badge mapped from margo's tone.
+func badge[V ui.StringValue](text V, t tone) ui.Element {
+	return display.Badge(text, display.BadgeOptions{Variant: toneBadge(t)})
 }
 
 // dot is a small colored circle.

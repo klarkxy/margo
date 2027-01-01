@@ -198,11 +198,11 @@ func (a *App) BindPrefs(load func() (Prefs, error), save func(Prefs) error) {
 func (a *App) setThemeMode(mode int) {
 	a.theme = mode
 	name := themeName(mode)
-	_ = a.prefs.update(func(p *Prefs) { p.Theme = name })
+	a.prefs.update(func(p *Prefs) { p.Theme = name })
 }
 
 // setSetupHidden persists dismissing the first-run checklist. UI thread.
 func (a *App) setSetupHidden(hidden bool) {
 	a.setup.hidden = hidden
-	_ = a.prefs.update(func(p *Prefs) { p.Setup.Hidden = hidden })
+	a.prefs.update(func(p *Prefs) { p.Setup.Hidden = hidden })
 }

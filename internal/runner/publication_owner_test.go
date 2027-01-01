@@ -227,13 +227,13 @@ func TestVerifiedLegacyReceiptSurvivesPendingEffects(t *testing.T) {
 			fmt.Fprintf(w, `{"login":"alice","id":%d}`, viewer.Load())
 		case "GET /repos/o/r/pulls/7/reviews":
 			if lists.Add(1) > 1 {
-				http.Error(w, "unavailable", http.StatusServiceUnavailable)
+				http.Error(w, "unavailable", 503)
 				return
 			}
 			fmt.Fprintf(w, `[{"id":123,"user":{"id":11,"login":"alice"},"state":"COMMENTED","commit_id":%q,"submitted_at":"2026-01-03T03:04:05Z","body":%q}]`, d.HeadSHA, publishMarker(id))
 		case "GET /repos/o/r/labels":
 			if labels.Add(1) == 1 {
-				http.Error(w, "unavailable", http.StatusServiceUnavailable)
+				http.Error(w, "unavailable", 503)
 				return
 			}
 			fmt.Fprint(w, `[{"name":"reviewed"}]`)

@@ -603,8 +603,7 @@ func TestSmallPrefillBypassesPrefillGate(t *testing.T) {
 			t.Fatalf("review exited early: %v", err)
 		case <-ctx.Done():
 			close(st.allowFirstDelta)
-			err := <-done
-			_ = err
+			<-done
 			t.Fatalf("only %d/4 small-prefill reviewers started concurrently; expected zero-overhead bypass", i)
 		}
 	}

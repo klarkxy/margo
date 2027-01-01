@@ -112,10 +112,9 @@ func TestDraftHoldWorkbench(t *testing.T) {
 				st := &f.drafts[0]
 				at := f.prs[2].Last
 				at.Trigger, st.Trigger = policy.TriggerManual, "manual"
-				switch tc.mode {
-				case "opt-in":
+				if tc.mode == "opt-in" {
 					at.Params = &state.ReviewParams{FollowAutoPost: true}
-				case "incomplete":
+				} else if tc.mode == "incomplete" {
 					at.Trigger, st.Trigger = policy.TriggerWatch, "watch"
 					st.Incomplete, st.PublishStatus, st.PublishReason = true, "skipped", engine.ReasonDraftIncomplete
 					at.Publish = &state.Publication{Status: st.PublishStatus, Reason: st.PublishReason}

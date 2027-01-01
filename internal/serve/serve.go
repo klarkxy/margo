@@ -63,7 +63,7 @@ func runService(ctx context.Context, logw io.Writer, predecessor string, newGitH
 	if err != nil {
 		return err
 	}
-	defer func() { _ = lock.Unlock() }()
+	defer lock.Unlock()
 	logw, closeLog := openServeLog(logw, serveLogPath(stateDir), maxServeLogBytes)
 	defer closeLog()
 	cfg, startupRevision := lock.config, lock.revision

@@ -33,7 +33,7 @@ func TestConservativeFilterSchemaOrdersAnalysisBeforeCommentIDs(t *testing.T) {
 	if nl := strings.IndexByte(reqLine, '\n'); nl > 0 {
 		reqLine = reqLine[:nl]
 	}
-	if !strings.Contains(reqLine, `"analysis"`) || !strings.Contains(reqLine, `"comment_ids"`) {
+	if strings.Index(reqLine, `"analysis"`) < 0 || strings.Index(reqLine, `"comment_ids"`) < 0 {
 		t.Fatalf("required array missing analysis or comment_ids: %s", reqLine)
 	}
 	if strings.Index(reqLine, `"analysis"`) >= strings.Index(reqLine, `"comment_ids"`) {

@@ -120,7 +120,7 @@ func FromGit(ctx context.Context, dir, ref, cleanRel string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	defer func() { _ = batch.Abort() }()
+	defer batch.Abort()
 
 	entry, err := batch.Next()
 	if err != nil || entry.Status != gitx.BatchFound || entry.Type != "blob" {

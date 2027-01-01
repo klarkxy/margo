@@ -226,10 +226,9 @@ func outlineLines(prefix string, lines []string, lo, hi int) iter.Seq2[int, stri
 			if isMD {
 				t := strings.TrimSpace(line)
 				if strings.HasPrefix(t, "```") || strings.HasPrefix(t, "~~~") {
-					switch fence {
-					case 0:
+					if fence == 0 {
 						fence = t[0]
-					case t[0]:
+					} else if fence == t[0] {
 						fence = 0
 					}
 					continue

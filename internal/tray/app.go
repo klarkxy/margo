@@ -484,7 +484,7 @@ func (a *App) SetNotificationsEnabled(on bool) {
 	a.mu.Lock()
 	a.notifyOn = on
 	a.mu.Unlock()
-	_ = a.prefs.update(func(p *Prefs) { p.Notifications = &on })
+	a.prefs.update(func(p *Prefs) { p.Notifications = &on })
 	a.requestRedraw()
 }
 

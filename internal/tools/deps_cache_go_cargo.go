@@ -249,7 +249,7 @@ func (m *goModFile) resolveModule(mod, explicitVer string) (goModResolution, boo
 				rep, hasRep = m.versionedReplaces[goModVerKey{mod: mod, ver: matchedOldVer}], true
 			} else if len(vers) > 1 {
 				sort.Strings(vers)
-				return goModResolution{}, true, fmt.Errorf("multiple versioned replaces for %s in go.mod (%s); specify gomod/%s@<version>/<path>", mod, strings.Join(vers, ", "), mod)
+				return goModResolution{}, true, fmt.Errorf("multiple versioned replaces for %s in go.mod (%s); specify gomod/%s@<version>/...", mod, strings.Join(vers, ", "), mod)
 			}
 		}
 	}
@@ -928,12 +928,11 @@ func stripTOMLComment(s string) string {
 			}
 			continue
 		}
-		switch c {
-		case '"':
+		if c == '"' {
 			inDouble = true
-		case '\'':
+		} else if c == '\'' {
 			inSingle = true
-		case '#':
+		} else if c == '#' {
 			return s[:i]
 		}
 	}
@@ -1118,7 +1117,7 @@ func (lf *cargoLockFile) resolveCrate(rawName, explicitVer string) (name, versio
 	for i, u := range uniq {
 		vers[i] = u.ver
 	}
-	return "", "", "", true, fmt.Errorf("multiple versions of crate %q in Cargo.lock (%s); specify cargo/%s@<version>/<path>", uniq[0].name, strings.Join(vers, ", "), uniq[0].name)
+	return "", "", "", true, fmt.Errorf("multiple versions of crate %q in Cargo.lock (%s); specify cargo/%s@<version>/...", uniq[0].name, strings.Join(vers, ", "), uniq[0].name)
 }
 
 func (env Env) loadCargoLock(ctx context.Context, baseDir string) (*cargoLockFile, error) {

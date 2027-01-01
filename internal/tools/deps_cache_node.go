@@ -328,13 +328,12 @@ func normalizeImporterKey(k string) string {
 func countLeadingSpaces(s string) int {
 	n := 0
 	for i := 0; i < len(s); i++ {
-		switch s[i] {
-		case ' ':
+		if s[i] == ' ' {
 			n++
-		case '\t':
+		} else if s[i] == '\t' {
 			n += 2
-		default:
-			return n
+		} else {
+			break
 		}
 	}
 	return n

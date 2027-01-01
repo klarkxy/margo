@@ -158,10 +158,9 @@ func (f *midnightClient) MetricsRange(ctx context.Context, window string) (api.M
 	f.calls++
 	until := time.Now()
 	since := time.Date(until.Year(), until.Month(), until.Day(), 0, 0, 0, 0, until.Location())
-	switch f.calls {
-	case 1:
+	if f.calls == 1 {
 		time.Sleep(2 * time.Second)
-	case 2:
+	} else if f.calls == 2 {
 		return api.Metrics{}, errors.New("refresh failed")
 	}
 	return api.Metrics{Range: window, RangeSince: &since, RangeUntil: &until, DoneJobs: f.calls}, nil
@@ -198,7 +197,7 @@ func TestTodayMidnightRetryAndThrottle(t *testing.T) {
 			t.Fatal("today did not recover")
 		}
 		next := midnight.AddDate(0, 0, 1)
-		time.Sleep(time.Until(next) - time.Second)
+		time.Sleep(next.Sub(time.Now()) - time.Second)
 		refresh()
 		time.Sleep(time.Second)
 		refresh()

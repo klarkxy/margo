@@ -177,7 +177,7 @@ func (e *Engine) nextAction(pr *prState, d policy.Decision, now time.Time) polic
 		}
 		return d
 	}
-	if d.Action != policy.ActionRun && (!status.Probe || d.Reason != policy.ReasonVerificationPending || e.paused) {
+	if d.Action != policy.ActionRun && !(status.Probe && d.Reason == policy.ReasonVerificationPending && !e.paused) {
 		return d
 	}
 	if d.Trigger == policy.TriggerBatchRetry {

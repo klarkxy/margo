@@ -93,7 +93,7 @@ func (a *App) advanceFormRevisions(prevRev string, prevBase, next store.Config, 
 		reflect.DeepEqual(prevBase.People, next.People) &&
 		reflect.DeepEqual(prevBase.Pools, next.Pools) &&
 		(!e.showPreview || !affectsScope(prevBase, next)) &&
-		(!stop || !e.edit || e.draft.AutoPost == nil || !*e.draft.AutoPost) {
+		!(stop && e.edit && e.draft.AutoPost != nil && *e.draft.AutoPost) {
 		e.rev = nextRev
 	}
 }

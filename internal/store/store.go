@@ -512,7 +512,10 @@ func (c Config) AnyAutoPostEnabled() bool {
 			return true
 		}
 	}
-	return c.HasAnyRouteAutoPostEnabled()
+	if c.HasAnyRouteAutoPostEnabled() {
+		return true
+	}
+	return false
 }
 
 func (c *Config) DisableAllAutoPost() bool {
@@ -1244,7 +1247,7 @@ func writeConfigData(path string, data []byte, revision string, typedOverwrite b
 	if err := lock.Lock(); err != nil {
 		return "", err
 	}
-	defer func() { _ = lock.Unlock() }()
+	defer lock.Unlock()
 	target, info, err := configDestination(path)
 	if err != nil {
 		return "", err

@@ -105,7 +105,7 @@ func assertImportChildDead(t *testing.T, pid int, h windows.Handle) {
 		if err != nil {
 			return
 		}
-		defer func() { _ = windows.CloseHandle(h) }()
+		defer windows.CloseHandle(h)
 	}
 	ev, err := windows.WaitForSingleObject(h, 2000)
 	if err != nil {

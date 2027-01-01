@@ -55,13 +55,13 @@ func TestDiscussionScopeAndSharedPages(t *testing.T) {
 				}[i]
 				rows = append(rows, map[string]any{"id": i, "body": text, "created_at": "2026-12-01T00:00:00Z", "user": map[string]string{"login": "alice"}})
 			}
-			_ = json.NewEncoder(w).Encode(rows)
+			json.NewEncoder(w).Encode(rows)
 		case "/repos/o/r/pulls/7/reviews", "/repos/o/r/pulls/8/reviews":
-			_ = json.NewEncoder(w).Encode([]map[string]any{
+			json.NewEncoder(w).Encode([]map[string]any{
 				{"id": 501, "state": "CHANGES_REQUESTED", "body": "P1 issue on runtime", "commit_id": "abc123", "submitted_at": "2026-12-23T04:00:00Z", "user": map[string]string{"login": "Fei2411"}},
 			})
 		case "/repos/o/r/pulls/7/comments", "/repos/o/r/pulls/8/comments":
-			_ = json.NewEncoder(w).Encode([]map[string]any{
+			json.NewEncoder(w).Encode([]map[string]any{
 				{"id": 601, "body": "pauseDepth leaked", "path": "runtime.js", "line": 42, "side": "RIGHT", "commit_id": "abc123", "created_at": "2026-12-23T04:00:00Z", "updated_at": "2026-12-23T04:00:00Z", "user": map[string]string{"login": "Fei2411"}},
 			})
 		default:

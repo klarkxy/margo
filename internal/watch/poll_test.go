@@ -33,23 +33,23 @@ func TestRecordRateErrorKeepsLaterReset(t *testing.T) {
 func TestPollFetchesReposAndSkipsOnRateLimit(t *testing.T) {
 	reset := time.Now().Add(time.Hour).Unix()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/user":
+		switch {
+		case r.URL.Path == "/user":
 			w.Header().Set("X-RateLimit-Remaining", "11")
 			w.Header().Set("X-RateLimit-Reset", fmt.Sprint(reset))
 			fmt.Fprint(w, `{"login":"me"}`)
-		case "/graphql":
+		case r.URL.Path == "/graphql":
 			body, _ := io.ReadAll(r.Body)
 			name := "o/r1"
 			if strings.Contains(string(body), "r2") {
 				name = "o/r2"
 			}
 			fmt.Fprintf(w, `{"data":{"viewer":{"login":"me"},"repository":{"nameWithOwner":%q,"isPrivate":false,"viewerPermission":"WRITE","pullRequests":{"totalCount":0}}}}`, name)
-		case "/repos/o/r1/pulls":
+		case r.URL.Path == "/repos/o/r1/pulls":
 			w.Header().Set("X-RateLimit-Remaining", "5")
 			w.Header().Set("X-RateLimit-Reset", fmt.Sprint(reset))
 			fmt.Fprint(w, `[]`)
-		case "/repos/o/r2/pulls":
+		case r.URL.Path == "/repos/o/r2/pulls":
 			fmt.Fprint(w, `[]`)
 		default:
 			http.NotFound(w, r)
@@ -91,18 +91,18 @@ func TestPollFetchesReposAndSkipsOnRateLimit(t *testing.T) {
 
 func TestPollClassifiesVanishedRepos(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/user":
+		switch {
+		case r.URL.Path == "/user":
 			fmt.Fprint(w, `{"login":"me"}`)
-		case "/users/o":
+		case r.URL.Path == "/users/o":
 			fmt.Fprint(w, `{"type":"User"}`)
-		case "/users/o/repos":
+		case r.URL.Path == "/users/o/repos":
 			fmt.Fprint(w, `[]`)
-		case "/user/repos":
+		case r.URL.Path == "/user/repos":
 			fmt.Fprint(w, `[]`)
-		case "/user/repository_invitations":
+		case r.URL.Path == "/user/repository_invitations":
 			fmt.Fprint(w, `[]`)
-		case "/graphql":
+		case r.URL.Path == "/graphql":
 			fmt.Fprint(w, `{"data":{"viewer":{"login":"me"},"repository":null}}`)
 		default:
 			http.NotFound(w, r)

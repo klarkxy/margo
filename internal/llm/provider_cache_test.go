@@ -71,7 +71,7 @@ func TestProviderCatalogCoalescesOnlySuccessfulLists(t *testing.T) {
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if n := calls.Add(1); n <= 2 {
-			http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
+			http.Error(w, "temporarily unavailable", 503)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")

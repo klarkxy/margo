@@ -87,7 +87,7 @@ func runConfigValidate(args []string) int {
 	cfg, err := store.LoadConfig()
 	if err != nil {
 		var loadDupErr *store.DuplicateConfigKeyError
-		if dupKeyErr == nil || !errors.As(err, &loadDupErr) || loadDupErr.Path != dupKeyErr.Path {
+		if !(dupKeyErr != nil && errors.As(err, &loadDupErr) && loadDupErr.Path == dupKeyErr.Path) {
 			problems = append(problems, problem{Path: "", Message: err.Error()})
 		}
 	} else if err := store.ValidateModelTransition(store.Config{}, cfg); err != nil {

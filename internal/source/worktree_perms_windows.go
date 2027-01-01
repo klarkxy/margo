@@ -153,7 +153,7 @@ func processAlive(pid int) bool {
 		// Access denied or other OS error: assume alive to avoid deleting an active worktree.
 		return true
 	}
-	defer func() { _ = windows.CloseHandle(handle) }()
+	defer windows.CloseHandle(handle)
 	var code uint32
 	if err := windows.GetExitCodeProcess(handle, &code); err != nil {
 		return true

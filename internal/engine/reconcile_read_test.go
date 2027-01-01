@@ -29,7 +29,7 @@ func testReconcileCooldown(t *testing.T, mode string) {
 		}
 		if calls.Add(1) == 1 {
 			w.Header().Set("Retry-After", "3600")
-			http.Error(w, "slow down", http.StatusTooManyRequests)
+			http.Error(w, "slow down", 429)
 			return
 		}
 		switch r.URL.Path {

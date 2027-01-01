@@ -473,8 +473,7 @@ func newLargeHistoryHandler(tb testing.TB, total, recent int, now time.Time) (*H
 	go func() { done <- eng.Run(runCtx) }()
 	tb.Cleanup(func() {
 		cancel()
-		err := <-done
-		_ = err
+		<-done
 	})
 	deadline := time.Now().Add(30 * time.Second)
 	for eng.Snapshot().Readiness == "starting" {

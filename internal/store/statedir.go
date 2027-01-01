@@ -157,7 +157,7 @@ func migrateLegacyStateDir(newDir string) (string, error) {
 		return "", fmt.Errorf("migrate state dir: %w", err)
 	}
 	for _, name := range []string{"doctor.json", "serve.log", "tray.log", "tray.log.1"} {
-		_ = moveStateFile(legacy, newDir, name)
+		moveStateFile(legacy, newDir, name)
 	}
 	_ = os.WriteFile(filepath.Join(legacy, "MOVED.txt"), []byte("margo state moved to "+newDir+"\n"), 0o600)
 	return newDir, nil

@@ -345,7 +345,7 @@ func (env Env) renderDependencyFiles(res depWalkResult) string {
 		b.WriteByte('\n')
 	}
 	if res.hit {
-		fmt.Fprintf(&b, "[stopped after %d entries]\n", walkEntryCap)
+		b.WriteString(fmt.Sprintf("[stopped after %d entries]\n", walkEntryCap))
 	}
 	return capOutput(b.String(), env.cap())
 }

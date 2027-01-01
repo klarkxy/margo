@@ -404,7 +404,7 @@ func TestReloadRejectsProviderChangeReinterpretingLegacyModelReferences(t *testi
 		if err := os.WriteFile(path, []byte(initial), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		first, _, err := LoadConfigRevision()
+		first, rev, err := LoadConfigRevision()
 		if err != nil {
 			t.Fatal(err)
 		}

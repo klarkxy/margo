@@ -30,7 +30,7 @@ func (p *replyRecoveryPublisher) AutoPost(ctx context.Context, id string, allow 
 		p.t.Error(err)
 		return state.Publication{Status: "failed"}
 	}
-	defer func() { _ = p.book.ReleaseDraft(id, token) }()
+	defer p.book.ReleaseDraft(id, token)
 	intent, err := p.book.BeginPublish(id, token, store.PublishIntent{})
 	if err != nil {
 		p.t.Error(err)

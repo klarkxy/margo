@@ -16,7 +16,7 @@ import (
 )
 
 func TestDiscussionReadFailureDowngradesApprovedVerdict(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Error(w, "private details", http.StatusForbidden) }))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Error(w, "private details", 403) }))
 	defer server.Close()
 	d := tools.NewDiscussions(&gh.Client{BaseURL: server.URL, HTTP: server.Client()}, "o", "r", 7, nil)
 	input := testInput()
@@ -53,7 +53,7 @@ func TestDiscussionReadFailureDowngradesApprovedVerdict(t *testing.T) {
 }
 
 func TestDiscussionIncompletePreservesChangesRequestedVerdict(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Error(w, "forbidden", http.StatusForbidden) }))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Error(w, "forbidden", 403) }))
 	defer server.Close()
 	d := tools.NewDiscussions(&gh.Client{BaseURL: server.URL, HTTP: server.Client()}, "o", "r", 7, nil)
 	d.MarkIncomplete()
@@ -93,7 +93,7 @@ func TestDiscussionCrossEndpointSurvey(t *testing.T) {
 }
 
 func TestDiscussionFailureSurvivesResume(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Error(w, "forbidden", http.StatusForbidden) }))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Error(w, "forbidden", 403) }))
 	defer server.Close()
 	client := &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
 	input := surveyTestInput(t)

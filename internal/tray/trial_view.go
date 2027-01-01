@@ -224,10 +224,9 @@ func (a *App) ruleSummaryLine(row api.RuleEffect) {
 		}
 		v := a.settingValue(st)
 		if k == "review.auto_post" {
-			switch st.Value {
-			case "true":
+			if st.Value == "true" {
 				v = a.T("trial.auto")
-			case "false":
+			} else if st.Value == "false" {
 				v = a.T("trial.local")
 			}
 		}

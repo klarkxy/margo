@@ -253,7 +253,7 @@ func (w *Watcher) ProbeRepoAccess(ctx context.Context, repos []store.RepoConfig,
 				canReconcile := status.KnownPublic || status.ExcludedFromOwnerWatch || status.RenamedTo != "" ||
 					(invitationGone && !now.Before(unknownUntil))
 				if status.WriteReview == gh.AccessUndetermined && !status.PublicPullAccess && wasBlocked &&
-					!invitationGone && (!canReconcile || (!vanishedPrivate && !unknownVisibility)) {
+					!invitationGone && !(canReconcile && (vanishedPrivate || unknownVisibility)) {
 					status.Blocked = true
 					if status.InviteURL == "" {
 						status.InviteURL = previous.InviteURL

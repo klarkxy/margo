@@ -70,6 +70,9 @@ type postTestServer struct {
 	labelAddErrorStatus int
 	rateLimitLabelAdd   bool
 	locked              bool
+	failReplies         bool
+	failRepoLabels      bool
+	failAddLabels       bool
 }
 
 func newPostTestServer(t *testing.T, headSHA, state string) *postTestServer {

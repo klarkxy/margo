@@ -120,12 +120,11 @@ func deliveryFixture(mode string) *deliveryClient {
 				{ID: "other", Title: "未能完成超时复核", Status: finding.RecheckUnclear, ExecutionFailed: true},
 			}},
 		}
-		switch mode {
-		case "history-pending":
+		if mode == "history-pending" {
 			old.Posted, old.Status = nil, store.DraftOpen
 			old.PendingRechecks = []string{"waiting", "without-row"}
 			old.Rechecks = []finding.Recheck{{ID: "waiting", Title: "等待重新检查的意见", ExecutionFailed: true}}
-		case "history-partial":
+		} else if mode == "history-partial" {
 			old.Posted.Partial = true
 			old.Posted.Verdict = "approved"
 			old.Posted.Rechecks = nil

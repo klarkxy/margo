@@ -307,7 +307,7 @@ func preloadGitBase(ctx context.Context, repoDir, baseRev string, rels []string,
 	if err != nil {
 		return nil
 	}
-	defer func() { _ = batch.Abort() }()
+	defer batch.Abort()
 
 	errs := map[string]error{}
 	for _, rel := range rels {

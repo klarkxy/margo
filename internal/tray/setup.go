@@ -30,7 +30,7 @@ func (a *App) modelReady() bool {
 			continue
 		}
 		for j, p := range a.snap.Providers {
-			if name != "" && name != p.Name && (len(a.snap.Providers) != 1 || p.Name != "") {
+			if name != "" && name != p.Name && !(len(a.snap.Providers) == 1 && p.Name == "") {
 				continue
 			}
 			if name == "" && j > 0 {

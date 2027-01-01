@@ -211,7 +211,7 @@ func (x RunnerExecutor) prepare(ctx context.Context, cfg store.Config, a Attempt
 // limit changed after a different failure. A new manual review is unpinned.
 func requestMaxLines(cfg store.Config, a Attempt) int {
 	if a.Trigger != policy.TriggerWatch && a.Trigger != policy.TriggerBatchRetry &&
-		(a.Trigger != policy.TriggerManual || (a.ExpectedHead == "" && !a.cliRetry)) {
+		!(a.Trigger == policy.TriggerManual && (a.ExpectedHead != "" || a.cliRetry)) {
 		return 0
 	}
 	return store.MaxLinesFor(cfg, store.EffectiveRepo(cfg, a.PR.FullName()))

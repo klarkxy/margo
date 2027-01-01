@@ -71,7 +71,7 @@ func TestLinkedIssuesSnapshot(t *testing.T) {
 		case "/repos/o/r/issues/42":
 			fmt.Fprint(w, `{"number":42,"title":"core","state":"open","body":"keep this requirement","comments":80}`)
 		case "/repos/o/r/issues/42/comments", "/repos/o/r/issues/2":
-			http.Error(w, "private error", http.StatusForbidden)
+			http.Error(w, "private error", 403)
 		case "/repos/o/r/issues/1":
 			fmt.Fprint(w, `{"number":1,"title":"other change","pull_request":{},"body":"unrelated implementation"}`)
 		case "/repos/o/r/issues/3":

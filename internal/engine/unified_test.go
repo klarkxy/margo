@@ -132,7 +132,7 @@ func TestUnifiedPullNextAction(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			requests.Add(1)
 			w.Header().Set("Retry-After", "180")
-			http.Error(w, "rate limited", http.StatusTooManyRequests)
+			http.Error(w, "rate limited", 429)
 		}))
 		defer srv.Close()
 		c := &gh.Client{BaseURL: srv.URL, HTTP: srv.Client(), Scheduler: gh.NewReadSchedulerWithClock(h.clock.Now, time.After)}
@@ -215,7 +215,7 @@ func TestDetailAdmissionAndCancellation(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if calls.Add(1) == 1 {
 			w.Header().Set("Retry-After", "3600")
-			http.Error(w, "slow down", http.StatusTooManyRequests)
+			http.Error(w, "slow down", 429)
 			return
 		}
 		fmt.Fprint(w, `{"number":1,"state":"open","head":{"sha":"abc"},"base":{"repo":{"full_name":"o/r"}}}`)

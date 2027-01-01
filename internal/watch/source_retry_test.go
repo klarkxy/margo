@@ -183,10 +183,9 @@ func TestSlowOwnerPages(t *testing.T) {
 				if !w.DiscoverySnapshot().LastFullCoverageAt.IsZero() || second.Load() != 0 {
 					t.Fatal("partial coverage accepted")
 				}
-				switch mode {
-				case "identity":
+				if mode == "identity" {
 					login = "other"
-				case "config":
+				} else if mode == "config" {
 					roundPoll(t, w, store.Config{})
 				}
 				time.Sleep(2 * time.Minute)
@@ -265,7 +264,7 @@ func TestOwnerCursor(t *testing.T) {
 						}
 						page, _ := strconv.Atoi(r.URL.Query().Get("page"))
 						page = max(1, page)
-						if unavailable && page == 3 && len(pages) == 2 && time.Since(started) > time.Minute {
+						if unavailable && page == 3 && len(pages) == 2 && time.Now().Sub(started) > time.Minute {
 							unavailable = false
 							return &http.Response{StatusCode: 503, Header: header, Body: http.NoBody}, nil
 						}

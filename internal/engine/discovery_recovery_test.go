@@ -103,7 +103,7 @@ func testCanceledDiscovery(t *testing.T, empty bool, other ...watch.RepoPulls) {
 				}
 				w.Header().Set("Retry-After", "3600")
 			}
-			http.Error(w, "down", http.StatusServiceUnavailable)
+			http.Error(w, "down", 503)
 		}
 	}))
 	defer server.Close()

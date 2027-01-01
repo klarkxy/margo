@@ -67,7 +67,7 @@ func recordSyncResult(parent context.Context, path string, err error) {
 		return
 	}
 	var op *layerfs.OpError
-	if !errors.Is(err, errAssetImport) && (!errors.As(err, &op) || (op.Source != layerfs.TimeoutSync && op.Source != layerfs.TimeoutCall)) {
+	if !errors.Is(err, errAssetImport) && !(errors.As(err, &op) && (op.Source == layerfs.TimeoutSync || op.Source == layerfs.TimeoutCall)) {
 		return
 	}
 	delay := 30 * time.Minute

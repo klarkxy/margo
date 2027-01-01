@@ -617,7 +617,7 @@ func TestBookDraftPostingClearedOnSave(t *testing.T) {
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	_ = book.ReleaseDraft(d.ID, tok)
+	book.ReleaseDraft(d.ID, tok)
 
 	loaded, err := book.LoadDraft(d.ID)
 	if err != nil {
