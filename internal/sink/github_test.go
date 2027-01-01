@@ -666,7 +666,7 @@ func TestGitHubReviewHeaderLines(t *testing.T) {
 	want := []string{
 		"Review: changes-requested",
 		"Reviewer: [Margo](https://github.com/klarkxy/margo) (deepseek-flash max) @ `abcdef1`",
-		`<!-- margo {"head":"abcdef1234567890"} -->`, "", "## 🔴 建议修改后再合入", "", "4 条意见",
+		`<!-- margo {"head":"abcdef1234567890"} -->`, "", "## 🔴 建议修改后再合入", "", "> [!NOTE]", "> 这是 AI 生成的审查，可能存在错误，仅供参考。",
 	}
 	if len(lines) < len(want) {
 		t.Fatalf("body too short:\n%s", body)
