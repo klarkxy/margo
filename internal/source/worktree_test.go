@@ -26,7 +26,10 @@ func recordGitRuns(t *testing.T) func() [][]string {
 		mu.Unlock()
 		return orig(ctx, dir, args...)
 	}
-	t.Cleanup(func() { gitRun = orig })
+	t.Cleanup(func() {
+		waitWorktreeTrims()
+		gitRun = orig
+	})
 	return func() [][]string {
 		mu.Lock()
 		defer mu.Unlock()
@@ -164,7 +167,10 @@ func TestCommittedExclusionsUsesGeneratedAttrsFallbackForGitTree(t *testing.T) {
 		}
 		return orig(ctx, d, args...)
 	}
-	t.Cleanup(func() { gitRun = orig })
+	t.Cleanup(func() {
+		waitWorktreeTrims()
+		gitRun = orig
+	})
 
 	input, cleanup, err := Prepare(context.Background(), Options{
 		RepoDir:   dir,

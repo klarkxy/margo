@@ -16,6 +16,7 @@ func TestMain(m *testing.M) {
 		}
 	}
 	code := m.Run()
+	waitWorktreeTrims()
 	if err == nil {
 		_ = os.RemoveAll(dir)
 	}
