@@ -43,7 +43,8 @@ func TestPerEndpointBreakerIsolatesHealthyProvidersAndPools(t *testing.T) {
 		{Name: "pooled-repo", Repos: []string{"pool/*"}, Model: "@resilient"},
 	}
 
-	// Alphabetical PR key order dispatches flaky/r1..r3 first under Concurrency=1.
+	// First poll only flaky repos so p1/flaky trips its breaker cleanly, then
+	// introduce healthy good/r1 and pooled pool/r1 while p1/flaky is OPEN.
 	h.watcher.results = []watch.Result{
 		{
 			Me:      "me",
@@ -53,8 +54,6 @@ func TestPerEndpointBreakerIsolatesHealthyProvidersAndPools(t *testing.T) {
 				{Repo: "flaky/r2", Owner: "flaky", RepoName: "r2", Pulls: []gh.Pull{openPull(2, "me", "h2")}},
 				{Repo: "flaky/r3", Owner: "flaky", RepoName: "r3", Pulls: []gh.Pull{openPull(3, "me", "h3")}},
 				{Repo: "flaky/r4", Owner: "flaky", RepoName: "r4", Pulls: []gh.Pull{openPull(4, "me", "h4")}},
-				{Repo: "good/r1", Owner: "good", RepoName: "r1", Pulls: []gh.Pull{openPull(1, "me", "h5")}},
-				{Repo: "pool/r1", Owner: "pool", RepoName: "r1", Pulls: []gh.Pull{openPull(1, "me", "h6")}},
 			},
 		},
 	}
@@ -63,24 +62,12 @@ func TestPerEndpointBreakerIsolatesHealthyProvidersAndPools(t *testing.T) {
 	h.releasePoll()
 	h.advance(2 * time.Millisecond)
 
-	// Trip p1/flaky breaker via flaky/r1..r3 while model fairness may interleave
-	// healthy good/r1 or pool/r1 ahead of subsequent flaky PRs.
-	startedRepos := map[string]bool{}
-	flakyFailures := 0
-	for flakyFailures < 3 || !startedRepos["good/r1"] || !startedRepos["pool/r1"] {
+	// Trip p1/flaky breaker via flaky/r1..r3.
+	for range 3 {
 		att := h.awaitStarted()
-		if att.PR.Owner == "flaky" {
-			flakyFailures++
-			h.finishAndWait(att.ID, ExecResult{
-				Model: "p1/flaky",
-				Err:   &llm.HTTPError{StatusCode: 503, Body: "upstream overloaded"},
-			})
-			continue
-		}
-		startedRepos[att.PR.FullName()] = true
 		h.finishAndWait(att.ID, ExecResult{
-			Model: "p2/good",
-			Draft: draftFor(att.PR.Owner, att.PR.Repo, att.PR.Number, att.Head),
+			Model: "p1/flaky",
+			Err:   &llm.HTTPError{StatusCode: 503, Body: "upstream overloaded"},
 		})
 	}
 	if h.engine.IsEndpointHealthy("p1/flaky") {
@@ -89,8 +76,31 @@ func TestPerEndpointBreakerIsolatesHealthyProvidersAndPools(t *testing.T) {
 	if !h.engine.IsEndpointHealthy("p2/good") {
 		t.Fatal("p2/good endpoint must remain healthy")
 	}
+
+	// Now introduce good/r1 and pool/r1 while p1/flaky is OPEN: both must start
+	// immediately while flaky/r4 remains held in breaker_open!
+	if err := h.engine.call(h.ctx, func() error {
+		now := h.clock.Now()
+		h.engine.observeOpenPull(state.NewPRKey("good", "r1", 1), openPull(1, "me", "h5"), now)
+		h.engine.observeOpenPull(state.NewPRKey("pool", "r1", 1), openPull(1, "me", "h6"), now)
+		h.engine.decideAndDispatch(nil)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.advance(2 * time.Millisecond)
+
+	startedRepos := map[string]bool{}
+	for range 2 {
+		att := h.awaitStarted()
+		startedRepos[att.PR.FullName()] = true
+		h.finishAndWait(att.ID, ExecResult{
+			Model: "p2/good",
+			Draft: draftFor(att.PR.Owner, att.PR.Repo, att.PR.Number, att.Head),
+		})
+	}
 	if !startedRepos["good/r1"] || !startedRepos["pool/r1"] {
-		t.Fatalf("expected good/r1 and pool/r1 to bypass p1/flaky breaker, started=%v", startedRepos)
+		t.Fatalf("expected good/r1 and pool/r1 to bypass open p1/flaky breaker, started=%v", startedRepos)
 	}
 	h.expectNoStart()
 
