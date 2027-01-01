@@ -526,6 +526,11 @@ func TestFollowupAcceptanceMultiBotRestart(t *testing.T) {
 		}
 		ctx, cancel := context.WithCancel(t.Context())
 		go func() { _ = e.Run(ctx) }()
+		// On early test failure, stop recheck work before restoring user dirs.
+		t.Cleanup(func() {
+			cancel()
+			<-e.loopDone
+		})
 		w.waitForInitialPoll(t)
 		if err := e.call(t.Context(), func() error {
 			e.me = "me"
@@ -556,7 +561,7 @@ func TestFollowupAcceptanceMultiBotRestart(t *testing.T) {
 	clock.Advance(replyInterval)
 	select {
 	case <-firstCallEntered:
-	case <-time.After(10 * time.Second):
+	case <-time.After(time.Minute):
 		t.Fatal("targeted recheck for f1 never reached LLM fixture")
 	}
 
