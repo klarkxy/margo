@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -363,6 +364,409 @@ func TestWorkerRetryingDisplayAndWaitingCount(t *testing.T) {
 			}
 			if !tester.HasText("retry 2/3 in 15s: stream truncated") {
 				t.Fatalf("missing retry detail text in %v", tester.Texts())
+			}
+		})
+	}
+}
+
+func TestWorkerFeedSnapshotCachesEntries(t *testing.T) {
+	feed := &workerFeed{}
+	if snap := feed.snapshot(); len(snap.entries) != 0 {
+		t.Fatalf("expected empty snapshot, got %d entries", len(snap.entries))
+	}
+	feed.apply(review.LiveStreamPacket{
+		Op:    "add",
+		Entry: &review.LiveStreamEntry{Seq: 1, Turn: 1, Kind: "text", Text: "hello"},
+	})
+	s1 := feed.snapshot()
+	s2 := feed.snapshot()
+	if len(s1.entries) != 1 || len(s2.entries) != 1 {
+		t.Fatalf("unexpected snapshot lengths: %d, %d", len(s1.entries), len(s2.entries))
+	}
+	if &s1.entries[0] != &s2.entries[0] {
+		t.Fatal("unchanged snapshot cloned entries slice")
+	}
+	if allocs := testing.AllocsPerRun(50, func() { _ = feed.snapshot() }); allocs != 0 {
+		t.Fatalf("expected 0 allocs on cached snapshot, got %v", allocs)
+	}
+
+	// Metadata-only updates must preserve the cached entry slice.
+	feed.apply(review.LiveStreamPacket{
+		Op:     "worker",
+		Worker: &review.LiveWorker{ID: "w1", Turn: 2, State: review.WorkerStreaming},
+	})
+	s3 := feed.snapshot()
+	if &s3.entries[0] != &s1.entries[0] {
+		t.Fatal("worker metadata packet invalidated cached entries slice")
+	}
+
+	// Appending to the tail must invalidate entriesSnap without mutating s1.
+	feed.apply(review.LiveStreamPacket{
+		Op:    "append",
+		Entry: &review.LiveStreamEntry{Seq: 1, Turn: 1, Kind: "text", Text: " world"},
+	})
+	s4 := feed.snapshot()
+	if &s4.entries[0] == &s1.entries[0] {
+		t.Fatal("append reused stale entriesSnap backing array")
+	}
+	if s1.entries[0].Text != "hello" || s4.entries[0].Text != "hello world" {
+		t.Fatalf("snapshot immutability broken: before=%q after=%q", s1.entries[0].Text, s4.entries[0].Text)
+	}
+
+	// truncate_turn must invalidate entriesSnap and return empty when all text is truncated.
+	feed.apply(review.LiveStreamPacket{
+		Op:    "truncate_turn",
+		Entry: &review.LiveStreamEntry{Turn: 1},
+	})
+	s5 := feed.snapshot()
+	if len(s5.entries) != 0 {
+		t.Fatalf("expected empty snapshot after truncate_turn, got %+v", s5.entries)
+	}
+
+	// Verify sameStreamSnapshot compares all six scalar fields.
+	base := streamSnapshot{revision: 1, connected: true}
+	if !sameStreamSnapshot(base, base) {
+		t.Fatal("identical snapshots compared unequal")
+	}
+	for name, mutated := range map[string]streamSnapshot{
+		"revision":     {revision: 2, connected: true},
+		"connected":    {revision: 1, connected: false},
+		"ended":        {revision: 1, connected: true, ended: true},
+		"truncated":    {revision: 1, connected: true, truncated: true},
+		"reconnecting": {revision: 1, connected: true, reconnecting: 1},
+		"err":          {revision: 1, connected: true, err: errors.New("drop")},
+	} {
+		if sameStreamSnapshot(base, mutated) {
+			t.Fatalf("sameStreamSnapshot ignored %s change", name)
+		}
+	}
+}
+
+func TestWorkerStreamDialogKeyedRowReuseAndUpdates(t *testing.T) {
+	app, tester := newWindow(t, sampleClient())
+	defer app.closeWorkerStream()
+	showSampleDirections(app)
+
+	feed := &workerFeed{
+		pr:         sampleStreamPR,
+		cancel:     func() {},
+		epoch:      app.snap.accountEpoch,
+		generation: app.snap.generation,
+		viewer:     streamViewer{open: true, follow: true},
+	}
+	feed.worker = app.snap.Live.Workers[0]
+	app.workerFeed = feed
+
+	// Connecting -> empty -> reconnecting -> interrupted error transitions without revision bumps.
+	syncFrame(app, tester)
+	if !tester.HasText(app.T("stream.connecting")) {
+		t.Fatalf("expected connecting state, got %v", tester.Texts())
+	}
+	feed.mu.Lock()
+	feed.connected = true
+	feed.mu.Unlock()
+	syncFrame(app, tester)
+	if !tester.HasText(app.T("stream.empty")) || tester.HasText(app.T("stream.connecting")) {
+		t.Fatalf("expected empty state after connect, got %v", tester.Texts())
+	}
+	feed.mu.Lock()
+	feed.reconnecting = 2
+	feed.mu.Unlock()
+	syncFrame(app, tester)
+	if !tester.HasText(app.Tf("stream.reconnecting", 2, maxWorkerReconnects)) {
+		t.Fatalf("expected reconnecting banner, got %v", tester.Texts())
+	}
+	feed.mu.Lock()
+	feed.reconnecting = 0
+	feed.err = errors.New("stream lost")
+	feed.mu.Unlock()
+	syncFrame(app, tester)
+	if !tester.HasText(app.T("stream.interrupted")) || tester.HasText(app.T("stream.empty")) {
+		t.Fatalf("expected interrupted banner without empty state, got %v", tester.Texts())
+	}
+	feed.mu.Lock()
+	feed.err = nil
+	feed.mu.Unlock()
+
+	// Populate 30 entries ending with a streaming text entry.
+	for i := 1; i <= 29; i++ {
+		feed.apply(review.LiveStreamPacket{
+			Op:    "add",
+			Entry: &review.LiveStreamEntry{Seq: uint64(i), Turn: 1, Kind: "tool_start", Tool: fmt.Sprintf("tool-%02d", i)},
+		})
+	}
+	feed.apply(review.LiveStreamPacket{
+		Op:    "add",
+		Entry: &review.LiveStreamEntry{Seq: 30, Turn: 1, Kind: "text", Text: "alpha"},
+	})
+	syncFrame(app, tester)
+	settleFrames(tester)
+	if !tester.HasText("alpha") || !tester.HasText("tool-01") {
+		t.Fatalf("missing initial rows: %v", tester.Texts())
+	}
+
+	// Unrelated app.bump() must neither clone entries nor rebuild any row widgets.
+	snapBefore := feed.snapshot()
+	statsBefore := tester.Stats()
+	app.bump()
+	tester.Frame()
+	statsAfter := tester.Stats()
+	snapAfter := feed.snapshot()
+	if &snapBefore.entries[0] != &snapAfter.entries[0] {
+		t.Fatal("unrelated app.bump() cloned entries slice")
+	}
+	if made := statsAfter.Made - statsBefore.Made; made != 0 {
+		t.Fatalf("unrelated app.bump() rebuilt %d UI nodes, want 0", made)
+	}
+
+	// Single-token append must update the tail row while keeping earlier rows mounted.
+	statsBefore = tester.Stats()
+	feed.apply(review.LiveStreamPacket{
+		Op:    "append",
+		Entry: &review.LiveStreamEntry{Seq: 30, Turn: 1, Kind: "text", Text: "-beta"},
+	})
+	app.bump()
+	tester.Frame()
+	statsAfter = tester.Stats()
+	if !tester.HasText("alpha-beta") {
+		t.Fatalf("append did not update rendered text: %v", tester.Texts())
+	}
+	// Each streamRow creates ~6-10 nodes; 30 rebuilt rows would create ~180+ nodes.
+	if made := statsAfter.Made - statsBefore.Made; made == 0 || made > 30 {
+		t.Fatalf("single-token append made %d nodes, expected only tail row rebuild (1..30)", made)
+	}
+
+	// Switching between Steps and All filters and restores text rows accurately.
+	click(t, tester, app.T("stream.steps"))
+	if tester.HasText("alpha-beta") || !tester.HasText("tool-29") {
+		t.Fatalf("Steps mode failed to filter text rows: %v", tester.Texts())
+	}
+	click(t, tester, app.T("stream.all"))
+	if !tester.HasText("alpha-beta") {
+		t.Fatalf("All mode failed to restore text rows: %v", tester.Texts())
+	}
+
+	// truncate_turn removes turn-1 text while keeping tool steps.
+	feed.apply(review.LiveStreamPacket{
+		Op:    "truncate_turn",
+		Entry: &review.LiveStreamEntry{Turn: 1},
+	})
+	syncFrame(app, tester)
+	if tester.HasText("alpha-beta") || !tester.HasText("tool-29") {
+		t.Fatalf("truncate_turn did not update rendered rows: %v", tester.Texts())
+	}
+
+	// gapBefore renders the gap indicator and entry text.
+	feed.apply(review.LiveStreamPacket{
+		Op:    "append",
+		Entry: &review.LiveStreamEntry{Seq: 35, Turn: 2, Kind: "text", Text: "after-gap"},
+	})
+	syncFrame(app, tester)
+	if !tester.HasText(app.T("stream.gap")) || !tester.HasText("after-gap") {
+		t.Fatalf("gapBefore entry not rendered: %v", tester.Texts())
+	}
+
+	// Buffer eviction beyond maxStreamEntries sets truncated and evicts oldest entry.
+	for i := 36; i <= 36+maxStreamEntries; i++ {
+		feed.apply(review.LiveStreamPacket{
+			Op:    "add",
+			Entry: &review.LiveStreamEntry{Seq: uint64(i), Turn: 3, Kind: "status", Text: fmt.Sprintf("evict-%d", i)},
+		})
+	}
+	syncFrame(app, tester)
+	if !feed.truncated || !tester.HasText(app.T("stream.gap")) || tester.HasText("tool-01") || !tester.HasText(fmt.Sprintf("evict-%d", 36+maxStreamEntries)) {
+		t.Fatalf("buffer eviction did not update view: truncated=%v", feed.truncated)
+	}
+}
+
+func TestWorkerFeedWorkerMutationsIncrementRevision(t *testing.T) {
+	t.Run("apply worker and eof packets", func(t *testing.T) {
+		app, tester := newWindow(t, sampleClient())
+		defer app.closeWorkerStream()
+		showSampleDirections(app)
+
+		initial := app.snap.Live.Workers[0]
+		initial.Turn = 1
+		initial.Model = "model/initial"
+		initial.State = review.WorkerThinking
+		initial.Usage = nil
+
+		feed := &workerFeed{
+			pr:             sampleStreamPR,
+			cancel:         func() {},
+			epoch:          app.snap.accountEpoch,
+			generation:     app.snap.generation,
+			streamSnapshot: streamSnapshot{worker: initial, connected: true},
+			viewer:         streamViewer{open: true, follow: true},
+		}
+		app.workerFeed = feed
+		syncFrame(app, tester)
+		settleFrames(tester)
+		if !tester.HasText("model/initial") || !tester.HasText(app.Tf("stream.turn", 1)) {
+			t.Fatalf("missing initial worker metadata: %v", tester.Texts())
+		}
+
+		// Op "worker" mutating worker metadata must increment revision and update viewMemo.
+		before := feed.snapshot()
+		updated := initial
+		updated.Turn = 4
+		updated.Model = "model/upgraded"
+		updated.State = review.WorkerStreaming
+		updated.Usage = &llm.Usage{CacheRead: 9000, UncachedInput: 1000, Output: 500}
+		feed.apply(review.LiveStreamPacket{Op: "worker", Worker: &updated})
+		after := feed.snapshot()
+		if after.revision != before.revision+1 {
+			t.Fatalf("worker packet did not increment revision: %d -> %d", before.revision, after.revision)
+		}
+		if sameStreamSnapshot(before, after) {
+			t.Fatal("sameStreamSnapshot treated worker metadata update as unchanged")
+		}
+		syncFrame(app, tester)
+		if !tester.HasText("model/upgraded") || !tester.HasText(app.Tf("stream.turn", 4)) || !tester.HasText("90.0%") {
+			t.Fatalf("worker metadata update did not refresh dialog: %v", tester.Texts())
+		}
+
+		// Op "eof" with updated worker metadata must also increment revision and refresh dialog.
+		beforeEOF := feed.snapshot()
+		done := updated
+		done.Turn = 5
+		done.State = review.WorkerDone
+		feed.apply(review.LiveStreamPacket{Op: "eof", Worker: &done})
+		afterEOF := feed.snapshot()
+		if afterEOF.revision != beforeEOF.revision+1 {
+			t.Fatalf("eof packet did not increment revision: %d -> %d", beforeEOF.revision, afterEOF.revision)
+		}
+		if sameStreamSnapshot(beforeEOF, afterEOF) {
+			t.Fatal("sameStreamSnapshot treated eof worker update as unchanged")
+		}
+		syncFrame(app, tester)
+		if !tester.HasText(app.Tf("stream.turn", 5)) || !tester.HasText(app.T("stream.ended")) {
+			t.Fatalf("eof worker metadata update did not refresh dialog: %v", tester.Texts())
+		}
+	})
+
+	t.Run("reconnect replay swap updates worker metadata and revision", func(t *testing.T) {
+		client := sampleClient()
+		app, tester := newWindow(t, client)
+		defer app.closeWorkerStream()
+		showSampleDirections(app)
+
+		baseWorker := app.snap.Live.Workers[0]
+		baseWorker.Turn = 2
+		baseWorker.Model = "model/before-reconnect"
+		baseWorker.State = review.WorkerThinking
+
+		replayedWorker := baseWorker
+		replayedWorker.Turn = 7
+		replayedWorker.Model = "model/after-reconnect"
+		replayedWorker.State = review.WorkerStreaming
+		replayedWorker.EventCount = 1
+
+		attempt := 0
+		client.streamWorker = func(ctx context.Context, id string, emit func(review.LiveStreamPacket)) error {
+			attempt++
+			if attempt == 1 {
+				w := baseWorker
+				emit(review.LiveStreamPacket{Op: "worker", Worker: &w})
+				emit(review.LiveStreamPacket{Op: "add", Entry: &review.LiveStreamEntry{Seq: 1, Turn: 2, Kind: "text", Text: "first-chunk"}})
+				return io.ErrUnexpectedEOF
+			}
+			w := replayedWorker
+			emit(review.LiveStreamPacket{Op: "worker", Worker: &w})
+			emit(review.LiveStreamPacket{Op: "add", Entry: &review.LiveStreamEntry{Seq: 1, Turn: 2, Kind: "text", Text: "first-chunk"}})
+			<-ctx.Done()
+			return ctx.Err()
+		}
+
+		app.openWorkerStream(sampleStreamPR, baseWorker)
+		framesUntil(t, tester, func() bool {
+			return tester.HasText("model/after-reconnect") && tester.HasText(app.Tf("stream.turn", 7))
+		})
+		feed := app.activeWorkerFeed()
+		if feed == nil {
+			t.Fatal("expected active worker feed after reconnect")
+		}
+		snap := feed.snapshot()
+		if snap.worker.Model != "model/after-reconnect" || snap.worker.Turn != 7 {
+			t.Fatalf("unexpected worker metadata after replay swap: %+v", snap.worker)
+		}
+		if snap.revision < 3 {
+			t.Fatalf("expected revision to advance across initial packets and replay swap, got %d", snap.revision)
+		}
+	})
+}
+
+func seedBenchmarkWorkerStream(b *testing.B, rows int) (*App, *ui.Tester, *workerFeed, uint64) {
+	b.Helper()
+	app, tester := newWindow(b, sampleClient())
+	b.Cleanup(app.closeWorkerStream)
+	showSampleDirections(app)
+	feed := &workerFeed{
+		pr:         sampleStreamPR,
+		cancel:     func() {},
+		epoch:      app.snap.accountEpoch,
+		generation: app.snap.generation,
+		viewer:     streamViewer{open: true, follow: true},
+	}
+	feed.worker = app.snap.Live.Workers[0]
+	feed.worker.Usage = &llm.Usage{CacheRead: 180000, UncachedInput: 20000, Output: 4200}
+	base := time.Now().Add(-time.Duration(rows) * time.Second)
+	for i := 1; i < rows; i++ {
+		turn := (i-1)/4 + 1
+		var entry review.LiveStreamEntry
+		switch i % 4 {
+		case 1:
+			entry = review.LiveStreamEntry{Seq: uint64(i), At: base.Add(time.Duration(i) * time.Second), Kind: "turn_start", Turn: turn}
+		case 2:
+			entry = review.LiveStreamEntry{Seq: uint64(i), At: base.Add(time.Duration(i) * time.Second), Kind: "tool_start", Turn: turn, Tool: "read_file", ArgsSummary: fmt.Sprintf("internal/review/file_%d.go  ·  1–80", i)}
+		case 3:
+			entry = review.LiveStreamEntry{Seq: uint64(i), At: base.Add(time.Duration(i) * time.Second), Kind: "tool_done", Turn: turn, Tool: "read_file", DurationMs: 24}
+		default:
+			entry = review.LiveStreamEntry{Seq: uint64(i), At: base.Add(time.Duration(i) * time.Second), Kind: "text", Turn: turn, Text: fmt.Sprintf("Checked branch %d for slot release.", i)}
+		}
+		feed.apply(review.LiveStreamPacket{Op: "add", Entry: &entry})
+	}
+	tailSeq := uint64(rows)
+	feed.apply(review.LiveStreamPacket{
+		Op:    "add",
+		Entry: &review.LiveStreamEntry{Seq: tailSeq, At: time.Now(), Kind: "text", Turn: rows/4 + 2, Text: "streaming"},
+	})
+	app.workerFeed = feed
+	syncFrame(app, tester)
+	settleFrames(tester)
+	return app, tester, feed, tailSeq
+}
+
+func BenchmarkWorkerStreamDialogTick(b *testing.B) {
+	for _, rows := range []int{50, 150, 300} {
+		b.Run(fmt.Sprintf("unrelated_bump/%d", rows), func(b *testing.B) {
+			app, tester, _, _ := seedBenchmarkWorkerStream(b, rows)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				app.bump()
+				tester.Frame()
+			}
+		})
+		b.Run(fmt.Sprintf("append_token/%d", rows), func(b *testing.B) {
+			app, tester, feed, tailSeq := seedBenchmarkWorkerStream(b, rows)
+			now := time.Now()
+			b.ReportAllocs()
+			b.ResetTimer()
+			i := 0
+			for b.Loop() {
+				i++
+				feed.mu.Lock()
+				if i%64 == 0 && len(feed.entries) > 0 {
+					feed.entries[len(feed.entries)-1].Text = "streaming"
+				}
+				feed.apply(review.LiveStreamPacket{
+					Op:    "append",
+					Entry: &review.LiveStreamEntry{Seq: tailSeq, At: now.Add(time.Duration(i) * time.Millisecond), Kind: "text", Text: " x"},
+				})
+				feed.mu.Unlock()
+				app.bump()
+				tester.Frame()
 			}
 		})
 	}
