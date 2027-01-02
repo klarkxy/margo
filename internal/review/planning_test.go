@@ -62,15 +62,24 @@ func TestPlanTargetsAndDirectionsFirst(t *testing.T) {
 	}
 }
 
-func TestXlargePlanAcceptsManyDirectionsAndPreservesCheckpoint(t *testing.T) {
+func TestXlargePlanEnforcesTierCapAndPreservesCheckpoint(t *testing.T) {
 	opts, key := planningCheckpoint(t, 1201)
 	b := reviewScaleBudgetFor(opts.Input, opts.Intensity)
-	const count = 18
+	count := b.MaxDirections
 	for _, rf := range []bool{false, true} {
 		validate := directionsFinishForBudget(rf, b, opts.Input.Diff.Reviewed(), nil)
 		if _, err := validate(directionsJSON(count)); err != nil {
-			t.Fatalf("reasoning-first=%t rejected %d directions: %v", rf, count, err)
+			t.Fatalf("reasoning-first=%t rejected %d directions (cap=%d): %v", rf, count, b.MaxDirections, err)
 		}
+		if _, err := validate(directionsJSON(count + 1)); err == nil {
+			t.Fatalf("reasoning-first=%t accepted %d directions above cap=%d", rf, count+1, b.MaxDirections)
+		}
+	}
+	// Explicit override allows larger fanout while preserving xlarge >= 2 floor.
+	override := b
+	override.MaxDirections = 18
+	if _, err := directionsFinishForBudget(false, override, opts.Input.Diff.Reviewed(), nil)(directionsJSON(18)); err != nil {
+		t.Fatalf("explicit MaxDirections override rejected 18 directions: %v", err)
 	}
 	dirs := make([]Direction, count)
 	for i := range count {

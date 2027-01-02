@@ -172,16 +172,26 @@ func TestPlannerCorrectionsThroughRun(t *testing.T) {
 }
 
 func TestSurveyScaleAndExplicitSchedule(t *testing.T) {
-	for _, tc := range []struct{ lines, first, second, bullets int }{{20, 2, 5, 4}, {101, 4, 8, 7}, {401, 6, 11, 10}, {1201, 10, 15, 14}} {
+	for _, tc := range []struct{ lines, first, second, maxTurns, bullets int }{
+		{20, 2, 5, 8, 4},
+		{101, 4, 8, 12, 7},
+		{401, 6, 11, 16, 10},
+		{1201, 10, 15, 20, 14},
+	} {
 		in := makeDiffInput(t, 1, tc.lines)
 		opt := Options{Input: in}
 		common := BuildCommon(in, "en")
 		got := surveyTaskForOpts(common, opt, nil)
 		lim, _ := surveyGuidance(in, opt.SurveyTurns)
-		if lim.FirstReminder != tc.first || lim.SecondReminder != tc.second || lim.Max != 20 || SurveyTask(in, "en") != got {
-			t.Fatalf("bad schedule for %d: %+v", tc.lines, lim)
+		if lim.FirstReminder != tc.first || lim.SecondReminder != tc.second || lim.Max != tc.maxTurns || SurveyTask(in, "en") != got {
+			t.Fatalf("bad schedule for %d: %+v (want max=%d)", tc.lines, lim, tc.maxTurns)
 		}
-		for _, msg := range []string{fmt.Sprintf("After turn %d,", tc.first), fmt.Sprintf("After turn %d,", tc.second), fmt.Sprintf("about %d short bullets", tc.bullets)} {
+		for _, msg := range []string{
+			fmt.Sprintf("After turn %d,", tc.first),
+			fmt.Sprintf("After turn %d,", tc.second),
+			fmt.Sprintf("The ceiling is %d model turns.", tc.maxTurns),
+			fmt.Sprintf("about %d short bullets", tc.bullets),
+		} {
 			if !strings.Contains(got, msg) {
 				t.Fatal(msg)
 			}

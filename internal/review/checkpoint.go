@@ -459,6 +459,12 @@ type checkpointCoordinator struct {
 	dirtySeq             uint64
 	persistedSeq         uint64
 	closed               bool
+
+	asyncActive bool
+	notify      chan struct{}
+	stopWriter  chan struct{}
+	writerDone  chan struct{}
+	stopOnce    sync.Once
 }
 
 func writeToolContract(write func(string)) {
@@ -521,6 +527,86 @@ func (c *checkpointCoordinator) snapshotLocked() Checkpoint {
 	return snap
 }
 
+func (c *checkpointCoordinator) startAsyncWriter() {
+	if c == nil || c.store == nil || c.asyncActive {
+		return
+	}
+	c.notify = make(chan struct{}, 1)
+	c.stopWriter = make(chan struct{})
+	c.writerDone = make(chan struct{})
+	c.asyncActive = true
+	go c.writerLoop()
+}
+
+func (c *checkpointCoordinator) writerLoop() {
+	defer close(c.writerDone)
+	for {
+		select {
+		case <-c.notify:
+			c.persistLatest()
+		case <-c.stopWriter:
+			c.persistLatest()
+			return
+		}
+	}
+}
+
+func (c *checkpointCoordinator) persistLatest() {
+	c.mu.Lock()
+	if c.closed || c.dirtySeq <= c.persistedSeq {
+		c.mu.Unlock()
+		return
+	}
+	seq := c.dirtySeq
+	c.mu.Unlock()
+	c.persist(seq)
+}
+
+func (c *checkpointCoordinator) persistAsync(targetSeq uint64) {
+	if c == nil || c.store == nil {
+		return
+	}
+	if !c.asyncActive {
+		c.persist(targetSeq)
+		return
+	}
+	select {
+	case c.notify <- struct{}{}:
+	default:
+	}
+}
+
+func (c *checkpointCoordinator) flush() {
+	if c == nil || c.store == nil {
+		return
+	}
+	c.persistLatest()
+}
+
+func (c *checkpointCoordinator) stopAsyncWriter() {
+	if c == nil || !c.asyncActive {
+		return
+	}
+	c.stopOnce.Do(func() {
+		close(c.stopWriter)
+	})
+	<-c.writerDone
+}
+
+func (c *checkpointCoordinator) closeAsyncWriter() {
+	if c == nil {
+		return
+	}
+	if c.asyncActive {
+		// writerLoop drains persistLatest once on stopWriter before closing writerDone.
+		c.stopAsyncWriter()
+		return
+	}
+	c.stopOnce.Do(func() {
+		c.flush()
+	})
+}
+
 func (c *checkpointCoordinator) persist(targetSeq uint64) {
 	if c == nil || c.store == nil {
 		return
@@ -569,13 +655,16 @@ func (c *checkpointCoordinator) clear() error {
 	if c == nil {
 		return nil
 	}
-	c.saveMu.Lock()
-	defer c.saveMu.Unlock()
 	c.mu.Lock()
 	c.closed = true
 	clear(c.cp.InProgressAgents)
 	key := c.cp.Key
 	c.mu.Unlock()
+	// Stop any background writer before acquiring saveMu so it cannot deadlock
+	// or write a stale snapshot after deletion.
+	c.stopAsyncWriter()
+	c.saveMu.Lock()
+	defer c.saveMu.Unlock()
 	err := store.DeleteCheckpointFiles(c.store.dir, key)
 	if err != nil && c.logf != nil {
 		c.logf("delete checkpoint %s: %v", key, err)

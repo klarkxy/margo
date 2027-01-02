@@ -194,7 +194,7 @@ func (env Env) readFiles(ctx context.Context, raw json.RawMessage) (string, erro
 			return "", outcomes[0].err
 		}
 	}
-	totalBudget := env.cap()
+	totalBudget := env.batchCap()
 	n := len(items)
 	headers := make([]string, n)
 	failures := make([]string, n)

@@ -81,6 +81,9 @@ func (c *checkpointCoordinator) runAgentWithOwnership(ctx context.Context, name 
 			}
 		}
 	}
+	// Flush any coalesced mid-turn checkpoint synchronously at agent exit so
+	// crash/failover recovery sees the agent's latest durable progress.
+	c.flush()
 	return res, ownsTurn, err
 }
 
@@ -175,5 +178,5 @@ func (c *checkpointCoordinator) saveTurn(name string, next agent.TurnCheckpoint)
 	c.cp.InProgressAgents[name] = next
 	seq := c.markDirtyLocked()
 	c.mu.Unlock()
-	c.persist(seq)
+	c.persistAsync(seq)
 }

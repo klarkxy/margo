@@ -220,8 +220,16 @@ func (cfg RunConfig) outputLimit() int {
 	return min(cfg.ToolOutputCap, ModelOutputCap)
 }
 
+func (cfg RunConfig) outputLimitFor(call *llm.ToolUse) int {
+	limit := cfg.outputLimit()
+	if call != nil && call.Name == "read_files" && cfg.TurnOutputCap > limit {
+		return min(cfg.TurnOutputCap, ModelOutputCap)
+	}
+	return limit
+}
+
 func modelOutput(ctx context.Context, cfg RunConfig, call *llm.ToolUse, out string) llm.Part {
-	return modelOutputWithLimit(ctx, cfg, call, out, cfg.outputLimit())
+	return modelOutputWithLimit(ctx, cfg, call, out, cfg.outputLimitFor(call))
 }
 
 func modelOutputWithLimit(ctx context.Context, cfg RunConfig, call *llm.ToolUse, out string, limit int) llm.Part {

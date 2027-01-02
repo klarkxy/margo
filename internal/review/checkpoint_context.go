@@ -113,7 +113,11 @@ func beginCheckpoint(opts Options, common CommonPrompts, key string) (*checkpoin
 		outputs := agent.ResumeOutputs(s.dir, key, opts.Input.Head, c.cp.Outputs)
 		c.cp.Outputs = outputs.SourcesAfterFolding(common.FoldedFiles)
 	}
-	return c, release
+	c.startAsyncWriter()
+	return c, func() {
+		c.closeAsyncWriter()
+		release()
+	}
 }
 
 // refreshMessages reports whether paged outputs also need validation.

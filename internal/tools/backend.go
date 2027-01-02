@@ -96,6 +96,7 @@ var (
 // When worktree is true, the backend represents a live working tree (IsFrozen == false).
 func NewLocalBackend(repoDir, mainDir, base string, worktree bool, sensitive []string) codefs.Backend {
 	env := Env{
+		trees:          newTreeCache(),
 		RepoDir:        repoDir,
 		MainDir:        mainDir,
 		Base:           base,
@@ -122,6 +123,7 @@ func (b *localBackend) withSensitive(paths []string) codefs.Backend {
 		return b
 	}
 	env := b.env
+	env.trees = newTreeCache()
 	env.SensitivePaths = slices.Clone(paths)
 	env.sensitive = nil
 	env = env.withSensitivePaths()
@@ -520,6 +522,40 @@ func (b *gitTreeBackend) PeekFirstNonBlankLine(ctx context.Context, rel string, 
 		rev = b.env.Base
 	}
 	return filepeek.FromGit(ctx, b.env.RepoDir, rev, clean)
+}
+
+// SeedGitTreeCache pre-seeds a backend's treeCache for a pinned commit SHA
+// using regular-file entries already obtained from git ls-tree -r -z. Entries
+// are filtered through the backend's cleanRel/sensitive-path policy before
+// admission. Returns true if the cache entry was admitted or already present.
+func SeedGitTreeCache(backend codefs.Backend, rev string, blobs []TreeBlob, rawBytes int) bool {
+	if backend == nil || !pinnedTreeRevision(rev) {
+		return false
+	}
+	var env Env
+	switch b := backend.(type) {
+	case *gitTreeBackend:
+		env = b.env
+	case *localBackend:
+		env = b.env
+	default:
+		return false
+	}
+	if env.trees == nil {
+		return false
+	}
+	files := make([]dependencyFile, 0, len(blobs))
+	for _, blob := range blobs {
+		if rel, err := env.cleanRel(blob.Path); err == nil && rel == blob.Path {
+			files = append(files, dependencyFile{path: blob.Path, oid: blob.OID})
+		}
+	}
+	if rawBytes <= 0 {
+		for _, f := range files {
+			rawBytes += len(f.path) + len(f.oid) + 16
+		}
+	}
+	return env.trees.seed(rev, files, rawBytes)
 }
 
 func gitHistory(ctx context.Context, env Env, rev, rel string, args ...string) (string, error) {

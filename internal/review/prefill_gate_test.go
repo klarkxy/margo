@@ -362,12 +362,12 @@ func (s *progressivePrefillStreamer) Stream(ctx context.Context, req llm.Request
 	}
 }
 
-func TestWarmPlannerLargePrefillBoundedToTwoAndDecoupledFromGeneration(t *testing.T) {
+func TestWarmPlannerVerbatimBypassesPrefillGateOnSmallUncachedDelta(t *testing.T) {
 	pool := NewWorkerPool(5)
 	st := &progressivePrefillStreamer{
 		planDirs:         5,
 		prefillStarted:   make(chan int, 5),
-		allowFirstDelta:  make(chan struct{}, 5),
+		allowFirstDelta:  make(chan struct{}),
 		finishGeneration: make(chan struct{}),
 	}
 	input := largePrefillTestInput(t)
@@ -380,6 +380,7 @@ func TestWarmPlannerLargePrefillBoundedToTwoAndDecoupledFromGeneration(t *testin
 			Input:       input,
 			Client:      st,
 			Model:       "fake",
+			Effort:      "high",
 			Plan:        "survey",
 			Intensity:   store.IntensityHeavy,
 			Concurrency: 5,
@@ -388,7 +389,73 @@ func TestWarmPlannerLargePrefillBoundedToTwoAndDecoupledFromGeneration(t *testin
 		done <- err
 	}()
 
-	// Exactly 2 reviewers must enter prefill initially even though Planner was warm (gate == nil).
+	// All 5 reviewers share the warm verbatim L0+L1+L2+Survey prefix; their
+	// uncached delta is only the small direction task (<16k), so all 5 must
+	// launch concurrently without serializing into waves of 2.
+	for i := 0; i < 5; i++ {
+		select {
+		case <-st.prefillStarted:
+		case err := <-done:
+			t.Fatalf("review exited early: %v", err)
+		case <-ctx.Done():
+			close(st.allowFirstDelta)
+			close(st.finishGeneration)
+			if runErr := <-done; runErr != nil {
+				t.Logf("run exited with %v", runErr)
+			}
+			t.Fatalf("only %d/5 warm-verbatim reviewers started concurrently; cached prefix should not trigger prefillGate", i)
+		}
+	}
+	close(st.allowFirstDelta)
+	close(st.finishGeneration)
+	if err := <-done; err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+}
+
+func TestWarmPlannerLargeUncachedDeltaBoundedToTwoAndDecoupledFromGeneration(t *testing.T) {
+	pool := NewWorkerPool(5)
+	// Make each direction's focus large (>64KB -> >16k uncached delta tokens)
+	// so even with a warm verbatim Planner, prefillGate engages on the large
+	// uncached delta while keeping generation decoupled from the 2-prefill cap.
+	bigFocus := strings.Repeat("uncached direction prompt delta payload ", 1700)
+	st := &progressivePrefillStreamer{
+		planDirs:         5,
+		prefillStarted:   make(chan int, 5),
+		allowFirstDelta:  make(chan struct{}, 5),
+		finishGeneration: make(chan struct{}),
+	}
+	var dirPlan strings.Builder
+	dirPlan.WriteString(`{"directions":[`)
+	for i := 1; i <= 5; i++ {
+		if i > 1 {
+			dirPlan.WriteByte(',')
+		}
+		fmt.Fprintf(&dirPlan, `{"name":"dir-%d","focus":"%s %d","questions":["q%d?"]}`, i, bigFocus, i, i)
+	}
+	dirPlan.WriteString(`]}`)
+	wrapped := &customPlanPrefillStreamer{progressivePrefillStreamer: st, planJSON: dirPlan.String()}
+	input := surveyTestInput(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := Run(ctx, Options{
+			Input:       input,
+			Client:      wrapped,
+			Model:       "fake",
+			Effort:      "high",
+			Plan:        "survey",
+			Intensity:   store.IntensityHeavy,
+			Concurrency: 5,
+			Pool:        pool,
+		})
+		done <- err
+	}()
+
+	// Exactly 2 reviewers must enter prefill initially because each direction's
+	// uncached delta exceeds defaultLargePrefillMinTokens.
 	for range 2 {
 		select {
 		case <-st.prefillStarted:
@@ -400,22 +467,19 @@ func TestWarmPlannerLargePrefillBoundedToTwoAndDecoupledFromGeneration(t *testin
 	}
 	select {
 	case seq := <-st.prefillStarted:
-		t.Fatalf("reviewer %d entered prefill while 2 large prefills were already active", seq)
+		t.Fatalf("reviewer %d entered prefill while 2 large uncached prefills were already active", seq)
 	case <-time.After(50 * time.Millisecond):
 	}
 
-	// Queueing must happen outside WorkerPool: only 2 pool slots should be in use out of 5.
 	if got := pool.InUse(); got != 2 {
 		t.Fatalf("pool.InUse() = %d while 3 reviewers queue for prefill, want 2", got)
 	}
-	// Verify an independent caller can immediately acquire a free pool slot.
 	_, relInd, err := acquireWorkerSlot(ctx, pool, slotRequest{home: "independent"})
 	if err != nil {
 		t.Fatalf("independent caller blocked by prefill waiters: %v", err)
 	}
 	relInd()
 
-	// Release prefills progressively one by one while keeping all 5 in generation concurrently.
 	for i := 0; i < 3; i++ {
 		st.allowFirstDelta <- struct{}{}
 		select {
@@ -426,11 +490,9 @@ func TestWarmPlannerLargePrefillBoundedToTwoAndDecoupledFromGeneration(t *testin
 			t.Fatalf("queued reviewer did not enter prefill after earlier reviewer streamed (wave %d)", i)
 		}
 	}
-	// Release the last 2 prefills into generation.
 	st.allowFirstDelta <- struct{}{}
 	st.allowFirstDelta <- struct{}{}
 
-	// Wait briefly until all 5 are generating concurrently, then let them finish.
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		st.mu.Lock()
@@ -457,10 +519,37 @@ func TestWarmPlannerLargePrefillBoundedToTwoAndDecoupledFromGeneration(t *testin
 	}
 }
 
+type customPlanPrefillStreamer struct {
+	*progressivePrefillStreamer
+	planJSON string
+}
+
+func (s *customPlanPrefillStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
+	last := req.Messages[len(req.Messages)-1]
+	text := ""
+	for _, p := range last.Parts {
+		text += p.Text
+	}
+	if strings.Contains(text, "plan the review") {
+		return func(yield func(llm.Event, error) bool) {
+			events := terminalEvents("", s.planJSON)
+			events[1].Usage.UncachedInput = 100
+			events[1].Usage.CacheRead = 25000
+			for _, ev := range events {
+				if !yield(ev, nil) {
+					return
+				}
+			}
+		}
+	}
+	return s.progressivePrefillStreamer.Stream(ctx, req)
+}
+
 func TestLargePrefillErrorsReleasePermitsWithoutDeadlock(t *testing.T) {
 	st := &progressivePrefillStreamer{
-		planDirs:   4,
-		failFirstN: 2, // First 2 reviewers fail with HTTP 400 before emitting any stream event.
+		planDirs:    4,
+		coldPlanner: true,
+		failFirstN:  2, // First 2 reviewers fail with HTTP 400 before emitting any stream event.
 	}
 	input := largePrefillTestInput(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
