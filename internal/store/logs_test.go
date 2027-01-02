@@ -3,8 +3,11 @@ package store
 import (
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/gofrs/flock"
 )
 
 func TestResolveLogsDefaultsAndEnvOverride(t *testing.T) {
@@ -311,4 +314,287 @@ func TestCleanupLogsRemovesOrphanCheckpointTmpFiles(t *testing.T) {
 			t.Fatalf("expected %s retained, err = %v", filepath.Base(kept), err)
 		}
 	}
+}
+
+func TestAcquireLogDirOverlappingRefCountKeepsLock(t *testing.T) {
+	dir := t.TempDir()
+	lockPath := filepath.Join(dir, activeLogLockName)
+
+	r1 := AcquireLogDir(dir)
+	r2 := AcquireLogDir(dir)
+
+	if !isLogDirActive(dir) {
+		r2()
+		r1()
+		t.Fatal("expected log dir active while both references are held")
+	}
+
+	// Releasing r2 first (and even twice) must keep .active.lock present and locked.
+	r2()
+	r2()
+
+	if _, err := os.Stat(lockPath); err != nil {
+		r1()
+		t.Fatalf("expected %s to remain present after releasing second ref: %v", activeLogLockName, err)
+	}
+	if !isLogDirActive(dir) {
+		r1()
+		t.Fatal("expected log dir to remain active while r1 is still held")
+	}
+
+	probe := flock.New(lockPath)
+	locked, err := probe.TryLock()
+	if err != nil {
+		r1()
+		t.Fatalf("probe TryLock error: %v", err)
+	}
+	if locked {
+		_ = probe.Unlock()
+		r1()
+		t.Fatal("expected .active.lock to remain exclusively locked while r1 is held")
+	}
+
+	// Releasing r1 drops refs to 0 and unlocks the flock without unlinking .active.lock.
+	r1()
+	r1()
+
+	if _, err := os.Stat(lockPath); err != nil {
+		t.Fatalf("expected %s to remain on disk after release: %v", activeLogLockName, err)
+	}
+	if isLogDirActive(dir) {
+		t.Fatal("expected log dir inactive after all references are released")
+	}
+
+	locked, err = probe.TryLock()
+	if err != nil {
+		t.Fatalf("probe TryLock after release error: %v", err)
+	}
+	if !locked {
+		t.Fatal("expected external TryLock to succeed after all references are released")
+	}
+	_ = probe.Unlock()
+}
+
+func TestAcquireLogDirConcurrentAcquireRelease(t *testing.T) {
+	dir := t.TempDir()
+	lockPath := filepath.Join(dir, activeLogLockName)
+
+	const workers = 16
+	acquired := make(chan struct{}, workers)
+	proceed := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(workers)
+
+	for i := 0; i < workers; i++ {
+		go func() {
+			defer wg.Done()
+			release := AcquireLogDir(dir)
+			acquired <- struct{}{}
+			<-proceed
+			release()
+			release() // idempotent double release
+		}()
+	}
+
+	for i := 0; i < workers; i++ {
+		<-acquired
+	}
+
+	if !isLogDirActive(dir) {
+		close(proceed)
+		wg.Wait()
+		t.Fatal("expected log dir active while all workers hold references")
+	}
+	probe := flock.New(lockPath)
+	locked, err := probe.TryLock()
+	if err != nil {
+		close(proceed)
+		wg.Wait()
+		t.Fatalf("probe TryLock error: %v", err)
+	}
+	if locked {
+		_ = probe.Unlock()
+		close(proceed)
+		wg.Wait()
+		t.Fatal("expected .active.lock held while workers are active")
+	}
+
+	close(proceed)
+	wg.Wait()
+
+	if isLogDirActive(dir) {
+		t.Fatal("expected log dir inactive after all workers released")
+	}
+	locked, err = probe.TryLock()
+	if err != nil {
+		t.Fatalf("probe TryLock after workers released error: %v", err)
+	}
+	if !locked {
+		t.Fatal("expected external TryLock to succeed after all workers released")
+	}
+	_ = probe.Unlock()
+}
+
+func TestAcquireLogDirDoesNotUnlinkExternalLock(t *testing.T) {
+	dir := t.TempDir()
+	lockPath := filepath.Join(dir, activeLogLockName)
+
+	external := flock.New(lockPath)
+	locked, err := external.TryLock()
+	if err != nil || !locked {
+		t.Fatalf("external TryLock failed: locked=%v err=%v", locked, err)
+	}
+	defer func() { _ = external.Unlock() }()
+
+	release := AcquireLogDir(dir)
+	release()
+
+	if _, err := os.Stat(lockPath); err != nil {
+		t.Fatalf("expected external %s to remain present: %v", activeLogLockName, err)
+	}
+	if !isLogDirActive(dir) {
+		t.Fatal("expected log dir to remain active while external process holds flock")
+	}
+}
+
+func TestAcquireLogDirMissingDirHandledGracefully(t *testing.T) {
+	missingDir := filepath.Join(t.TempDir(), "does-not-exist")
+	release := AcquireLogDir(missingDir)
+	if !isLogDirActive(missingDir) {
+		release()
+		t.Fatal("expected missing dir to be tracked as active in-process until released")
+	}
+	release()
+	if isLogDirActive(missingDir) {
+		t.Fatal("expected missing dir to be inactive after release")
+	}
+}
+
+func TestAcquireLogDirRetriesLockOnOverlappingAcquireAfterExternalRelease(t *testing.T) {
+	dir := t.TempDir()
+	lockPath := filepath.Join(dir, activeLogLockName)
+
+	external := flock.New(lockPath)
+	locked, err := external.TryLock()
+	if err != nil || !locked {
+		t.Fatalf("external TryLock failed: locked=%v err=%v", locked, err)
+	}
+
+	// First acquisition observes external lock and tracks in-process ref with locked=false.
+	r1 := AcquireLogDir(dir)
+
+	// External holder releases before a second overlapping caller acquires.
+	if err := external.Unlock(); err != nil {
+		r1()
+		t.Fatalf("external Unlock failed: %v", err)
+	}
+
+	r2 := AcquireLogDir(dir)
+
+	// Release r1; r2 must still hold the upgraded cross-process flock.
+	r1()
+
+	probe := flock.New(lockPath)
+	locked, err = probe.TryLock()
+	if err != nil {
+		r2()
+		t.Fatalf("probe TryLock error: %v", err)
+	}
+	if locked {
+		_ = probe.Unlock()
+		r2()
+		t.Fatal("expected overlapping AcquireLogDir to acquire cross-process lock after external release")
+	}
+
+	r2()
+
+	locked, err = probe.TryLock()
+	if err != nil {
+		t.Fatalf("probe TryLock after release error: %v", err)
+	}
+	if !locked {
+		t.Fatal("expected external TryLock to succeed after all references released")
+	}
+	_ = probe.Unlock()
+}
+
+func TestLatestDirModTimeIgnoresActiveLock(t *testing.T) {
+	base := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	fallback := base.Add(-48 * time.Hour)
+	artifactTS := base.Add(-24 * time.Hour)
+	lockTS := base
+
+	t.Run("ignores newer active lock when log artifacts exist", func(t *testing.T) {
+		dir := t.TempDir()
+		artifact := filepath.Join(dir, "usage.json")
+		lockFile := filepath.Join(dir, activeLogLockName)
+		if err := os.WriteFile(artifact, []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(lockFile, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(artifact, artifactTS, artifactTS); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(lockFile, lockTS, lockTS); err != nil {
+			t.Fatal(err)
+		}
+
+		got := latestDirModTime(dir, fallback)
+		if !got.Equal(artifactTS) {
+			t.Fatalf("latestDirModTime = %v, want artifact mtime %v (ignoring %s at %v)", got, artifactTS, activeLogLockName, lockTS)
+		}
+	})
+
+	t.Run("returns fallback when only active lock exists", func(t *testing.T) {
+		dir := t.TempDir()
+		lockFile := filepath.Join(dir, activeLogLockName)
+		if err := os.WriteFile(lockFile, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(lockFile, lockTS, lockTS); err != nil {
+			t.Fatal(err)
+		}
+
+		got := latestDirModTime(dir, fallback)
+		if !got.Equal(fallback) {
+			t.Fatalf("latestDirModTime = %v, want fallback %v (ignoring %s at %v)", got, fallback, activeLogLockName, lockTS)
+		}
+	})
+
+	t.Run("CleanupLogs expires old dir despite fresh active lock mtime", func(t *testing.T) {
+		cache := t.TempDir()
+		restore := SetCacheDirForTest(cache)
+		defer restore()
+
+		logsRoot := filepath.Join(cache, "logs")
+		dir := filepath.Join(logsRoot, "20261101-expired-with-lock")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		artifact := filepath.Join(dir, "usage.json")
+		lockFile := filepath.Join(dir, activeLogLockName)
+		if err := os.WriteFile(artifact, []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(lockFile, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		oldTS := base.Add(-20 * 24 * time.Hour)
+		if err := os.Chtimes(artifact, oldTS, oldTS); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(lockFile, base, base); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(dir, oldTS, oldTS); err != nil {
+			t.Fatal(err)
+		}
+
+		CleanupLogs(base, LogSettings{KeepDays: 14, MaxDebugRuns: 5})
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Fatalf("expected expired dir with fresh %s to be removed, stat err = %v", activeLogLockName, err)
+		}
+	})
 }

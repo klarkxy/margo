@@ -2,6 +2,7 @@ package store
 
 import (
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -19,35 +20,66 @@ const (
 	activeLogLockName      = ".active.lock"
 )
 
+type activeLogDir struct {
+	refs   int
+	fl     *flock.Flock
+	locked bool
+}
+
 var (
 	activeLogDirsMu sync.Mutex
-	activeLogDirs   = map[string]int{}
+	activeLogDirs   = map[string]*activeLogDir{}
 )
 
 func AcquireLogDir(dir string) func() {
 	clean := filepath.Clean(dir)
 	activeLogDirsMu.Lock()
-	activeLogDirs[clean]++
+	entry := activeLogDirs[clean]
+	if entry == nil {
+		fl := flock.New(filepath.Join(clean, activeLogLockName))
+		locked, err := fl.TryLock()
+		if err != nil {
+			slog.Warn("failed to acquire log dir lock", "dir", clean, "error", err)
+		}
+		entry = &activeLogDir{
+			refs:   1,
+			fl:     fl,
+			locked: locked,
+		}
+		activeLogDirs[clean] = entry
+	} else {
+		entry.refs++
+		// If the initial acquisition did not obtain the cross-process flock
+		// (e.g. an external holder had it locked), retry so overlapping callers
+		// can upgrade to cross-process protection once the external lock clears.
+		if !entry.locked && entry.fl != nil {
+			locked, err := entry.fl.TryLock()
+			if err != nil {
+				slog.Warn("failed to acquire log dir lock", "dir", clean, "error", err)
+			}
+			entry.locked = locked
+		}
+	}
 	activeLogDirsMu.Unlock()
-
-	lockPath := filepath.Join(clean, activeLogLockName)
-	fl := flock.New(lockPath)
-	locked, _ := fl.TryLock()
 
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			if locked {
-				_ = fl.Unlock()
-			}
-			_ = os.Remove(lockPath)
 			activeLogDirsMu.Lock()
-			if activeLogDirs[clean] <= 1 {
-				delete(activeLogDirs, clean)
-			} else {
-				activeLogDirs[clean]--
+			defer activeLogDirsMu.Unlock()
+			cur := activeLogDirs[clean]
+			if cur == nil {
+				return
 			}
-			activeLogDirsMu.Unlock()
+			cur.refs--
+			if cur.refs <= 0 {
+				if cur.locked && cur.fl != nil {
+					if err := cur.fl.Unlock(); err != nil {
+						slog.Warn("failed to release log dir lock", "dir", clean, "error", err)
+					}
+				}
+				delete(activeLogDirs, clean)
+			}
 		})
 	}
 }
@@ -55,7 +87,8 @@ func AcquireLogDir(dir string) func() {
 func isLogDirActive(dir string) bool {
 	clean := filepath.Clean(dir)
 	activeLogDirsMu.Lock()
-	inUse := activeLogDirs[clean] > 0
+	entry := activeLogDirs[clean]
+	inUse := entry != nil && entry.refs > 0
 	activeLogDirsMu.Unlock()
 	if inUse {
 		return true
@@ -199,6 +232,9 @@ func latestDirModTime(dir string, fallback time.Time) time.Time {
 		return latest
 	}
 	for _, entry := range entries {
+		if entry.Name() == activeLogLockName {
+			continue
+		}
 		info, err := entry.Info()
 		if err == nil && info.ModTime().After(latest) {
 			latest = info.ModTime()
