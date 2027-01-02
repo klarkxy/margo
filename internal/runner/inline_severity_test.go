@@ -173,7 +173,7 @@ func TestFoldedFindingsRecheckAndResolution(t *testing.T) {
 				t.Fatal(err)
 			}
 			body, comments := reviewPayload(t, ts)
-			if len(comments) != 0 || !strings.Contains(body, "[error] **bug title**") || strings.Contains(body, "Finding details") {
+			if len(comments) != 0 || !strings.Contains(body, "Finding details (1)") || !strings.Contains(body, "[error] **bug title**") {
 				t.Fatalf("comments=%d body:\n%s", len(comments), body)
 			}
 			rows, err := db.PRFindings("o/r", 7)
