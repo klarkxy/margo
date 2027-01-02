@@ -481,3 +481,145 @@ func TestSendStreamRequestAnthropicBetaHeaderPassthrough(t *testing.T) {
 		}
 	})
 }
+
+func TestDirectStreamEdgeCasesFromReview(t *testing.T) {
+	t.Run("anthropic start block carries tool input and thinking deltas", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			writeSSE(w, `{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"plan","signature":"sig1"}}`)
+			writeSSE(w, `{"type":"content_block_stop","index":0}`)
+			writeSSE(w, `{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"t1","name":"lookup","input":{"key":"x"}}}`)
+			writeSSE(w, `{"type":"content_block_stop","index":1}`)
+			writeSSE(w, `{"type":"message_delta","delta":{"stop_reason":"tool_use"}}`)
+		}))
+		defer srv.Close()
+		c := &Client{Provider: Provider{Protocol: ProtocolAnthropic, BaseURL: srv.URL, APIKey: "k"}, HTTPClient: srv.Client()}
+		events := collectEvents(t, c, Request{Model: "claude-sonnet-4", Messages: []Message{TextMessage("user", "hi")}})
+		var args string
+		var sawThinkingDelta bool
+		for _, ev := range events {
+			if ev.Kind == EventReasoningDelta && ev.Reasoning != nil && !ev.Reasoning.Complete && ev.Reasoning.TextDelta == "plan" {
+				sawThinkingDelta = true
+			}
+			if ev.Kind == EventToolCallArgsDelta && ev.ToolCall != nil {
+				args += ev.ToolCall.Args
+			}
+		}
+		if !sawThinkingDelta || args != `{"key":"x"}` {
+			t.Fatalf("sawThinkingDelta=%v args=%q", sawThinkingDelta, args)
+		}
+	})
+
+	t.Run("chat error frame with malformed choices still reports usage and StreamError", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			writeSSE(w, `{"error":{"type":"overloaded_error","code":503},"choices":[{"delta":{"content":42}}],"usage":{"completion_tokens":17}}`)
+		}))
+		defer srv.Close()
+		c := &Client{Provider: Provider{Protocol: ProtocolOpenAIChat, BaseURL: srv.URL, APIKey: "k"}, HTTPClient: srv.Client()}
+		var gotUsage Usage
+		var gotErr error
+		for ev, err := range c.Stream(t.Context(), Request{Model: "m", Messages: []Message{TextMessage("user", "hi")}}) {
+			if err != nil {
+				gotErr = err
+				break
+			}
+			if ev.Kind == EventUsage && ev.Usage != nil {
+				gotUsage.Add(*ev.Usage)
+			}
+		}
+		var se *StreamError
+		if !errors.As(gotErr, &se) || !se.Retryable() || gotUsage.Output != 17 {
+			t.Fatalf("err=%T(%v) usage=%+v, want retryable StreamError with output=17", gotErr, gotErr, gotUsage)
+		}
+	})
+
+	t.Run("responses empty nested error still redacts top-level secret and preserves top message", func(t *testing.T) {
+		const secret = "gateway-key-123456"
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "event: error\ndata: {\"type\":\""+secret+"\",\"response\":{\"error\":{}}}\n\n")
+		}))
+		defer srv.Close()
+		c := &Client{Provider: Provider{Protocol: ProtocolOpenAIResponses, BaseURL: srv.URL, APIKey: secret}, HTTPClient: srv.Client()}
+		var gotErr error
+		for _, err := range c.Stream(t.Context(), Request{Model: "m", Messages: []Message{TextMessage("user", "hi")}}) {
+			if err != nil {
+				gotErr = err
+				break
+			}
+		}
+		if gotErr == nil || strings.Contains(gotErr.Error(), secret) {
+			t.Fatalf("responses error leaked secret or nil: %v", gotErr)
+		}
+		if got := SanitizeErrorBody(`{"response":{"error":{}},"message":"unsupported parameter reasoning_effort"}`); !strings.Contains(got, "reasoning_effort") {
+			t.Fatalf("empty response.error dropped top-level message: %q", got)
+		}
+	})
+
+	t.Run("quota detection handles trailing text after JSON prefix", func(t *testing.T) {
+		e := &HTTPError{StatusCode: http.StatusTooManyRequests, Body: "{\"trace\":\"abc\"}\nInsufficient user balance"}
+		if !e.IsQuotaExhausted() || e.Retryable() {
+			t.Fatalf("expected non-retryable quota exhausted, got quota=%v retryable=%v", e.IsQuotaExhausted(), e.Retryable())
+		}
+	})
+
+	t.Run("provider top_provider prefers max_completion_tokens over output", func(t *testing.T) {
+		var raw rawProviderModel
+		if err := json.Unmarshal([]byte(`{"id":"m","context_window":32000,"top_provider":{"max_completion_tokens":2048,"output":8192}}`), &raw); err != nil {
+			t.Fatal(err)
+		}
+		if pm := raw.toProviderModel(); pm.MaxOutput != 2048 {
+			t.Fatalf("MaxOutput = %d, want 2048", pm.MaxOutput)
+		}
+	})
+
+	t.Run("responses buffered usage ignores in_progress and stops at terminal", func(t *testing.T) {
+		h := newResponsesSSEHandler("m", "k")
+		if !h.ObserveBufferedUsage("", []byte(`{"type":"response.in_progress","response":{"usage":{"input_tokens":1,"output_tokens":0}}}`)) {
+			t.Fatal("in_progress should not terminate buffered observation")
+		}
+		if h.ObserveBufferedUsage("", []byte(`{"type":"response.completed","response":{"usage":{"input_tokens":40,"output_tokens":10}}}`)) {
+			t.Fatal("response.completed should terminate buffered observation")
+		}
+		var got Usage
+		h.FlushUsage(func(ev Event, _ error) bool {
+			if ev.Kind == EventUsage && ev.Usage != nil {
+				got = *ev.Usage
+			}
+			return true
+		})
+		if got.UncachedInput != 40 || got.Output != 10 {
+			t.Fatalf("flushed usage = %+v, want input=40 output=10", got)
+		}
+	})
+
+	t.Run("cancel inside multi-event frame stops subsequent content events", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			writeSSE(w, `{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"read_file","arguments":"{}"}}]}}]}`)
+			writeSSE(w, `[DONE]`)
+		}))
+		defer srv.Close()
+		c := &Client{Provider: Provider{Protocol: ProtocolOpenAIChat, BaseURL: srv.URL, APIKey: "k"}, HTTPClient: srv.Client()}
+		var sawArgs bool
+		var gotErr error
+		for ev, err := range c.Stream(ctx, Request{Model: "m", Messages: []Message{TextMessage("user", "hi")}}) {
+			if err != nil {
+				gotErr = err
+				break
+			}
+			if ev.Kind == EventToolCallStart {
+				cancel()
+			}
+			if ev.Kind == EventToolCallArgsDelta {
+				sawArgs = true
+			}
+		}
+		if sawArgs || !errors.Is(gotErr, context.Canceled) {
+			t.Fatalf("sawArgs=%v err=%v, want context.Canceled without post-cancel args", sawArgs, gotErr)
+		}
+	})
+}

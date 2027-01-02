@@ -133,12 +133,13 @@ type sseHandler interface {
 
 // sseUsageFlusher is optionally implemented by handlers so billed usage already
 // read into the SSE buffer is still emitted before idle timeouts or cancellation.
+// ObserveBufferedUsage returns false once a protocol terminal boundary is reached.
 type sseUsageFlusher interface {
-	ObserveBufferedUsage(event string, data []byte)
+	ObserveBufferedUsage(event string, data []byte) bool
 	FlushUsage(emit func(Event, error) bool) bool
 }
 
-func readSSEFrames(rc io.ReadCloser, stop <-chan struct{}, out chan<- sseFrame) {
+func readSSEFrames(rc io.ReadCloser, stop <-chan struct{}, out chan<- sseFrame, dropped *sseFrame) {
 	sc := bufio.NewScanner(rc)
 	sc.Buffer(make([]byte, 64*1024), 32*1024*1024)
 	var event string
@@ -148,6 +149,9 @@ func readSSEFrames(rc io.ReadCloser, stop <-chan struct{}, out chan<- sseFrame) 
 		case out <- f:
 			return true
 		case <-stop:
+			if dropped != nil && f.err == nil {
+				*dropped = f
+			}
 			return false
 		}
 	}
@@ -199,10 +203,11 @@ func streamSSE(ctx context.Context, resp *http.Response, cancel context.CancelFu
 		stop := make(chan struct{})
 		frames := make(chan sseFrame, 8)
 		readerDone := make(chan struct{})
+		var dropped sseFrame
 		go func() {
 			defer close(readerDone)
 			defer close(frames)
-			readSSEFrames(resp.Body, stop, frames)
+			readSSEFrames(resp.Body, stop, frames, &dropped)
 		}()
 		cleanup := sync.OnceFunc(func() {
 			close(stop)
@@ -222,12 +227,20 @@ func streamSSE(ctx context.Context, resp *http.Response, cancel context.CancelFu
 		snapshots := make(map[int]reasoningSnapshot)
 		afterOutput := false
 		terminated := false
+		flushing := false
 		emit := func(ev Event, err error) bool {
 			if err != nil {
 				terminated = true
 				ObserveStreamResult(ctx, err)
 				yield(Event{}, err)
 				return false
+			}
+			if !flushing && ev.Kind != EventUsage && ev.Kind != eventBufferedOutput {
+				if err := ctx.Err(); err != nil {
+					terminated = true
+					yield(Event{}, err)
+					return false
+				}
 			}
 			if ev.Kind == eventBufferedOutput || streamProgress(ev, snapshots) {
 				afterOutput = true
@@ -250,15 +263,28 @@ func streamSSE(ctx context.Context, resp *http.Response, cancel context.CancelFu
 			return yield(ev, nil)
 		}
 
-		flushBeforeAbort := func() bool {
+		flushBeforeAbort := func(extra ...sseFrame) bool {
 			cleanup()
 			if flusher, ok := handler.(sseUsageFlusher); ok {
-				for frame := range frames {
-					if frame.err == nil {
-						flusher.ObserveBufferedUsage(frame.event, frame.data)
+				cont := true
+				for _, frame := range extra {
+					if frame.err == nil && !flusher.ObserveBufferedUsage(frame.event, frame.data) {
+						cont = false
+						break
 					}
 				}
-				return flusher.FlushUsage(emit)
+				for frame := range frames {
+					if cont && frame.err == nil && !flusher.ObserveBufferedUsage(frame.event, frame.data) {
+						cont = false
+					}
+				}
+				if cont && (len(dropped.data) > 0 || dropped.event != "") {
+					flusher.ObserveBufferedUsage(dropped.event, dropped.data)
+				}
+				flushing = true
+				ok := flusher.FlushUsage(emit)
+				flushing = false
+				return ok
 			}
 			return true
 		}
@@ -283,7 +309,11 @@ func streamSSE(ctx context.Context, resp *http.Response, cancel context.CancelFu
 				return
 			case frame, ok := <-frames:
 				if err := ctx.Err(); err != nil {
-					if !flushBeforeAbort() {
+					var pending []sseFrame
+					if ok && frame.err == nil {
+						pending = append(pending, frame)
+					}
+					if !flushBeforeAbort(pending...) {
 						return
 					}
 					yield(Event{}, err)

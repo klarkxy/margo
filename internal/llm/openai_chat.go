@@ -370,17 +370,25 @@ func (h *openAIChatSSEHandler) FlushUsage(emit func(Event, error) bool) bool {
 	return emit(Event{Kind: EventUsage, Usage: &delta}, nil)
 }
 
-func (h *openAIChatSSEHandler) ObserveBufferedUsage(_ string, data []byte) {
+func (h *openAIChatSSEHandler) ObserveBufferedUsage(event string, data []byte) bool {
 	trimmed := bytes.TrimSpace(data)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("[DONE]")) {
-		return
+	if len(trimmed) == 0 {
+		return true
+	}
+	if bytes.Equal(trimmed, []byte("[DONE]")) {
+		return false
 	}
 	var env struct {
-		Usage *chatUsage `json:"usage"`
+		Error json.RawMessage `json:"error"`
+		Usage *chatUsage      `json:"usage"`
 	}
 	if json.Unmarshal(trimmed, &env) == nil {
 		h.recordUsage(env.Usage)
+		if event == "error" || (len(bytes.TrimSpace(env.Error)) > 0 && !bytes.Equal(bytes.TrimSpace(env.Error), []byte("null"))) {
+			return false
+		}
 	}
+	return event != "error"
 }
 
 func (h *openAIChatSSEHandler) emitUsage(u *chatUsage, emit func(Event, error) bool) bool {
@@ -417,8 +425,18 @@ func (h *openAIChatSSEHandler) HandleFrame(event string, data []byte, emit func(
 		return false
 	}
 
+	if bytes.Contains(trimmed, []byte(`"error"`)) {
+		var errProbe struct {
+			Error json.RawMessage `json:"error"`
+		}
+		if json.Unmarshal(trimmed, &errProbe) == nil {
+			if rawErr := bytes.TrimSpace(errProbe.Error); len(rawErr) > 0 && !bytes.Equal(rawErr, []byte("null")) {
+				return h.emitErrorFrame(string(trimmed), emit)
+			}
+		}
+	}
+
 	var chunk struct {
-		Error   json.RawMessage `json:"error"`
 		Choices []struct {
 			Index int `json:"index"`
 			Delta struct {
@@ -441,9 +459,6 @@ func (h *openAIChatSSEHandler) HandleFrame(event string, data []byte, emit func(
 	if err := json.Unmarshal(trimmed, &chunk); err != nil {
 		emit(Event{}, streamProtocolErrorf("decode openai chat stream event: %w", err))
 		return false
-	}
-	if rawErr := bytes.TrimSpace(chunk.Error); len(rawErr) > 0 && !bytes.Equal(rawErr, []byte("null")) {
-		return h.emitErrorFrame(string(trimmed), emit)
 	}
 
 	if !h.emitUsage(chunk.Usage, emit) {

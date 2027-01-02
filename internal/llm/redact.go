@@ -364,14 +364,14 @@ func finalizeSanitizedErrorText(s string) string {
 
 // decodeJSONErrorEnvelope decodes a JSON error object and extracts any nested
 // response.error / error maps plus a string-valued top-level "error" field.
-func decodeJSONErrorEnvelope(raw string) (top map[string]any, nested []map[string]any, topErrStr string, ok bool) {
+func decodeJSONErrorEnvelope(raw string) (top map[string]any, nested []map[string]any, hasErrObj bool, topErrStr string, ok bool) {
 	if !strings.HasPrefix(raw, "{") {
-		return nil, nil, "", false
+		return nil, nil, false, "", false
 	}
 	dec := json.NewDecoder(strings.NewReader(raw))
 	dec.UseNumber()
 	if err := dec.Decode(&top); err != nil || top == nil {
-		return nil, nil, "", false
+		return nil, nil, false, "", false
 	}
 	if respObj, isMap := top["response"].(map[string]any); isMap {
 		if errObj, isMap := respObj["error"].(map[string]any); isMap {
@@ -380,14 +380,15 @@ func decodeJSONErrorEnvelope(raw string) (top map[string]any, nested []map[strin
 	}
 	if errObj, isMap := top["error"].(map[string]any); isMap {
 		nested = append(nested, errObj)
+		hasErrObj = true
 	} else if s, isStr := top["error"].(string); isStr {
 		topErrStr = strings.TrimSpace(s)
 	}
-	return top, nested, topErrStr, true
+	return top, nested, hasErrObj, topErrStr, true
 }
 
 func extractJSONErrorSummary(raw string) (string, bool) {
-	top, nested, topErrStr, ok := decodeJSONErrorEnvelope(raw)
+	top, nested, hasErrObj, topErrStr, ok := decodeJSONErrorEnvelope(raw)
 	if !ok {
 		return "", false
 	}
@@ -400,7 +401,7 @@ func extractJSONErrorSummary(raw string) (string, bool) {
 			break
 		}
 	}
-	if errType == "" && errCode == "" && errMsg == "" && len(nested) == 0 {
+	if errType == "" && errCode == "" && errMsg == "" && !hasErrObj {
 		errMsg = topErrStr
 		errType = stringField(top, "type")
 		errCode = codeField(top, "code")

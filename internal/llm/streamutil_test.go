@@ -129,7 +129,7 @@ func TestSSEMultilineAndFinalUnterminatedEvent(t *testing.T) {
 	stop := make(chan struct{})
 	go func() {
 		defer close(frames)
-		readSSEFrames(io.NopCloser(strings.NewReader(input)), stop, frames)
+		readSSEFrames(io.NopCloser(strings.NewReader(input)), stop, frames, nil)
 	}()
 	var got []frame
 	for f := range frames {

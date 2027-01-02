@@ -893,22 +893,32 @@ func (h *responsesSSEHandler) emitUsageOnce(usage *responsesWireUsage, emit func
 	return emit(Event{Kind: EventUsage, Usage: &u}, nil)
 }
 
-func (h *responsesSSEHandler) ObserveBufferedUsage(_ string, data []byte) {
-	if h.usageEmitted || h.pendingUsage != nil {
-		return
+func (h *responsesSSEHandler) ObserveBufferedUsage(event string, data []byte) bool {
+	if h.usageEmitted {
+		return false
 	}
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("[DONE]")) {
-		return
+		return true
 	}
 	var ev struct {
+		Type     string `json:"type"`
 		Response struct {
 			Usage *responsesWireUsage `json:"usage"`
 		} `json:"response"`
 		Usage *responsesWireUsage `json:"usage"`
+		Error json.RawMessage     `json:"error"`
 	}
 	if json.Unmarshal(trimmed, &ev) != nil {
-		return
+		return event != "error"
+	}
+	hasTopErr := len(bytes.TrimSpace(ev.Error)) > 0 && !bytes.Equal(bytes.TrimSpace(ev.Error), []byte("null"))
+	isTerminal := event == "error" || hasTopErr ||
+		ev.Type == "response.completed" || ev.Type == "response.incomplete" ||
+		ev.Type == "response.failed" || ev.Type == "error" ||
+		ev.Type == "response.cancelled" || ev.Type == "response.canceled"
+	if !isTerminal {
+		return true
 	}
 	usage := ev.Response.Usage
 	if usage == nil {
@@ -918,6 +928,7 @@ func (h *responsesSSEHandler) ObserveBufferedUsage(_ string, data []byte) {
 		u := normalizeResponsesUsage(usage)
 		h.pendingUsage = &u
 	}
+	return false
 }
 
 func (h *responsesSSEHandler) FlushUsage(emit func(Event, error) bool) bool {
@@ -1028,7 +1039,7 @@ func (h *responsesSSEHandler) HandleFrame(event string, data []byte, emit func(E
 		raw := string(trimmed)
 		summary := SanitizeErrorBodyWithSecrets(raw, h.apiKey)
 		if summary == "" {
-			summary = cmp.Or(errType, ev.Type, "error")
+			summary = SanitizeErrorTextWithSecrets(cmp.Or(errType, ev.Type, "error"), h.apiKey)
 		}
 		emit(Event{}, newStreamError("openai responses stream error", errType, errCode, summary, h.apiKey, raw))
 		return false

@@ -143,21 +143,30 @@ func (b *flexBool) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-type flexNestedLimits struct {
-	ContextWindow flexPositiveInt
-	MaxOutput     flexPositiveInt
+type flexTopProvider struct {
+	ContextLength       flexPositiveInt `json:"context_length"`
+	MaxCompletionTokens flexPositiveInt `json:"max_completion_tokens"`
 }
 
-func (l *flexNestedLimits) UnmarshalJSON(data []byte) error {
-	var obj struct {
-		Context             flexPositiveInt `json:"context"`
-		Output              flexPositiveInt `json:"output"`
-		ContextLength       flexPositiveInt `json:"context_length"`
-		MaxCompletionTokens flexPositiveInt `json:"max_completion_tokens"`
+func (tp *flexTopProvider) UnmarshalJSON(data []byte) error {
+	type alias flexTopProvider
+	var v alias
+	if json.Unmarshal(data, &v) == nil {
+		*tp = flexTopProvider(v)
 	}
-	if json.Unmarshal(data, &obj) == nil {
-		l.ContextWindow = flexPositiveInt(firstPositive(int(obj.Context), int(obj.ContextLength)))
-		l.MaxOutput = flexPositiveInt(firstPositive(int(obj.Output), int(obj.MaxCompletionTokens)))
+	return nil
+}
+
+type flexLimit struct {
+	Context flexPositiveInt `json:"context"`
+	Output  flexPositiveInt `json:"output"`
+}
+
+func (l *flexLimit) UnmarshalJSON(data []byte) error {
+	type alias flexLimit
+	var v alias
+	if json.Unmarshal(data, &v) == nil {
+		*l = flexLimit(v)
 	}
 	return nil
 }
@@ -172,32 +181,32 @@ func firstPositive(vals ...int) int {
 }
 
 type rawProviderModel struct {
-	ID               string           `json:"id"`
-	ContextWindow    int              `json:"context_window"`
-	ContextLength    int              `json:"context_length"`
-	MaxContextLength int              `json:"max_context_length"`
-	InputTokenLimit  int              `json:"input_token_limit"`
-	MaxInputTokens   int              `json:"max_input_tokens"`
-	MaxModelLen      int              `json:"max_model_len"`
-	MaxOutput        flexPositiveInt  `json:"max_output,omitempty"`
-	MaxOutputTokens  flexPositiveInt  `json:"max_output_tokens,omitempty"`
-	OutputTokenLimit flexPositiveInt  `json:"output_token_limit,omitempty"`
-	TopProvider      flexNestedLimits `json:"top_provider,omitempty"`
-	Limit            flexNestedLimits `json:"limit,omitempty"`
-	Reasoning        flexBool         `json:"reasoning,omitempty"`
-	ToolCall         *bool            `json:"tool_call,omitempty"`
-	StructuredOutput flexBool         `json:"structured_output,omitempty"`
+	ID               string          `json:"id"`
+	ContextWindow    int             `json:"context_window"`
+	ContextLength    int             `json:"context_length"`
+	MaxContextLength int             `json:"max_context_length"`
+	InputTokenLimit  int             `json:"input_token_limit"`
+	MaxInputTokens   int             `json:"max_input_tokens"`
+	MaxModelLen      int             `json:"max_model_len"`
+	MaxOutput        flexPositiveInt `json:"max_output,omitempty"`
+	MaxOutputTokens  flexPositiveInt `json:"max_output_tokens,omitempty"`
+	OutputTokenLimit flexPositiveInt `json:"output_token_limit,omitempty"`
+	TopProvider      flexTopProvider `json:"top_provider,omitempty"`
+	Limit            flexLimit       `json:"limit,omitempty"`
+	Reasoning        flexBool        `json:"reasoning,omitempty"`
+	ToolCall         *bool           `json:"tool_call,omitempty"`
+	StructuredOutput flexBool        `json:"structured_output,omitempty"`
 }
 
 func (m rawProviderModel) toProviderModel() ProviderModel {
 	cw := firstPositive(
 		m.ContextWindow, m.ContextLength, m.MaxContextLength,
 		m.InputTokenLimit, m.MaxInputTokens, m.MaxModelLen,
-		int(m.TopProvider.ContextWindow), int(m.Limit.ContextWindow),
+		int(m.TopProvider.ContextLength), int(m.Limit.Context),
 	)
 	maxOut := firstPositive(
 		int(m.MaxOutput), int(m.MaxOutputTokens), int(m.OutputTokenLimit),
-		int(m.TopProvider.MaxOutput), int(m.Limit.MaxOutput),
+		int(m.TopProvider.MaxCompletionTokens), int(m.Limit.Output),
 	)
 	toolCall := cloneBoolPtr(m.ToolCall)
 	toolCallSource := ""

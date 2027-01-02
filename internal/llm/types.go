@@ -276,63 +276,65 @@ func isQuotaExhaustedBody(body string) bool {
 	if trimmed == "" {
 		return false
 	}
-	if top, nestedObjs, topErrStr, ok := decodeJSONErrorEnvelope(trimmed); ok {
-		var errMsgs []string
-		if topErrStr != "" {
-			errMsgs = append(errMsgs, topErrStr)
-		}
+	if json.Valid([]byte(trimmed)) {
+		if top, nestedObjs, _, topErrStr, ok := decodeJSONErrorEnvelope(trimmed); ok {
+			var errMsgs []string
+			if topErrStr != "" {
+				errMsgs = append(errMsgs, topErrStr)
+			}
 
-		// Precedence 1: definitive request-specific error codes on the nested
-		// error object(s) never map to quota exhaustion.
-		nestedInvalidReq := false
-		for _, obj := range nestedObjs {
-			typ, code := stringField(obj, "type"), codeField(obj, "code")
-			if isDefinitiveRequestErrorToken(typ) || isDefinitiveRequestErrorToken(code) {
-				return false
-			}
-			if isInvalidRequestToken(typ) || isInvalidRequestToken(code) {
-				nestedInvalidReq = true
-			}
-		}
-
-		// Precedence 2: structured quota codes across response.error, error,
-		// and top-level envelope (checked before outer-envelope request tokens
-		// so an outer bad_request cannot mask a nested insufficient_quota).
-		for _, obj := range nestedObjs {
-			if quotaCode(stringField(obj, "type"), codeField(obj, "code"), trimmed) {
-				return true
-			}
-		}
-		if quotaCode(stringField(top, "type"), codeField(top, "code"), trimmed) {
-			return true
-		}
-		if nestedInvalidReq {
-			return false
-		}
-		if len(nestedObjs) == 0 {
-			topType, topCode := stringField(top, "type"), codeField(top, "code")
-			if isDefinitiveRequestErrorToken(topType) || isDefinitiveRequestErrorToken(topCode) ||
-				isInvalidRequestToken(topType) || isInvalidRequestToken(topCode) {
-				return false
-			}
-		}
-
-		// Precedence 3: explicit exhaustion wording inside structured error
-		// description fields only (never fall through to scan echoed request
-		// or prompt payloads in valid JSON objects).
-		for _, obj := range append(nestedObjs, top) {
-			for _, field := range []string{"message", "detail", "reason", "description"} {
-				if msg := stringField(obj, field); msg != "" {
-					errMsgs = append(errMsgs, msg)
+			// Precedence 1: definitive request-specific error codes on the nested
+			// error object(s) never map to quota exhaustion.
+			nestedInvalidReq := false
+			for _, obj := range nestedObjs {
+				typ, code := stringField(obj, "type"), codeField(obj, "code")
+				if isDefinitiveRequestErrorToken(typ) || isDefinitiveRequestErrorToken(code) {
+					return false
+				}
+				if isInvalidRequestToken(typ) || isInvalidRequestToken(code) {
+					nestedInvalidReq = true
 				}
 			}
-		}
-		for _, msg := range errMsgs {
-			if hasExplicitExhaustionPhrase(msg, trimmed) {
+
+			// Precedence 2: structured quota codes across response.error, error,
+			// and top-level envelope (checked before outer-envelope request tokens
+			// so an outer bad_request cannot mask a nested insufficient_quota).
+			for _, obj := range nestedObjs {
+				if quotaCode(stringField(obj, "type"), codeField(obj, "code"), trimmed) {
+					return true
+				}
+			}
+			if quotaCode(stringField(top, "type"), codeField(top, "code"), trimmed) {
 				return true
 			}
+			if nestedInvalidReq {
+				return false
+			}
+			if len(nestedObjs) == 0 {
+				topType, topCode := stringField(top, "type"), codeField(top, "code")
+				if isDefinitiveRequestErrorToken(topType) || isDefinitiveRequestErrorToken(topCode) ||
+					isInvalidRequestToken(topType) || isInvalidRequestToken(topCode) {
+					return false
+				}
+			}
+
+			// Precedence 3: explicit exhaustion wording inside structured error
+			// description fields only (never fall through to scan echoed request
+			// or prompt payloads in valid JSON objects).
+			for _, obj := range append(nestedObjs, top) {
+				for _, field := range []string{"message", "detail", "reason", "description"} {
+					if msg := stringField(obj, field); msg != "" {
+						errMsgs = append(errMsgs, msg)
+					}
+				}
+			}
+			for _, msg := range errMsgs {
+				if hasExplicitExhaustionPhrase(msg, trimmed) {
+					return true
+				}
+			}
+			return false
 		}
-		return false
 	}
 	if isUsageLimitSummary(trimmed) && !shortUsageRate.MatchString(trimmed) {
 		return true

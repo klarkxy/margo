@@ -504,13 +504,14 @@ func (h *anthropicSSEHandler) FlushUsage(emit func(Event, error) bool) bool {
 	return emit(Event{Kind: EventUsage, Usage: &delta}, nil)
 }
 
-func (h *anthropicSSEHandler) ObserveBufferedUsage(event string, data []byte) {
+func (h *anthropicSSEHandler) ObserveBufferedUsage(event string, data []byte) bool {
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("[DONE]")) {
-		return
+		return true
 	}
 	var ev struct {
-		Type    string `json:"type"`
+		Type    string          `json:"type"`
+		Delta   json.RawMessage `json:"delta"`
 		Message *struct {
 			Usage *anthropicUsage `json:"usage"`
 		} `json:"message"`
@@ -518,22 +519,33 @@ func (h *anthropicSSEHandler) ObserveBufferedUsage(event string, data []byte) {
 		Error json.RawMessage `json:"error"`
 	}
 	if json.Unmarshal(trimmed, &ev) != nil {
-		return
+		return event != "error"
 	}
 	isErr := (len(bytes.TrimSpace(ev.Error)) > 0 && !bytes.Equal(bytes.TrimSpace(ev.Error), []byte("null"))) || event == "error" || ev.Type == "error"
-	if ev.Type != "message_start" && ev.Type != "message_delta" && !isErr {
-		return
+	if ev.Type == "message_start" || ev.Type == "message_delta" || isErr {
+		u := ev.Usage
+		if ev.Message != nil && ev.Message.Usage != nil {
+			nested := ev.Message.Usage
+			u.InputTokens = max(u.InputTokens, nested.InputTokens)
+			u.CacheReadInputTokens = max(u.CacheReadInputTokens, nested.CacheReadInputTokens)
+			u.CacheCreationInputTokens = max(u.CacheCreationInputTokens, nested.CacheCreationInputTokens)
+			u.OutputTokens = max(u.OutputTokens, nested.OutputTokens)
+			u.OutputTokensDetails.ThinkingTokens = max(u.OutputTokensDetails.ThinkingTokens, nested.OutputTokensDetails.ThinkingTokens)
+		}
+		h.recordUsage(u)
 	}
-	u := ev.Usage
-	if ev.Message != nil && ev.Message.Usage != nil {
-		nested := ev.Message.Usage
-		u.InputTokens = max(u.InputTokens, nested.InputTokens)
-		u.CacheReadInputTokens = max(u.CacheReadInputTokens, nested.CacheReadInputTokens)
-		u.CacheCreationInputTokens = max(u.CacheCreationInputTokens, nested.CacheCreationInputTokens)
-		u.OutputTokens = max(u.OutputTokens, nested.OutputTokens)
-		u.OutputTokensDetails.ThinkingTokens = max(u.OutputTokensDetails.ThinkingTokens, nested.OutputTokensDetails.ThinkingTokens)
+	if isErr || ev.Type == "message_stop" {
+		return false
 	}
-	h.recordUsage(u)
+	if ev.Type == "message_delta" && len(ev.Delta) > 0 && !h.hasOpenTool() {
+		var delta struct {
+			StopReason string `json:"stop_reason"`
+		}
+		if json.Unmarshal(ev.Delta, &delta) == nil && delta.StopReason != "" {
+			return false
+		}
+	}
+	return true
 }
 
 func (h *anthropicSSEHandler) emitUsage(u anthropicUsage, emit func(Event, error) bool) bool {
@@ -607,13 +619,14 @@ func (h *anthropicSSEHandler) HandleFrame(event string, data []byte, emit func(E
 			return false
 		}
 		var block struct {
-			Type      string `json:"type"`
-			ID        string `json:"id"`
-			Name      string `json:"name"`
-			Text      string `json:"text"`
-			Data      string `json:"data"`
-			Thinking  string `json:"thinking"`
-			Signature string `json:"signature"`
+			Type      string          `json:"type"`
+			ID        string          `json:"id"`
+			Name      string          `json:"name"`
+			Input     json.RawMessage `json:"input"`
+			Text      string          `json:"text"`
+			Data      string          `json:"data"`
+			Thinking  string          `json:"thinking"`
+			Signature string          `json:"signature"`
 		}
 		if err := json.Unmarshal(ev.ContentBlock, &block); err != nil {
 			emit(Event{}, streamProtocolErrorf("decode anthropic content block: %w", err))
@@ -638,13 +651,34 @@ func (h *anthropicSSEHandler) HandleFrame(event string, data []byte, emit func(E
 		switch block.Type {
 		case "thinking":
 			st := &anthropicThinkingState{}
+			h.thinkingBlocks[ev.Index] = st
 			if block.Thinking != "" {
 				st.text.WriteString(block.Thinking)
+				if !emit(Event{
+					Kind: EventReasoningDelta,
+					Text: block.Thinking,
+					Reasoning: &ReasoningBlock{
+						Index:     ev.Index,
+						Protocol:  ProtocolAnthropic,
+						TextDelta: block.Thinking,
+					},
+				}, nil) {
+					return false
+				}
 			}
 			if block.Signature != "" {
 				st.signature.WriteString(block.Signature)
+				if !emit(Event{
+					Kind: EventReasoningDelta,
+					Reasoning: &ReasoningBlock{
+						Index:          ev.Index,
+						Protocol:       ProtocolAnthropic,
+						SignatureDelta: block.Signature,
+					},
+				}, nil) {
+					return false
+				}
 			}
-			h.thinkingBlocks[ev.Index] = st
 		case "tool_use":
 			if block.ID == "" {
 				emit(Event{}, streamProtocolErrorf("anthropic: tool_use block missing id"))
@@ -656,15 +690,29 @@ func (h *anthropicSSEHandler) HandleFrame(event string, data []byte, emit func(E
 			}
 			h.sawToolUse = true
 			h.seenToolIDs[block.ID] = true
-			h.openToolArgs[ev.Index] = &strings.Builder{}
-			return emit(Event{
+			buf := &strings.Builder{}
+			h.openToolArgs[ev.Index] = buf
+			if !emit(Event{
 				Kind: EventToolCallStart,
 				ToolCall: &ToolCallDelta{
 					Index: ev.Index,
 					ID:    block.ID,
 					Name:  block.Name,
 				},
-			}, nil)
+			}, nil) {
+				return false
+			}
+			if trimmedInput := bytes.TrimSpace(block.Input); len(trimmedInput) > 0 && !bytes.Equal(trimmedInput, []byte("{}")) && !bytes.Equal(trimmedInput, []byte("null")) {
+				rawArgs := string(trimmedInput)
+				buf.WriteString(rawArgs)
+				return emit(Event{
+					Kind: EventToolCallArgsDelta,
+					ToolCall: &ToolCallDelta{
+						Index: ev.Index,
+						Args:  rawArgs,
+					},
+				}, nil)
+			}
 		case "text":
 			if block.Text != "" {
 				return emit(Event{Kind: EventTextDelta, Text: block.Text}, nil)
