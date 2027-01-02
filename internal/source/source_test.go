@@ -1308,7 +1308,7 @@ func TestExcludeFilesChecksBothOldAndNewPaths(t *testing.T) {
 func TestReadmeFallbackAndTargetOnly(t *testing.T) {
 	store.IsolateUserDirsForTest(t)
 	dir := initRepo(t)
-	writeFile(t, dir, "README.md", "\uFEFF \n")
+	writeFile(t, dir, "README.md", " \t\uFEFF \n")
 	writeFile(t, dir, "README", "binary\x00text")
 	writeFile(t, dir, "README.rst", "\xff")
 	writeFile(t, dir, "README.txt", strings.Repeat("x", MaxRuleFileBytes+1))

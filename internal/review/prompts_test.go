@@ -761,6 +761,9 @@ func TestSystemPromptPrecisionGuardrailsAndPrefixInvariance(t *testing.T) {
 }
 
 func TestReadmeOverview(t *testing.T) {
+	if renderReadme("purpose", 0) != "" || renderReadme("  \uFEFF  ", 100) != "" {
+		t.Fatal("empty budget or blank README should omit the entire overview")
+	}
 	in := testInput()
 	original := BuildCommon(in, "en")
 	in.Readme = "  \n"

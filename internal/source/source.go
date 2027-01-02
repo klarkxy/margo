@@ -1276,6 +1276,11 @@ func generatedAttrsViaWorktree(ctx context.Context, dir, sourceRev string, files
 	return checkGeneratedAttrs(ctx, path, "", files)
 }
 
+// TrimReadme removes surrounding whitespace and a leading byte order mark.
+func TrimReadme(body string) string {
+	return strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(body), "\uFEFF"))
+}
+
 func loadRepositoryContext(ctx context.Context, dir, base string, includeRules bool) ([]RuleFile, string, error) {
 	if base == "" || base == emptyTree {
 		return nil, "", nil
@@ -1330,7 +1335,7 @@ func loadRepositoryContext(ctx context.Context, dir, base string, includeRules b
 			rules = append(rules, file)
 			continue
 		}
-		body := strings.TrimSpace(strings.TrimPrefix(file.Content, "\uFEFF"))
+		body := TrimReadme(file.Content)
 		if rank < best && body != "" && utf8.ValidString(file.Content) && !strings.ContainsRune(file.Content, 0) {
 			best, readme = rank, file.Content
 		}
