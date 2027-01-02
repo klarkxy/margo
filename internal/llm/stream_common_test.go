@@ -12,10 +12,7 @@ import (
 	"sync"
 	"testing"
 	"testing/iotest"
-	"testing/synctest"
 	"time"
-
-	"charm.land/fantasy"
 )
 
 func captureWireRequest(t *testing.T, protocol string, req Request) map[string]any {
@@ -58,7 +55,7 @@ func captureClientWireRequest(t *testing.T, c *Client, req Request) map[string]a
 	return body
 }
 
-func TestFantasyBaseURLNormalization(t *testing.T) {
+func TestProtocolEndpointURLNormalization(t *testing.T) {
 	cases := []struct {
 		name     string
 		raw      string
@@ -66,43 +63,43 @@ func TestFantasyBaseURLNormalization(t *testing.T) {
 		want     string
 		wantErr  bool
 	}{
-		{"openai bare", "https://api.openai.com", ProtocolOpenAIChat, "https://api.openai.com/v1/", false},
-		{"openai trailing slash", "https://api.openai.com/", ProtocolOpenAIChat, "https://api.openai.com/v1/", false},
-		{"openai with v1", "https://api.openai.com/v1", ProtocolOpenAIChat, "https://api.openai.com/v1/", false},
-		{"openai with v1 slash", "https://api.openai.com/v1/", ProtocolOpenAIChat, "https://api.openai.com/v1/", false},
-		{"openai custom prefix", "https://proxy.example/gateway/openai", ProtocolOpenAIChat, "https://proxy.example/gateway/openai/v1/", false},
-		{"openai custom prefix with v1", "https://proxy.example/gateway/openai/v1/", ProtocolOpenAIChat, "https://proxy.example/gateway/openai/v1/", false},
-		{"openai encoded slash prefix", "https://proxy.example/tenant/a%2Fb/v1", ProtocolOpenAIChat, "https://proxy.example/tenant/a%2Fb/v1/", false},
-		{"responses custom prefix", "https://proxy.example/custom/v1", ProtocolOpenAIResponses, "https://proxy.example/custom/v1/", false},
-		{"responses bare", "https://api.openai.com", ProtocolOpenAIResponses, "https://api.openai.com/v1/", false},
-		{"anthropic bare", "https://api.anthropic.com", ProtocolAnthropic, "https://api.anthropic.com/", false},
-		{"anthropic trailing slash", "https://api.anthropic.com/", ProtocolAnthropic, "https://api.anthropic.com/", false},
-		{"anthropic with v1", "https://api.anthropic.com/v1", ProtocolAnthropic, "https://api.anthropic.com/", false},
-		{"anthropic with v1 slash", "https://api.anthropic.com/v1/", ProtocolAnthropic, "https://api.anthropic.com/", false},
-		{"anthropic custom prefix", "https://proxy.example/gateway/claude", ProtocolAnthropic, "https://proxy.example/gateway/claude/", false},
-		{"anthropic custom prefix with v1", "https://proxy.example/gateway/claude/v1/", ProtocolAnthropic, "https://proxy.example/gateway/claude/", false},
-		{"anthropic encoded slash prefix", "https://proxy.example/tenant/a%2Fb/v1", ProtocolAnthropic, "https://proxy.example/tenant/a%2Fb/", false},
-		{"loopback http", "http://127.0.0.1:3425/v1", ProtocolAnthropic, "http://127.0.0.1:3425/", false},
+		{"openai bare", "https://api.openai.com", ProtocolOpenAIChat, "https://api.openai.com/v1/chat/completions", false},
+		{"openai trailing slash", "https://api.openai.com/", ProtocolOpenAIChat, "https://api.openai.com/v1/chat/completions", false},
+		{"openai with v1", "https://api.openai.com/v1", ProtocolOpenAIChat, "https://api.openai.com/v1/chat/completions", false},
+		{"openai with v1 slash", "https://api.openai.com/v1/", ProtocolOpenAIChat, "https://api.openai.com/v1/chat/completions", false},
+		{"openai custom prefix", "https://proxy.example/gateway/openai", ProtocolOpenAIChat, "https://proxy.example/gateway/openai/v1/chat/completions", false},
+		{"openai custom prefix with v1", "https://proxy.example/gateway/openai/v1/", ProtocolOpenAIChat, "https://proxy.example/gateway/openai/v1/chat/completions", false},
+		{"openai encoded slash prefix", "https://proxy.example/tenant/a%2Fb/v1", ProtocolOpenAIChat, "https://proxy.example/tenant/a%2Fb/v1/chat/completions", false},
+		{"responses custom prefix", "https://proxy.example/custom/v1", ProtocolOpenAIResponses, "https://proxy.example/custom/v1/responses", false},
+		{"responses bare", "https://api.openai.com", ProtocolOpenAIResponses, "https://api.openai.com/v1/responses", false},
+		{"anthropic bare", "https://api.anthropic.com", ProtocolAnthropic, "https://api.anthropic.com/v1/messages", false},
+		{"anthropic trailing slash", "https://api.anthropic.com/", ProtocolAnthropic, "https://api.anthropic.com/v1/messages", false},
+		{"anthropic with v1", "https://api.anthropic.com/v1", ProtocolAnthropic, "https://api.anthropic.com/v1/messages", false},
+		{"anthropic with v1 slash", "https://api.anthropic.com/v1/", ProtocolAnthropic, "https://api.anthropic.com/v1/messages", false},
+		{"anthropic custom prefix", "https://proxy.example/gateway/claude", ProtocolAnthropic, "https://proxy.example/gateway/claude/v1/messages", false},
+		{"anthropic custom prefix with v1", "https://proxy.example/gateway/claude/v1/", ProtocolAnthropic, "https://proxy.example/gateway/claude/v1/messages", false},
+		{"anthropic encoded slash prefix", "https://proxy.example/tenant/a%2Fb/v1", ProtocolAnthropic, "https://proxy.example/tenant/a%2Fb/v1/messages", false},
+		{"loopback http", "http://127.0.0.1:3425/v1", ProtocolAnthropic, "http://127.0.0.1:3425/v1/messages", false},
 		{"non-loopback http rejected", "http://api.example.com/v1", ProtocolOpenAIChat, "", true},
 		{"unknown protocol", "https://api.example.com", "unknown", "", true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := fantasyBaseURL(tc.raw, tc.protocol)
+			got, err := protocolEndpointURL(tc.raw, tc.protocol)
 			if tc.wantErr {
 				if err == nil {
-					t.Fatalf("fantasyBaseURL(%q, %q) = %q, want error", tc.raw, tc.protocol, got)
+					t.Fatalf("protocolEndpointURL(%q, %q) = %q, want error", tc.raw, tc.protocol, got)
 				}
 				return
 			}
 			if err != nil || got != tc.want {
-				t.Fatalf("fantasyBaseURL(%q, %q) = (%q, %v), want (%q, nil)", tc.raw, tc.protocol, got, err, tc.want)
+				t.Fatalf("protocolEndpointURL(%q, %q) = (%q, %v), want (%q, nil)", tc.raw, tc.protocol, got, err, tc.want)
 			}
 		})
 	}
 }
 
-func TestFantasyBaseURLPreservesEncodedSlashOnWire(t *testing.T) {
+func TestProtocolEndpointURLPreservesEncodedSlashOnWire(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		protocol string
@@ -116,6 +113,13 @@ func TestFantasyBaseURLPreservesEncodedSlashOnWire(t *testing.T) {
 			rawBase:  "https://proxy.invalid/tenant/a%2Fb/v1",
 			wantPath: "/tenant/a%2Fb/v1/chat/completions",
 			doneSSE:  "data: [DONE]\n\n",
+		},
+		{
+			name:     "openai responses",
+			protocol: ProtocolOpenAIResponses,
+			rawBase:  "https://proxy.invalid/tenant/a%2Fb/v1",
+			wantPath: "/tenant/a%2Fb/v1/responses",
+			doneSSE:  "data: {\"type\":\"response.completed\",\"response\":{}}\n\n",
 		},
 		{
 			name:     "anthropic",
@@ -147,29 +151,17 @@ func TestFantasyBaseURLPreservesEncodedSlashOnWire(t *testing.T) {
 	}
 }
 
-func TestToFantasyToolsNormalizesRequired(t *testing.T) {
-	tools, err := toFantasyTools([]ToolDef{{
+func TestValidateToolSchemasRejectsInvalidSchemas(t *testing.T) {
+	if err := validateToolSchemas([]ToolDef{{
 		Name:        "read_file",
 		Description: "Read a file",
 		Schema:      json.RawMessage(`{"type":"object","required":["path","start_line"],"properties":{"path":{"type":"string"},"start_line":{"type":"integer"}}}`),
-	}})
-	if err != nil {
-		t.Fatalf("toFantasyTools: %v", err)
-	}
-	if len(tools) != 1 {
-		t.Fatalf("len(tools) = %d, want 1", len(tools))
-	}
-	ft, ok := tools[0].(fantasy.FunctionTool)
-	if !ok {
-		t.Fatalf("tool type = %T, want fantasy.FunctionTool", tools[0])
-	}
-	req, ok := ft.InputSchema["required"].([]string)
-	if !ok || !reflect.DeepEqual(req, []string{"path", "start_line"}) {
-		t.Fatalf("required = %#v (%T), want []string{\"path\", \"start_line\"}", ft.InputSchema["required"], ft.InputSchema["required"])
+	}}); err != nil {
+		t.Fatalf("validateToolSchemas: %v", err)
 	}
 
 	t.Run("rejects malformed or non-object tool schemas as RequestError", func(t *testing.T) {
-		for _, proto := range []string{ProtocolOpenAIChat, ProtocolAnthropic} {
+		for _, proto := range allProtocols {
 			for _, bad := range []string{`{"type":`, `null`, `["not-an-object"]`} {
 				called := false
 				c := &Client{
@@ -199,7 +191,7 @@ func TestToFantasyToolsNormalizesRequired(t *testing.T) {
 	})
 }
 
-func TestFantasyHTTPClientIsolatesConcurrentHeadersAndEnv(t *testing.T) {
+func TestSendStreamRequestIsolatesConcurrentHeadersAndEnv(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "ambient-openai-key")
 	t.Setenv("ANTHROPIC_API_KEY", "ambient-anthropic-key")
 
@@ -231,43 +223,27 @@ func TestFantasyHTTPClientIsolatesConcurrentHeadersAndEnv(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Go(func() {
-			_, _, doerA, stateA, err := clientA.prepareFantasyCall(t.Context(), ProtocolOpenAIChat, "sess-a", time.Second, nil)
-			if err != nil {
-				t.Errorf("prepare A: %v", err)
-				return
-			}
-			defer stateA.abort()
-			reqA, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, srvA.URL+"/v1/chat/completions", nil)
-			reqA.Header.Set("Openai-Organization", "ambient-org")
-			reqA.Header.Set("Authorization", "Bearer ambient-openai-key")
-			respA, err := doerA.Do(reqA)
+			respA, cancelA, _, err := clientA.sendStreamRequest(t.Context(), ProtocolOpenAIChat, srvA.URL+"/v1/chat/completions", "sess-a", []byte(`{}`), time.Second, nil)
 			if err != nil {
 				t.Errorf("do A: %v", err)
 				return
 			}
+			cancelA()
 			respA.Body.Close()
 
-			_, _, doerB, stateB, err := clientB.prepareFantasyCall(t.Context(), ProtocolAnthropic, "sess-b", time.Second, nil)
-			if err != nil {
-				t.Errorf("prepare B: %v", err)
-				return
-			}
-			defer stateB.abort()
-			reqB, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, srvB.URL+"/v1/messages", nil)
-			reqB.Header.Set("X-Api-Key", fantasyAPIKeySentinel)
-			reqB.Header.Set("Authorization", "Bearer ambient-anthropic-key")
-			respB, err := doerB.Do(reqB)
+			respB, cancelB, _, err := clientB.sendStreamRequest(t.Context(), ProtocolAnthropic, srvB.URL+"/v1/messages", "sess-b", []byte(`{}`), time.Second, nil)
 			if err != nil {
 				t.Errorf("do B: %v", err)
 				return
 			}
+			cancelB()
 			respB.Body.Close()
 		})
 	}
 	wg.Wait()
 }
 
-func TestFantasyStreamIsolatesAmbientSDKEnv(t *testing.T) {
+func TestStreamIsolatesAmbientEnvHeaders(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "env-openai-key")
 	t.Setenv("OPENAI_ORG_ID", "env-org")
 	t.Setenv("OPENAI_PROJECT_ID", "env-proj")
@@ -355,36 +331,9 @@ func TestFantasyStreamIsolatesAmbientSDKEnv(t *testing.T) {
 	})
 }
 
-func TestSSEFramePipePropagatesErrorsAndDrainsOnClose(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		r, w := io.Pipe()
-		defer w.Close()
-		sentinel := streamProtocolErrorf("boom")
-		pipe := newSSEFramePipe(r, func(event string, data []byte, emit func(string, []byte) error) error {
-			if string(data) == "bad" {
-				return sentinel
-			}
-			return emit(event, data)
-		})
-		go func() {
-			_, _ = io.WriteString(w, "data: ok\n\ndata: bad\n\n")
-		}()
-		buf, err := io.ReadAll(pipe)
-		if !errors.Is(err, sentinel) {
-			t.Fatalf("ReadAll err = %v, want %v", err, sentinel)
-		}
-		if !strings.Contains(string(buf), "data: ok\n\n") {
-			t.Fatalf("missing ok frame before error: %q", string(buf))
-		}
-		if err := pipe.Close(); err != nil {
-			t.Fatalf("Close: %v", err)
-		}
-	})
-}
-
-func TestSSEFramePipeMidFrameReadErrorPrecedesFinalFlush(t *testing.T) {
+func TestMidFrameReadErrorPrecedesFinalFlush(t *testing.T) {
 	// A socket drop mid-frame leaves partial JSON in the scanner buffer.
-	// newSSEFramePipe must propagate the read error instead of flushing the
+	// readSSEFrames must propagate the read error instead of flushing the
 	// truncated JSON into the protocol validator as a non-retryable syntax error.
 	partial := io.MultiReader(
 		strings.NewReader(`data: {"type":"content_block_delta","delta":{"text":"hel`),
@@ -411,86 +360,22 @@ func TestSSEFramePipeMidFrameReadErrorPrecedesFinalFlush(t *testing.T) {
 	}
 }
 
-func TestMapFantasyStreamErrorPreservesTypedErrors(t *testing.T) {
+func TestMapStreamReadErrorPreservesTypedErrors(t *testing.T) {
 	httpErr := &HTTPError{StatusCode: 429, RetryAfter: 5 * time.Second}
-	if got := mapFantasyStreamError(t.Context(), "openai chat", &fantasy.ProviderError{Cause: httpErr}); got != httpErr {
+	if got := mapStreamReadError(t.Context(), httpErr); got != httpErr {
 		t.Fatalf("got %v, want %v", got, httpErr)
 	}
 	idleErr := &StreamIdleError{Idle: time.Second, BeforeHeaders: true}
-	if got := mapFantasyStreamError(t.Context(), "openai chat", &fantasy.ProviderError{Cause: idleErr}); got != idleErr {
+	if got := mapStreamReadError(t.Context(), idleErr); got != idleErr {
 		t.Fatalf("got %v, want %v", got, idleErr)
 	}
-	incomplete := fantasy.NewIncompleteStreamError()
 	var closedErr *StreamClosedError
-	if got := mapFantasyStreamError(t.Context(), "anthropic", incomplete); !errors.As(got, &closedErr) || !closedErr.Truncated {
-		t.Fatalf("incomplete stream mapped to %T (%v), want truncated StreamClosedError", got, got)
-	}
-	var syntax *json.SyntaxError
-	if err := json.Unmarshal([]byte("{broken"), new(map[string]any)); err != nil {
-		got := mapFantasyStreamError(t.Context(), "openai chat", err)
-		var proto *StreamProtocolError
-		if !errors.As(got, &proto) || !errors.As(got, &syntax) || !strings.Contains(got.Error(), "decode") {
-			t.Fatalf("syntax error mapped to %T (%v)", got, got)
-		}
+	if got := mapStreamReadError(t.Context(), io.ErrUnexpectedEOF); !errors.As(got, &closedErr) || !closedErr.Truncated {
+		t.Fatalf("unexpected EOF mapped to %T (%v), want truncated StreamClosedError", got, got)
 	}
 }
 
-type stubFantasyConsumer struct {
-	handle func(part fantasy.StreamPart, emit func(Event, error) bool) bool
-	finish func(emit func(Event, error) bool)
-}
-
-func (s stubFantasyConsumer) HandlePart(part fantasy.StreamPart, emit func(Event, error) bool) bool {
-	if s.handle != nil {
-		return s.handle(part, emit)
-	}
-	return true
-}
-
-func (s stubFantasyConsumer) Finish(emit func(Event, error) bool) {
-	if s.finish != nil {
-		s.finish(emit)
-	}
-}
-
-func (s stubFantasyConsumer) MapError(err error, _ func(Event, error) bool) error { return err }
-
-func TestRunFantasyStreamIgnoresExtraYieldAfterEarlyExit(t *testing.T) {
-	// Mirrors Fantasy v0.48.6's OpenAI provider bug where yield(Warnings)==false
-	// is ignored and yield(Finish) is called afterward.
-	stream := fantasy.StreamResponse(func(yield func(fantasy.StreamPart) bool) {
-		for i := range 10 {
-			if !yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextDelta, Delta: strings.Repeat("x", i+1)}) {
-				break
-			}
-		}
-		_ = yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeWarnings})
-		yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeFinish})
-	})
-	consumer := stubFantasyConsumer{
-		handle: func(part fantasy.StreamPart, emit func(Event, error) bool) bool {
-			if part.Type == fantasy.StreamPartTypeTextDelta {
-				return emit(Event{Kind: EventTextDelta, Text: part.Delta}, nil)
-			}
-			return true
-		},
-	}
-	seen := 0
-	for ev, err := range runFantasyStream(t.Context(), stream, time.Second, nil, consumer) {
-		if err != nil {
-			t.Fatalf("unexpected err: %v", err)
-		}
-		if ev.Kind == EventTextDelta {
-			seen++
-			break
-		}
-	}
-	if seen != 1 {
-		t.Fatalf("seen = %d, want 1", seen)
-	}
-}
-
-func TestRunFantasyStreamNeverEmitsDoneAfterContextCancel(t *testing.T) {
+func TestStreamSSENeverEmitsDoneAfterContextCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -525,7 +410,7 @@ func TestRunFantasyStreamNeverEmitsDoneAfterContextCancel(t *testing.T) {
 	}
 }
 
-func TestFantasyHTTPClientAnthropicBetaHeaderPassthrough(t *testing.T) {
+func TestSendStreamRequestAnthropicBetaHeaderPassthrough(t *testing.T) {
 	t.Run("blocks ambient ANTHROPIC_CUSTOM_HEADERS anthropic-beta when env credentials are unset", func(t *testing.T) {
 		t.Setenv("ANTHROPIC_API_KEY", "")
 		t.Setenv("ANTHROPIC_AUTH_TOKEN", "")
@@ -557,10 +442,8 @@ func TestFantasyHTTPClientAnthropicBetaHeaderPassthrough(t *testing.T) {
 
 	t.Run("forwards only explicit per-call anthropicBetas on Anthropic protocol", func(t *testing.T) {
 		var anthBeta []string
-		var anthLeaked string
 		srvAnth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			anthBeta = r.Header.Values("anthropic-beta")
-			anthLeaked = r.Header.Get("X-Unrelated")
 			w.WriteHeader(http.StatusOK)
 		}))
 		defer srvAnth.Close()
@@ -573,42 +456,24 @@ func TestFantasyHTTPClientAnthropicBetaHeaderPassthrough(t *testing.T) {
 		defer srvChat.Close()
 
 		cAnth := &Client{Provider: Provider{Name: "anth", Protocol: ProtocolAnthropic, BaseURL: srvAnth.URL, APIKey: "k"}, HTTPClient: srvAnth.Client()}
-		_, _, doerAnth, stateAnth, err := cAnth.prepareFantasyCall(t.Context(), ProtocolAnthropic, "sess", time.Second, nil)
+		betas := []string{"interleaved-thinking-2025-05-14", "extended-cache-ttl-2025-04-11"}
+		respAnth, cancelAnth, _, err := cAnth.sendStreamRequest(t.Context(), ProtocolAnthropic, srvAnth.URL+"/v1/messages", "sess", []byte(`{}`), time.Second, betas)
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer stateAnth.abort()
-		doerAnth.anthropicBetas = []string{"interleaved-thinking-2025-05-14", "extended-cache-ttl-2025-04-11"}
-		reqAnth, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, srvAnth.URL+"/v1/messages", nil)
-		reqAnth.Header.Add("anthropic-beta", "ambient-should-not-forward")
-		reqAnth.Header.Set("X-Unrelated", "blocked")
-		respAnth, err := doerAnth.Do(reqAnth)
-		if err != nil {
-			t.Fatal(err)
-		}
+		cancelAnth()
 		respAnth.Body.Close()
 
-		wantBeta := []string{"interleaved-thinking-2025-05-14", "extended-cache-ttl-2025-04-11"}
-		if !reflect.DeepEqual(anthBeta, wantBeta) {
-			t.Fatalf("anthropic-beta = %#v, want %#v", anthBeta, wantBeta)
-		}
-		if anthLeaked != "" {
-			t.Fatalf("unrelated header leaked: %q", anthLeaked)
+		if !reflect.DeepEqual(anthBeta, betas) {
+			t.Fatalf("anthropic-beta = %#v, want %#v", anthBeta, betas)
 		}
 
 		cChat := &Client{Provider: Provider{Name: "chat", Protocol: ProtocolOpenAIChat, BaseURL: srvChat.URL, APIKey: "k"}, HTTPClient: srvChat.Client()}
-		_, _, doerChat, stateChat, err := cChat.prepareFantasyCall(t.Context(), ProtocolOpenAIChat, "sess", time.Second, nil)
+		respChat, cancelChat, _, err := cChat.sendStreamRequest(t.Context(), ProtocolOpenAIChat, srvChat.URL+"/v1/chat/completions", "sess", []byte(`{}`), time.Second, []string{"should-not-forward"})
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer stateChat.abort()
-		doerChat.anthropicBetas = []string{"should-not-forward"}
-		reqChat, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, srvChat.URL+"/v1/chat/completions", nil)
-		reqChat.Header.Add("anthropic-beta", "should-not-forward")
-		respChat, err := doerChat.Do(reqChat)
-		if err != nil {
-			t.Fatal(err)
-		}
+		cancelChat()
 		respChat.Body.Close()
 
 		if len(chatBeta) != 0 {

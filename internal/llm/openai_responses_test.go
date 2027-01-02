@@ -13,8 +13,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"charm.land/fantasy"
 )
 
 func TestOpenAIResponsesRequestAndStream(t *testing.T) {
@@ -791,10 +789,14 @@ func TestOpenAIResponsesReasoningRoundTripEncoding(t *testing.T) {
 				}},
 			},
 		}
-		_, plan := buildResponsesFantasyPrompt(req)
-		// Base items: user(0), assistant text(1), function_call(2). Reasoning(idx=0) must insert at base index 2 (before function_call).
-		if len(plan.inserts) != 1 || plan.inserts[0].atBaseIndex != 2 {
-			t.Fatalf("legacy fallback inserts = %+v, want single insert at base index 2", plan.inserts)
+		input := buildResponsesInput(req)
+		// Items: user(0), assistant text(1), reasoning(2), function_call(3).
+		if len(input) != 4 {
+			t.Fatalf("legacy fallback input len = %d, want 4: %#v", len(input), input)
+		}
+		reas, ok := input[2].(map[string]any)
+		if !ok || reas["type"] != "reasoning" || reas["id"] != "rs_late" {
+			t.Fatalf("legacy fallback input[2] = %#v, want reasoning rs_late before function_call", input[2])
 		}
 	})
 
@@ -1652,22 +1654,6 @@ func TestOpenAIResponsesStreamErrorTypedRetryability(t *testing.T) {
 					t.Fatalf("HTTP %d triggered %d requests, want 1 (zero SDK retries)", status, got)
 				}
 			})
-		}
-	})
-
-	t.Run("safeFantasyResponsesStream prevents panic when provider ignores yield false", func(t *testing.T) {
-		raw := fantasy.StreamResponse(func(yield func(fantasy.StreamPart) bool) {
-			_ = yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeWarnings})
-			// Deliberately ignore false return and call yield again (Fantasy v0.48.6 bug).
-			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeFinish})
-		})
-		count := 0
-		for range safeFantasyResponsesStream(raw) {
-			count++
-			break
-		}
-		if count != 1 {
-			t.Fatalf("count = %d, want 1", count)
 		}
 	})
 }
