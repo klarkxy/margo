@@ -25,13 +25,10 @@ import (
 )
 
 type recheckOutcome struct {
-	rechecks      []finding.Recheck
-	failure       *Failure
-	report        AgentReport
-	err           error
-	refreshFailed bool
-	skipped       bool
-	budgetExpired bool
+	rechecks []finding.Recheck
+	failure  *Failure
+	report   AgentReport
+	err      error
 }
 
 type recheckResponse struct {
@@ -151,7 +148,10 @@ type recheckRead struct {
 }
 
 type recheckFileReader struct {
-	outputs *agent.OutputStore
+	agent.Tool
+	outputs              *agent.OutputStore
+	outputLimit          int
+	deferToOnToolResults bool
 
 	mu    sync.Mutex
 	reads []recheckRead
@@ -159,15 +159,42 @@ type recheckFileReader struct {
 	pages map[string][]byteSpan
 }
 
-func newRecheckFileReader(head string, toolset []agent.Tool) *recheckFileReader {
-	reader := &recheckFileReader{head: head}
-	for _, tool := range toolset {
-		if tool.Name() == "read_result" {
+func (r *recheckFileReader) effectiveOutputLimit() int {
+	if r == nil || r.outputLimit <= 0 {
+		return agent.ModelOutputCap
+	}
+	return min(r.outputLimit, agent.ModelOutputCap)
+}
+
+type recheckBatchFileReader struct {
+	agent.Tool
+	tracker *recheckFileReader
+}
+
+func trackRecheckReads(toolset []agent.Tool) ([]agent.Tool, *recheckFileReader) {
+	reader := &recheckFileReader{}
+	cloned := false
+	for i, tool := range toolset {
+		switch tool.Name() {
+		case "read_result":
 			reader.outputs, _ = tool.(*agent.OutputStore)
-			break
+		case "read_file":
+			if !cloned {
+				toolset = slices.Clone(toolset)
+				cloned = true
+			}
+			reader.Tool = tool
+			toolset[i] = reader
+		case "read_files":
+			if !cloned {
+				toolset = slices.Clone(toolset)
+				cloned = true
+			}
+
+			toolset[i] = &recheckBatchFileReader{Tool: tool, tracker: reader}
 		}
 	}
-	return reader
+	return toolset, reader
 }
 
 func (r *recheckFileReader) seedFromResumedTurnCheckpoint(cp *agent.TurnCheckpoint) {
@@ -263,6 +290,46 @@ func (r *recheckFileReader) recordWindows(windows []agent.ReadSection) {
 	for _, w := range windows {
 		r.reads = append(r.reads, recheckRead{path: w.Path, output: w.Output, first: w.First, last: w.Last})
 	}
+}
+
+func (r *recheckFileReader) ReadOnly() bool {
+	t, ok := r.Tool.(interface{ ReadOnly() bool })
+	return ok && t.ReadOnly()
+}
+
+func (r *recheckFileReader) PreloadReads(ctx context.Context, args []json.RawMessage) {
+	if p, ok := r.Tool.(interface {
+		PreloadReads(context.Context, []json.RawMessage)
+	}); ok {
+		p.PreloadReads(ctx, args)
+	}
+}
+
+func (r *recheckFileReader) Call(ctx context.Context, raw json.RawMessage) (string, error) {
+	output, err := r.Tool.Call(ctx, raw)
+	if r.deferToOnToolResults || err != nil || len(output) > r.effectiveOutputLimit() || strings.ContainsRune(output, 0) {
+		return output, err
+	}
+	if path, first, last, ok := agent.HeadReadWindow(raw, output); ok {
+		r.mu.Lock()
+		r.reads = append(r.reads, recheckRead{path: path, output: output, first: first, last: last})
+		r.mu.Unlock()
+	}
+	return output, nil
+}
+
+func (r *recheckBatchFileReader) ReadOnly() bool {
+	t, ok := r.Tool.(interface{ ReadOnly() bool })
+	return ok && t.ReadOnly()
+}
+
+func (r *recheckBatchFileReader) Call(ctx context.Context, raw json.RawMessage) (string, error) {
+	output, err := r.Tool.Call(ctx, raw)
+	if r.tracker.deferToOnToolResults || err != nil || len(output) > r.tracker.effectiveOutputLimit() || strings.ContainsRune(output, 0) {
+		return output, err
+	}
+	r.tracker.recordWindows(agent.BatchHeadReadWindows(raw, output))
+	return output, nil
 }
 
 func (e rebuttalEvidence) normalizedPath() string {
@@ -588,7 +655,12 @@ func runRecheckWithCheckpoint(
 			if historyFor != nil {
 				history = historyFor(slot.Endpoint)
 			}
-			fileReader := newRecheckFileReader(opts.Input.Head, baseToolset)
+			attemptToolset, fileReader := trackRecheckReads(baseToolset)
+			// runAgent validates this slot's selected history and receipts before
+			// seeding the reader with the accepted worker turns.
+			fileReader.head = opts.Input.Head
+			fileReader.outputLimit = reviewToolOutputCap
+			fileReader.deferToOnToolResults = true
 			var onFirstResponse func()
 			if attempt == 0 {
 				onFirstResponse = gateLease.release
@@ -599,7 +671,7 @@ func runRecheckWithCheckpoint(
 				Effort:          effort,
 				SessionID:       opts.sessionID,
 				System:          common.System,
-				Tools:           baseToolset,
+				Tools:           attemptToolset,
 				Finish:          jsonFinish(rechecksSchemaFor(opts.Experiments.ReasoningFirst), logger),
 				RetryFinish:     func(raw json.RawMessage) error { return validateRecheckReply(raw, required) },
 				OnReadPage:      fileReader.recordPage,

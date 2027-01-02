@@ -145,10 +145,10 @@ func (m *mockLLMServer) handle(w http.ResponseWriter, r *http.Request) {
 	body := string(raw)
 	stage := "survey"
 	switch {
-	case strings.Contains(body, "plan the review"):
-		stage = "planner"
-	case strings.Contains(body, "review direction") || strings.Contains(body, "# Your task: review the change"):
+	case strings.Contains(body, "# Next task: review direction"):
 		stage = "reviewer"
+	case strings.Contains(body, "# Next task: plan the review"):
+		stage = "planner"
 	}
 
 	m.mu.Lock()
@@ -474,9 +474,9 @@ func testHTTPRecovery(t *testing.T, split bool) {
 			t.Fatalf("leaked capacity: %+v", c)
 		}
 	}
-	// Only complete reviews incurred usage. Each 1-file PR runs the single-pass
-	// fast path and receives one metered SSE response.
-	const tokensPerReview = 50 + 10
+	// Only complete reviews incurred usage. Each received three metered SSE responses:
+	// survey (50), planner (50), and reviewer (60).
+	const tokensPerReview = (40 + 10) + (40 + 10) + (50 + 10)
 	if got := eng.StatusSummary(clock.Now()).DayTokens; got != int64(len(keys)*tokensPerReview) {
 		t.Fatalf("daily tokens = %d, want %d", got, len(keys)*tokensPerReview)
 	}
