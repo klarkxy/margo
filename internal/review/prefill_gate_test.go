@@ -400,7 +400,9 @@ func TestWarmPlannerVerbatimBypassesPrefillGateOnSmallUncachedDelta(t *testing.T
 		case <-ctx.Done():
 			close(st.allowFirstDelta)
 			close(st.finishGeneration)
-			_ = <-done
+			if runErr := <-done; runErr != nil {
+				t.Logf("run exited with %v", runErr)
+			}
 			t.Fatalf("only %d/5 warm-verbatim reviewers started concurrently; cached prefix should not trigger prefillGate", i)
 		}
 	}
