@@ -161,20 +161,25 @@ const maxPreseedTreeBytes = 8 << 20
 type baseTreeSnapshot struct {
 	rev           string
 	meta          map[string]gitBlobMeta
-	rulePaths     []string
+	contextPaths  []string
+	readme        string
 	blobs         []tools.TreeBlob
 	blobsComplete bool
 	rawBytes      int
 }
 
-// loadBaseTreeSnapshot runs a single recursive git ls-tree -l -z --full-tree
-// on base so loadRules, loadChecklistConfig, and tools.treeCache all share one
+// loadBaseTreeSnapshot runs one git ls-tree (root only for targeted rechecks)
+// on base so repository context, loadChecklistConfig, and tools.treeCache all share one
 // git subprocess instead of spawning separate ls-tree invocations.
-func loadBaseTreeSnapshot(ctx context.Context, dir, base string) (*baseTreeSnapshot, error) {
+func loadBaseTreeSnapshot(ctx context.Context, dir, base string, includeRules bool) (*baseTreeSnapshot, error) {
 	if base == "" || base == emptyTree {
 		return nil, nil
 	}
-	raw, err := gitRun(ctx, dir, "--literal-pathspecs", "ls-tree", "-r", "-l", "-z", "--full-tree", base)
+	args := []string{"--literal-pathspecs", "ls-tree", "-l", "-z", "--full-tree"}
+	if includeRules {
+		args = append(args, "-r")
+	}
+	raw, err := gitRun(ctx, dir, append(args, base)...)
 	if err != nil {
 		return nil, err
 	}
@@ -206,11 +211,11 @@ func loadBaseTreeSnapshot(ctx context.Context, dir, base string) (*baseTreeSnaps
 			continue
 		}
 		name := filepath.Base(filepath.FromSlash(p))
-		if name == "REVIEW.md" || name == "AGENTS.md" || name == "CLAUDE.md" {
-			snap.rulePaths = append(snap.rulePaths, p)
+		if (includeRules && (name == "REVIEW.md" || name == "AGENTS.md" || name == "CLAUDE.md")) || (sz <= MaxRuleFileBytes && readmeRank(p) >= 0) {
+			snap.contextPaths = append(snap.contextPaths, p)
 		}
 	}
-	sort.Strings(snap.rulePaths)
+	sort.Strings(snap.contextPaths)
 	return snap, nil
 }
 

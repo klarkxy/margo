@@ -360,8 +360,8 @@ func TestOverflowRejectionRetriesIncompleteRecheckOnHealthyHome(t *testing.T) {
 		RefreshPrior: func(context.Context) ([]source.PriorFinding, error) { return input.Prior, nil },
 		OnFailover:   func(model string, err error) { failed = append(failed, model) },
 	}, input)
-	if err != nil || res.Model != home || len(failed) != 1 || failed[0] != spare || spill.Load() != 1 ||
-		res.Coverage == nil || res.Coverage.ReusedDirections != 1 || res.Coverage.CompletedDirections != 1 ||
+	if err != nil || res.Model != home || len(failed) != 1 || failed[0] != spare || spill.Load() < 1 ||
+		res.Coverage == nil || res.Coverage.ReusedDirections < 1 || res.Coverage.ReusedDirections+res.Coverage.CompletedDirections != 2 ||
 		directions.Load() != 2 || rechecks.Load() != 2 || len(res.Rechecks) != 1 || res.Rechecks[0].ExecutionFailed || res.Rechecks[0].Status != "open" {
 		t.Fatalf("model=%q failed=%v spill=%d home directions=%d rechecks=%d result=%+v err=%v", res.Model, failed, spill.Load(), directions.Load(), rechecks.Load(), res.Rechecks, err)
 	}

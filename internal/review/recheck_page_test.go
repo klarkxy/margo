@@ -27,8 +27,8 @@ func TestRecheckLongLineRequiresCompleteReadback(t *testing.T) {
 			}
 			store := &agent.OutputStore{Dir: t.TempDir(), Head: "head-a"}
 			defer store.Close()
-			set, reader := trackRecheckReads(tools.All(tools.Env{RepoDir: dir, Worktree: true, OutputCap: agent.ProgramOutputCap, Outputs: store}))
-			reader.head = "head-a"
+			set := tools.All(tools.Env{RepoDir: dir, Worktree: true, OutputCap: agent.ProgramOutputCap, Outputs: store})
+			reader := newRecheckFileReader("head-a", set)
 			ev := rebuttalEvidence{Path: "x.go", Line: 2}
 			var id string
 			step := 0
@@ -80,7 +80,7 @@ func TestRecheckLongLineRequiresCompleteReadback(t *testing.T) {
 				}
 				return call("read_result", fmt.Sprintf(`{"id":%q,"offset":%d}`, id, offset))
 			}}
-			_, err := agent.Run(t.Context(), stream, agent.RunConfig{Model: "fake", Tools: set, OnReadPage: reader.recordPage}, []llm.Part{{Kind: llm.PartText, Text: "read"}})
+			_, err := agent.Run(t.Context(), stream, agent.RunConfig{Model: "fake", Tools: set, OnReadPage: reader.recordPage, OnToolResults: reader.recordToolResults}, []llm.Part{{Kind: llm.PartText, Text: "read"}})
 			if err != nil {
 				t.Fatal(err)
 			}
