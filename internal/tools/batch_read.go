@@ -194,7 +194,7 @@ func (env Env) readFiles(ctx context.Context, raw json.RawMessage) (string, erro
 			return "", outcomes[0].err
 		}
 	}
-	totalBudget := env.cap()
+	totalBudget := env.batchCap()
 	n := len(items)
 	headers := make([]string, n)
 	failures := make([]string, n)
@@ -292,10 +292,6 @@ func waterFillBudgets(sizes []int, budget int) []int {
 		}
 	}
 	return out
-}
-
-func (env Env) preloadBaseFiles(ctx context.Context, rels []string) map[string]error {
-	return preloadGitBase(ctx, env.RepoDir, env.Base, rels, false, env.cache, nil)
 }
 
 func preloadGitBase(ctx context.Context, repoDir, baseRev string, rels []string, rejectBinary bool, cache *fileReadCache, storeBlob func(string, FileBlob)) map[string]error {

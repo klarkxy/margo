@@ -371,7 +371,7 @@ func TestSurveyRunsAllPlannedDirections(t *testing.T) {
 	const directions = 8
 	streamer := &surveyRoleStreamer{planSize: directions}
 	result, err := Run(t.Context(), Options{
-		Input: surveyTestInput(t), Client: streamer, Model: "fake", Intensity: store.IntensityHeavy,
+		Input: surveyTestInput(t), Client: streamer, Model: "fake", Intensity: store.IntensityHeavy, MaxDirections: directions,
 	})
 	if err != nil {
 		t.Fatal(err)

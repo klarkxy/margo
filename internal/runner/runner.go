@@ -438,6 +438,10 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 		stderrMu.Unlock()
 	}
 	var metaWG sync.WaitGroup
+	defer func() {
+		cancelMeta()
+		metaWG.Wait()
+	}()
 	var priors []source.PriorFinding
 	var discussionErr error
 	var discussion []gh.PullComment
@@ -457,15 +461,44 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 			return out, nil
 		}
 	}
+	var discussionOnce sync.Once
+	var discussionReadFailed bool
+	loadDiscussion := func(ctx context.Context) {
+		discussionOnce.Do(func() {
+			comments, cerr := client.ListPullComments(ctx, req.Owner, req.Repo, req.Number)
+			if cerr != nil && req.Target != nil {
+				discussionErr = cerr
+				return
+			}
+			if cerr != nil {
+				discussionReadFailed = true
+				if !errors.Is(cerr, context.Canceled) && !errors.Is(cerr, context.DeadlineExceeded) {
+					warnf("warning: could not read pull comments: %v\n", cerr)
+				}
+			}
+			discussion = comments
+		})
+	}
+	// Start GitHub metadata fetches (pull comments + linked issues) concurrently
+	// with repository setup/clone so network API calls overlap local git work.
+	discussionStarted := false
+	if len(priorRows) > 0 && (newHead || len(req.Pending) > 0) {
+		discussionStarted = true
+		metaWG.Go(func() {
+			loadDiscussion(metaCtx)
+		})
+	}
+	var fetchedIssues []source.LinkedIssue
+	var discoveryNote string
+	if req.Target == nil {
+		prSnapshot := *prRef
+		metaWG.Go(func() {
+			fetchedIssues, discoveryNote = linkedIssues(metaCtx, client, prSnapshot)
+		})
+	}
 	repoDir, remote, err := resolveRepoAndRemote(ctx, d.Config, req.Owner, req.Repo)
 	if err != nil {
 		return out, err
-	}
-	if remote == "" {
-		remote, err = MatchingRemote(ctx, repoDir, req.Owner, req.Repo)
-		if err != nil {
-			return out, err
-		}
 	}
 	// If repository setup took long enough to expire the PR detail (for example,
 	// a first-time clone), re-verify the live PR before git fetch so head
@@ -508,47 +541,26 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 		pr = refreshed
 		prRef.Title, prRef.Body, prRef.Author = pr.Title, pr.Body, pr.Author
 		newHead = baselineOK && !strings.EqualFold(pr.HeadSHA, baseline.HeadSHA)
-	}
-	var discussionOnce sync.Once
-	var discussionReadFailed bool
-	loadDiscussion := func(ctx context.Context) {
-		discussionOnce.Do(func() {
-			comments, cerr := client.ListPullComments(ctx, req.Owner, req.Repo, req.Number)
-			if cerr != nil && req.Target != nil {
-				discussionErr = cerr
-				return
-			}
-			if cerr != nil {
-				discussionReadFailed = true
-				if !errors.Is(cerr, context.Canceled) && !errors.Is(cerr, context.DeadlineExceeded) {
-					warnf("warning: could not read pull comments: %v\n", cerr)
-				}
-			}
-			discussion = comments
-		})
-	}
-	if len(priorRows) > 0 && (newHead || len(req.Pending) > 0) {
-		metaWG.Add(1)
-		go func() {
-			defer metaWG.Done()
-			loadDiscussion(metaCtx)
-			if discussionErr != nil || metaCtx.Err() != nil {
-				return
-			}
-			for _, row := range priorRows {
-				prior, requested := threadPrior(req, pr.HTMLURL, row, discussion)
-				if newHead || requested {
-					priors = append(priors, prior)
-				}
-			}
-		}()
-	}
-	var fetchedIssues []source.LinkedIssue
-	var discoveryNote string
-	if req.Target == nil {
-		metaWG.Go(func() {
-			fetchedIssues, discoveryNote = linkedIssues(metaCtx, client, *prRef)
-		})
+		// Wait for any pre-clone metadata fetches, then refresh pull comments
+		// and linked issues against the newly verified PR state (both new reply
+		// comments and GitHub closingIssuesReferences can change without a body edit).
+		metaWG.Wait()
+		if len(priorRows) > 0 && (newHead || len(req.Pending) > 0) {
+			discussionStarted = true
+			discussionOnce = sync.Once{}
+			discussion = nil
+			discussionErr = nil
+			discussionReadFailed = false
+			metaWG.Go(func() {
+				loadDiscussion(metaCtx)
+			})
+		}
+		if req.Target == nil {
+			prSnapshot := *prRef
+			metaWG.Go(func() {
+				fetchedIssues, discoveryNote = linkedIssues(metaCtx, client, prSnapshot)
+			})
+		}
 	}
 	skippedFiles := baselineOK && !req.Full && skippedUnreviewedFiles(baseline)
 	incremental := baselineOK && !req.Full && !skippedFiles
@@ -583,6 +595,14 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	metaWG.Wait()
 	if discussionErr != nil {
 		return out, discussionErr
+	}
+	if discussionStarted && metaCtx.Err() == nil {
+		for _, row := range priorRows {
+			prior, requested := threadPrior(req, pr.HTMLURL, row, discussion)
+			if newHead || requested {
+				priors = append(priors, prior)
+			}
+		}
 	}
 	if input.MergeStatus != source.MergeStatusZeroDiff &&
 		((pr.Mergeable != nil && !*pr.Mergeable) || strings.EqualFold(pr.MergeableState, "dirty")) {
@@ -2182,32 +2202,58 @@ func reviewDiscussions(client *gh.Client, pr *source.PRRef) *tools.Discussions {
 	return d
 }
 
+func populateLinkedIssue(item *source.LinkedIssue, issue gh.Issue) {
+	item.Title, item.State, item.Author = issue.Title, issue.State, issue.Author
+	item.CreatedAt, item.UpdatedAt = issue.CreatedAt, issue.UpdatedAt
+	item.CommentCount, item.DiscussionError = issue.CommentCount, issue.DiscussionError
+	item.Body = issue.Body
+	if issue.IsPR {
+		item.Relation = "related PR"
+		return
+	}
+	for _, comment := range issue.Comments {
+		item.Comments = append(item.Comments, source.IssueComment{Author: comment.Author, Body: comment.Body})
+	}
+}
+
 func linkedIssues(ctx context.Context, client *gh.Client, pr source.PRRef) ([]source.LinkedIssue, string) {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	refs, note := client.DiscoverIssues(ctx, pr.Owner, pr.Repo, pr.Number, pr.Body)
+	if len(refs) == 0 {
+		return nil, note
+	}
+	var batched map[int]gh.Issue
+	if note == "" || !strings.Contains(note, "GitHub closing issue discovery incomplete") {
+		nums := make([]int, len(refs))
+		for i, ref := range refs {
+			nums[i] = ref.Number
+		}
+		// Bound the batch GraphQL call so a stall still leaves budget for
+		// per-issue REST fallback within the 20s linkedIssues deadline.
+		batchCtx, cancelBatch := context.WithTimeout(ctx, 8*time.Second)
+		got, err := client.GetIssues(batchCtx, pr.Owner, pr.Repo, nums)
+		cancelBatch()
+		if err == nil {
+			batched = got
+		}
+	}
 	issues := make([]source.LinkedIssue, len(refs))
 	var wg sync.WaitGroup
 	for i, ref := range refs {
+		item := &issues[i]
+		item.Number, item.Relation, item.Source = ref.Number, ref.Relation, ref.Source
+		if issue, ok := batched[ref.Number]; ok {
+			populateLinkedIssue(item, issue)
+			continue
+		}
 		wg.Go(func() {
-			item := &issues[i]
-			item.Number, item.Relation, item.Source = ref.Number, ref.Relation, ref.Source
 			issue, err := client.GetIssue(ctx, pr.Owner, pr.Repo, ref.Number)
 			if err != nil {
 				item.ReadError = gh.IssueReadError(err)
 				return
 			}
-			item.Title, item.State, item.Author = issue.Title, issue.State, issue.Author
-			item.CreatedAt, item.UpdatedAt = issue.CreatedAt, issue.UpdatedAt
-			item.CommentCount, item.DiscussionError = issue.CommentCount, issue.DiscussionError
-			item.Body = issue.Body
-			if issue.IsPR {
-				item.Relation = "related PR"
-				return
-			}
-			for _, comment := range issue.Comments {
-				item.Comments = append(item.Comments, source.IssueComment{Author: comment.Author, Body: comment.Body})
-			}
+			populateLinkedIssue(item, issue)
 		})
 	}
 	wg.Wait()

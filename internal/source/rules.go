@@ -5,15 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"os"
 	pathpkg "path"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 
-	"github.com/klarkxy/margo/internal/pathx"
 	"github.com/klarkxy/margo/internal/repopath"
+	"github.com/klarkxy/margo/internal/tools"
 )
 
 // MaxRuleFileBytes caps any single repository rule or checklist override file.
@@ -56,104 +55,10 @@ type ChecklistConfig struct {
 	Rules           []ChecklistRule `json:"rules,omitempty"`
 }
 
-var (
-	allowedRuleDocExts = map[string]bool{
-		".md":       true,
-		".txt":      true,
-		".markdown": true,
-	}
-	allowedLocalRuleExts = map[string]bool{
-		".md":       true,
-		".txt":      true,
-		".markdown": true,
-		".json":     true,
-	}
-)
-
-// ReadLocalRuleFile reads a repository-local rule or checklist file safely inside
-// rootDir using os.OpenInRoot, enforcing regular-file checks, sensitive-path
-// exclusions, allowed extensions (.md/.txt/.markdown/.json), and MaxRuleFileBytes.
-func ReadLocalRuleFile(rootDir, relPath string) ([]byte, error) {
-	return readLocalRuleFile(rootDir, relPath, allowedLocalRuleExts)
-}
-
-func readLocalRuleFile(rootDir, relPath string, allowedExts map[string]bool) ([]byte, error) {
-	if strings.TrimSpace(rootDir) == "" {
-		return nil, fmt.Errorf("repository root is required")
-	}
-	clean, err := cleanRuleRelPath(relPath)
-	if err != nil {
-		return nil, err
-	}
-	ext := strings.ToLower(pathpkg.Ext(clean))
-	if !allowedExts[ext] {
-		return nil, fmt.Errorf("unsupported rule file extension %q", ext)
-	}
-	f, err := os.OpenInRoot(rootDir, filepath.FromSlash(clean))
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-
-	info, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("rule path %q is not a regular file", clean)
-	}
-	if info.Size() > MaxRuleFileBytes {
-		return nil, fmt.Errorf("%w (%d bytes, max %d)", ErrRuleFileTooLarge, info.Size(), MaxRuleFileBytes)
-	}
-
-	// Verify resolved symlink target (if any) stays within rootDir, matches the
-	// opened file identity, is not a denied sensitive path, and keeps an allowed extension.
-	if err := verifyResolvedRulePath(rootDir, clean, info, allowedExts); err != nil {
-		return nil, err
-	}
-
-	data, err := io.ReadAll(io.LimitReader(f, MaxRuleFileBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if len(data) > MaxRuleFileBytes {
-		return nil, fmt.Errorf("%w (max %d bytes)", ErrRuleFileTooLarge, MaxRuleFileBytes)
-	}
-	return data, nil
-}
-
-func verifyResolvedRulePath(rootDir, cleanRel string, openedInfo os.FileInfo, allowedExts map[string]bool) error {
-	absRoot, err := filepath.Abs(rootDir)
-	if err != nil {
-		return err
-	}
-	canonRoot, err := pathx.EvalLinks(absRoot)
-	if err != nil {
-		return err
-	}
-	canonTarget, err := pathx.EvalLinks(filepath.Join(absRoot, filepath.FromSlash(cleanRel)))
-	if err != nil {
-		return err
-	}
-	rel, err := filepath.Rel(canonRoot, canonTarget)
-	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		return fmt.Errorf("rule file %q escapes repository root", cleanRel)
-	}
-	slashed := filepath.ToSlash(rel)
-	if repopath.Denied(slashed) {
-		return fmt.Errorf("access to rule file %q is denied", cleanRel)
-	}
-	ext := strings.ToLower(pathpkg.Ext(slashed))
-	if !allowedExts[ext] {
-		return fmt.Errorf("resolved rule file extension %q is not allowed", ext)
-	}
-	if openedInfo != nil {
-		targetInfo, err := os.Stat(canonTarget)
-		if err != nil || !os.SameFile(openedInfo, targetInfo) {
-			return fmt.Errorf("rule file %q changed during resolution", cleanRel)
-		}
-	}
-	return nil
+var allowedRuleDocExts = map[string]bool{
+	".md":       true,
+	".txt":      true,
+	".markdown": true,
 }
 
 func cleanRuleRelPath(relPath string) (string, error) {
@@ -249,63 +154,69 @@ func countBraceExpansions(s string, limit int) (int, error) {
 	return total, nil
 }
 
-// LoadLocalChecklistConfig reads .margo/checklists.json and any referenced rule
-// documents safely from rootDir using os.OpenInRoot and MaxRuleFileBytes.
-// Returns (nil, nil) when .margo/checklists.json does not exist.
-func LoadLocalChecklistConfig(rootDir string) (*ChecklistConfig, error) {
-	data, err := readLocalRuleFile(rootDir, ChecklistConfigPath, map[string]bool{".json": true})
+// maxPreseedTreeBytes caps the raw ls-tree output retained for pre-seeding
+// tools.treeCache so huge monorepos never retain excessive memory.
+const maxPreseedTreeBytes = 8 << 20
+
+type baseTreeSnapshot struct {
+	rev           string
+	meta          map[string]gitBlobMeta
+	contextPaths  []string
+	readme        string
+	blobs         []tools.TreeBlob
+	blobsComplete bool
+	rawBytes      int
+}
+
+// loadBaseTreeSnapshot runs one git ls-tree (root only for targeted rechecks)
+// on base so repository context, loadChecklistConfig, and tools.treeCache all share one
+// git subprocess instead of spawning separate ls-tree invocations.
+func loadBaseTreeSnapshot(ctx context.Context, dir, base string, includeRules bool) (*baseTreeSnapshot, error) {
+	if base == "" || base == emptyTree {
+		return nil, nil
+	}
+	args := []string{"--literal-pathspecs", "ls-tree", "-l", "-z", "--full-tree"}
+	if includeRules {
+		args = append(args, "-r")
+	}
+	raw, err := gitRun(ctx, dir, append(args, base)...)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		}
 		return nil, err
 	}
-	var cfg ChecklistConfig
-	if err := json.Unmarshal(data, &cfg); err != nil {
-		return nil, fmt.Errorf("parse %s: %w", ChecklistConfigPath, err)
+	keepBlobs := len(raw) <= maxPreseedTreeBytes
+	snap := &baseTreeSnapshot{
+		rev:           base,
+		meta:          make(map[string]gitBlobMeta),
+		blobsComplete: keepBlobs,
+		rawBytes:      len(raw),
 	}
-	if len(cfg.Rules) > MaxChecklistRuleEntries {
-		return nil, fmt.Errorf("%s has %d rules (max %d)", ChecklistConfigPath, len(cfg.Rules), MaxChecklistRuleEntries)
-	}
-	cache := make(map[string]string)
-	expandedBytes := 0
-	for i := range cfg.Rules {
-		entry := &cfg.Rules[i]
-		if err := ValidateChecklistBracePattern(entry.Path); err != nil {
-			return nil, fmt.Errorf("invalid checklist pattern %q: %w", entry.Path, err)
+	for entry := range strings.SplitSeq(raw, "\x00") {
+		meta, p, ok := strings.Cut(entry, "\t")
+		if !ok {
+			continue
 		}
-		ref := ""
-		if strings.TrimSpace(entry.RuleFile) != "" {
-			if strings.TrimSpace(entry.Rule) != "" {
-				return nil, fmt.Errorf("checklist rule %q must not set both rule and rule_file", entry.Path)
-			}
-			ref = strings.TrimSpace(entry.RuleFile)
-		} else if candidate := strings.TrimSpace(entry.Rule); looksLikeRuleFileRef(candidate) {
-			ref = candidate
+		fields := strings.Fields(meta)
+		if len(fields) < 4 || fields[1] != "blob" || (fields[0] != "100644" && fields[0] != "100755") {
+			continue
 		}
-		if ref != "" {
-			clean, err := cleanRuleRelPath(ref)
-			if err != nil {
-				return nil, fmt.Errorf("read checklist rule %q: %w", ref, err)
-			}
-			text, ok := cache[clean]
-			if !ok {
-				doc, err := readLocalRuleFile(rootDir, clean, allowedRuleDocExts)
-				if err != nil {
-					return nil, fmt.Errorf("read checklist rule %q: %w", ref, err)
-				}
-				text = strings.TrimRight(string(doc), "\r\n")
-				cache[clean] = text
-			}
-			entry.Rule = text
-			entry.RuleFile = ""
+		sz, err := strconv.ParseInt(fields[3], 10, 64)
+		if err != nil || sz < 0 {
+			continue
 		}
-		expandedBytes += len(entry.Rule)
-		if expandedBytes > MaxChecklistExpandedBytes {
-			return nil, fmt.Errorf("expanded checklist rules exceed maximum size (%d bytes)", MaxChecklistExpandedBytes)
+		snap.meta[p] = gitBlobMeta{size: sz}
+		if keepBlobs {
+			snap.blobs = append(snap.blobs, tools.TreeBlob{Path: p, OID: fields[2]})
+		}
+		if repopath.Denied(p) || strings.ContainsAny(p, "\r\n") {
+			continue
+		}
+		name := filepath.Base(filepath.FromSlash(p))
+		if (includeRules && (name == "REVIEW.md" || name == "AGENTS.md" || name == "CLAUDE.md")) || (sz <= MaxRuleFileBytes && readmeRank(p) >= 0) {
+			snap.contextPaths = append(snap.contextPaths, p)
 		}
 	}
-	return &cfg, nil
+	sort.Strings(snap.contextPaths)
+	return snap, nil
 }
 
 // loadChecklistConfig reads .margo/checklists.json and referenced rule files
@@ -313,17 +224,27 @@ func LoadLocalChecklistConfig(rootDir string) (*ChecklistConfig, error) {
 // blobs larger than MaxRuleFileBytes. Non-fatal config errors are returned as
 // observable warnings rather than aborting Prepare.
 func loadChecklistConfig(ctx context.Context, dir, base string) (*ChecklistConfig, []string, error) {
+	return loadChecklistConfigFromTree(ctx, dir, base, nil)
+}
+
+func loadChecklistConfigFromTree(ctx context.Context, dir, base string, tree *baseTreeSnapshot) (*ChecklistConfig, []string, error) {
 	if base == "" || base == emptyTree {
 		return nil, nil, nil
 	}
-	meta, err := lsTreeRegularBlobs(ctx, dir, base, []string{ChecklistConfigPath})
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil, nil, ctx.Err()
+	var cfgMeta gitBlobMeta
+	var ok bool
+	if tree != nil {
+		cfgMeta, ok = tree.meta[ChecklistConfigPath]
+	} else {
+		meta, err := lsTreeRegularBlobs(ctx, dir, base, []string{ChecklistConfigPath})
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, nil, ctx.Err()
+			}
+			return nil, []string{fmt.Sprintf("could not inspect %s from base revision: %v (built-in checklists remain enabled)", ChecklistConfigPath, err)}, nil
 		}
-		return nil, []string{fmt.Sprintf("could not inspect %s from base revision: %v (built-in checklists remain enabled)", ChecklistConfigPath, err)}, nil
+		cfgMeta, ok = meta[ChecklistConfigPath]
 	}
-	cfgMeta, ok := meta[ChecklistConfigPath]
 	if !ok {
 		return nil, nil, nil
 	}
@@ -394,7 +315,13 @@ func loadChecklistConfig(ctx context.Context, dir, base string) (*ChecklistConfi
 
 	docCache := make(map[string]string, len(uniqueRefs))
 	if len(uniqueRefs) > 0 {
-		refMeta, err := lsTreeRegularBlobs(ctx, dir, base, uniqueRefs)
+		var refMeta map[string]gitBlobMeta
+		var err error
+		if tree != nil {
+			refMeta = tree.meta
+		} else {
+			refMeta, err = lsTreeRegularBlobs(ctx, dir, base, uniqueRefs)
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, nil, ctx.Err()

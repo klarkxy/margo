@@ -12,21 +12,7 @@ import (
 	"time"
 )
 
-type ExplainScope struct {
-	Repo               *RepoConfig
-	RepoIndex          int
-	Person             *PersonConfig
-	PersonIndex        int
-	RepoName           string
-	RepoPath           string
-	Author             string
-	AuthorAssociation  string
-	Me                 string
-	ReviewersKnown     bool
-	RequestedReviewers []string
-	HasPostedDraft     bool
-	Flags              RunFlags
-}
+type ExplainScope = RunScope
 
 type EffectiveSetting struct {
 	Key      string `json:"key"`

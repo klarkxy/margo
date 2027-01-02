@@ -682,7 +682,7 @@ func TestCheckpointCoordinatorConcurrentPersistAndErrorLogging(t *testing.T) {
 					Messages:       []llm.Message{llm.TextMessage("user", fmt.Sprintf("t%d", turn))},
 				})
 			}
-			cp.recordReviewerDone(fmt.Sprintf("d:%d", i+1), name, nil, nil, AgentReport{Name: name, Kind: "reviewer"})
+			cp.recordReviewerDone(fmt.Sprintf("d:%d", i+1), name, nil, AgentReport{Name: name, Kind: "reviewer"})
 		}()
 	}
 	wg.Wait()
@@ -712,7 +712,7 @@ func TestCheckpointCoordinatorConcurrentPersistAndErrorLogging(t *testing.T) {
 		logged = append(logged, fmt.Sprintf(format, args...))
 		logMu.Unlock()
 	}
-	badCP.recordReviewerDone("d:1", "reviewer-d1", nil, nil, AgentReport{Name: "reviewer-d1"})
+	badCP.recordReviewerDone("d:1", "reviewer-d1", nil, AgentReport{Name: "reviewer-d1"})
 	logMu.Lock()
 	defer logMu.Unlock()
 	if len(logged) == 0 || !strings.Contains(logged[0], "save checkpoint") {

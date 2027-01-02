@@ -50,7 +50,6 @@ func (e *IncompleteRetryableError) Unwrap() error {
 
 type CompletedReviewer struct {
 	Candidates []finding.Candidate `json:"candidates"`
-	Assessment *finding.Assessment `json:"assessment,omitempty"`
 	Report     AgentReport         `json:"report"`
 }
 
@@ -60,8 +59,6 @@ type Checkpoint struct {
 	DiscussionIncomplete bool              `json:"discussion_incomplete,omitempty"`
 	Version              int               `json:"version"`
 	Key                  string            `json:"key"`
-	ImportedFrom         string            `json:"imported_from,omitempty"`
-	LegacySourcesChecked bool              `json:"legacy_sources_checked,omitempty"`
 	UpdatedAt            time.Time         `json:"updated_at"`
 	Requirements         map[int]string    `json:"requirements,omitempty"`
 	RequirementLinks     *requirementLinks `json:"requirement_links,omitempty"`
@@ -282,11 +279,6 @@ func ComputeInputFingerprint(common CommonPrompts, opts Options) string {
 }
 
 func computeInputFingerprintWithSnapshot(common CommonPrompts, opts Options, snap *checklistSnapshot) string {
-	return checkpointFingerprint(common, opts, snap, false)
-}
-
-// The old layout is used only for an exact, one-way upgrade on a cache miss.
-func checkpointFingerprint(common CommonPrompts, opts Options, snap *checklistSnapshot, legacy bool) string {
 	h := sha256.New()
 	writePart := func(val string) {
 		_, _ = fmt.Fprintf(h, "%d:", len(val))
@@ -294,11 +286,7 @@ func checkpointFingerprint(common CommonPrompts, opts Options, snap *checklistSn
 		_, _ = h.Write([]byte{'\n'})
 	}
 	// Version the identity separately from the persisted checkpoint layout.
-	if legacy {
-		writePart("v7")
-	} else {
-		writePart("v8")
-	}
+	writePart("v8")
 	writeToolContract(writePart)
 	if in := opts.Input; in != nil {
 		writePart("input")
@@ -323,14 +311,8 @@ func checkpointFingerprint(common CommonPrompts, opts Options, snap *checklistSn
 		writePart(in.Base)
 		writePart(in.Head)
 		writePart(in.MergeBase)
-		if legacy {
-			writePart(in.BaseTip)
-			writePart(in.BaseRef)
-			writePart(string(in.MergeStatus))
-		} else {
-			writePart(strconv.FormatBool(in.IsFrozen()))
-			writePart(strconv.FormatBool(in.Since != "" && in.IncrementalReason != ""))
-		}
+		writePart(strconv.FormatBool(in.IsFrozen()))
+		writePart(strconv.FormatBool(in.Since != "" && in.IncrementalReason != ""))
 		writePart(in.Since)
 		if in.PR == nil {
 			writePart("no-pr")
@@ -349,7 +331,7 @@ func checkpointFingerprint(common CommonPrompts, opts Options, snap *checklistSn
 	// A PR description, merge probe, discussion outage or model-dependent
 	// folding can change L1/L2 without changing the reviewed snapshot.
 	// Bind the templates and rules independently of the rendering budget.
-	if in := opts.Input; in != nil && !legacy {
+	if in := opts.Input; in != nil {
 		writePart(template("context-repo.md"))
 		// Keep the original v8 finish key whenever the README adds no context.
 		if overview := renderReadme(in.Readme, 4096); overview != "" {
@@ -363,13 +345,6 @@ func checkpointFingerprint(common CommonPrompts, opts Options, snap *checklistSn
 		}
 	} else {
 		writePart(common.Repository)
-		if legacy && opts.Input != nil && opts.Input.PR != nil {
-			// v7 counted CR and LF separately before applying excerpt limits.
-			raw := renderPullRequestText(opts.Input.PR, func(s string) string { return s })
-			if raw != renderPullRequest(opts.Input.PR) {
-				common.Change = buildCommonWithPullRequest(opts.Input, opts.Language, opts.ContextWindow, raw).Change
-			}
-		}
 		writePart(common.Change)
 	}
 	hints := common.changeHintsFor(opts.Input)
@@ -387,16 +362,13 @@ func checkpointFingerprint(common CommonPrompts, opts Options, snap *checklistSn
 	writePart(strconv.Itoa(turns.FirstReminder))
 	writePart(strconv.Itoa(turns.Interval))
 	if opts.Input != nil && len(opts.Input.Prior) > 0 {
-		writePart(recheckTaskText(opts.Input.Prior, opts.Language, legacy))
+		writePart(RecheckTask(opts.Input.Prior, opts.Language))
 	} else {
 		writePart("")
 	}
 	writePart(template("task-direction.md"))
 	writePart(template("format-findings.md"))
 	writePart(assessmentInstructions(opts.Language))
-	if legacy {
-		writePart(strconv.FormatBool(common.FullDiff))
-	}
 	if opts.Experiments.Any() {
 		writePart("experiments")
 		writePart(strconv.FormatBool(opts.Experiments.ConservativeFilter))
@@ -491,6 +463,12 @@ type checkpointCoordinator struct {
 	dirtySeq             uint64
 	persistedSeq         uint64
 	closed               bool
+
+	asyncActive bool
+	notify      chan struct{}
+	stopWriter  chan struct{}
+	writerDone  chan struct{}
+	stopOnce    sync.Once
 }
 
 func writeToolContract(write func(string)) {
@@ -553,6 +531,86 @@ func (c *checkpointCoordinator) snapshotLocked() Checkpoint {
 	return snap
 }
 
+func (c *checkpointCoordinator) startAsyncWriter() {
+	if c == nil || c.store == nil || c.asyncActive {
+		return
+	}
+	c.notify = make(chan struct{}, 1)
+	c.stopWriter = make(chan struct{})
+	c.writerDone = make(chan struct{})
+	c.asyncActive = true
+	go c.writerLoop()
+}
+
+func (c *checkpointCoordinator) writerLoop() {
+	defer close(c.writerDone)
+	for {
+		select {
+		case <-c.notify:
+			c.persistLatest()
+		case <-c.stopWriter:
+			c.persistLatest()
+			return
+		}
+	}
+}
+
+func (c *checkpointCoordinator) persistLatest() {
+	c.mu.Lock()
+	if c.closed || c.dirtySeq <= c.persistedSeq {
+		c.mu.Unlock()
+		return
+	}
+	seq := c.dirtySeq
+	c.mu.Unlock()
+	c.persist(seq)
+}
+
+func (c *checkpointCoordinator) persistAsync(targetSeq uint64) {
+	if c == nil || c.store == nil {
+		return
+	}
+	if !c.asyncActive {
+		c.persist(targetSeq)
+		return
+	}
+	select {
+	case c.notify <- struct{}{}:
+	default:
+	}
+}
+
+func (c *checkpointCoordinator) flush() {
+	if c == nil || c.store == nil {
+		return
+	}
+	c.persistLatest()
+}
+
+func (c *checkpointCoordinator) stopAsyncWriter() {
+	if c == nil || !c.asyncActive {
+		return
+	}
+	c.stopOnce.Do(func() {
+		close(c.stopWriter)
+	})
+	<-c.writerDone
+}
+
+func (c *checkpointCoordinator) closeAsyncWriter() {
+	if c == nil {
+		return
+	}
+	if c.asyncActive {
+		// writerLoop drains persistLatest once on stopWriter before closing writerDone.
+		c.stopAsyncWriter()
+		return
+	}
+	c.stopOnce.Do(func() {
+		c.flush()
+	})
+}
+
 func (c *checkpointCoordinator) persist(targetSeq uint64) {
 	if c == nil || c.store == nil {
 		return
@@ -597,20 +655,25 @@ func (c *checkpointCoordinator) retainedOutputs() map[string]agent.ResultSource 
 	return maps.Clone(c.retained)
 }
 
-func (c *checkpointCoordinator) clear() {
+func (c *checkpointCoordinator) clear() error {
 	if c == nil {
-		return
+		return nil
 	}
-	c.saveMu.Lock()
-	defer c.saveMu.Unlock()
 	c.mu.Lock()
 	c.closed = true
 	clear(c.cp.InProgressAgents)
 	key := c.cp.Key
 	c.mu.Unlock()
-	if err := store.DeleteCheckpointFiles(c.store.dir, key); err != nil && c.logf != nil {
+	// Stop any background writer before acquiring saveMu so it cannot deadlock
+	// or write a stale snapshot after deletion.
+	c.stopAsyncWriter()
+	c.saveMu.Lock()
+	defer c.saveMu.Unlock()
+	err := store.DeleteCheckpointFiles(c.store.dir, key)
+	if err != nil && c.logf != nil {
 		c.logf("delete checkpoint %s: %v", key, err)
 	}
+	return err
 }
 
 func (c *checkpointCoordinator) surveyState(common CommonPrompts, opts Options, toolset []agent.Tool) (agent.Result, AgentReport, bool) {
@@ -770,12 +833,11 @@ func (c *checkpointCoordinator) reviewerState(key string) (CompletedReviewer, bo
 		return CompletedReviewer{}, false
 	}
 	done.Candidates = slices.Clone(done.Candidates)
-	done.Assessment = finding.CloneAssessment(done.Assessment)
 	done.Report.Files = slices.Clone(done.Report.Files)
 	return done, true
 }
 
-func (c *checkpointCoordinator) recordReviewerDone(key, agentName string, candidates []finding.Candidate, assessment *finding.Assessment, report AgentReport) {
+func (c *checkpointCoordinator) recordReviewerDone(key, agentName string, candidates []finding.Candidate, report AgentReport) {
 	if c == nil {
 		return
 	}
@@ -783,7 +845,6 @@ func (c *checkpointCoordinator) recordReviewerDone(key, agentName string, candid
 	repCopy.Files = slices.Clone(report.Files)
 	completed := CompletedReviewer{
 		Candidates: slices.Clone(candidates),
-		Assessment: finding.CloneAssessment(assessment),
 		Report:     repCopy,
 	}
 

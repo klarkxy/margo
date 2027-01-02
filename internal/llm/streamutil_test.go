@@ -10,36 +10,26 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
-
-	"charm.land/fantasy"
 )
 
-type testFantasyConsumer struct {
-	handle   func(fantasy.StreamPart, func(Event, error) bool) bool
-	finish   func(func(Event, error) bool)
-	mapError func(error, func(Event, error) bool) error
+type testSSEHandler struct {
+	handle func(event string, data []byte, emit func(Event, error) bool) bool
+	finish func(emit func(Event, error) bool)
 }
 
-func (c testFantasyConsumer) HandlePart(part fantasy.StreamPart, emit func(Event, error) bool) bool {
-	if c.handle != nil {
-		return c.handle(part, emit)
+func (h testSSEHandler) HandleFrame(event string, data []byte, emit func(Event, error) bool) bool {
+	if h.handle != nil {
+		return h.handle(event, data, emit)
 	}
 	return true
 }
 
-func (c testFantasyConsumer) Finish(emit func(Event, error) bool) {
-	if c.finish != nil {
-		c.finish(emit)
+func (h testSSEHandler) Finish(emit func(Event, error) bool) {
+	if h.finish != nil {
+		h.finish(emit)
 		return
 	}
 	emit(Event{}, &StreamClosedError{Truncated: true})
-}
-
-func (c testFantasyConsumer) MapError(err error, emit func(Event, error) bool) error {
-	if c.mapError != nil {
-		return c.mapError(err, emit)
-	}
-	return mapFantasyStreamError(context.Background(), "test", err)
 }
 
 func TestSSEEarlyExitUnblocksQueuedWriter(t *testing.T) {
@@ -135,14 +125,18 @@ func TestSSEMultilineAndFinalUnterminatedEvent(t *testing.T) {
 		data  string
 	}
 	input := "event: chunk\r\ndata: a\r\ndata: b\r\n\r\ndata: final"
+	frames := make(chan sseFrame, 4)
+	stop := make(chan struct{})
+	go func() {
+		defer close(frames)
+		readSSEFrames(io.NopCloser(strings.NewReader(input)), stop, frames, nil)
+	}()
 	var got []frame
-	pipe := newSSEFramePipe(io.NopCloser(strings.NewReader(input)), func(event string, data []byte, emit func(string, []byte) error) error {
-		got = append(got, frame{event: event, data: string(data)})
-		return emit(event, data)
-	})
-	defer pipe.Close()
-	if _, err := io.ReadAll(pipe); err != nil {
-		t.Fatalf("ReadAll: %v", err)
+	for f := range frames {
+		if f.err != nil {
+			t.Fatalf("readSSEFrames: %v", f.err)
+		}
+		got = append(got, frame{event: f.event, data: string(f.data)})
 	}
 	want := []frame{{event: "chunk", data: "a\nb"}, {data: "final"}}
 	if len(got) != len(want) {

@@ -11,17 +11,7 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
-func cloneConfig(cfg store.Config) store.Config {
-	data, err := json.Marshal(cfg)
-	if err != nil {
-		return cfg
-	}
-	var out store.Config
-	if err := json.Unmarshal(data, &out); err != nil {
-		return cfg
-	}
-	return out
-}
+func cloneConfig(cfg store.Config) store.Config { return store.CloneConfig(cfg) }
 
 func affectsScope(base, next store.Config) bool {
 	return !slices.Equal(base.Watch.Owners, next.Watch.Owners) ||

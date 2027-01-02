@@ -224,16 +224,55 @@ func readBounded(r io.Reader, label string) ([]byte, error) {
 	return data, nil
 }
 
-// decodeStrictTopObject decodes a single JSON object while rejecting duplicate
-// keys at the object level and any trailing non-whitespace tokens.
+// checkUniqueJSONValue recursively rejects duplicate object keys in a single JSON value.
+func checkUniqueJSONValue(dec *json.Decoder) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	switch tok {
+	case json.Delim('{'):
+		seen := make(map[string]struct{})
+		for dec.More() {
+			k, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			key, ok := k.(string)
+			if !ok {
+				return errors.New("expected JSON object key")
+			}
+			if _, dup := seen[key]; dup {
+				return fmt.Errorf("duplicate JSON key %q", key)
+			}
+			seen[key] = struct{}{}
+			if err := checkUniqueJSONValue(dec); err != nil {
+				return err
+			}
+		}
+		_, err := dec.Token()
+		return err
+	case json.Delim('['):
+		for dec.More() {
+			if err := checkUniqueJSONValue(dec); err != nil {
+				return err
+			}
+		}
+		_, err := dec.Token()
+		return err
+	}
+	return nil
+}
+
+// decodeStrictTopObject decodes a single top-level JSON object while rejecting
+// duplicate keys and trailing non-whitespace tokens.
 func decodeStrictTopObject(raw []byte) (map[string]json.RawMessage, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	tok, err := dec.Token()
 	if err != nil {
 		return nil, err
 	}
-	delim, ok := tok.(json.Delim)
-	if !ok || delim != '{' {
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
 		return nil, errors.New("expected JSON object")
 	}
 	out := make(map[string]json.RawMessage)
@@ -255,73 +294,13 @@ func decodeStrictTopObject(raw []byte) (map[string]json.RawMessage, error) {
 		}
 		out[key] = val
 	}
-	if _, err := dec.Token(); err != nil { // closing '}'
+	if _, err := dec.Token(); err != nil {
 		return nil, err
 	}
 	if _, err := dec.Token(); err != io.EOF {
 		return nil, errors.New("trailing non-whitespace content after JSON document")
 	}
 	return out, nil
-}
-
-// validateNoDuplicateJSONKeys recursively checks every JSON object inside raw
-// for duplicate keys so a later valid value cannot shadow an earlier invalid one.
-func validateNoDuplicateJSONKeys(raw []byte) error {
-	type frame struct {
-		isObj     bool
-		expectKey bool
-		seen      map[string]struct{}
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	var stack []frame
-	finishValue := func() {
-		if n := len(stack); n > 0 && stack[n-1].isObj {
-			stack[n-1].expectKey = true
-		}
-	}
-	for {
-		tok, err := dec.Token()
-		if err == io.EOF {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if n := len(stack); n > 0 && stack[n-1].isObj && stack[n-1].expectKey {
-			if delim, ok := tok.(json.Delim); ok && delim == '}' {
-				stack = stack[:n-1]
-				finishValue()
-				continue
-			}
-			key, ok := tok.(string)
-			if !ok {
-				return errors.New("expected JSON object key")
-			}
-			if _, dup := stack[n-1].seen[key]; dup {
-				return fmt.Errorf("duplicate JSON key %q", key)
-			}
-			stack[n-1].seen[key] = struct{}{}
-			stack[n-1].expectKey = false
-			continue
-		}
-		switch d := tok.(type) {
-		case json.Delim:
-			switch d {
-			case '{':
-				stack = append(stack, frame{isObj: true, expectKey: true, seen: make(map[string]struct{})})
-			case '[':
-				stack = append(stack, frame{isObj: false})
-			case '}', ']':
-				if len(stack) == 0 {
-					return fmt.Errorf("unexpected JSON delimiter %q", d)
-				}
-				stack = stack[:len(stack)-1]
-				finishValue()
-			}
-		default:
-			finishValue()
-		}
-	}
 }
 
 func sanitizeSourceURL(raw string) string {
@@ -388,7 +367,7 @@ func buildSnapshot(raw []byte, opts generateOptions) ([]byte, snapshotDoc, error
 		if len(trimmedProv) == 0 || trimmedProv[0] != '{' {
 			return nil, snapshotDoc{}, fmt.Errorf("provider %q definition must be a JSON object", pid)
 		}
-		if err := validateNoDuplicateJSONKeys(trimmedProv); err != nil {
+		if err := checkUniqueJSONValue(json.NewDecoder(bytes.NewReader(trimmedProv))); err != nil {
 			return nil, snapshotDoc{}, fmt.Errorf("provider %q: %w", pid, err)
 		}
 		var prov rawProvider
@@ -399,8 +378,8 @@ func buildSnapshot(raw []byte, opts generateOptions) ([]byte, snapshotDoc, error
 		if len(trimmedModels) == 0 || trimmedModels[0] != '{' {
 			return nil, snapshotDoc{}, fmt.Errorf("provider %q models field must be a non-empty JSON object", pid)
 		}
-		rawModels, err := decodeStrictTopObject(trimmedModels)
-		if err != nil {
+		var rawModels map[string]json.RawMessage
+		if err := json.Unmarshal(trimmedModels, &rawModels); err != nil {
 			return nil, snapshotDoc{}, fmt.Errorf("decode provider %q models: %w", pid, err)
 		}
 		if len(rawModels) == 0 {

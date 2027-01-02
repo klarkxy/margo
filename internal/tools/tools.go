@@ -21,6 +21,7 @@ type Env struct {
 	Worktree       bool
 	OutputCap      int
 	PageCap        int
+	BatchCap       int
 	SensitivePaths []string
 	Diff           *diff.Set
 	VisibleHead    map[string]map[int]string // Head lines present in this agent's numbered diff.
@@ -47,6 +48,17 @@ func (env Env) cap() int {
 		return limit
 	}
 	return env.rawCap()
+}
+
+func (env Env) batchCap() int {
+	if env.BatchCap > 0 {
+		limit := min(env.BatchCap, agent.ProgramOutputCap)
+		if env.OutputCap > 0 && env.OutputCap < limit {
+			return env.OutputCap
+		}
+		return limit
+	}
+	return env.cap()
 }
 
 type simpleTool struct {
@@ -85,10 +97,12 @@ func sameBackend(a, b codefs.Backend) bool {
 	return false
 }
 
-// read_files already runs its own workers. Keep it exclusive at the agent level.
+// Read-only tools may run concurrently in agent.scheduleCalls. read_files
+// manages its own inner readlimit permits so it can safely overlap with
+// sibling read-only tools like grep and find_files.
 func (t simpleTool) ReadOnly() bool {
 	switch t.name {
-	case "read_file", "read_base_file", "read_diff", "grep", "find_files", "git_log", "blame", "file_stats":
+	case "read_file", "read_base_file", "read_files", "read_diff", "grep", "find_files", "git_log", "blame", "file_stats":
 		return true
 	}
 	return false

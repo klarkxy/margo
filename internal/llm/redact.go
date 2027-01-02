@@ -24,6 +24,21 @@ var (
 	querySecretRe      = regexp.MustCompile(`(?i)([?&](?:api[_-]?key|key|token|access[_-]?token|refresh[_-]?token|client[_-]?secret)=)(\[REDACTED\]|[^&\s,;}\]#]+)`)
 )
 
+// skipECMA48CSI advances past ECMA-48 CSI parameter (0x30..0x3f), intermediate
+// (0x20..0x2f), and final (0x40..0x7e) bytes starting at index i.
+func skipECMA48CSI(s string, i int) int {
+	for i < len(s) && s[i] >= 0x30 && s[i] <= 0x3f {
+		i++
+	}
+	for i < len(s) && s[i] >= 0x20 && s[i] <= 0x2f {
+		i++
+	}
+	if i < len(s) && s[i] >= 0x40 && s[i] <= 0x7e {
+		i++
+	}
+	return i
+}
+
 // stripControlChars removes ANSI CSI escapes (ESC [, raw 0x9b, UTF-8 U+009B,
 // covering full ECMA-48 parameter range 0x30..0x3f and intermediate 0x20..0x2f)
 // and C0/C1/DEL control bytes so injected control bytes cannot split tokens and
@@ -105,17 +120,7 @@ func stripControlChars(s string) string {
 			csiBody = i + 2
 		}
 		if csiBody >= 0 {
-			j := csiBody
-			for j < len(cleaned) && cleaned[j] >= 0x30 && cleaned[j] <= 0x3f {
-				j++
-			}
-			for j < len(cleaned) && cleaned[j] >= 0x20 && cleaned[j] <= 0x2f {
-				j++
-			}
-			if j < len(cleaned) && cleaned[j] >= 0x40 && cleaned[j] <= 0x7e {
-				j++
-			}
-			i = j
+			i = skipECMA48CSI(cleaned, csiBody)
 			continue
 		}
 		out.WriteByte(cleaned[i])
@@ -149,15 +154,7 @@ func stripRawC1BeforeJSON(raw string) string {
 			}
 			i++
 			if b == 0x9b {
-				for i < len(raw) && raw[i] >= 0x30 && raw[i] <= 0x3f {
-					i++
-				}
-				for i < len(raw) && raw[i] >= 0x20 && raw[i] <= 0x2f {
-					i++
-				}
-				if i < len(raw) && raw[i] >= 0x40 && raw[i] <= 0x7e {
-					i++
-				}
+				i = skipECMA48CSI(raw, i)
 			}
 			continue
 		}
@@ -365,38 +362,51 @@ func finalizeSanitizedErrorText(s string) string {
 	return s
 }
 
-func extractJSONErrorSummary(raw string) (string, bool) {
+// decodeJSONErrorEnvelope decodes a JSON error object and extracts any nested
+// response.error / error maps plus a string-valued top-level "error" field.
+func decodeJSONErrorEnvelope(raw string) (top map[string]any, nested []map[string]any, hasErrObj bool, topErrStr string, ok bool) {
 	if !strings.HasPrefix(raw, "{") {
-		return "", false
+		return nil, nil, false, "", false
 	}
 	dec := json.NewDecoder(strings.NewReader(raw))
 	dec.UseNumber()
-	var top map[string]any
-	if err := dec.Decode(&top); err != nil {
+	if err := dec.Decode(&top); err != nil || top == nil {
+		return nil, nil, false, "", false
+	}
+	if respObj, isMap := top["response"].(map[string]any); isMap {
+		if errObj, isMap := respObj["error"].(map[string]any); isMap {
+			nested = append(nested, errObj)
+		}
+	}
+	if errObj, isMap := top["error"].(map[string]any); isMap {
+		nested = append(nested, errObj)
+		hasErrObj = true
+	} else if s, isStr := top["error"].(string); isStr {
+		topErrStr = strings.TrimSpace(s)
+	}
+	return top, nested, hasErrObj, topErrStr, true
+}
+
+func extractJSONErrorSummary(raw string) (string, bool) {
+	top, nested, hasErrObj, topErrStr, ok := decodeJSONErrorEnvelope(raw)
+	if !ok {
 		return "", false
 	}
 	var errType, errCode, errMsg string
-	if respObj, ok := top["response"].(map[string]any); ok {
-		if nested, ok := respObj["error"].(map[string]any); ok {
-			errType = stringField(nested, "type")
-			errCode = codeField(nested, "code")
-			errMsg = stringField(nested, "message")
+	for _, obj := range nested {
+		errType = stringField(obj, "type")
+		errCode = codeField(obj, "code")
+		errMsg = stringField(obj, "message")
+		if errType != "" || errCode != "" || errMsg != "" {
+			break
 		}
 	}
-	if errType == "" && errCode == "" && errMsg == "" {
-		if nested, ok := top["error"].(map[string]any); ok {
-			errType = stringField(nested, "type")
-			errCode = codeField(nested, "code")
-			errMsg = stringField(nested, "message")
-		} else {
-			if s, ok := top["error"].(string); ok {
-				errMsg = strings.TrimSpace(s)
-			}
-			errType = stringField(top, "type")
-			errCode = codeField(top, "code")
-			if msg := stringField(top, "message"); msg != "" {
-				errMsg = msg
-			}
+	if errType == "" && errCode == "" && errMsg == "" && !hasErrObj {
+		errMsg = topErrStr
+		errType = stringField(top, "type")
+		errCode = codeField(top, "code")
+		if msg := stringField(top, "message"); msg != "" {
+			errMsg = msg
 		}
 	}
 	var parts []string

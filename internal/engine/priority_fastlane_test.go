@@ -133,10 +133,9 @@ func TestDirectLocalManualFIFOAndExcludesBatchRetries(t *testing.T) {
 	h.advance(2 * time.Millisecond)
 	bg3 := h.awaitStarted()
 
-	// Legacy RegisterRetries (via="batch") is NOT direct local manual and must NOT take the express slot.
-	n, err := h.engine.RegisterRetries(h.ctx, []RetryIntent{{Key: state.NewPRKey("o", "bg", 2), Head: "h2", AttemptID: bg2.ID}})
-	if err != nil || n != 1 {
-		t.Fatalf("RegisterRetries = (%d, %v)", n, err)
+	// Non-direct batch request (via="batch") is NOT direct local manual and must NOT take the express slot.
+	if _, err := h.engine.Request(h.ctx, state.NewPRKey("o", "bg", 2), state.ReviewParams{}, "batch"); err != nil {
+		t.Fatalf("Request(batch) = %v", err)
 	}
 	h.expectNoStart()
 

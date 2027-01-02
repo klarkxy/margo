@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"net/http"
 	"strings"
 
@@ -119,29 +118,9 @@ func cacheAttemptOwned(at *engine.AttemptView, account string) bool {
 	return true
 }
 
-func addCacheUsage(d *api.PRCacheDetail, u *state.Usage) {
-	d.Attempts++
-	if u == nil {
-		return
-	}
-	input := d.Input
-	for _, n := range [...]int{u.UncachedInput, u.CacheRead, u.CacheWrite} {
-		if n < 0 || int64(n) > math.MaxInt64-input {
-			return
-		}
-		input += int64(n)
-	}
-	if input > d.Input {
-		d.Reported++
-		d.Input = input
-		d.Read += int64(u.CacheRead)
-		d.Write += int64(u.CacheWrite)
-	}
-}
-
 func cacheUsage(at *engine.AttemptView) api.PRCacheDetail {
 	var detail api.PRCacheDetail
-	addCacheUsage(&detail, at.Usage)
+	detail.AddUsage(at.Usage)
 	return detail
 }
 
@@ -163,7 +142,7 @@ func (d *prDetails) loadedCache(it PRItem) (api.PRCacheDetail, string) {
 		if ev.Attempt == nil || !cacheAttemptOwned(ev.Attempt, d.account) {
 			continue
 		}
-		addCacheUsage(&total, ev.Attempt.Usage)
+		total.AddUsage(ev.Attempt.Usage)
 	}
 	if total.Attempts == 0 {
 		if at := it.View.Running; at != nil && cacheAttemptOwned(at, d.account) {

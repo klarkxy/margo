@@ -1,7 +1,6 @@
 package tray
 
 import (
-	"encoding/json"
 	"errors"
 	"net/http"
 	"reflect"
@@ -37,17 +36,7 @@ type configDraft struct {
 	keyCleanup     keyCleanupNotice
 }
 
-func cloneConfig(cfg store.Config) store.Config {
-	data, err := json.Marshal(cfg)
-	if err != nil {
-		return cfg
-	}
-	var out store.Config
-	if err := json.Unmarshal(data, &out); err != nil {
-		return cfg
-	}
-	return out
-}
+func cloneConfig(cfg store.Config) store.Config { return store.CloneConfig(cfg) }
 
 // A read sharing the save's clock tick may have started before the write.
 func (d *configDraft) staleRead(fetchedAt time.Time) bool {

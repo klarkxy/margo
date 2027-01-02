@@ -889,22 +889,28 @@ func NewServer(b Backend) *Handler {
 	h.mux.HandleFunc("GET /api/drafts", draftSummaries)
 	h.mux.HandleFunc("GET /api/pending-drafts", draftSummaries)
 
-	h.mux.HandleFunc("GET /api/drafts/{id}", func(w http.ResponseWriter, r *http.Request) {
+	loadDraftForPreview := func(r *http.Request) (store.Draft, map[string]bool, error) {
 		draft, err := book.LoadDraft(r.PathValue("id"))
 		if err != nil {
-			writeError(w, err)
-			return
+			return store.Draft{}, nil, err
 		}
 		var drop map[string]bool
 		if query := r.URL.Query(); draft.PublishIntent == nil && query.Has("drop") {
 			var unknown []string
 			drop, unknown = runner.ValidateDropIDs(draft, runner.ParseDropIDs(query.Get("drop")))
 			if len(unknown) > 0 {
-				writeError(w, fmt.Errorf("%w: unknown drop ids: %s", runner.ErrUsage, strings.Join(unknown, ", ")))
-				return
+				return store.Draft{}, nil, fmt.Errorf("%w: unknown drop ids: %s", runner.ErrUsage, strings.Join(unknown, ", "))
 			}
 		}
 		if err := inlineMinSeverityForPreview(&draft, cfg); err != nil {
+			return store.Draft{}, nil, err
+		}
+		return draft, drop, nil
+	}
+
+	h.mux.HandleFunc("GET /api/drafts/{id}", func(w http.ResponseWriter, r *http.Request) {
+		draft, drop, err := loadDraftForPreview(r)
+		if err != nil {
 			writeError(w, err)
 			return
 		}
@@ -918,21 +924,8 @@ func NewServer(b Backend) *Handler {
 	})
 
 	h.mux.HandleFunc("GET /api/drafts/{id}/review", func(w http.ResponseWriter, r *http.Request) {
-		draft, err := book.LoadDraft(r.PathValue("id"))
+		draft, drop, err := loadDraftForPreview(r)
 		if err != nil {
-			writeError(w, err)
-			return
-		}
-		var drop map[string]bool
-		if query := r.URL.Query(); draft.PublishIntent == nil && query.Has("drop") {
-			var unknown []string
-			drop, unknown = runner.ValidateDropIDs(draft, runner.ParseDropIDs(query.Get("drop")))
-			if len(unknown) > 0 {
-				writeError(w, fmt.Errorf("%w: unknown drop ids: %s", runner.ErrUsage, strings.Join(unknown, ", ")))
-				return
-			}
-		}
-		if err := inlineMinSeverityForPreview(&draft, cfg); err != nil {
 			writeError(w, err)
 			return
 		}

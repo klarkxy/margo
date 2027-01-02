@@ -223,13 +223,10 @@ func retryTimeLimit(seq []AttemptSummary, job time.Duration) (time.Duration, boo
 	return remaining, false
 }
 
-// RecordAuth observes a completed model request or an authentication rejection.
-// It never clears ordinary failures, quota or rate limits. The return value
-// indicates a change in availability that may require a scheduling update.
-func (s *BreakerSet) RecordAuth(endpoint string, success bool, at time.Time) bool {
-	return s.RecordAuthForPR(endpoint, success, at, "")
-}
-
+// RecordAuthForPR observes a completed model request or an authentication
+// rejection. It never clears ordinary failures, quota or rate limits. The
+// return value indicates a change in availability that may require a
+// scheduling update.
 func (s *BreakerSet) RecordAuthForPR(endpoint string, success bool, at time.Time, pr string) bool {
 	if s == nil {
 		return false

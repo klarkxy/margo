@@ -25,8 +25,35 @@ type treeCache struct {
 	size     int
 }
 
+// TreeBlob describes one regular file entry from a full recursive git ls-tree
+// listing that can be used to pre-seed a backend's treeCache.
+type TreeBlob struct {
+	Path string
+	OID  string
+}
+
 func newTreeCache() *treeCache {
 	return &treeCache{entries: make(map[string]treeListing), inflight: make(map[string]*cacheFlight[treeListing])}
+}
+
+func (c *treeCache) seed(rev string, files []dependencyFile, rawBytes int) bool {
+	if c == nil || !pinnedTreeRevision(rev) {
+		return false
+	}
+	if !slices.IsSortedFunc(files, compareTreeFiles) {
+		slices.SortFunc(files, compareTreeFiles)
+	}
+	list := treeListing{files: files, bytes: rawBytes}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, exists := c.entries[rev]; exists {
+		return true
+	}
+	if !c.admit(list) {
+		return false
+	}
+	c.entries[rev] = list
+	return true
 }
 
 func (c *treeCache) admit(list treeListing) bool {

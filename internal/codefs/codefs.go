@@ -7,7 +7,7 @@ import "context"
 
 // FileBlob holds the result of reading a single file from a backend.
 // Backends may leave Content empty when Binary is true to avoid buffering raw
-// binary payloads; see FallbackGrep for binary search semantics.
+// binary payloads.
 type FileBlob struct {
 	Content                 string
 	Size                    int64
@@ -44,7 +44,7 @@ type Identity struct {
 	External bool
 }
 
-// Backend is the minimal required read-only code filesystem interface.
+// Backend is the required read-only code filesystem interface.
 type Backend interface {
 	Name() string
 	Identity() Identity
@@ -53,11 +53,6 @@ type Backend interface {
 	ReadBase(ctx context.Context, rel string) (FileBlob, error)
 	FindFiles(ctx context.Context, glob string) ([]string, error)
 	FindBaseFiles(ctx context.Context, glob string) ([]string, error)
-}
-
-// Searcher is an optional capability for backends with native search.
-// Backends that do not implement Searcher can use FallbackGrep.
-type Searcher interface {
 	Grep(ctx context.Context, req GrepRequest) ([]GrepMatch, error)
 	GrepBase(ctx context.Context, req GrepRequest) ([]GrepMatch, error)
 }

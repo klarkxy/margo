@@ -20,7 +20,6 @@ type reviewStage string
 const (
 	stageSurvey             reviewStage = "survey"
 	stagePlanner            reviewStage = "planner"
-	stageAssessment         reviewStage = "assessment"
 	stageConservativeFilter reviewStage = "conservative-filter"
 	stageReviewer           reviewStage = "reviewer"
 	stageRecheck            reviewStage = "recheck"
@@ -30,7 +29,7 @@ const (
 // caller/config did not specify an explicit effort override.
 func defaultStageEffort(stage reviewStage, intensity string) string {
 	switch stage {
-	case stageSurvey, stageAssessment, stageConservativeFilter:
+	case stageSurvey, stageConservativeFilter:
 		return "low"
 	case stagePlanner:
 		return "medium"
@@ -56,7 +55,17 @@ func resolveStageEffort(explicitEffort string, stage reviewStage, intensity stri
 
 type reviewScaleBudget struct {
 	Tier                 string
+	MaxDirections        int
 	SoftOutputTokenLimit int
+}
+
+// SoftOutputTokenBudgetFor returns the tier- and intensity-scaled review-wide
+// soft output token budget for input, or 0 when input has no diff.
+func SoftOutputTokenBudgetFor(input *source.ReviewInput, intensity string) int {
+	if input == nil || input.Diff == nil {
+		return 0
+	}
+	return reviewScaleBudgetFor(input, intensity).SoftOutputTokenLimit
 }
 
 // A direction can spend at most 48k output or reasoning tokens before
@@ -65,23 +74,23 @@ func (b reviewScaleBudget) DirectionOutputBudget() int {
 	return min(64_000, b.SoftOutputTokenLimit)
 }
 
-// Only the soft reminders and writing target vary with change size. Preserve
-// explicit schedules, the hard ceiling and the reserved completion turns.
+// Scale default survey turn ceilings, soft reminders, and summary target with
+// change size while preserving explicit user/config TurnLimits overrides.
 func surveyGuidance(input *source.ReviewInput, configured store.TurnLimits) (store.TurnLimits, string) {
 	turns := configured.Resolved()
-	var first, second, bullets int
+	var first, second, maxTurns, bullets int
 	switch reviewScaleBudgetFor(input, "").Tier {
 	case "small":
-		first, second, bullets = 2, 5, 4
+		first, second, maxTurns, bullets = 2, 5, 8, 4
 	case "medium":
-		first, second, bullets = 4, 8, 7
+		first, second, maxTurns, bullets = 4, 8, 12, 7
 	case "large":
-		first, second, bullets = 6, 11, 10
+		first, second, maxTurns, bullets = 6, 11, 16, 10
 	default:
-		first, second, bullets = turns.FirstReminder, turns.SecondReminder, 14
+		first, second, maxTurns, bullets = turns.FirstReminder, turns.SecondReminder, turns.Max, 14
 	}
 	if configured == (store.TurnLimits{}) && input != nil && input.Diff != nil {
-		turns.FirstReminder, turns.SecondReminder = first, second
+		turns.FirstReminder, turns.SecondReminder, turns.Max = first, second, maxTurns
 	}
 	return turns, fmt.Sprintf("Target about %d short bullets across the summary. Expand only for essential evidence.", bullets)
 }
@@ -115,21 +124,25 @@ func reviewScaleBudgetForSize(files, lines int, intensity string) reviewScaleBud
 	case lines <= 100 && files <= 3:
 		b = reviewScaleBudget{
 			Tier:                 "small",
+			MaxDirections:        2,
 			SoftOutputTokenLimit: 24_000,
 		}
 	case lines <= 400 && files <= 10:
 		b = reviewScaleBudget{
 			Tier:                 "medium",
+			MaxDirections:        4,
 			SoftOutputTokenLimit: 48_000,
 		}
 	case lines <= 1200 && files <= 25:
 		b = reviewScaleBudget{
 			Tier:                 "large",
+			MaxDirections:        6,
 			SoftOutputTokenLimit: 80_000,
 		}
 	default:
 		b = reviewScaleBudget{
 			Tier:                 "xlarge",
+			MaxDirections:        8,
 			SoftOutputTokenLimit: 120_000,
 		}
 	}
@@ -138,23 +151,31 @@ func reviewScaleBudgetForSize(files, lines int, intensity string) reviewScaleBud
 	case store.IntensityMedium:
 		switch b.Tier {
 		case "small":
+			b.MaxDirections = 3
 			b.SoftOutputTokenLimit = 36_000
 		case "medium":
+			b.MaxDirections = 5
 			b.SoftOutputTokenLimit = 64_000
 		case "large":
+			b.MaxDirections = 8
 			b.SoftOutputTokenLimit = 100_000
 		default:
+			b.MaxDirections = 10
 			b.SoftOutputTokenLimit = 150_000
 		}
 	case store.IntensityHeavy:
 		switch b.Tier {
 		case "small":
+			b.MaxDirections = 4
 			b.SoftOutputTokenLimit = 60_000
 		case "medium":
+			b.MaxDirections = 6
 			b.SoftOutputTokenLimit = 100_000
 		case "large":
+			b.MaxDirections = 10
 			b.SoftOutputTokenLimit = 160_000
 		default:
+			b.MaxDirections = 12
 			b.SoftOutputTokenLimit = 220_000
 		}
 	}

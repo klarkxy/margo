@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"maps"
-	"reflect"
 	"slices"
 
 	"github.com/klarkxy/margo/internal/agent"
@@ -68,12 +67,47 @@ func (a *checkpointArgList) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// needsRawToolArgsCapture reports whether json.Marshal on raw could alter its
+// exact byte spelling (whitespace outside JSON strings, HTML-escaped chars
+// '<', '>', '&', or non-ASCII bytes that may include U+2028/U+2029). Pure
+// compact ASCII JSON skips json.Marshal allocation completely.
+func needsRawToolArgsCapture(raw []byte) bool {
+	inString := false
+	escaped := false
+	for i := 0; i < len(raw); i++ {
+		b := raw[i]
+		if b >= 0x80 || b == '<' || b == '>' || b == '&' {
+			return true
+		}
+		if inString {
+			if escaped {
+				escaped = false
+				continue
+			}
+			switch b {
+			case '\\':
+				escaped = true
+			case '"':
+				inString = false
+			}
+			continue
+		}
+		switch b {
+		case '"':
+			inString = true
+		case ' ', '\t', '\r', '\n':
+			return true
+		}
+	}
+	return false
+}
+
 func captureToolArgs(messages []llm.Message) []checkpointToolArgs {
 	var saved []checkpointToolArgs
 	for i, msg := range messages {
 		for j, part := range msg.Parts {
 			call := part.ToolUse
-			if call == nil || len(call.Args) == 0 {
+			if call == nil || len(call.Args) == 0 || !needsRawToolArgsCapture(call.Args) {
 				continue
 			}
 			if encoded, err := json.Marshal(call.Args); err == nil && !bytes.Equal(encoded, call.Args) {
@@ -82,6 +116,65 @@ func captureToolArgs(messages []llm.Message) []checkpointToolArgs {
 		}
 	}
 	return saved
+}
+
+func messagesEqual(a, b []llm.Message) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	if len(a) == 0 || &a[0] == &b[0] {
+		return true
+	}
+	for i := range a {
+		if a[i].Role != b[i].Role || len(a[i].Parts) != len(b[i].Parts) {
+			return false
+		}
+		ap, bp := a[i].Parts, b[i].Parts
+		for j := range ap {
+			if !partsEqual(ap[j], bp[j]) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func partsEqual(a, b llm.Part) bool {
+	if a.Kind != b.Kind || a.Index != b.Index || a.HasIndex != b.HasIndex ||
+		a.Text != b.Text || a.Phase != b.Phase || a.PhaseModel != b.PhaseModel || a.PhaseProto != b.PhaseProto ||
+		a.Cache != b.Cache || a.AttemptOnly != b.AttemptOnly {
+		return false
+	}
+	if (a.ToolUse == nil) != (b.ToolUse == nil) {
+		return false
+	}
+	if a.ToolUse != nil {
+		if a.ToolUse != b.ToolUse && (a.ToolUse.Index != b.ToolUse.Index || a.ToolUse.ID != b.ToolUse.ID || a.ToolUse.Name != b.ToolUse.Name || !bytes.Equal(a.ToolUse.Args, b.ToolUse.Args)) {
+			return false
+		}
+	}
+	if (a.ToolResult == nil) != (b.ToolResult == nil) {
+		return false
+	}
+	if a.ToolResult != nil {
+		if a.ToolResult != b.ToolResult && (a.ToolResult.ToolUseID != b.ToolResult.ToolUseID || a.ToolResult.Content != b.ToolResult.Content || a.ToolResult.IsError != b.ToolResult.IsError) {
+			return false
+		}
+	}
+	if (a.Reasoning == nil) != (b.Reasoning == nil) {
+		return false
+	}
+	if a.Reasoning != nil && a.Reasoning != b.Reasoning {
+		ar, br := a.Reasoning, b.Reasoning
+		if ar.Index != br.Index || ar.Protocol != br.Protocol || ar.Model != br.Model ||
+			ar.Text != br.Text || ar.TextDelta != br.TextDelta ||
+			ar.Signature != br.Signature || ar.SignatureDelta != br.SignatureDelta ||
+			ar.EncryptedContent != br.EncryptedContent ||
+			ar.Complete != br.Complete || !bytes.Equal(ar.Raw, br.Raw) {
+			return false
+		}
+	}
+	return true
 }
 
 func restoreToolArgs(messages []llm.Message, saved []checkpointToolArgs) {
@@ -153,7 +246,7 @@ func marshalCheckpointRecord(cp *Checkpoint) ([]byte, error) {
 		}
 		prefix := worker.Messages[:n]
 		i := slices.IndexFunc(groups, func(g checkpointHistory) bool {
-			return g.Model == worker.Model && len(g.Messages) == n && reflect.DeepEqual(g.Messages, prefix)
+			return g.Model == worker.Model && messagesEqual(g.Messages, prefix)
 		})
 		if i < 0 {
 			i = len(groups)

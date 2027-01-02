@@ -652,13 +652,6 @@ func (e *Engine) runningAttempts() []*runningAttempt {
 	return out
 }
 
-// BeginHandoff closes admission on the actor before returning. Run stays
-// responsible for draining checkpoint and background writes before the
-// caller can release the service lock.
-func (e *Engine) BeginHandoff(ctx context.Context) error {
-	return e.BeginHandoffIf(ctx, nil)
-}
-
 // BeginHandoffIf consumes a live successor's offer on the actor, after all
 // checks pass and immediately before closing admission.
 func (e *Engine) BeginHandoffIf(ctx context.Context, accept func() error) error {

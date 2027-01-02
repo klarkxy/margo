@@ -3,6 +3,7 @@ package review
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 
@@ -76,6 +77,9 @@ func checkedDirections(b reviewScaleBudget, dirs []Direction, reviewed []*diff.F
 	}
 	if b.Tier == "xlarge" && len(dirs) < 2 {
 		return nil, errors.New("an xlarge change needs at least two distinct directions covering independent subsystems or failure modes")
+	}
+	if b.MaxDirections > 0 && len(dirs) > b.MaxDirections {
+		return nil, fmt.Errorf("a %s change allows at most %d distinct directions (got %d); merge related failure paths", b.Tier, b.MaxDirections, len(dirs))
 	}
 	return dirs, nil
 }

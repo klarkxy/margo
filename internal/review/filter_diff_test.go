@@ -28,7 +28,7 @@ func TestFilterUsesVisibleDiffOnce(t *testing.T) {
 	}
 	// Enough room for the folded file only. Repeating the visible file
 	// would leave insufficient space for the full subject diff.
-	common.DiffBudget = len(diff.NumberedFile(folded, nil))
+	common.DiffBudget = len(numberedDiffFile(folded))
 	task, cov = buildConservativeFilterTaskWithCoverage(findings, nil, input, common, "en")
 	if strings.Contains(task, "visibleLine()") || strings.Count(task, "foldedLine()") != 300 ||
 		!cov.hasFullDiffFor(findings[0]) || !cov.hasFullDiffFor(findings[1]) || cov.hasFullDiffFor(findings[2]) {
@@ -44,7 +44,7 @@ func TestFilterBudgetIncludesTruncationMarkers(t *testing.T) {
 	}
 	input := &source.ReviewInput{Diff: &diff.Set{Files: []*diff.File{f}}}
 	findings := []finding.Finding{{ID: "one", Kind: finding.KindBug, Path: f.Path, StartLine: 4, EndLine: 4}}
-	full := diff.NumberedFile(f, nil)
+	full := numberedDiffFile(f)
 	for budget := 1; budget <= len(full)+1; budget++ {
 		text, cov := renderCandidateSubjectDiff(findings, input, nil, budget)
 		if len(text) > budget || cov.hasFullDiffFor(findings[0]) != (budget >= len(full)) {
@@ -88,7 +88,7 @@ func BenchmarkBudgetedDiff(b *testing.B) {
 				diff.NewAddedFile("pkg/code.go", []byte("func Run() {}\n")),
 				diff.NewAddedFile("testdata/fixture.go", []byte(strings.Repeat(line, tc.n))),
 			}
-			wantBytes := len(diff.Numbered(files))
+			wantBytes := len(numberedDiffFiles(files))
 			b.ReportAllocs()
 			for b.Loop() {
 				s, total, folded := renderBudgetedDiff(files, 150000)
@@ -98,4 +98,21 @@ func BenchmarkBudgetedDiff(b *testing.B) {
 			}
 		})
 	}
+}
+
+func numberedDiffFile(f *diff.File) string {
+	var b strings.Builder
+	diff.AppendNumberedFile(&b, f, nil)
+	return b.String()
+}
+
+func numberedDiffFiles(files []*diff.File) string {
+	var b strings.Builder
+	for i, f := range files {
+		if i != 0 {
+			b.WriteByte('\n')
+		}
+		diff.AppendNumberedFile(&b, f, nil)
+	}
+	return b.String()
 }

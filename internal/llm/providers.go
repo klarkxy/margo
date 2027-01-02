@@ -123,6 +123,63 @@ const (
 	remoteModelsNegativeTTL = 2 * time.Minute
 )
 
+type flexPositiveInt int
+
+func (n *flexPositiveInt) UnmarshalJSON(data []byte) error {
+	var v int
+	if json.Unmarshal(data, &v) == nil && v > 0 {
+		*n = flexPositiveInt(v)
+	}
+	return nil
+}
+
+type flexBool struct{ ptr *bool }
+
+func (b *flexBool) UnmarshalJSON(data []byte) error {
+	var v bool
+	if json.Unmarshal(data, &v) == nil {
+		b.ptr = &v
+	}
+	return nil
+}
+
+type flexTopProvider struct {
+	ContextLength       flexPositiveInt `json:"context_length"`
+	MaxCompletionTokens flexPositiveInt `json:"max_completion_tokens"`
+}
+
+func (tp *flexTopProvider) UnmarshalJSON(data []byte) error {
+	type alias flexTopProvider
+	var v alias
+	if json.Unmarshal(data, &v) == nil {
+		*tp = flexTopProvider(v)
+	}
+	return nil
+}
+
+type flexLimit struct {
+	Context flexPositiveInt `json:"context"`
+	Output  flexPositiveInt `json:"output"`
+}
+
+func (l *flexLimit) UnmarshalJSON(data []byte) error {
+	type alias flexLimit
+	var v alias
+	if json.Unmarshal(data, &v) == nil {
+		*l = flexLimit(v)
+	}
+	return nil
+}
+
+func firstPositive(vals ...int) int {
+	for _, v := range vals {
+		if v > 0 {
+			return v
+		}
+	}
+	return 0
+}
+
 type rawProviderModel struct {
 	ID               string          `json:"id"`
 	ContextWindow    int             `json:"context_window"`
@@ -131,110 +188,26 @@ type rawProviderModel struct {
 	InputTokenLimit  int             `json:"input_token_limit"`
 	MaxInputTokens   int             `json:"max_input_tokens"`
 	MaxModelLen      int             `json:"max_model_len"`
-	MaxOutput        json.RawMessage `json:"max_output,omitempty"`
-	MaxOutputTokens  json.RawMessage `json:"max_output_tokens,omitempty"`
-	OutputTokenLimit json.RawMessage `json:"output_token_limit,omitempty"`
-	TopProvider      json.RawMessage `json:"top_provider,omitempty"`
-	Limit            json.RawMessage `json:"limit,omitempty"`
-	Reasoning        json.RawMessage `json:"reasoning,omitempty"`
+	MaxOutput        flexPositiveInt `json:"max_output,omitempty"`
+	MaxOutputTokens  flexPositiveInt `json:"max_output_tokens,omitempty"`
+	OutputTokenLimit flexPositiveInt `json:"output_token_limit,omitempty"`
+	TopProvider      flexTopProvider `json:"top_provider,omitempty"`
+	Limit            flexLimit       `json:"limit,omitempty"`
+	Reasoning        flexBool        `json:"reasoning,omitempty"`
 	ToolCall         *bool           `json:"tool_call,omitempty"`
-	StructuredOutput json.RawMessage `json:"structured_output,omitempty"`
-}
-
-func parseOptionalPositiveInt(raw json.RawMessage) int {
-	if len(raw) == 0 {
-		return 0
-	}
-	var v int
-	if err := json.Unmarshal(raw, &v); err != nil || v <= 0 {
-		return 0
-	}
-	return v
-}
-
-func parseOptionalBool(raw json.RawMessage) *bool {
-	if len(raw) == 0 {
-		return nil
-	}
-	var v bool
-	if err := json.Unmarshal(raw, &v); err != nil {
-		return nil
-	}
-	return &v
-}
-
-func parseOptionalTopProvider(raw json.RawMessage) (contextLength, maxCompletion int) {
-	if len(raw) == 0 {
-		return 0, 0
-	}
-	var tp struct {
-		ContextLength       json.RawMessage `json:"context_length"`
-		MaxCompletionTokens json.RawMessage `json:"max_completion_tokens"`
-	}
-	if err := json.Unmarshal(raw, &tp); err != nil {
-		return 0, 0
-	}
-	return parseOptionalPositiveInt(tp.ContextLength), parseOptionalPositiveInt(tp.MaxCompletionTokens)
-}
-
-func parseOptionalLimit(raw json.RawMessage) (contextLimit, outputLimit int) {
-	if len(raw) == 0 {
-		return 0, 0
-	}
-	var lim struct {
-		Context json.RawMessage `json:"context"`
-		Output  json.RawMessage `json:"output"`
-	}
-	if err := json.Unmarshal(raw, &lim); err != nil {
-		return 0, 0
-	}
-	return parseOptionalPositiveInt(lim.Context), parseOptionalPositiveInt(lim.Output)
+	StructuredOutput flexBool        `json:"structured_output,omitempty"`
 }
 
 func (m rawProviderModel) toProviderModel() ProviderModel {
-	topCtx, topOut := parseOptionalTopProvider(m.TopProvider)
-	limCtx, limOut := parseOptionalLimit(m.Limit)
-
-	cw := m.ContextWindow
-	if cw <= 0 {
-		cw = m.ContextLength
-	}
-	if cw <= 0 {
-		cw = m.MaxContextLength
-	}
-	if cw <= 0 {
-		cw = m.InputTokenLimit
-	}
-	if cw <= 0 {
-		cw = m.MaxInputTokens
-	}
-	if cw <= 0 {
-		cw = m.MaxModelLen
-	}
-	if cw <= 0 {
-		cw = topCtx
-	}
-	if cw <= 0 {
-		cw = limCtx
-	}
-	if cw < 0 {
-		cw = 0
-	}
-
-	maxOut := parseOptionalPositiveInt(m.MaxOutput)
-	if maxOut <= 0 {
-		maxOut = parseOptionalPositiveInt(m.MaxOutputTokens)
-	}
-	if maxOut <= 0 {
-		maxOut = parseOptionalPositiveInt(m.OutputTokenLimit)
-	}
-	if maxOut <= 0 {
-		maxOut = topOut
-	}
-	if maxOut <= 0 {
-		maxOut = limOut
-	}
-
+	cw := firstPositive(
+		m.ContextWindow, m.ContextLength, m.MaxContextLength,
+		m.InputTokenLimit, m.MaxInputTokens, m.MaxModelLen,
+		int(m.TopProvider.ContextLength), int(m.Limit.Context),
+	)
+	maxOut := firstPositive(
+		int(m.MaxOutput), int(m.MaxOutputTokens), int(m.OutputTokenLimit),
+		int(m.TopProvider.MaxCompletionTokens), int(m.Limit.Output),
+	)
 	toolCall := cloneBoolPtr(m.ToolCall)
 	toolCallSource := ""
 	if toolCall != nil {
@@ -244,10 +217,10 @@ func (m rawProviderModel) toProviderModel() ProviderModel {
 		ID:               m.ID,
 		ContextWindow:    cw,
 		MaxOutput:        maxOut,
-		Reasoning:        parseOptionalBool(m.Reasoning),
+		Reasoning:        m.Reasoning.ptr,
 		ToolCall:         toolCall,
 		ToolCallSource:   toolCallSource,
-		StructuredOutput: parseOptionalBool(m.StructuredOutput),
+		StructuredOutput: m.StructuredOutput.ptr,
 	}
 }
 

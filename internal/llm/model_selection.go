@@ -9,33 +9,25 @@ import (
 
 const Version = "0.1.0"
 
-func DefaultModelSelection(modelID string) string {
-	if strings.Contains(modelID, "/") {
-		return "//" + modelID
-	}
-	return modelID
-}
-
 func FormatModelSelection(provider, modelID string) string {
 	if provider == "" {
-		return DefaultModelSelection(modelID)
+		if strings.Contains(modelID, "/") {
+			return "//" + modelID
+		}
+		return modelID
 	}
 	return provider + "/" + modelID
 }
 
 func ParseModelSelection(sel string) (provider, modelID string, err error) {
-	return splitModelSelection(sel)
-}
-
-func splitModelSelection(model string) (string, string, error) {
-	return store.ParseModelSelection(model)
+	return store.ParseModelSelection(sel)
 }
 
 func ResolveModel(model string, providers []Provider) (Provider, string, error) {
 	if len(providers) == 0 {
 		return Provider{}, "", fmt.Errorf("no model provider is configured")
 	}
-	name, modelID, err := splitModelSelection(model)
+	name, modelID, err := store.ParseModelSelection(model)
 	if err != nil {
 		return Provider{}, "", err
 	}

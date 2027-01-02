@@ -61,7 +61,7 @@ func cloneRemote(t *testing.T, answer func(w http.ResponseWriter)) (*httptest.Se
 
 func assertNoCloneLeftovers(t *testing.T) {
 	t.Helper()
-	dir, err := cachedRepoDir("o", "r")
+	dir, err := CachedRepoDir("o", "r")
 	if err != nil {
 		t.Fatal(err)
 	}

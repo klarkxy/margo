@@ -2,9 +2,7 @@ package codefs_test
 
 import (
 	"context"
-	"errors"
 	"os"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -82,16 +80,18 @@ func (s *stubBackend) FindBaseFiles(_ context.Context, glob string) ([]string, e
 	return out, nil
 }
 
+func (s *stubBackend) Grep(context.Context, codefs.GrepRequest) ([]codefs.GrepMatch, error) {
+	return nil, nil
+}
+
+func (s *stubBackend) GrepBase(context.Context, codefs.GrepRequest) ([]codefs.GrepMatch, error) {
+	return nil, nil
+}
+
 type fullBackend struct {
 	*stubBackend
 }
 
-func (f *fullBackend) Grep(ctx context.Context, req codefs.GrepRequest) ([]codefs.GrepMatch, error) {
-	return codefs.FallbackGrep(ctx, f.stubBackend, false, req)
-}
-func (f *fullBackend) GrepBase(ctx context.Context, req codefs.GrepRequest) ([]codefs.GrepMatch, error) {
-	return codefs.FallbackGrep(ctx, f.stubBackend, true, req)
-}
 func (f *fullBackend) GitLog(context.Context, string, int) (string, error) { return "abc msg\n", nil }
 func (f *fullBackend) Blame(context.Context, string, int, int) (string, error) {
 	return "abc (a) line\n", nil
@@ -126,9 +126,6 @@ func TestIdentityAndCapabilities(t *testing.T) {
 	if minimal.Name() != "minimal" || minimal.Identity() != idA || !minimal.IsFrozen() {
 		t.Fatalf("unexpected minimal backend metadata: %s %#v %v", minimal.Name(), minimal.Identity(), minimal.IsFrozen())
 	}
-	if _, ok := minimal.(codefs.Searcher); ok {
-		t.Fatal("minimal backend should not implement Searcher")
-	}
 	if _, ok := minimal.(codefs.HistoryProvider); ok {
 		t.Fatal("minimal backend should not implement HistoryProvider")
 	}
@@ -143,9 +140,6 @@ func TestIdentityAndCapabilities(t *testing.T) {
 	}
 
 	var rich codefs.Backend = &fullBackend{stubBackend: &stubBackend{name: "full", id: idA, frozen: true}}
-	if _, ok := rich.(codefs.Searcher); !ok {
-		t.Fatal("full backend should implement Searcher")
-	}
 	if _, ok := rich.(codefs.HistoryProvider); !ok {
 		t.Fatal("full backend should implement HistoryProvider")
 	}
@@ -335,205 +329,5 @@ func TestMatchGlobSegmentSlices(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
 		t.Fatalf("MatchGlobSegmentSlices took %v; DP backtracking bound broken", elapsed)
-	}
-}
-
-func TestFallbackGrepModesAndContext(t *testing.T) {
-	b := &stubBackend{
-		name:   "mem",
-		frozen: true,
-		headFiles: map[string]codefs.FileBlob{
-			"b.go": {
-				Content: "line1\r\nfoo bar foo\r\nline3\r\nline4\r\nFOO baz\r\nline6\r\n",
-				Size:    44,
-			},
-			"a/sub.go": {
-				Content: "alpha\nbeta foo\ngamma\n",
-				Size:    21,
-			},
-			"empty.go": {
-				Content: "",
-				Size:    0,
-			},
-			"bin_empty.dat": {
-				Binary: true,
-				Size:   10,
-			},
-			"bin_match.dat": {
-				Content: "hdr\x00foo\x00tail",
-				Size:    12,
-				Binary:  true,
-			},
-			"bin_implicit.dat": {
-				Content: "raw\x00foo\x00end",
-				Size:    11,
-			},
-		},
-		baseFiles: map[string]codefs.FileBlob{
-			"old.go": {
-				Content: "old foo here\n",
-				Size:    13,
-			},
-		},
-	}
-
-	ctx := t.Context()
-
-	// Content mode, case-sensitive.
-	got, err := codefs.FallbackGrep(ctx, b, false, codefs.GrepRequest{Pattern: "foo"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := []codefs.GrepMatch{
-		{Path: "a/sub.go", Line: 2, Column: 6, Text: "beta foo", IsHit: true},
-		{Path: "b.go", Line: 2, Column: 1, Text: "foo bar foo", IsHit: true},
-		{Path: "bin_implicit.dat", Line: 1, Text: "[binary file matches]", IsHit: true, Binary: true},
-		{Path: "bin_match.dat", Line: 1, Text: "[binary file matches]", IsHit: true, Binary: true},
-	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("content matches:\ngot  %#v\nwant %#v", got, want)
-	}
-
-	// IgnoreCase + overlapping context windows on b.go (hits at line 2 and line 5, context 2 overlaps lines 3 and 4).
-	gotCtx, err := codefs.FallbackGrep(ctx, b, false, codefs.GrepRequest{
-		Pattern:    "foo",
-		Glob:       "b.go",
-		IgnoreCase: true,
-		Context:    2,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	wantCtx := []codefs.GrepMatch{
-		{Path: "b.go", Line: 1, Text: "line1", IsHit: false},
-		{Path: "b.go", Line: 2, Column: 1, Text: "foo bar foo", IsHit: true},
-		{Path: "b.go", Line: 3, Text: "line3", IsHit: false},
-		{Path: "b.go", Line: 4, Text: "line4", IsHit: false},
-		{Path: "b.go", Line: 5, Column: 1, Text: "FOO baz", IsHit: true},
-		{Path: "b.go", Line: 6, Text: "line6", IsHit: false},
-	}
-	if !reflect.DeepEqual(gotCtx, wantCtx) {
-		t.Fatalf("context matches:\ngot  %#v\nwant %#v", gotCtx, wantCtx)
-	}
-
-	// Files mode.
-	gotFiles, err := codefs.FallbackGrep(ctx, b, false, codefs.GrepRequest{Pattern: "foo", Mode: "files"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	wantFiles := []codefs.GrepMatch{
-		{Path: "a/sub.go", IsHit: true},
-		{Path: "b.go", IsHit: true},
-		{Path: "bin_implicit.dat", IsHit: true, Binary: true},
-		{Path: "bin_match.dat", IsHit: true, Binary: true},
-	}
-	if !reflect.DeepEqual(gotFiles, wantFiles) {
-		t.Fatalf("files mode:\ngot  %#v\nwant %#v", gotFiles, wantFiles)
-	}
-
-	// Count mode (b.go has two "foo" on line 2 plus "FOO" on line 5 -> 2 matching lines when IgnoreCase).
-	gotCount, err := codefs.FallbackGrep(ctx, b, false, codefs.GrepRequest{Pattern: "foo", IgnoreCase: true, Mode: "count"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	wantCount := []codefs.GrepMatch{
-		{Path: "a/sub.go", IsHit: true, Count: 1},
-		{Path: "b.go", IsHit: true, Count: 2},
-		{Path: "bin_implicit.dat", IsHit: true, Binary: true, Count: 1},
-		{Path: "bin_match.dat", IsHit: true, Binary: true, Count: 1},
-	}
-	if !reflect.DeepEqual(gotCount, wantCount) {
-		t.Fatalf("count mode:\ngot  %#v\nwant %#v", gotCount, wantCount)
-	}
-
-	// Binary blobs with omitted Content must not false-positive even on match-all patterns.
-	gotBinEmpty, err := codefs.FallbackGrep(ctx, b, false, codefs.GrepRequest{Pattern: ".*", Glob: "bin_empty.dat"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(gotBinEmpty) != 0 {
-		t.Fatalf("expected omitted-content binary blob to be skipped, got %#v", gotBinEmpty)
-	}
-
-	// Binary blobs with supplied Content must not match unrelated patterns.
-	gotBinMiss, err := codefs.FallbackGrep(ctx, b, false, codefs.GrepRequest{Pattern: "nonexistent", Glob: "bin_match.dat"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(gotBinMiss) != 0 {
-		t.Fatalf("expected no match for unrelated pattern on binary blob, got %#v", gotBinMiss)
-	}
-
-	// Base side search.
-	gotBase, err := codefs.FallbackGrep(ctx, b, true, codefs.GrepRequest{Pattern: "foo"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	wantBase := []codefs.GrepMatch{
-		{Path: "old.go", Line: 1, Column: 5, Text: "old foo here", IsHit: true},
-	}
-	if !reflect.DeepEqual(gotBase, wantBase) {
-		t.Fatalf("base matches:\ngot  %#v\nwant %#v", gotBase, wantBase)
-	}
-}
-
-func TestFallbackGrepErrorsAndEdgeCases(t *testing.T) {
-	ctx := t.Context()
-
-	if _, err := codefs.FallbackGrep(ctx, nil, false, codefs.GrepRequest{Pattern: "a"}); err == nil {
-		t.Fatal("expected error for nil backend")
-	}
-
-	b := &stubBackend{
-		headFiles: map[string]codefs.FileBlob{
-			"keep.go": {Content: "hello\n", Size: 6},
-		},
-		// Over-returning backend with duplicate and non-existent entry.
-		headList: []string{"", "keep.go", "keep.go", "vanished.go", "other.txt"},
-	}
-
-	_, err := codefs.FallbackGrep(ctx, b, false, codefs.GrepRequest{Pattern: "[unclosed"})
-	if err == nil {
-		t.Fatal("expected error for invalid regex")
-	}
-	for _, wantSub := range []string{
-		`invalid regular expression "[unclosed"`,
-		"grep uses extended regex",
-		`escape literal metacharacters such as \(, \[, \{, \., or \+`,
-	} {
-		if !strings.Contains(err.Error(), wantSub) {
-			t.Fatalf("invalid regex error %q missing %q", err.Error(), wantSub)
-		}
-	}
-
-	// Vanished file (os.ErrNotExist) is skipped; glob filters out other.txt; duplicates collapsed.
-	got, err := codefs.FallbackGrep(ctx, b, false, codefs.GrepRequest{Pattern: "hello", Glob: "*.go"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got) != 1 || got[0].Path != "keep.go" {
-		t.Fatalf("unexpected matches: %#v", got)
-	}
-
-	// Non-NotExist read error must propagate.
-	sentinel := errors.New("backend failure")
-	b.readErr = map[string]error{"keep.go": sentinel}
-	if _, err := codefs.FallbackGrep(ctx, b, false, codefs.GrepRequest{Pattern: "hello", Glob: "*.go"}); !errors.Is(err, sentinel) {
-		t.Fatalf("expected sentinel error, got %v", err)
-	}
-
-	// FindFiles error must propagate.
-	b.readErr = nil
-	b.findErr = sentinel
-	if _, err := codefs.FallbackGrep(ctx, b, false, codefs.GrepRequest{Pattern: "hello"}); !errors.Is(err, sentinel) {
-		t.Fatalf("expected find error, got %v", err)
-	}
-
-	// Canceled context must fail immediately.
-	b.findErr = nil
-	canceledCtx, cancel := context.WithCancel(ctx)
-	cancel()
-	if _, err := codefs.FallbackGrep(canceledCtx, b, false, codefs.GrepRequest{Pattern: "hello"}); !errors.Is(err, context.Canceled) {
-		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 }

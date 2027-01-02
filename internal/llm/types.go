@@ -276,20 +276,11 @@ func isQuotaExhaustedBody(body string) bool {
 	if trimmed == "" {
 		return false
 	}
-	if strings.HasPrefix(trimmed, "{") {
-		var top map[string]any
-		if json.Unmarshal([]byte(trimmed), &top) == nil {
-			var nestedObjs []map[string]any
+	if json.Valid([]byte(trimmed)) {
+		if top, nestedObjs, _, topErrStr, ok := decodeJSONErrorEnvelope(trimmed); ok {
 			var errMsgs []string
-			if respObj, ok := top["response"].(map[string]any); ok {
-				if nested, ok := respObj["error"].(map[string]any); ok {
-					nestedObjs = append(nestedObjs, nested)
-				}
-			}
-			if nested, ok := top["error"].(map[string]any); ok {
-				nestedObjs = append(nestedObjs, nested)
-			} else if s, ok := top["error"].(string); ok && strings.TrimSpace(s) != "" {
-				errMsgs = append(errMsgs, strings.TrimSpace(s))
+			if topErrStr != "" {
+				errMsgs = append(errMsgs, topErrStr)
 			}
 
 			// Precedence 1: definitive request-specific error codes on the nested
@@ -330,8 +321,7 @@ func isQuotaExhaustedBody(body string) bool {
 			// Precedence 3: explicit exhaustion wording inside structured error
 			// description fields only (never fall through to scan echoed request
 			// or prompt payloads in valid JSON objects).
-			allObjs := append(nestedObjs, top)
-			for _, obj := range allObjs {
+			for _, obj := range append(nestedObjs, top) {
 				for _, field := range []string{"message", "detail", "reason", "description"} {
 					if msg := stringField(obj, field); msg != "" {
 						errMsgs = append(errMsgs, msg)

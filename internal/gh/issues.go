@@ -2,7 +2,9 @@ package gh
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -110,4 +112,144 @@ func (c *Client) DiscoverIssues(ctx context.Context, owner, repo string, self in
 		out = append(out, ref)
 	}
 	return out, strings.Join(warnings, ". ")
+}
+
+type graphqlIssueNode struct {
+	Typename  string `json:"__typename"`
+	Number    int    `json:"number"`
+	Title     string `json:"title"`
+	Body      string `json:"body"`
+	State     string `json:"state"`
+	CreatedAt string `json:"createdAt"`
+	UpdatedAt string `json:"updatedAt"`
+	Author    *struct {
+		Login string `json:"login"`
+	} `json:"author"`
+	Comments *struct {
+		TotalCount int `json:"totalCount"`
+		Nodes      []*struct {
+			Body   string `json:"body"`
+			Author *struct {
+				Login string `json:"login"`
+			} `json:"author"`
+		} `json:"nodes"`
+	} `json:"comments"`
+}
+
+// GetIssues batch-fetches up to 12 issues/PRs and their last 5 comments in a
+// single GraphQL query using aliased issueOrPullRequest fields. Callers can
+// fall back to REST GetIssue for any issue number absent from the returned map.
+func (c *Client) GetIssues(ctx context.Context, owner, repo string, numbers []int) (map[int]Issue, error) {
+	if len(numbers) == 0 {
+		return nil, nil
+	}
+	seen := make(map[int]bool, len(numbers))
+	unique := make([]int, 0, len(numbers))
+	for _, n := range numbers {
+		if n <= 0 || seen[n] {
+			continue
+		}
+		seen[n] = true
+		unique = append(unique, n)
+	}
+	if len(unique) == 0 {
+		return nil, nil
+	}
+
+	var q strings.Builder
+	q.WriteString(`query($owner:String!, $name:String!) { repository(owner:$owner, name:$name) {`)
+	aliases := make([]string, len(unique))
+	for i, num := range unique {
+		alias := fmt.Sprintf("i%d", i)
+		aliases[i] = alias
+		fmt.Fprintf(&q, ` %s: issueOrPullRequest(number:%d) { __typename ... on Issue { number title body state createdAt updatedAt author { login } comments(last:5) { totalCount nodes { body author { login } } } } ... on PullRequest { number title body state createdAt updatedAt author { login } comments { totalCount } } }`, alias, num)
+	}
+	q.WriteString(` } }`)
+
+	payload := map[string]any{
+		"query": q.String(),
+		"variables": map[string]any{
+			"owner": owner,
+			"name":  repo,
+		},
+	}
+	var response struct {
+		Data struct {
+			Repository map[string]json.RawMessage `json:"repository"`
+		} `json:"data"`
+		Errors []struct {
+			Type string `json:"type"`
+			Path []any  `json:"path"`
+		} `json:"errors"`
+	}
+	if err := c.do(ctx, http.MethodPost, "/graphql", payload, &response); err != nil {
+		return nil, err
+	}
+	if len(response.Data.Repository) == 0 {
+		return nil, nil
+	}
+	erroredAliases := make(map[string]bool)
+	for _, failure := range response.Errors {
+		if len(failure.Path) >= 2 {
+			if field, ok := failure.Path[1].(string); ok && strings.HasPrefix(field, "i") {
+				erroredAliases[field] = true
+			}
+		}
+	}
+
+	out := make(map[int]Issue, len(unique))
+	for i, num := range unique {
+		alias := aliases[i]
+		if erroredAliases[alias] {
+			continue
+		}
+		raw, ok := response.Data.Repository[alias]
+		if !ok || len(raw) == 0 || string(raw) == "null" {
+			continue
+		}
+		var node graphqlIssueNode
+		if err := json.Unmarshal(raw, &node); err != nil || node.Number != num {
+			continue
+		}
+		isPR := node.Typename == "PullRequest"
+		state := strings.ToLower(node.State)
+		if isPR && state == "merged" {
+			state = "closed"
+		}
+		author := ""
+		if node.Author != nil {
+			author = node.Author.Login
+		}
+		issue := Issue{
+			Number:       node.Number,
+			Title:        node.Title,
+			Body:         node.Body,
+			State:        state,
+			Author:       author,
+			IsPR:         isPR,
+			CommentCount: -1,
+			CreatedAt:    node.CreatedAt,
+			UpdatedAt:    node.UpdatedAt,
+		}
+		if node.Comments != nil {
+			issue.CommentCount = node.Comments.TotalCount
+			if !isPR {
+				for _, cmt := range node.Comments.Nodes {
+					if cmt == nil {
+						continue
+					}
+					cmtAuthor := ""
+					if cmt.Author != nil {
+						cmtAuthor = cmt.Author.Login
+					}
+					issue.Comments = append(issue.Comments, IssueComment{
+						Author: cmtAuthor,
+						Body:   cmt.Body,
+					})
+				}
+			}
+		}
+		out[num] = issue
+	}
+	return out, nil
 }

@@ -220,8 +220,16 @@ func (cfg RunConfig) outputLimit() int {
 	return min(cfg.ToolOutputCap, ModelOutputCap)
 }
 
+func (cfg RunConfig) outputLimitFor(call *llm.ToolUse) int {
+	limit := cfg.outputLimit()
+	if call != nil && call.Name == "read_files" && cfg.TurnOutputCap > limit {
+		return min(cfg.TurnOutputCap, ModelOutputCap)
+	}
+	return limit
+}
+
 func modelOutput(ctx context.Context, cfg RunConfig, call *llm.ToolUse, out string) llm.Part {
-	return modelOutputWithLimit(ctx, cfg, call, out, cfg.outputLimit())
+	return modelOutputWithLimit(ctx, cfg, call, out, cfg.outputLimitFor(call))
 }
 
 func modelOutputWithLimit(ctx context.Context, cfg RunConfig, call *llm.ToolUse, out string, limit int) llm.Part {
@@ -269,17 +277,9 @@ func modelOutputWithLimit(ctx context.Context, cfg RunConfig, call *llm.ToolUse,
 // ResultSource keeps host file paths out of checkpoint data. Only host-issued result IDs
 // are resolved inside the checkpoint directory.
 type ResultSource struct {
-	CopyID      string       `json:"copy_id,omitempty"`     // Private payload for a v7 import without hard links.
 	Unavailable bool         `json:"unavailable,omitempty"` // Evidence only, even if a file appears later.
 	Head        string       `json:"head"`
 	Windows     []ReadWindow `json:"windows,omitempty"`
-}
-
-func (src ResultSource) payloadID(id string) string {
-	if src.CopyID != "" {
-		return src.CopyID
-	}
-	return id
 }
 
 func (s *OutputStore) resultPath(id string) string {
@@ -293,15 +293,15 @@ func validResultID(id string) bool {
 func ResumeOutputs(dir, key, head string, sources map[string]ResultSource) *OutputStore {
 	s := &OutputStore{Dir: dir, Head: head, checkpoint: key}
 	for id, src := range sources {
-		if src.Head != head || !validResultID(id) || !validResultID(src.payloadID(id)) {
+		if src.Head != head || !validResultID(id) {
 			continue
 		}
-		name := s.resultPath(src.payloadID(id))
+		name := s.resultPath(id)
 		if info, err := os.Lstat(name); src.Unavailable || err != nil || !info.Mode().IsRegular() || info.Size() > maxToolResult {
 			// History can still establish delivered evidence after the payload expires.
 			name = ""
 		}
-		s.files.Store(id, savedResult{name: name, head: head, windows: src.Windows, copyID: src.CopyID})
+		s.files.Store(id, savedResult{name: name, head: head, windows: src.Windows})
 	}
 	return s
 }
@@ -358,7 +358,7 @@ func (s *OutputStore) SourcesAfterFolding(folded map[string]bool) map[string]Res
 		if source.Unavailable {
 			continue
 		}
-		data, err := os.ReadFile(s.resultPath(source.payloadID(id)))
+		data, err := os.ReadFile(s.resultPath(id))
 		if err != nil || ReferencesFoldedDiff(string(data), folded) {
 			source.Unavailable = true
 			sources[id] = source
@@ -371,7 +371,7 @@ func (s *OutputStore) Sources() map[string]ResultSource {
 	sources := make(map[string]ResultSource)
 	s.files.Range(func(key, value any) bool {
 		saved := value.(savedResult)
-		sources[key.(string)] = ResultSource{Head: saved.head, Windows: saved.windows, CopyID: saved.copyID, Unavailable: saved.name == ""}
+		sources[key.(string)] = ResultSource{Head: saved.head, Windows: saved.windows, Unavailable: saved.name == ""}
 		return true
 	})
 	return sources
@@ -379,9 +379,9 @@ func (s *OutputStore) Sources() map[string]ResultSource {
 
 func DeleteResults(dir, key string, sources map[string]ResultSource) {
 	s := OutputStore{Dir: dir, checkpoint: key}
-	for id, src := range sources {
-		if validResultID(id) && validResultID(src.payloadID(id)) {
-			os.Remove(s.resultPath(src.payloadID(id)))
+	for id := range sources {
+		if validResultID(id) {
+			os.Remove(s.resultPath(id))
 		}
 	}
 }

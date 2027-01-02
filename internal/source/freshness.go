@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/klarkxy/margo/internal/gitx"
 	"github.com/klarkxy/margo/internal/perf"
@@ -129,27 +130,44 @@ func inspectBaseFreshness(ctx context.Context, dir, baseSHA, mergeBase, headSHA 
 	if baseSHA == "" || headSHA == "" {
 		return res
 	}
-	baseTree, baseTreeErr := resolveTree(ctx, dir, baseSHA)
 	if strings.EqualFold(baseSHA, mergeBase) {
 		res.BehindBaseKnown = true
-		if baseTreeErr == nil && baseTree != "" {
-			if headTree, err := resolveTree(ctx, dir, headSHA); err == nil && headTree != "" {
-				if strings.EqualFold(baseTree, headTree) {
-					res.MergeStatus = MergeStatusZeroDiff
-				} else {
-					res.MergeStatus = MergeStatusClean
-				}
+		var baseTree, headTree string
+		var baseTreeErr, headTreeErr error
+		var wg sync.WaitGroup
+		wg.Go(func() { baseTree, baseTreeErr = resolveTree(ctx, dir, baseSHA) })
+		wg.Go(func() { headTree, headTreeErr = resolveTree(ctx, dir, headSHA) })
+		wg.Wait()
+		if baseTreeErr == nil && baseTree != "" && headTreeErr == nil && headTree != "" {
+			if strings.EqualFold(baseTree, headTree) {
+				res.MergeStatus = MergeStatusZeroDiff
+			} else {
+				res.MergeStatus = MergeStatusClean
 			}
 		}
 		return res
 	}
-	if countOut, err := gitRun(ctx, dir, "rev-list", "--count", headSHA+".."+baseSHA); err == nil {
+	var (
+		baseTree    string
+		baseTreeErr error
+		countOut    string
+		countErr    error
+		stdout      string
+		exitCode    int
+	)
+	var wg sync.WaitGroup
+	wg.Go(func() { baseTree, baseTreeErr = resolveTree(ctx, dir, baseSHA) })
+	wg.Go(func() { countOut, countErr = gitRun(ctx, dir, "rev-list", "--count", headSHA+".."+baseSHA) })
+	wg.Go(func() {
+		stdout, _, exitCode, _ = gitRunStatus(ctx, dir, "merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", baseSHA, headSHA)
+	})
+	wg.Wait()
+	if countErr == nil {
 		if n, convErr := strconv.Atoi(strings.TrimSpace(countOut)); convErr == nil && n >= 0 {
 			res.BehindBase = n
 			res.BehindBaseKnown = true
 		}
 	}
-	stdout, _, exitCode, _ := gitRunStatus(ctx, dir, "merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", baseSHA, headSHA)
 	if treeOID, conflicts, ok := parseMergeTreeOutput(stdout, exitCode); ok {
 		if exitCode == 1 {
 			res.MergeStatus = MergeStatusConflict

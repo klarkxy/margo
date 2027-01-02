@@ -523,9 +523,9 @@ func ancestorDirs(dir string) []string {
 	return dirs
 }
 
-func (env Env) loadPackageLock(ctx context.Context, rel string) (*parsedPackageLock, error) {
+func loadCachedManifest[T any](ctx context.Context, env Env, pick func(*fileReadCache) *lockedMap[*T], rel string, parse func(string) *T) (*T, error) {
 	if env.cache != nil {
-		if v, ok := env.cache.getPackageLock(rel); ok {
+		if v, ok := pick(env.cache).get(rel); ok {
 			return v, nil
 		}
 	}
@@ -533,54 +533,26 @@ func (env Env) loadPackageLock(ctx context.Context, rel string) (*parsedPackageL
 	if err != nil {
 		return nil, err
 	}
-	var parsed *parsedPackageLock
+	var parsed *T
 	if found {
-		parsed = parsePackageLock(content)
+		parsed = parse(content)
 	}
 	if env.cache != nil {
-		env.cache.putPackageLock(rel, parsed)
+		pick(env.cache).put(rel, parsed)
 	}
 	return parsed, nil
+}
+
+func (env Env) loadPackageLock(ctx context.Context, rel string) (*parsedPackageLock, error) {
+	return loadCachedManifest(ctx, env, func(c *fileReadCache) *lockedMap[*parsedPackageLock] { return &c.pkgLocks }, rel, parsePackageLock)
 }
 
 func (env Env) loadPnpmLock(ctx context.Context, rel string) (*parsedPnpmLock, error) {
-	if env.cache != nil {
-		if v, ok := env.cache.getPnpmLock(rel); ok {
-			return v, nil
-		}
-	}
-	content, found, err := env.readHeadManifest(ctx, rel)
-	if err != nil {
-		return nil, err
-	}
-	var parsed *parsedPnpmLock
-	if found {
-		parsed = parsePnpmLock(content)
-	}
-	if env.cache != nil {
-		env.cache.putPnpmLock(rel, parsed)
-	}
-	return parsed, nil
+	return loadCachedManifest(ctx, env, func(c *fileReadCache) *lockedMap[*parsedPnpmLock] { return &c.pnpmLocks }, rel, parsePnpmLock)
 }
 
 func (env Env) loadPackageJSON(ctx context.Context, rel string) (*parsedPackageJSON, error) {
-	if env.cache != nil {
-		if v, ok := env.cache.getPackageJSON(rel); ok {
-			return v, nil
-		}
-	}
-	content, found, err := env.readHeadManifest(ctx, rel)
-	if err != nil {
-		return nil, err
-	}
-	var parsed *parsedPackageJSON
-	if found {
-		parsed = parsePackageJSON(content)
-	}
-	if env.cache != nil {
-		env.cache.putPackageJSON(rel, parsed)
-	}
-	return parsed, nil
+	return loadCachedManifest(ctx, env, func(c *fileReadCache) *lockedMap[*parsedPackageJSON] { return &c.pkgJSONs }, rel, parsePackageJSON)
 }
 
 func relBetweenSlash(base, target string) string {

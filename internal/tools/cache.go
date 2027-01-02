@@ -28,6 +28,34 @@ type cacheFlight[T any] struct {
 	err      error
 }
 
+type lockedMap[V any] struct {
+	mu sync.RWMutex
+	m  map[string]V
+}
+
+func (l *lockedMap[V]) get(k string) (V, bool) {
+	if l == nil {
+		var zero V
+		return zero, false
+	}
+	l.mu.RLock()
+	v, ok := l.m[k]
+	l.mu.RUnlock()
+	return v, ok
+}
+
+func (l *lockedMap[V]) put(k string, v V) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	if l.m == nil {
+		l.m = map[string]V{}
+	}
+	l.m[k] = v
+	l.mu.Unlock()
+}
+
 type fileReadCache struct {
 	mu             sync.RWMutex
 	search         searchCache
@@ -39,13 +67,13 @@ type fileReadCache struct {
 	headPreloading map[string]chan struct{}
 	preloading     map[string]chan struct{}
 	baseInflight   map[string]*cacheFlight[string]
-	goMods         map[string]*goModFile
-	cargoLocks     map[string]*cargoLockFile
-	pkgLocks       map[string]*parsedPackageLock
-	pnpmLocks      map[string]*parsedPnpmLock
-	pkgJSONs       map[string]*parsedPackageJSON
-	goEnvs         map[string]map[string]string
-	vendorDirs     map[string]bool
+	goMods         lockedMap[*goModFile]
+	cargoLocks     lockedMap[*cargoLockFile]
+	pkgLocks       lockedMap[*parsedPackageLock]
+	pnpmLocks      lockedMap[*parsedPnpmLock]
+	pkgJSONs       lockedMap[*parsedPackageJSON]
+	goEnvs         lockedMap[map[string]string]
+	vendorDirs     lockedMap[bool]
 }
 
 type lineIndexKey struct {
@@ -101,147 +129,7 @@ func newFileReadCache() *fileReadCache {
 		headPreloading: map[string]chan struct{}{},
 		preloading:     map[string]chan struct{}{},
 		baseInflight:   map[string]*cacheFlight[string]{},
-		goMods:         map[string]*goModFile{},
-		cargoLocks:     map[string]*cargoLockFile{},
-		pkgLocks:       map[string]*parsedPackageLock{},
-		pnpmLocks:      map[string]*parsedPnpmLock{},
-		pkgJSONs:       map[string]*parsedPackageJSON{},
-		goEnvs:         map[string]map[string]string{},
-		vendorDirs:     map[string]bool{},
 	}
-}
-
-func (c *fileReadCache) getGoMod(rel string) (*goModFile, bool) {
-	if c == nil {
-		return nil, false
-	}
-	c.mu.RLock()
-	v, ok := c.goMods[rel]
-	c.mu.RUnlock()
-	return v, ok
-}
-
-func (c *fileReadCache) putGoMod(rel string, v *goModFile) {
-	if c == nil {
-		return
-	}
-	c.mu.Lock()
-	c.goMods[rel] = v
-	c.mu.Unlock()
-}
-
-func (c *fileReadCache) getCargoLock(rel string) (*cargoLockFile, bool) {
-	if c == nil {
-		return nil, false
-	}
-	c.mu.RLock()
-	v, ok := c.cargoLocks[rel]
-	c.mu.RUnlock()
-	return v, ok
-}
-
-func (c *fileReadCache) putCargoLock(rel string, v *cargoLockFile) {
-	if c == nil {
-		return
-	}
-	c.mu.Lock()
-	c.cargoLocks[rel] = v
-	c.mu.Unlock()
-}
-
-func (c *fileReadCache) getPackageLock(rel string) (*parsedPackageLock, bool) {
-	if c == nil {
-		return nil, false
-	}
-	c.mu.RLock()
-	v, ok := c.pkgLocks[rel]
-	c.mu.RUnlock()
-	return v, ok
-}
-
-func (c *fileReadCache) putPackageLock(rel string, v *parsedPackageLock) {
-	if c == nil {
-		return
-	}
-	c.mu.Lock()
-	c.pkgLocks[rel] = v
-	c.mu.Unlock()
-}
-
-func (c *fileReadCache) getPnpmLock(rel string) (*parsedPnpmLock, bool) {
-	if c == nil {
-		return nil, false
-	}
-	c.mu.RLock()
-	v, ok := c.pnpmLocks[rel]
-	c.mu.RUnlock()
-	return v, ok
-}
-
-func (c *fileReadCache) putPnpmLock(rel string, v *parsedPnpmLock) {
-	if c == nil {
-		return
-	}
-	c.mu.Lock()
-	c.pnpmLocks[rel] = v
-	c.mu.Unlock()
-}
-
-func (c *fileReadCache) getPackageJSON(rel string) (*parsedPackageJSON, bool) {
-	if c == nil {
-		return nil, false
-	}
-	c.mu.RLock()
-	v, ok := c.pkgJSONs[rel]
-	c.mu.RUnlock()
-	return v, ok
-}
-
-func (c *fileReadCache) putPackageJSON(rel string, v *parsedPackageJSON) {
-	if c == nil {
-		return
-	}
-	c.mu.Lock()
-	c.pkgJSONs[rel] = v
-	c.mu.Unlock()
-}
-
-func (c *fileReadCache) getGoEnv(path string) (map[string]string, bool) {
-	if c == nil {
-		return nil, false
-	}
-	c.mu.RLock()
-	v, ok := c.goEnvs[path]
-	c.mu.RUnlock()
-	return v, ok
-}
-
-func (c *fileReadCache) putGoEnv(path string, v map[string]string) {
-	if c == nil {
-		return
-	}
-	c.mu.Lock()
-	c.goEnvs[path] = v
-	c.mu.Unlock()
-}
-
-func (c *fileReadCache) getVendorDir(prefix string) (bool, bool) {
-	if c == nil {
-		return false, false
-	}
-	c.mu.RLock()
-	v, ok := c.vendorDirs[prefix]
-	c.mu.RUnlock()
-	return v, ok
-}
-
-func (c *fileReadCache) putVendorDir(prefix string, exists bool) {
-	if c == nil {
-		return
-	}
-	c.mu.Lock()
-	c.vendorDirs[prefix] = exists
-	c.mu.Unlock()
 }
 
 func (c *fileReadCache) getHead(rel string) (cachedHeadFile, bool) {

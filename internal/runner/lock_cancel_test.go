@@ -12,7 +12,7 @@ import (
 
 func TestEnsureCachedRepoCloneRespectsCanceledContext(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	dir, err := cachedRepoDir("acme", "app")
+	dir, err := CachedRepoDir("acme", "app")
 	if err != nil {
 		t.Fatal(err)
 	}

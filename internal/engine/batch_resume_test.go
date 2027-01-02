@@ -38,7 +38,7 @@ func TestProviderCooldownKeepsHealthyPoolMembersAvailable(t *testing.T) {
 	}
 	// Breaker-skipped candidate: first candidate already cooled down in breaker, second returned 503 Retry-After.
 	breakers := policy.NewBreakerSet()
-	breakers.RecordRateLimit(first, now, 4*time.Minute)
+	breakers.RecordLimitForPR(first, &llm.HTTPError{StatusCode: 429, RetryAfter: 4 * time.Minute}, now, "")
 	finalLater := map[string]error{second: &llm.HTTPError{StatusCode: 503, RetryAfter: 6 * time.Minute}}
 	if due := current.providerRetryTime(policy.ErrClassProviderTransient, second, finalLater, nil, breakers, now); !due.Equal(now.Add(4 * time.Minute)) {
 		t.Fatalf("breaker-skipped candidate ignored: got %v", due)

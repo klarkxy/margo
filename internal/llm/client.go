@@ -57,12 +57,6 @@ var (
 	rejectedFieldsCache = map[rejectedFieldKey]struct{}{}
 )
 
-func ResetRejectedFieldsForTest() {
-	rejectedFieldsMu.Lock()
-	clear(rejectedFieldsCache)
-	rejectedFieldsMu.Unlock()
-}
-
 func rejectedFieldBaseURL(raw string) string {
 	base := strings.TrimRight(strings.TrimSpace(raw), "/")
 	if base == "" {
