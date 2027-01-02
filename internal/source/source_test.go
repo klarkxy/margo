@@ -97,7 +97,7 @@ func TestPrepareWorktreePreservesPatchPathsAndAnchors(t *testing.T) {
 	if f.Path != path || f.Added != 3 || f.Deleted != 3 || len(f.Hunks) != 2 {
 		t.Fatalf("unexpected parsed file: %#v", f)
 	}
-	numbered := diff.NumberedFile(f, nil)
+	numbered := numberedDiffFile(f)
 	for _, want := range []string{
 		"      - -- old  [base 2]\n      - old second  [base 3]\n",
 		"    2 + ++ literal\n    3 + new second\n",
@@ -143,7 +143,7 @@ func TestPrepareWorktreeUsesShortSubmoduleDiffs(t *testing.T) {
 	defer cleanup()
 	files := input.Diff.Files
 	if len(files) != 2 || files[0].Path != "a.txt" || files[1].Path != "z-module" || files[1].Added != 1 || files[1].Deleted != 1 {
-		t.Fatalf("expected text and short submodule diffs:\n%s", diff.Numbered(files))
+		t.Fatalf("expected text and short submodule diffs:\n%s", numberedDiffFiles(files))
 	}
 }
 
@@ -187,8 +187,8 @@ func TestPrepareWorktreeExcludesSensitiveChanges(t *testing.T) {
 		t.Fatalf("missing exclusions: %v", want)
 	}
 	reviewed := input.Diff.Reviewed()
-	if len(reviewed) != 1 || reviewed[0].Path != "nested/normal.go" || !strings.Contains(diff.Numbered(reviewed), "package normal") {
-		t.Fatalf("normal file not reviewed: %s", diff.Numbered(reviewed))
+	if len(reviewed) != 1 || reviewed[0].Path != "nested/normal.go" || !strings.Contains(numberedDiffFiles(reviewed), "package normal") {
+		t.Fatalf("normal file not reviewed: %s", numberedDiffFiles(reviewed))
 	}
 }
 
@@ -210,7 +210,7 @@ func TestPrepareWorktreeDoesNotReadUntrackedSymlinks(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cleanup()
-	patch := diff.Numbered(input.Diff.Reviewed())
+	patch := numberedDiffFiles(input.Diff.Reviewed())
 	if len(input.Diff.Reviewed()) != 1 || !strings.Contains(patch, "package normal") || strings.Contains(patch, "SYNTHETIC_") {
 		t.Fatalf("unexpected reviewed diff:\n%s", patch)
 	}
@@ -320,7 +320,7 @@ func TestPrepareWorktreePreservesConfiguredTextconv(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cleanup()
-	if got := diff.Numbered(input.Diff.Reviewed()); !strings.Contains(got, want) {
+	if got := numberedDiffFiles(input.Diff.Reviewed()); !strings.Contains(got, want) {
 		t.Fatalf("expected converted content in the review diff:\n%s", got)
 	}
 }
@@ -350,8 +350,8 @@ func TestPrepareWorktreeAllowsRawRecordsWithoutTextconvHunks(t *testing.T) {
 	}
 	defer cleanup()
 	reviewed := input.Diff.Reviewed()
-	if len(reviewed) != 1 || reviewed[0].Path != "b.txt" || !strings.Contains(diff.Numbered(reviewed), "reviewable change") {
-		t.Fatalf("expected only the reviewable change:\n%s", diff.Numbered(reviewed))
+	if len(reviewed) != 1 || reviewed[0].Path != "b.txt" || !strings.Contains(numberedDiffFiles(reviewed), "reviewable change") {
+		t.Fatalf("expected only the reviewable change:\n%s", numberedDiffFiles(reviewed))
 	}
 }
 
@@ -735,7 +735,7 @@ func TestPreparePRIncrementalInheritsFullDiffExclusions(t *testing.T) {
 		if len(excluded) != 1 || excluded[0].Path != "config.txt" || excluded[0].ExcludedReason != sensitivePathReason || len(excluded[0].Hunks) != 0 {
 			t.Fatalf("expected metadata-only exclusion: %+v", excluded)
 		}
-		if got := diff.Numbered(set.Reviewed()); strings.Contains(got, "SYNTHETIC_") || !strings.Contains(got, "package normal") {
+		if got := numberedDiffFiles(set.Reviewed()); strings.Contains(got, "SYNTHETIC_") || !strings.Contains(got, "package normal") {
 			t.Fatalf("unexpected review contents:\n%s", got)
 		}
 	}
@@ -763,7 +763,7 @@ func TestPreparePRIncrementalReportsExclusionsInFullAnchor(t *testing.T) {
 	}
 	for _, set := range []*diff.Set{input.Diff, input.Anchor} {
 		if len(set.Reviewed()) != 0 {
-			t.Fatalf("sensitive paths appeared as reviewed: %s", diff.Numbered(set.Reviewed()))
+			t.Fatalf("sensitive paths appeared as reviewed: %s", numberedDiffFiles(set.Reviewed()))
 		}
 		excluded := set.Excluded()
 		if len(excluded) != 2 || excluded[0].Path != "settings.txt" || excluded[1].Path != "temporary.key" {
@@ -800,7 +800,7 @@ func TestPreparePRIncrementalUsesItsOwnSizeLimit(t *testing.T) {
 	if len(excluded) != 1 || excluded[0].Path != "large.txt" || excluded[0].ExcludedReason != "size limit" {
 		t.Fatalf("expected the size limit in the full comparison: %+v", excluded)
 	}
-	if got := diff.Numbered(input.Diff.Reviewed()); !strings.Contains(got, "small incremental change") {
+	if got := numberedDiffFiles(input.Diff.Reviewed()); !strings.Contains(got, "small incremental change") {
 		t.Fatalf("missing the incremental edit:\n%s", got)
 	}
 }
@@ -1083,7 +1083,7 @@ func TestPrepareBaseWithoutHeadReviewsWorktreeAgainstMergeBase(t *testing.T) {
 	if !paths["a.txt"] || !paths["b.txt"] || !paths["new.txt"] {
 		t.Fatalf("committed, staged, unstaged and untracked changes must all be reviewed: %#v", paths)
 	}
-	if patch := diff.Numbered(input.Diff.Reviewed()); !strings.Contains(patch, "unstaged") || !strings.Contains(patch, "untracked") {
+	if patch := numberedDiffFiles(input.Diff.Reviewed()); !strings.Contains(patch, "unstaged") || !strings.Contains(patch, "untracked") {
 		t.Fatalf("working tree content missing from the diff:\n%s", patch)
 	}
 	if len(input.Rules) != 1 || input.Rules[0].Path != "AGENTS.md" {
@@ -1151,7 +1151,7 @@ func TestPrepareRangeWithHeadIgnoresWorkingTreeChanges(t *testing.T) {
 	if len(reviewed) != 1 || reviewed[0].Path != "a.txt" {
 		t.Fatalf("range mode must review committed changes only: %#v", reviewed)
 	}
-	if patch := diff.Numbered(reviewed); strings.Contains(patch, "unstaged") || strings.Contains(patch, "untracked") {
+	if patch := numberedDiffFiles(reviewed); strings.Contains(patch, "unstaged") || strings.Contains(patch, "untracked") {
 		t.Fatalf("working tree changes leaked into the range diff:\n%s", patch)
 	}
 }

@@ -1290,9 +1290,48 @@ func writeConfigData(path string, data []byte, revision string, typedOverwrite b
 		// Also protect unconditional typed writes from an external edit after validation.
 		revision = current
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(target), "config-*.tmp")
-	if err != nil {
+	var perm *os.FileMode
+	if info != nil {
+		mode := configReplacementMode(info.Mode().Perm(), runtime.GOOS)
+		perm = &mode
+	}
+	checkRevision := func() error {
+		return verifyConfigReplacement(path, target, revision)
+	}
+	if err := WriteFileAtomic(filepath.Dir(target), "config-*.tmp", data, perm, func(tmpName string) error {
+		return replaceConfigFile(tmpName, target, checkRevision)
+	}); err != nil {
 		return "", err
+	}
+	saved := configRevision(data)
+	// Keep the config writer lock across cleanup so a concurrent re-add
+	// cannot install a new key between the rename and the deletion.
+	if keys != nil && len(keys.names) > 0 {
+		keys.afterSave(path, saved)
+	}
+	return saved, nil
+}
+
+// CloneConfig returns a deep copy of cfg via JSON round-trip.
+func CloneConfig(cfg Config) Config {
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		return cfg
+	}
+	var out Config
+	if err := json.Unmarshal(data, &out); err != nil {
+		return cfg
+	}
+	return out
+}
+
+// WriteFileAtomic writes data to a temp file in dir, syncs and closes it, and
+// invokes replace(tmpName) to atomically move it into place. If perm != nil,
+// the temp file mode is updated to *perm before syncing.
+func WriteFileAtomic(dir, pattern string, data []byte, perm *os.FileMode, replace func(tmpName string) error) error {
+	tmp, err := os.CreateTemp(dir, pattern)
+	if err != nil {
+		return err
 	}
 	tmpName := tmp.Name()
 	cleanup := true
@@ -1303,33 +1342,24 @@ func writeConfigData(path string, data []byte, revision string, typedOverwrite b
 		}
 	}()
 	if _, err := tmp.Write(data); err != nil {
-		return "", err
+		return err
 	}
-	if info != nil {
-		if err := tmp.Chmod(configReplacementMode(info.Mode().Perm(), runtime.GOOS)); err != nil {
-			return "", err
+	if perm != nil {
+		if err := tmp.Chmod(*perm); err != nil {
+			return err
 		}
 	}
 	if err := tmp.Sync(); err != nil {
-		return "", err
+		return err
 	}
 	if err := tmp.Close(); err != nil {
-		return "", err
+		return err
 	}
-	checkRevision := func() error {
-		return verifyConfigReplacement(path, target, revision)
-	}
-	if err := replaceConfigFile(tmpName, target, checkRevision); err != nil {
-		return "", err
+	if err := replace(tmpName); err != nil {
+		return err
 	}
 	cleanup = false
-	saved := configRevision(data)
-	// Keep the config writer lock across cleanup so a concurrent re-add
-	// cannot install a new key between the rename and the deletion.
-	if keys != nil && len(keys.names) > 0 {
-		keys.afterSave(path, saved)
-	}
-	return saved, nil
+	return nil
 }
 
 // The destination can change during preparation or retry backoff, even to

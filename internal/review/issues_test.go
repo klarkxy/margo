@@ -165,14 +165,14 @@ func TestMentionBodiesPreserveRequirementsAndReadStatus(t *testing.T) {
 	}
 	var b strings.Builder
 	b.WriteString(strings.Repeat("需", issueBodyRunes-100))
-	appendMentionBodies(&b, pr.Issues[:1], make([]string, 1), strings.TrimSpace)
+	appendMentionBodies(&b, pr.Issues[:1], make([]string, 1))
 	if utf8.RuneCountInString(b.String()) != issueBodyRunes || !strings.HasSuffix(b.String(), "[issue truncated]") {
 		t.Fatal("expected a truncated mention to fill the remaining budget")
 	}
 	b.Reset()
 	b.WriteString(strings.Repeat("a", issueBodyRunes-20))
 	rows := make([]string, 1)
-	appendMentionBodies(&b, pr.Issues[:1], rows, strings.TrimSpace)
+	appendMentionBodies(&b, pr.Issues[:1], rows)
 	if !strings.Contains(rows[0], "body omitted from catalog (use read_discussion kind=body)") || b.Len() != issueBodyRunes-20 {
 		t.Fatal("expected on-demand fallback")
 	}

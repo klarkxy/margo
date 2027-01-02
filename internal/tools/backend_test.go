@@ -86,6 +86,12 @@ func (b *customNonFrozenBackend) FindFiles(context.Context, string) ([]string, e
 func (b *customNonFrozenBackend) FindBaseFiles(context.Context, string) ([]string, error) {
 	return nil, nil
 }
+func (b *customNonFrozenBackend) Grep(context.Context, GrepRequest) ([]GrepMatch, error) {
+	return nil, nil
+}
+func (b *customNonFrozenBackend) GrepBase(context.Context, GrepRequest) ([]GrepMatch, error) {
+	return nil, nil
+}
 
 func TestHeadBlobSkipsLocalRecheckForCustomNonFrozenBackendWithEmptyRepoDir(t *testing.T) {
 	backend := &customNonFrozenBackend{

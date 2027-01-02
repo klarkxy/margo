@@ -461,12 +461,6 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	if err != nil {
 		return out, err
 	}
-	if remote == "" {
-		remote, err = MatchingRemote(ctx, repoDir, req.Owner, req.Repo)
-		if err != nil {
-			return out, err
-		}
-	}
 	// If repository setup took long enough to expire the PR detail (for example,
 	// a first-time clone), re-verify the live PR before git fetch so head
 	// changes return ErrRefused with the updated Pull.

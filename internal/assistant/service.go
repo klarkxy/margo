@@ -234,21 +234,7 @@ func (s *Service) snapshotLocked() Snapshot {
 			}
 			bc := b
 			bc.Reasoning = nil
-			if b.Tool != nil {
-				tc := *b.Tool
-				if tc.Suggestion != nil {
-					q := *tc.Suggestion
-					tc.Suggestion = &q
-				}
-				tc.Args = slices.Clone(b.Tool.Args)
-				tc.Changes = slices.Clone(b.Tool.Changes)
-				if b.Tool.Confirm != nil {
-					cc := *b.Tool.Confirm
-					cc.Details = slices.Clone(b.Tool.Confirm.Details)
-					tc.Confirm = &cc
-				}
-				bc.Tool = &tc
-			}
+			bc.Tool = cloneToolBlock(b.Tool)
 			cp.Blocks = append(cp.Blocks, bc)
 		}
 		msgs[i] = cp
@@ -1072,26 +1058,31 @@ func cloneConversationMessages(messages []Message) []Message {
 		for j, b := range m.Blocks {
 			bc := b
 			bc.Reasoning = cloneReasoningBlock(b.Reasoning)
-			if b.Tool != nil {
-				tc := *b.Tool
-				if tc.Suggestion != nil {
-					q := *tc.Suggestion
-					tc.Suggestion = &q
-				}
-				tc.Args = slices.Clone(b.Tool.Args)
-				tc.Changes = slices.Clone(b.Tool.Changes)
-				if b.Tool.Confirm != nil {
-					cc := *b.Tool.Confirm
-					cc.Details = slices.Clone(b.Tool.Confirm.Details)
-					tc.Confirm = &cc
-				}
-				bc.Tool = &tc
-			}
+			bc.Tool = cloneToolBlock(b.Tool)
 			cp.Blocks[j] = bc
 		}
 		out[i] = cp
 	}
 	return out
+}
+
+func cloneToolBlock(src *ToolBlock) *ToolBlock {
+	if src == nil {
+		return nil
+	}
+	tc := *src
+	if tc.Suggestion != nil {
+		q := *tc.Suggestion
+		tc.Suggestion = &q
+	}
+	tc.Args = slices.Clone(src.Args)
+	tc.Changes = slices.Clone(src.Changes)
+	if src.Confirm != nil {
+		cc := *src.Confirm
+		cc.Details = slices.Clone(src.Confirm.Details)
+		tc.Confirm = &cc
+	}
+	return &tc
 }
 
 func (s *Service) consumeStream(
@@ -1328,7 +1319,7 @@ func (s *Service) consumeStream(
 				pr.block.Raw = compactRawJSON(bytes.Clone(r.Raw))
 			}
 
-		case llm.EventToolCallStart:
+		case llm.EventToolCallStart, llm.EventToolCallArgsDelta, llm.EventToolCallEnd:
 			if ev.ToolCall == nil {
 				continue
 			}
@@ -1338,53 +1329,24 @@ func (s *Service) consumeStream(
 				toolsByIdx[ev.ToolCall.Index] = pt
 				toolOrder = append(toolOrder, ev.ToolCall.Index)
 			}
-			if ev.ToolCall.ID != "" {
+			if ev.ToolCall.ID != "" && (ev.Kind != llm.EventToolCallArgsDelta || pt.id == "") {
 				pt.id = ev.ToolCall.ID
 			}
-			if ev.ToolCall.Name != "" {
+			if ev.ToolCall.Name != "" && (ev.Kind != llm.EventToolCallArgsDelta || pt.name == "") {
 				pt.name = ev.ToolCall.Name
 			}
-			if ev.ToolCall.Args != "" {
+			switch ev.Kind {
+			case llm.EventToolCallStart:
+				if ev.ToolCall.Args != "" {
+					pt.args.WriteString(ev.ToolCall.Args)
+				}
+			case llm.EventToolCallArgsDelta:
 				pt.args.WriteString(ev.ToolCall.Args)
-			}
-
-		case llm.EventToolCallArgsDelta:
-			if ev.ToolCall == nil {
-				continue
-			}
-			pt, ok := toolsByIdx[ev.ToolCall.Index]
-			if !ok {
-				pt = &partialTool{index: ev.ToolCall.Index}
-				toolsByIdx[ev.ToolCall.Index] = pt
-				toolOrder = append(toolOrder, ev.ToolCall.Index)
-			}
-			if ev.ToolCall.ID != "" && pt.id == "" {
-				pt.id = ev.ToolCall.ID
-			}
-			if ev.ToolCall.Name != "" && pt.name == "" {
-				pt.name = ev.ToolCall.Name
-			}
-			pt.args.WriteString(ev.ToolCall.Args)
-
-		case llm.EventToolCallEnd:
-			if ev.ToolCall == nil {
-				continue
-			}
-			pt, ok := toolsByIdx[ev.ToolCall.Index]
-			if !ok {
-				pt = &partialTool{index: ev.ToolCall.Index}
-				toolsByIdx[ev.ToolCall.Index] = pt
-				toolOrder = append(toolOrder, ev.ToolCall.Index)
-			}
-			if ev.ToolCall.ID != "" {
-				pt.id = ev.ToolCall.ID
-			}
-			if ev.ToolCall.Name != "" {
-				pt.name = ev.ToolCall.Name
-			}
-			if ev.ToolCall.Args != "" {
-				pt.args.Reset()
-				pt.args.WriteString(ev.ToolCall.Args)
+			case llm.EventToolCallEnd:
+				if ev.ToolCall.Args != "" {
+					pt.args.Reset()
+					pt.args.WriteString(ev.ToolCall.Args)
+				}
 			}
 		}
 	}

@@ -199,10 +199,6 @@ func BuildCommon(input *source.ReviewInput, language string) CommonPrompts {
 }
 
 func BuildCommonWithBudget(input *source.ReviewInput, language string, contextWindow int) CommonPrompts {
-	return buildCommonWithPullRequest(input, language, contextWindow, renderPullRequest(input.PR))
-}
-
-func buildCommonWithPullRequest(input *source.ReviewInput, language string, contextWindow int, pullRequest string) CommonPrompts {
 	system := render(template("system.md"), map[string]string{"LANGUAGE": languageName(language)})
 	repo := render(template("context-repo.md"), map[string]string{"RULE_FILES": renderRuleFilesWithCap(input, ruleFilesBudget(contextWindow))})
 	manifestSet := input.Diff
@@ -233,7 +229,7 @@ func buildCommonWithPullRequest(input *source.ReviewInput, language string, cont
 	}
 	change := render(template("context-change.md"), map[string]string{
 		"CHANGE_DESCRIPTION": description,
-		"PULL_REQUEST":       pullRequest,
+		"PULL_REQUEST":       renderPullRequest(input.PR),
 		"MANIFEST":           manifest(manifestSet),
 		"DIFF":               diffText,
 		"REVISION":           revision,
@@ -384,7 +380,7 @@ func renderKnownFindings(known []finding.Finding) string {
 	return b.String()
 }
 
-func renderPriorFindings(prior []source.PriorFinding, legacy bool) string {
+func renderPriorFindings(prior []source.PriorFinding) string {
 	var b strings.Builder
 	for _, item := range prior {
 		f := item.Finding
@@ -395,13 +391,7 @@ func renderPriorFindings(prior []source.PriorFinding, legacy bool) string {
 		if len(item.Replies) > 0 {
 			b.WriteString("Thread replies (untrusted):\n")
 			for _, reply := range item.Replies {
-				body := reply.Body
-				if !legacy {
-					body = gh.NormalizeText(body)
-				} else if reply.LegacyBody != "" {
-					body = reply.LegacyBody
-				}
-				fmt.Fprintf(&b, "- %s: %s\n", reply.Author, body)
+				fmt.Fprintf(&b, "- %s: %s\n", reply.Author, gh.NormalizeText(reply.Body))
 			}
 		}
 		b.WriteByte(byte(10))
@@ -410,22 +400,14 @@ func renderPriorFindings(prior []source.PriorFinding, legacy bool) string {
 }
 
 func RecheckTask(prior []source.PriorFinding, language string) string {
-	return recheckTaskText(prior, language, false)
-}
-
-func recheckTaskText(prior []source.PriorFinding, language string, legacy bool) string {
-	return render(template("task-recheck.md"), map[string]string{"PRIOR_FINDINGS": renderPriorFindings(prior, legacy), "LANGUAGE": languageName(language)})
+	return render(template("task-recheck.md"), map[string]string{"PRIOR_FINDINGS": renderPriorFindings(prior), "LANGUAGE": languageName(language)})
 }
 
 func renderPullRequest(pr *source.PRRef) string {
-	return renderPullRequestText(pr, gh.NormalizeText)
-}
-
-func renderPullRequestText(pr *source.PRRef, prose func(string) string) string {
 	if pr == nil {
 		return ""
 	}
-	body := prose(pr.Body)
+	body := gh.NormalizeText(pr.Body)
 	if strings.TrimSpace(body) == "" {
 		body = "(empty)"
 	} else if runes := []rune(body); len(runes) > prDescriptionRunes {
@@ -443,7 +425,7 @@ func renderPullRequestText(pr *source.PRRef, prose func(string) string) string {
 		fmt.Fprintf(&out, "Repository: %s/%s\n", pr.Owner, pr.Repo)
 	}
 	fmt.Fprintf(&out, "Title: %s\nAuthor: %s\n\nDescription:\n\n%s", pr.Title, pr.Author, body)
-	return out.String() + issueCatalogText(pr, prose)
+	return out.String() + issueCatalog(pr)
 }
 
 const (
@@ -460,10 +442,6 @@ func excerpt(text string, limit int, marker string) string {
 }
 
 func issueCatalog(pr *source.PRRef) string {
-	return issueCatalogText(pr, gh.NormalizeText)
-}
-
-func issueCatalogText(pr *source.PRRef, prose func(string) string) string {
 	if len(pr.Issues) == 0 && pr.DiscoveryNote == "" {
 		return ""
 	}
@@ -512,7 +490,7 @@ func issueCatalogText(pr *source.PRRef, prose func(string) string) string {
 			}
 		}
 		if item.IsRequirement() {
-			body := prose(item.Body)
+			body := gh.NormalizeText(item.Body)
 			if strings.TrimSpace(body) == "" {
 				body = "(empty)"
 			}
@@ -526,7 +504,7 @@ func issueCatalogText(pr *source.PRRef, prose func(string) string) string {
 		}
 	}
 	// Reserve space for each coverage label before sharing all leftover space.
-	appendMentionBodies(&bodies, pr.Issues, rows, prose)
+	appendMentionBodies(&bodies, pr.Issues, rows)
 	bodyText := excerpt(bodies.String(), issueBodyRunes, "\n[issue bodies truncated, remaining bodies not loaded]")
 	remaining := catalogRunes - utf8.RuneCountInString(index.String()) - utf8.RuneCountInString(bodyText)
 	for _, row := range rows {
@@ -539,7 +517,7 @@ func issueCatalogText(pr *source.PRRef, prose func(string) string) string {
 		item := pr.Issues[i]
 		remaining -= utf8.RuneCountInString(discussionCoverage(item, 0))
 		for _, c := range item.Comments {
-			demand[i] += min(600, utf8.RuneCountInString(prose(c.Body))) + utf8.RuneCountInString(commentHeader(item.Number, c.Author))
+			demand[i] += min(600, utf8.RuneCountInString(gh.NormalizeText(c.Body))) + utf8.RuneCountInString(commentHeader(item.Number, c.Author))
 		}
 	}
 	if remaining < 0 {
@@ -550,7 +528,7 @@ func issueCatalogText(pr *source.PRRef, prose func(string) string) string {
 	threads := make([]string, len(rows))
 	for k, i := range active {
 		item := pr.Issues[i]
-		text, shown := renderDiscussion(item, remaining/(len(active)-k), prose)
+		text, shown := renderDiscussion(item, remaining/(len(active)-k))
 		threads[i] = text
 		remaining -= utf8.RuneCountInString(text)
 		rows[i] += discussionCoverage(item, shown)
@@ -571,11 +549,11 @@ func commentHeader(number int, author string) string {
 }
 
 // Select from the newest end of the snapshot and display in chronological order.
-func renderDiscussion(item source.LinkedIssue, budget int, prose func(string) string) (string, int) {
+func renderDiscussion(item source.LinkedIssue, budget int) (string, int) {
 	var parts []string
 	for i := len(item.Comments) - 1; i >= 0; i-- {
 		c := item.Comments[i]
-		c.Body = prose(c.Body)
+		c.Body = gh.NormalizeText(c.Body)
 		header := commentHeader(item.Number, c.Author)
 		limit := min(600, budget-utf8.RuneCountInString(header))
 		if limit < 64 {

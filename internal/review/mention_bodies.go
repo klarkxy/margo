@@ -6,12 +6,13 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/source"
 )
 
 // Keep the existing requirement excerpts intact. Short mentions return their
 // unused share to longer ones, including the cost of each heading and marker.
-func appendMentionBodies(bodies *strings.Builder, issues []source.LinkedIssue, rows []string, prose func(string) string) {
+func appendMentionBodies(bodies *strings.Builder, issues []source.LinkedIssue, rows []string) {
 	type mention struct {
 		index, size   int
 		heading, body string
@@ -21,7 +22,7 @@ func appendMentionBodies(bodies *strings.Builder, issues []source.LinkedIssue, r
 		if item.Relation != "mention" || item.ReadError != "" {
 			continue
 		}
-		body := prose(item.Body)
+		body := gh.NormalizeText(item.Body)
 		if strings.TrimSpace(body) == "" {
 			rows[i] += " · empty body"
 			continue

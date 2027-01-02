@@ -863,3 +863,9 @@ func (m minimalCodeFSBackend) FindFiles(context.Context, string) ([]string, erro
 func (m minimalCodeFSBackend) FindBaseFiles(context.Context, string) ([]string, error) {
 	return nil, nil
 }
+func (m minimalCodeFSBackend) Grep(context.Context, codefs.GrepRequest) ([]codefs.GrepMatch, error) {
+	return nil, nil
+}
+func (m minimalCodeFSBackend) GrepBase(context.Context, codefs.GrepRequest) ([]codefs.GrepMatch, error) {
+	return nil, nil
+}

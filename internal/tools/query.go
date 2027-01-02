@@ -232,11 +232,7 @@ func (env Env) queryGrep(ctx context.Context, o grepOptions, notes []string) (gr
 			return grepResult{}, gerr
 		}
 		req := GrepRequest{Pattern: o.pattern, Glob: cleanGlob, IgnoreCase: o.ignoreCase, Context: reqContext, Mode: o.mode, ExcludePath: env.deniedPath}
-		if s, ok := b.(codefs.Searcher); ok {
-			matches, err = s.GrepBase(ctx, req)
-		} else {
-			matches, err = codefs.FallbackGrep(ctx, b, true, req)
-		}
+		matches, err = b.GrepBase(ctx, req)
 		if err != nil {
 			return grepResult{}, err
 		}
@@ -255,11 +251,7 @@ func (env Env) queryGrep(ctx context.Context, o grepOptions, notes []string) (gr
 			}
 		}
 		req := GrepRequest{Pattern: o.pattern, Glob: o.glob, IgnoreCase: o.ignoreCase, Context: reqContext, Mode: o.mode, ExcludePath: env.deniedPath}
-		if s, ok := b.(codefs.Searcher); ok {
-			matches, err = s.Grep(ctx, req)
-		} else {
-			matches, err = codefs.FallbackGrep(ctx, b, false, req)
-		}
+		matches, err = b.Grep(ctx, req)
 		if err != nil {
 			return grepResult{}, err
 		}

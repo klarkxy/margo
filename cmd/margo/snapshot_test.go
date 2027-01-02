@@ -160,6 +160,12 @@ func (s stubFrozenFS) ReadBase(context.Context, string) (codefs.FileBlob, error)
 }
 func (s stubFrozenFS) FindFiles(context.Context, string) ([]string, error)     { return nil, nil }
 func (s stubFrozenFS) FindBaseFiles(context.Context, string) ([]string, error) { return nil, nil }
+func (s stubFrozenFS) Grep(context.Context, codefs.GrepRequest) ([]codefs.GrepMatch, error) {
+	return nil, nil
+}
+func (s stubFrozenFS) GrepBase(context.Context, codefs.GrepRequest) ([]codefs.GrepMatch, error) {
+	return nil, nil
+}
 
 func TestPrintLocalResultFrozenWorktreeOmitsLiveNotice(t *testing.T) {
 	liveInput := &source.ReviewInput{Mode: source.ModeWorktree, FS: stubFrozenFS{frozen: false}}

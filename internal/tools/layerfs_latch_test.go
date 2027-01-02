@@ -138,10 +138,10 @@ func TestLayerFSFallbackLatchThresholdResetAndCoverage(t *testing.T) {
 	if files, err := b.FindBaseFiles(t.Context(), "*.go"); err != nil || !slices.Contains(files, "a.go") {
 		t.Fatalf("latched FindBaseFiles = (%v, %v)", files, err)
 	}
-	if matches, err := b.(codefs.Searcher).Grep(t.Context(), GrepRequest{Pattern: "Head"}); err != nil || len(matches) == 0 {
+	if matches, err := b.Grep(t.Context(), GrepRequest{Pattern: "Head"}); err != nil || len(matches) == 0 {
 		t.Fatalf("latched Grep = (%v, %v)", matches, err)
 	}
-	if matches, err := b.(codefs.Searcher).GrepBase(t.Context(), GrepRequest{Pattern: "Base"}); err != nil || len(matches) == 0 {
+	if matches, err := b.GrepBase(t.Context(), GrepRequest{Pattern: "Base"}); err != nil || len(matches) == 0 {
 		t.Fatalf("latched GrepBase = (%v, %v)", matches, err)
 	}
 	if line, ok := b.(codefs.QuickPeeker).PeekFirstNonBlankLine(t.Context(), "a.go", false); !ok || line != "package p" {
@@ -214,7 +214,7 @@ func TestLayerFSFallbackLatchExcludesNonTimeoutErrors(t *testing.T) {
 	// Binary grep fallback must not trip latch.
 	skippedBinary.Store(true)
 	for range 3 {
-		if _, err := b.(codefs.Searcher).Grep(t.Context(), GrepRequest{Pattern: "Head"}); err != nil {
+		if _, err := b.Grep(t.Context(), GrepRequest{Pattern: "Head"}); err != nil {
 			t.Fatalf("binary grep fallback failed: %v", err)
 		}
 	}

@@ -54,16 +54,16 @@ func TestReadDiffSingleAndMultiplePaths(t *testing.T) {
 
 	// Single path matches diff.NumberedFile verbatim.
 	out := callTool(t, env, "read_diff", `{"paths":["pkg/a.go"]}`)
-	if want := diff.NumberedFile(f1, nil); out != want {
+	if want := numberedDiffFile(f1, nil); out != want {
 		t.Fatalf("got:\n%s\nwant:\n%s", out, want)
 	}
 
 	// Multiple paths in request order (with deduplication of repeated path and backslash normalization).
 	out = callTool(t, env, "read_diff", `{"paths":["pkg/gone.go","pkg\\added.go","./pkg/a.go","pkg/a.go"]}`)
 	want := strings.Join([]string{
-		diff.NumberedFile(f3, nil),
-		diff.NumberedFile(f2, nil),
-		diff.NumberedFile(f1, nil),
+		numberedDiffFile(f3, nil),
+		numberedDiffFile(f2, nil),
+		numberedDiffFile(f1, nil),
 	}, "\n")
 	if out != want {
 		t.Fatalf("got:\n%s\nwant:\n%s", out, want)
@@ -73,7 +73,7 @@ func TestReadDiffSingleAndMultiplePaths(t *testing.T) {
 	absPath := filepath.Join(repoDir, "pkg", "a.go")
 	args, _ := json.Marshal(map[string]any{"paths": []string{absPath}})
 	out = callTool(t, env, "read_diff", string(args))
-	if !strings.HasPrefix(out, "[adjusted: path -> pkg/a.go]\n") || !strings.Contains(out, diff.NumberedFile(f1, nil)) {
+	if !strings.HasPrefix(out, "[adjusted: path -> pkg/a.go]\n") || !strings.Contains(out, numberedDiffFile(f1, nil)) {
 		t.Fatalf("unexpected adjusted output:\n%s", out)
 	}
 }
@@ -124,7 +124,7 @@ func TestReadDiffRenamedFiles(t *testing.T) {
 	}
 	env := Env{Diff: &diff.Set{Files: []*diff.File{renamed}}}
 
-	want := diff.NumberedFile(renamed, nil)
+	want := numberedDiffFile(renamed, nil)
 	if got := callTool(t, env, "read_diff", `{"paths":["new/b.go"]}`); got != want {
 		t.Fatalf("by new path:\n%s\nwant:\n%s", got, want)
 	}
@@ -143,7 +143,7 @@ func TestReadDiffRenamedFiles(t *testing.T) {
 		}},
 	}
 	env2 := Env{Diff: &diff.Set{Files: []*diff.File{renamed, replacement}}}
-	if got := callTool(t, env2, "read_diff", `{"paths":["old/a.go"]}`); got != diff.NumberedFile(replacement, nil) {
+	if got := callTool(t, env2, "read_diff", `{"paths":["old/a.go"]}`); got != numberedDiffFile(replacement, nil) {
 		t.Fatalf("exact path did not take precedence:\n%s", got)
 	}
 }
@@ -308,7 +308,7 @@ func TestReadDiffOutputStorePagination(t *testing.T) {
 			Text:     fmt.Sprintf("const item_%03d = %q", i, strings.Repeat("x", 40)),
 		})
 	}
-	fullWant := diff.NumberedFile(f, nil)
+	fullWant := numberedDiffFile(f, nil)
 	store := &agent.OutputStore{Dir: t.TempDir(), Head: "headsha"}
 	defer store.Close()
 
@@ -416,7 +416,7 @@ func TestReadDiffBudgetPreservesTrailingFilesAndHints(t *testing.T) {
 	if !strings.Contains(out, "[diff truncated for big.go;") {
 		t.Fatalf("expected truncation guidance for big.go:\n%s", out)
 	}
-	if !strings.Contains(out, diff.NumberedFile(small, nil)) {
+	if !strings.Contains(out, numberedDiffFile(small, nil)) {
 		t.Fatalf("trailing small.go was dropped or truncated:\n%s", out)
 	}
 	if !strings.Contains(out, "Diff not found for: missing.go") || !strings.Contains(out, "Diffs exist for: big.go, small.go") {

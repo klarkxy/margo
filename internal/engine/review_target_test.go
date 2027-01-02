@@ -301,9 +301,6 @@ func TestRetryFailedRejectsStaleTargets(t *testing.T) {
 				if err != nil || p.Skipped["too_large"] != 1 || p.Retryable != 0 {
 					t.Fatalf("batch preview: %+v, %v", p, err)
 				}
-				if n, err := e.RegisterRetries(h.ctx, []RetryIntent{{Key: k, Head: first.Head, AttemptID: first.ID}}); err != nil || n != 0 {
-					t.Fatalf("legacy retry: %d %v", n, err)
-				}
 			}
 			before, canceled := h.book.Request(k), h.book.CanceledHead(k)
 			if _, err := e.RetryFailed(h.ctx, k, state.ReviewParams{Full: true}, target); !errors.Is(err, ErrReviewChanged) {

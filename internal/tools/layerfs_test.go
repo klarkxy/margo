@@ -289,6 +289,12 @@ func (m *minimalBackend) FindBaseFiles(_ context.Context, glob string) ([]string
 	}
 	return out, nil
 }
+func (m *minimalBackend) Grep(ctx context.Context, req GrepRequest) ([]GrepMatch, error) {
+	return testFallbackGrep(ctx, m, false, req)
+}
+func (m *minimalBackend) GrepBase(ctx context.Context, req GrepRequest) ([]GrepMatch, error) {
+	return testFallbackGrep(ctx, m, true, req)
+}
 
 func TestCodeFSFallbackGrepAndMissingHistory(t *testing.T) {
 	mock := &minimalBackend{

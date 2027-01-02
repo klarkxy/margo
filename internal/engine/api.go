@@ -188,52 +188,6 @@ func (e *Engine) RequestReceipt(ctx context.Context, k state.PRKey, p state.Revi
 	})
 }
 
-// RetryIntent identifies the exact failed attempt selected from a snapshot.
-// A repeated selection cannot replace a pending request or reset its backoff.
-type RetryIntent struct {
-	Key             state.PRKey
-	Head, AttemptID string
-}
-
-func (e *Engine) RegisterRetries(ctx context.Context, intents []RetryIntent) (int, error) {
-	return callActor(e, ctx, func() (int, error) {
-		var keys []state.PRKey
-		defer func() {
-			if len(keys) > 0 {
-				e.decideAndDispatch(keys)
-			}
-		}()
-		for _, intent := range intents {
-			k := intent.Key
-			pr := e.prs[k]
-			if pr == nil || pr.running != nil || pr.publishing || pr.obs == nil || pr.obs.State != "open" || !strings.EqualFold(pr.obs.HeadSHA, intent.Head) || pr.lastFinishedID != intent.AttemptID || e.book.Request(k) != nil || strings.EqualFold(e.book.CanceledHead(k), intent.Head) {
-				continue
-			}
-			last := e.attempts[intent.AttemptID]
-			if last == nil || last.ErrorClass == policy.ErrClassTooLarge || !strings.EqualFold(last.Head, intent.Head) || (last.Outcome != state.OutcomeFailed && last.Outcome != state.OutcomeTimedOut) {
-				continue
-			}
-			// A scheduled retry already represents this intent.
-			d := policy.Decide(e.input(pr, e.clock.Now()))
-			if d.Reason != policy.ReasonFailed {
-				continue
-			}
-			now := e.clock.Now()
-			req := state.Request{ID: newRequestID(now), Head: pr.obs.HeadSHA, RequestedAt: now, Via: "batch"}
-			if last.Params != nil {
-				req.Params = *last.Params
-				req.Params.Fresh = false
-			}
-			if err := e.book.SetRequest(k, req); err != nil {
-				return len(keys), err
-			}
-			pr.dirty = true
-			keys = append(keys, k)
-		}
-		return len(keys), nil
-	})
-}
-
 func (e *Engine) Cancel(ctx context.Context, k state.PRKey) error {
 	return e.cancelReview(ctx, k, nil)
 }
@@ -386,28 +340,40 @@ func (e *Engine) AttemptsInWindow(since, until time.Time) []AttemptView {
 	})
 }
 
-// PRAttempts returns one pull request's attempts from the complete history
-// index instead of the newest page.
-func (e *Engine) PRAttempts(key state.PRKey, beforeID string, limit int) []AttemptView {
-	reply := make(chan []AttemptView, 1)
+func queryActorContext[T any](e *Engine, ctx context.Context, fn func() T) (T, bool) {
+	reply := make(chan T, 1)
 	select {
 	case e.events <- func() {
-		reply <- e.prAttemptsPage(key, beforeID, limit)
+		reply <- fn()
 	}:
+	case <-ctx.Done():
+		var zero T
+		return zero, false
 	case <-e.loopDone:
-		return e.prAttemptsPage(key, beforeID, limit)
+		return fn(), true
 	}
 	select {
 	case out := <-reply:
-		return out
+		return out, true
+	case <-ctx.Done():
+		var zero T
+		return zero, false
 	case <-e.loopDone:
 		select {
 		case out := <-reply:
-			return out
+			return out, true
 		default:
-			return e.prAttemptsPage(key, beforeID, limit)
+			return fn(), true
 		}
 	}
+}
+
+// PRAttempts returns one pull request's attempts from the complete history
+// index instead of the newest page.
+func (e *Engine) PRAttempts(key state.PRKey, beforeID string, limit int) []AttemptView {
+	return queryActor(e, func() []AttemptView {
+		return e.prAttemptsPage(key, beforeID, limit)
+	})
 }
 
 type attemptLookup struct {
@@ -416,26 +382,11 @@ type attemptLookup struct {
 }
 
 func (e *Engine) Attempt(id string) (AttemptView, bool) {
-	reply := make(chan attemptLookup, 1)
-	select {
-	case e.events <- func() {
+	res := queryActor(e, func() attemptLookup {
 		view, ok := e.attemptByID(id)
-		reply <- attemptLookup{view: view, ok: ok}
-	}:
-	case <-e.loopDone:
-		return e.attemptByID(id)
-	}
-	select {
-	case res := <-reply:
-		return res.view, res.ok
-	case <-e.loopDone:
-		select {
-		case res := <-reply:
-			return res.view, res.ok
-		default:
-			return e.attemptByID(id)
-		}
-	}
+		return attemptLookup{view: view, ok: ok}
+	})
+	return res.view, res.ok
 }
 
 type DraftAttempt struct {
@@ -485,27 +436,11 @@ func (e *Engine) AttemptsByDraftIDs(ctx context.Context, ids []string) map[strin
 	if snap := e.Snapshot(); snap != nil && snap.Readiness == "starting" {
 		return nil
 	}
-	reply := make(chan map[string]DraftAttempt, 1)
-	select {
-	case e.events <- func() {
-		reply <- e.attemptsByDraftIDsLocked(ids)
-	}:
-	case <-ctx.Done():
-		return nil
-	case <-e.loopDone:
+	res, ok := queryActorContext(e, ctx, func() map[string]DraftAttempt {
 		return e.attemptsByDraftIDsLocked(ids)
-	}
-	select {
-	case res := <-reply:
-		return res
-	case <-ctx.Done():
+	})
+	if !ok {
 		return nil
-	case <-e.loopDone:
-		select {
-		case res := <-reply:
-			return res
-		default:
-			return e.attemptsByDraftIDsLocked(ids)
-		}
 	}
+	return res
 }

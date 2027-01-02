@@ -1,8 +1,6 @@
 package engine
 
 import (
-	"context"
-	"os"
 	"strings"
 	"time"
 
@@ -20,26 +18,6 @@ type RecheckStatus struct {
 	Request followup.Recheck
 	Reason  policy.Reason
 	RetryAt time.Time
-}
-
-// RecheckByComment resolves every merged trigger to the same durable request.
-func (e *Engine) RecheckByComment(ctx context.Context, key state.PRKey, id int64) (RecheckStatus, error) {
-	return callActor(e, ctx, func() (RecheckStatus, error) {
-		c := e.readClient()
-		if c == nil || c.ViewerID(e.me) <= 0 {
-			return RecheckStatus{}, os.ErrNotExist
-		}
-		viewer := c.ViewerID(e.me)
-		b, err := followup.LoadInbox(e.store, c.BaseURL, viewer, key.FullName())
-		if err != nil {
-			return RecheckStatus{}, err
-		}
-		q, ok := b.Request(id)
-		if !ok || q.PR != key {
-			return RecheckStatus{}, os.ErrNotExist
-		}
-		return e.recheckStatus(q, viewer), nil
-	})
 }
 
 func (e *Engine) recheckCapacityBusy() bool {

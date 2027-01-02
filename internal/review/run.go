@@ -201,7 +201,6 @@ type reviewerOutcome struct {
 	direction  string
 	files      []string
 	candidates []finding.Candidate
-	assessment *finding.Assessment
 	usage      llm.Usage
 	stats      agent.Stats
 	duration   time.Duration
@@ -2131,7 +2130,7 @@ func runDirectionReviewersWithCheckpoint(
 					reports[i].Findings = len(found)
 					outcomes[i].candidates = found
 					if !isTruncatedStop(res.Stats) {
-						workerCP.recordReviewerDone(cpKey, name, found, nil, reports[i])
+						workerCP.recordReviewerDone(cpKey, name, found, reports[i])
 					}
 					return
 				}

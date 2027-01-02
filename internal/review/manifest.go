@@ -80,7 +80,6 @@ const (
 	itemCompleted itemState = "completed"
 	itemReused    itemState = "reused"
 	itemFailed    itemState = "failed"
-	itemSkipped   itemState = "skipped"
 )
 
 type builderFile struct {
@@ -295,16 +294,6 @@ func (b *ManifestBuilder) SealSelected() error {
 	return nil
 }
 
-// Sealed reports whether the selected file denominator has been sealed.
-func (b *ManifestBuilder) Sealed() bool {
-	if b == nil {
-		return false
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.sealed
-}
-
 // RegisterDirection registers a planned review direction in survey mode prior
 // to dispatching parallel direction goroutines.
 func (b *ManifestBuilder) RegisterDirection(id, label string) error {
@@ -436,70 +425,6 @@ func (b *ManifestBuilder) OverridePendingFailureCause(class store.FailureClass, 
 	return nil
 }
 
-func (b *ManifestBuilder) transitionFile(filePath string, to itemState, class store.FailureClass, reason string) error {
-	if b == nil {
-		return errNilManifest
-	}
-	key := manifestPathKey(filePath)
-	if key == "" {
-		return errManifestEmptyPath
-	}
-	if to == itemFailed && !class.Valid() {
-		return fmt.Errorf("manifest: invalid failure class %q for file %s", class, key)
-	}
-	sanitized := ""
-	if to == itemFailed || to == itemSkipped {
-		sanitized = sanitizeManifestReason(reason)
-		if to == itemSkipped && strings.TrimSpace(sanitized) == "" {
-			return fmt.Errorf("manifest: skipped file %s requires a non-empty reason", key)
-		}
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.frozen {
-		return errManifestFrozen
-	}
-	bf, ok := b.files[key]
-	if !ok {
-		return fmt.Errorf("manifest: transition on unknown file %s", key)
-	}
-	if bf.state != itemPending {
-		if bf.state == to {
-			if to == itemFailed && bf.item.Classification != class {
-				return fmt.Errorf("manifest: file %s already failed as %s, cannot re-mark as %s", key, bf.item.Classification, class)
-			}
-			return nil
-		}
-		return fmt.Errorf("manifest: file %s already %s, cannot transition to %s", key, bf.state, to)
-	}
-	bf.state = to
-	if to == itemFailed {
-		bf.item.Classification = class
-		bf.item.Reason = sanitized
-	}
-	if to == itemSkipped {
-		bf.item.Reason = sanitized
-	}
-	return nil
-}
-
-// MarkCompleted marks a selected file as completely reviewed in this run.
-// Callers must ONLY call this when the file's reviewer finished cleanly; never
-// mark a file completed merely because an unfinished group emitted findings.
-func (b *ManifestBuilder) MarkCompleted(filePath string) error {
-	return b.transitionFile(filePath, itemCompleted, "", "")
-}
-
-// MarkFailed marks a selected file as failed with a typed FailureClass.
-func (b *ManifestBuilder) MarkFailed(filePath string, class store.FailureClass, reason string) error {
-	return b.transitionFile(filePath, itemFailed, class, reason)
-}
-
-// MarkSkipped marks a selected file as explicitly skipped with a non-empty reason.
-func (b *ManifestBuilder) MarkSkipped(filePath, reason string) error {
-	return b.transitionFile(filePath, itemSkipped, "", reason)
-}
-
 func (b *ManifestBuilder) transitionDirection(id string, to itemState, class store.FailureClass, reason string) error {
 	if b == nil {
 		return errNilManifest
@@ -581,16 +506,6 @@ func (b *ManifestBuilder) markAllPendingFiles(to itemState) error {
 		}
 	}
 	return nil
-}
-
-// Frozen reports whether Finalize has already succeeded.
-func (b *ManifestBuilder) Frozen() bool {
-	if b == nil {
-		return false
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.frozen
 }
 
 // Finalize sweeps any undecided files/directions into failed, validates
@@ -754,8 +669,6 @@ func (b *ManifestBuilder) buildCoverageLocked() ManifestCoverage {
 			cov.Reused = append(cov.Reused, sel)
 		case itemFailed:
 			cov.Failed = append(cov.Failed, bf.item)
-		case itemSkipped:
-			cov.Skipped = append(cov.Skipped, bf.item)
 		}
 	}
 	sortFileItems(cov.Selected)

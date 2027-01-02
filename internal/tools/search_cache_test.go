@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,12 +35,71 @@ func (b *searchBackend) Grep(ctx context.Context, req GrepRequest) ([]GrepMatch,
 	if b.fail {
 		return nil, errors.New("transient failure")
 	}
-	return codefs.FallbackGrep(ctx, b, false, req)
+	return testFallbackGrep(ctx, b, false, req)
 }
 
 func (b *searchBackend) GrepBase(ctx context.Context, req GrepRequest) ([]GrepMatch, error) {
 	b.bases.Add(1)
-	return codefs.FallbackGrep(ctx, b, true, req)
+	return testFallbackGrep(ctx, b, true, req)
+}
+
+func testFallbackGrep(ctx context.Context, b codefs.Backend, base bool, req GrepRequest) ([]GrepMatch, error) {
+	pattern := req.Pattern
+	if req.IgnoreCase {
+		pattern = "(?i)" + pattern
+	}
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return nil, err
+	}
+	re.Longest()
+	glob := req.Glob
+	if glob == "" {
+		glob = "**/*"
+	}
+	var rawFiles []string
+	if base {
+		rawFiles, err = b.FindBaseFiles(ctx, glob)
+	} else {
+		rawFiles, err = b.FindFiles(ctx, glob)
+	}
+	if err != nil {
+		return nil, err
+	}
+	var files []string
+	for _, p := range rawFiles {
+		if p == "" || (req.ExcludePath != nil && req.ExcludePath(p)) {
+			continue
+		}
+		if req.Glob != "" && !codefs.MatchGlobSegments(req.Glob, p) {
+			continue
+		}
+		files = append(files, p)
+	}
+	slices.Sort(files)
+	files = slices.Compact(files)
+	var matches []GrepMatch
+	for _, rel := range files {
+		var blob FileBlob
+		if base {
+			blob, err = b.ReadBase(ctx, rel)
+		} else {
+			blob, err = b.ReadHead(ctx, rel)
+		}
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return nil, err
+		}
+		lines := strings.Split(strings.TrimSuffix(strings.ReplaceAll(blob.Content, "\r\n", "\n"), "\n"), "\n")
+		for i, line := range lines {
+			if loc := re.FindStringIndex(line); loc != nil {
+				matches = append(matches, GrepMatch{Path: rel, Line: i + 1, Column: loc[0] + 1, Text: line, IsHit: true})
+			}
+		}
+	}
+	return matches, nil
 }
 
 func newSearchBackend() *searchBackend {
@@ -156,13 +218,13 @@ func TestFrozenSearchCacheSharedAndScoped(t *testing.T) {
 func TestGrepStartFailureAndCancellationAreNotMisses(t *testing.T) {
 	dir, rev := treeCacheFixture(t, 2)
 	frozen := Env{FS: NewGitTreeBackend(dir, rev, rev, nil)}.WithReadCache()
-	local := NewLocalBackend(dir, dir, rev, false, nil).(codefs.Searcher)
+	local := NewLocalBackend(dir, dir, rev, false, nil)
 	req := GrepRequest{Pattern: "Example1"}
 	args := json.RawMessage(`{"pattern":"Example1"}`)
 
 	cancelled, cancel := context.WithCancel(t.Context())
 	cancel()
-	for _, backend := range []codefs.Searcher{local, frozen.FS.(codefs.Searcher)} {
+	for _, backend := range []codefs.Backend{local, frozen.FS} {
 		if _, err := backend.Grep(cancelled, req); !errors.Is(err, context.Canceled) {
 			t.Errorf("cancelled grep returned %v", err)
 		}

@@ -24,7 +24,7 @@ func TestModelStatusesKeepInFlightBreakerAcrossReload(t *testing.T) {
 	h.releasePoll()
 	h.advance(6 * time.Minute)
 	att := h.awaitStarted()
-	if !h.engine.breakers.RecordLimit(old, &llm.HTTPError{StatusCode: 429, RetryAfter: time.Hour}, h.clock.Now()) {
+	if !h.engine.breakers.RecordLimitForPR(old, &llm.HTTPError{StatusCode: 429, RetryAfter: time.Hour}, h.clock.Now(), "") {
 		t.Fatal("old endpoint did not enter cooldown")
 	}
 	if err := h.engine.call(h.ctx, func() error {

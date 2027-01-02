@@ -795,37 +795,6 @@ func (e *Engine) runningCount() int {
 	return n
 }
 
-func (e *Engine) targetSelectionForPR(pr *prState) string {
-	return e.resolveTargetForPR(pr).Selection
-}
-
-func (e *Engine) breakerKeysForSelection(selection string) []string {
-	selection = strings.TrimSpace(selection)
-	if selection == "" {
-		return []string{""}
-	}
-	candidates, _, _, err := store.ExpandModelCandidates(e.cfg, selection)
-	if err != nil {
-		return nil
-	}
-	for i, name := range candidates {
-		candidates[i] = breakerKeyFor(e.cfg, name)
-	}
-	return candidates
-}
-
-func (e *Engine) breakerOpenUntilForSelection(selection string, now time.Time) time.Time {
-	keys := e.breakerKeysForSelection(selection)
-	if len(keys) == 0 {
-		return time.Time{}
-	}
-	return e.breakers.OpenUntilForCandidates(keys, now)
-}
-
-func (e *Engine) breakerProbeBlocksPR(pr *prState, now time.Time) bool {
-	return e.breakerProbeBlocksTarget(e.resolveTargetForPR(pr), now)
-}
-
 func (e *Engine) armDegradeTimer(at time.Time) {
 	if e.shutdown || at.IsZero() {
 		return

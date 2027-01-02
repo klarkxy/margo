@@ -376,7 +376,7 @@ func (env Env) loadGoMod(ctx context.Context, baseDir string) (*goModFile, error
 	}
 	for _, rel := range candidates {
 		if env.cache != nil {
-			if cached, ok := env.cache.getGoMod(rel); ok {
+			if cached, ok := env.cache.goMods.get(rel); ok {
 				if cached != nil {
 					return cached, nil
 				}
@@ -389,7 +389,7 @@ func (env Env) loadGoMod(ctx context.Context, baseDir string) (*goModFile, error
 		}
 		if !found {
 			if env.cache != nil {
-				env.cache.putGoMod(rel, nil)
+				env.cache.goMods.put(rel, nil)
 			}
 			continue
 		}
@@ -399,7 +399,7 @@ func (env Env) loadGoMod(ctx context.Context, baseDir string) (*goModFile, error
 		}
 		parsed := parseGoMod(modDir, content)
 		if env.cache != nil {
-			env.cache.putGoMod(rel, parsed)
+			env.cache.goMods.put(rel, parsed)
 		}
 		return parsed, nil
 	}
@@ -455,7 +455,7 @@ func (env Env) readGoEnvFile() map[string]string {
 		goenvPath = filepath.Join(cfgDir, "go", "env")
 	}
 	if env.cache != nil {
-		if m, ok := env.cache.getGoEnv(goenvPath); ok {
+		if m, ok := env.cache.goEnvs.get(goenvPath); ok {
 			return m
 		}
 	}
@@ -483,7 +483,7 @@ func (env Env) readGoEnvFile() map[string]string {
 		}
 	}
 	if env.cache != nil {
-		env.cache.putGoEnv(goenvPath, out)
+		env.cache.goEnvs.put(goenvPath, out)
 	}
 	return out
 }
@@ -1127,7 +1127,7 @@ func (env Env) loadCargoLock(ctx context.Context, baseDir string) (*cargoLockFil
 	}
 	for _, rel := range candidates {
 		if env.cache != nil {
-			if cached, ok := env.cache.getCargoLock(rel); ok {
+			if cached, ok := env.cache.cargoLocks.get(rel); ok {
 				if cached != nil {
 					return cached, nil
 				}
@@ -1140,13 +1140,13 @@ func (env Env) loadCargoLock(ctx context.Context, baseDir string) (*cargoLockFil
 		}
 		if !found {
 			if env.cache != nil {
-				env.cache.putCargoLock(rel, nil)
+				env.cache.cargoLocks.put(rel, nil)
 			}
 			continue
 		}
 		parsed := parseCargoLock(content)
 		if env.cache != nil {
-			env.cache.putCargoLock(rel, parsed)
+			env.cache.cargoLocks.put(rel, parsed)
 		}
 		return parsed, nil
 	}

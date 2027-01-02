@@ -318,14 +318,6 @@ func (env Env) dependencyFiles(ctx context.Context, glob string) (depWalkResult,
 	return out, nil
 }
 
-func (env Env) findDependencyFiles(ctx context.Context, glob string) (string, error) {
-	res, err := env.dependencyFiles(ctx, glob)
-	if err != nil {
-		return "", err
-	}
-	return env.renderDependencyFiles(res), nil
-}
-
 func (env Env) renderDependencyFiles(res depWalkResult) string {
 	var b strings.Builder
 	if res.base {
@@ -348,14 +340,6 @@ func (env Env) renderDependencyFiles(res depWalkResult) string {
 		b.WriteString(fmt.Sprintf("[stopped after %d entries]\n", walkEntryCap))
 	}
 	return capOutput(b.String(), env.cap())
-}
-
-func (env Env) grepDependencyFiles(ctx context.Context, o grepOptions, notes []string) (string, error) {
-	result, err := env.queryDependencyGrep(ctx, o, notes)
-	if err != nil {
-		return "", err
-	}
-	return result.render(o, env.cap()), nil
 }
 
 func (env Env) queryDependencyGrep(ctx context.Context, o grepOptions, notes []string) (grepResult, error) {
@@ -564,37 +548,6 @@ const (
 	gitBlobBatchWaitDelay  = 2 * time.Second
 	maxGitBatchStderrBytes = 64 * 1024
 )
-
-type limitedBuffer struct {
-	buf       bytes.Buffer
-	limit     int
-	truncated bool
-}
-
-func (w *limitedBuffer) Write(p []byte) (int, error) {
-	n := len(p)
-	if w.limit > 0 {
-		rem := w.limit - w.buf.Len()
-		if rem <= 0 {
-			w.truncated = true
-			return n, nil
-		}
-		if len(p) > rem {
-			p = p[:rem]
-			w.truncated = true
-		}
-	}
-	_, _ = w.buf.Write(p)
-	return n, nil
-}
-
-func (w *limitedBuffer) String() string {
-	s := strings.TrimSpace(w.buf.String())
-	if w.truncated && s != "" {
-		return s + "\n[stderr truncated]"
-	}
-	return s
-}
 
 type gitBlobBatch struct {
 	ctx    context.Context

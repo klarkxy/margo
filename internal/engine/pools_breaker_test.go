@@ -656,7 +656,7 @@ func TestUnauthorizedHeadersPrecedeBodyAndRecovery(t *testing.T) {
 				if !success {
 					denied = append(denied, time.Now())
 				}
-				set.RecordAuth(name, success, time.Now())
+				set.RecordAuthForPR(name, success, time.Now(), "")
 			})
 			client := &llm.Client{
 				Provider: llm.Provider{Protocol: llm.ProtocolOpenAIChat, BaseURL: "https://provider.invalid"},
@@ -665,7 +665,7 @@ func TestUnauthorizedHeadersPrecedeBodyAndRecovery(t *testing.T) {
 					go func() {
 						defer w.Close()
 						time.Sleep(10 * time.Second)
-						set.RecordAuth("p/home", true, time.Now())
+						set.RecordAuthForPR("p/home", true, time.Now(), "")
 						if canceled {
 							cancel()
 						}
@@ -690,7 +690,7 @@ func TestUnauthorizedHeadersPrecedeBodyAndRecovery(t *testing.T) {
 				t.Fatalf("lost typed rejection: %v", err)
 			}
 			for name, cause := range review.EndpointFailuresWithLimits(err, "p/home", res.EndpointLimits()) {
-				set.RecordError(name, cause, policy.ClassifyError(cause), time.Now())
+				set.RecordErrorForPR(name, cause, policy.ClassifyError(cause), time.Now(), "")
 			}
 			if !set.IsHealthy("p/home", time.Now()) {
 				t.Fatal("late body reopened recovered endpoint")

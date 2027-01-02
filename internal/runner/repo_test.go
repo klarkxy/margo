@@ -109,7 +109,7 @@ func TestResolveRepoAndRemoteUsesCachedCloneAndConcurrency(t *testing.T) {
 	if calls.Load() != 1 {
 		t.Fatalf("clone calls=%d", calls.Load())
 	}
-	dir, err := cachedRepoDir("o", "r")
+	dir, err := CachedRepoDir("o", "r")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +129,7 @@ func TestResolveRepoAndRemoteFailedCloneLeavesNoDir(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected clone failure")
 	}
-	dir, dirErr := cachedRepoDir("o", "r")
+	dir, dirErr := CachedRepoDir("o", "r")
 	if dirErr != nil {
 		t.Fatal(dirErr)
 	}

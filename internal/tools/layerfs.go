@@ -26,7 +26,6 @@ type layerfsBackend struct {
 
 var (
 	_ codefs.Backend          = (*layerfsBackend)(nil)
-	_ codefs.Searcher         = (*layerfsBackend)(nil)
 	_ codefs.HistoryProvider  = (*layerfsBackend)(nil)
 	_ codefs.Preloader        = (*layerfsBackend)(nil)
 	_ codefs.StrictController = (*layerfsBackend)(nil)
@@ -469,15 +468,24 @@ func (b *layerfsBackend) pagesWithBinaryFallback(ctx context.Context, args []str
 
 var errSkippedBinary = errors.New("layerfs skipped binary files")
 
-func (b *layerfsBackend) FindFiles(ctx context.Context, glob string) ([]string, error) {
-	if b.useLatchedFallback(false) {
-		if err := ctx.Err(); err != nil {
-			return nil, err
+func (b *layerfsBackend) findFiles(ctx context.Context, glob string, base bool) ([]string, error) {
+	if base && (b.snap == nil || b.snap.BaseSHA == "") {
+		return nil, fmt.Errorf("no base version is available")
+	}
+	fallbackFind := func() ([]string, error) {
+		if base {
+			return b.fallback.FindBaseFiles(ctx, glob)
 		}
 		return b.fallback.FindFiles(ctx, glob)
 	}
+	if b.useLatchedFallback(base) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return fallbackFind()
+	}
 	var files []string
-	err := b.pages(ctx, b.args("glob", glob, false), func(row layerRow) bool {
+	err := b.pages(ctx, b.args("glob", glob, base), func(row layerRow) bool {
 		if row.Type == "file" && codefs.MatchGlobSegments(glob, row.Path) {
 			files = append(files, row.Path)
 		}
@@ -487,21 +495,22 @@ func (b *layerfsBackend) FindFiles(ctx context.Context, glob string) ([]string, 
 		b.snap.RecordOpSuccess()
 		return files, nil
 	}
-	if !b.shouldFallback(ctx, err, false) {
+	if !b.shouldFallback(ctx, err, base) {
 		return files, err
 	}
-	return b.fallback.FindFiles(ctx, glob)
+	return fallbackFind()
+}
+
+func (b *layerfsBackend) FindFiles(ctx context.Context, glob string) ([]string, error) {
+	return b.findFiles(ctx, glob, false)
 }
 
 func (b *layerfsBackend) grepFallback(ctx context.Context, base bool, o GrepRequest) ([]GrepMatch, error) {
 	if b.fallback != nil && !b.isStrict() {
-		if s, ok := b.fallback.(codefs.Searcher); ok {
-			if base {
-				return s.GrepBase(ctx, o)
-			}
-			return s.Grep(ctx, o)
+		if base {
+			return b.fallback.GrepBase(ctx, o)
 		}
-		return codefs.FallbackGrep(ctx, b.fallback, base, o)
+		return b.fallback.Grep(ctx, o)
 	}
 	if b.snap.GitDir == "" {
 		return nil, errSkippedBinary
@@ -527,17 +536,20 @@ func (b *layerfsBackend) grepFallback(ctx context.Context, base bool, o GrepRequ
 	}.withSensitivePaths()}).Grep(ctx, o)
 }
 
-func (b *layerfsBackend) Grep(ctx context.Context, o GrepRequest) ([]GrepMatch, error) {
+func (b *layerfsBackend) grep(ctx context.Context, o GrepRequest, base bool) ([]GrepMatch, error) {
 	if stats := perf.FSFrom(ctx); stats != nil {
 		stats.Searches.Add(1)
 	}
-	if b.useLatchedFallback(false) {
+	if base && (b.snap == nil || b.snap.BaseSHA == "") {
+		return nil, fmt.Errorf("no base version is available")
+	}
+	if b.useLatchedFallback(base) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		return b.grepFallback(ctx, false, o)
+		return b.grepFallback(ctx, base, o)
 	}
-	args := append(b.args("grep", o.Pattern, false), "--detail")
+	args := append(b.args("grep", o.Pattern, base), "--detail")
 	if o.Glob != "" {
 		args = append(args, "--include", o.Glob)
 	}
@@ -559,8 +571,8 @@ func (b *layerfsBackend) Grep(ctx context.Context, o GrepRequest) ([]GrepMatch, 
 		line int
 	}
 	seen := map[key]int{}
-	err := b.pagesWithBinaryFallback(ctx, args, b.canBinaryGrepFallback(false), func(row layerRow) bool {
-		if row.Path == "" || o.Glob != "" && !codefs.MatchGlobSegments(o.Glob, row.Path) {
+	err := b.pagesWithBinaryFallback(ctx, args, b.canBinaryGrepFallback(base), func(row layerRow) bool {
+		if row.Path == "" || (base && row.Type != "" && row.Type != "file") || o.Glob != "" && !codefs.MatchGlobSegments(o.Glob, row.Path) {
 			return true
 		}
 		m := GrepMatch{Path: row.Path, Line: row.Line, Text: row.Text, IsHit: !row.Context, Binary: row.Binary, Count: row.Count}
@@ -581,13 +593,13 @@ func (b *layerfsBackend) Grep(ctx context.Context, o GrepRequest) ([]GrepMatch, 
 	if err == nil {
 		b.snap.RecordOpSuccess()
 	}
-	if err != nil && ((err == errSkippedBinary && b.canBinaryGrepFallback(false)) || b.shouldFallback(ctx, err, false)) {
-		return b.grepFallback(ctx, false, o)
+	if err != nil && ((err == errSkippedBinary && b.canBinaryGrepFallback(base)) || b.shouldFallback(ctx, err, base)) {
+		return b.grepFallback(ctx, base, o)
 	}
 	if err != nil {
 		return nil, formatGrepError(err, o.Pattern)
 	}
-	if (o.Mode == "" || o.Mode == "content") && b.fallback != nil && !b.isStrict() {
+	if !base && (o.Mode == "" || o.Mode == "content") && b.fallback != nil && !b.isStrict() {
 		matchRe := compileGrepRegex(o.Pattern, o.IgnoreCase)
 		for _, m := range matches {
 			if !m.IsHit || m.Binary || m.Column > 0 || len(m.Text) <= maxGrepSnippetBytes {
@@ -602,6 +614,10 @@ func (b *layerfsBackend) Grep(ctx context.Context, o GrepRequest) ([]GrepMatch, 
 		}
 	}
 	return matches, nil
+}
+
+func (b *layerfsBackend) Grep(ctx context.Context, o GrepRequest) ([]GrepMatch, error) {
+	return b.grep(ctx, o, false)
 }
 
 func (b *layerfsBackend) PeekFirstNonBlankLine(ctx context.Context, rel string, base bool) (string, bool) {
@@ -657,94 +673,9 @@ func (b *layerfsBackend) PeekFirstNonBlankLine(ctx context.Context, rel string, 
 }
 
 func (b *layerfsBackend) FindBaseFiles(ctx context.Context, glob string) ([]string, error) {
-	if b.snap == nil || b.snap.BaseSHA == "" {
-		return nil, fmt.Errorf("no base version is available")
-	}
-	if b.useLatchedFallback(true) {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		return b.fallback.FindBaseFiles(ctx, glob)
-	}
-	var files []string
-	err := b.pages(ctx, b.args("glob", glob, true), func(row layerRow) bool {
-		if row.Type == "file" && codefs.MatchGlobSegments(glob, row.Path) {
-			files = append(files, row.Path)
-		}
-		return true
-	})
-	if err == nil {
-		b.snap.RecordOpSuccess()
-		return files, nil
-	}
-	if !b.shouldFallback(ctx, err, true) {
-		return files, err
-	}
-	return b.fallback.FindBaseFiles(ctx, glob)
+	return b.findFiles(ctx, glob, true)
 }
 
 func (b *layerfsBackend) GrepBase(ctx context.Context, o GrepRequest) ([]GrepMatch, error) {
-	if stats := perf.FSFrom(ctx); stats != nil {
-		stats.Searches.Add(1)
-	}
-	if b.snap == nil || b.snap.BaseSHA == "" {
-		return nil, fmt.Errorf("no base version is available")
-	}
-	if b.useLatchedFallback(true) {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		return b.grepFallback(ctx, true, o)
-	}
-	args := append(b.args("grep", o.Pattern, true), "--detail")
-	if o.Glob != "" {
-		args = append(args, "--include", o.Glob)
-	}
-	if o.IgnoreCase {
-		args = append(args, "-i")
-	}
-	if o.Context > 0 {
-		args = append(args, "-C", strconv.Itoa(o.Context))
-	}
-	switch o.Mode {
-	case "files":
-		args = append(args, "--files-only")
-	case "count":
-		args = append(args, "--count")
-	}
-	var matches []GrepMatch
-	type key struct {
-		path string
-		line int
-	}
-	seen := map[key]int{}
-	err := b.pagesWithBinaryFallback(ctx, args, b.canBinaryGrepFallback(true), func(row layerRow) bool {
-		if row.Path == "" || (row.Type != "" && row.Type != "file") || o.Glob != "" && !codefs.MatchGlobSegments(o.Glob, row.Path) {
-			return true
-		}
-		m := GrepMatch{Path: row.Path, Line: row.Line, Text: row.Text, IsHit: !row.Context, Binary: row.Binary, Count: row.Count}
-		if m.Binary {
-			m.Line = 1
-		}
-		k := key{m.Path, m.Line}
-		if i, ok := seen[k]; ok {
-			if m.IsHit {
-				matches[i] = m
-			}
-			return true
-		}
-		seen[k] = len(matches)
-		matches = append(matches, m)
-		return true
-	})
-	if err == nil {
-		b.snap.RecordOpSuccess()
-	}
-	if err != nil && ((err == errSkippedBinary && b.canBinaryGrepFallback(true)) || b.shouldFallback(ctx, err, true)) {
-		return b.grepFallback(ctx, true, o)
-	}
-	if err != nil {
-		return nil, formatGrepError(err, o.Pattern)
-	}
-	return matches, nil
+	return b.grep(ctx, o, true)
 }
