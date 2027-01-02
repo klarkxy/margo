@@ -79,6 +79,7 @@ type Options struct {
 	DebugLogs                bool
 	DisableBuiltInChecklists bool
 	ChecklistByteCap         int
+	SmallPRFastPath          bool
 	Experiments              Experiments
 
 	lane           *poolLane
@@ -204,6 +205,7 @@ type reviewerOutcome struct {
 	direction  string
 	files      []string
 	candidates []finding.Candidate
+	assessment *finding.Assessment
 	usage      llm.Usage
 	stats      agent.Stats
 	duration   time.Duration
@@ -710,15 +712,45 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	var historyFor func(Endpoint) []llm.Message
 	recheckCP := cp
 	startRecheck := func() {
-		if opts.RefreshPrior != nil || len(opts.Input.Prior) == 0 || recheckStarted {
+		if (opts.RefreshPrior == nil && len(opts.Input.Prior) == 0) || recheckStarted {
 			return
 		}
 		recheckStarted = true
+		refreshPrior := opts.RefreshPrior
+		recheckOpts := opts
+		recheckOpts.RefreshPrior = nil
+		localCP := recheckCP
+		localHistoryFor := historyFor
 		go func() {
+			if refreshPrior != nil {
+				if budgetFired() || recheckCtx.Err() != nil {
+					recheckCh <- recheckOutcome{skipped: true, budgetExpired: true}
+					return
+				}
+				fresh, refreshErr := refreshPrior(recheckCtx)
+				if refreshErr != nil {
+					recheckCh <- recheckOutcome{err: refreshErr, refreshFailed: true, budgetExpired: budgetFired()}
+					return
+				}
+				if len(fresh) == 0 {
+					recheckCh <- recheckOutcome{skipped: true}
+					return
+				}
+				if recheckTaskWithOptions(fresh, recheckOpts.Language, recheckOpts.Experiments.ReasoningFirst) != recheckTaskWithOptions(recheckOpts.Input.Prior, recheckOpts.Language, recheckOpts.Experiments.ReasoningFirst) {
+					localCP = nil
+				}
+				inputCopy := *recheckOpts.Input
+				inputCopy.Prior = fresh
+				recheckOpts.Input = &inputCopy
+			}
+			if len(recheckOpts.Input.Prior) == 0 {
+				recheckCh <- recheckOutcome{skipped: true}
+				return
+			}
 			// Rebuttals require a direct numbered read of the current head.
 			recheckEnv := env
 			recheckEnv.VisibleHead = nil
-			recheckCh <- runRecheckWithCheckpoint(recheckCtx, opts, common, tools.All(recheckEnv), artifacts, recheckCP, gate, addUsage, historyFor)
+			recheckCh <- runRecheckWithCheckpoint(recheckCtx, recheckOpts, common, tools.All(recheckEnv), artifacts, localCP, gate, addUsage, localHistoryFor)
 		}()
 	}
 
@@ -794,6 +826,33 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	case len(reviewed) == 0:
 		progress("recheck")
 		startRecheck()
+	case eligibleForSinglePassFastPath(opts, common, reviewed, cp):
+		fastDir := singlePassDirection()
+		_ = manifestBuilder.RegisterDirection("d:1", fmt.Sprintf("1. %s", fastDir.Name))
+		_ = manifestBuilder.SealDirections()
+		activeDirections = []Direction{fastDir}
+		clearDirections := opts.Live.trackDirections(opts.AttemptID, activeDirections)
+		defer clearDirections()
+		var outcome reviewerOutcome
+		outcome, reviewerFailures, reviewerAgents, historyFor, err = runSinglePassReview(
+			ctx, opts, common, reviewed, toolset, artifacts, cp, addUsage, progress,
+		)
+		reviewers = []reviewerOutcome{outcome}
+		if err == nil {
+			result.Assessment = outcome.assessment
+			filterHistoryStage = stageReviewer
+		}
+		metrics.RecordDirectionResult(DirectionIDForIndex(1), fastDir.Name, fastDir.Focus, len(outcome.candidates), nil)
+		metrics.RecordDirectionStats(DirectionIDForIndex(1), outcome.stats.Turns, outcome.duration, outcome.usage)
+		applyDirectionOutcomes(manifestBuilder, reviewers, budgetFired() && parent.Err() == nil, budget.limit(opts.Timeout))
+		for _, failure := range reviewerFailures {
+			if failure.Direction != "" {
+				result.IncompleteDirections = append(result.IncompleteDirections, failure.Direction)
+			}
+		}
+		if outcome.err == nil && isTruncatedStop(outcome.stats) && outcome.direction != "" && !slices.Contains(result.IncompleteDirections, outcome.direction) {
+			result.IncompleteDirections = append(result.IncompleteDirections, outcome.direction)
+		}
 	default:
 		cp.validatePlanningState(opts.scaleBudget, reviewed)
 		var surveyRes agent.Result
@@ -861,7 +920,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 				result.Assessment = plannerAssessment
 
 				workerCount := len(directions)
-				if len(opts.Input.Prior) > 0 && opts.RefreshPrior == nil {
+				if len(opts.Input.Prior) > 0 || opts.RefreshPrior != nil {
 					workerCount++
 				}
 				var verbatim bool
@@ -939,21 +998,6 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	if err != nil {
 		cancelRecheck()
 	}
-	if opts.RefreshPrior != nil && err == nil && !budgetFired() {
-		fresh, refreshErr := opts.RefreshPrior(ctx)
-		if refreshErr != nil {
-			err = refreshErr
-		} else {
-			if recheckTaskWithOptions(fresh, opts.Language, opts.Experiments.ReasoningFirst) != recheckTaskWithOptions(opts.Input.Prior, opts.Language, opts.Experiments.ReasoningFirst) {
-				recheckCP = nil
-			}
-			input := *opts.Input
-			input.Prior = fresh
-			opts.Input = &input
-			opts.RefreshPrior = nil
-			startRecheck()
-		}
-	}
 	// An upstream failure invalidates the pass even at the last endpoint.
 	// Preserve its type so the runner and policy can decide whether to retry.
 	incompleteAgent := func(agentErr error, direction bool) bool {
@@ -1030,6 +1074,8 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 
 	var recheckErr error
 	var recheckClass store.FailureClass
+	var recheckBudgetExpired bool
+	var refreshFailureErr error
 	var preCandidates []finding.Candidate
 	var preAnchored []finding.Finding
 	var preFilterAgent *AgentReport
@@ -1072,12 +1118,29 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 				recheck = <-recheckCh
 			}
 		}
-		result.Rechecks = recheck.rechecks
-		result.Agents = append(result.Agents, recheck.report)
-		recheckErr = recheck.err
-		recheckClass = recheckFailureClass(recheckErr, recheck.report.Stats)
-		if recheck.failure != nil {
-			result.Failures = append(result.Failures, *recheck.failure)
+		switch {
+		case recheck.refreshFailed:
+			if err == nil {
+				err = recheck.err
+			}
+			if recheck.budgetExpired && parent.Err() == nil {
+				recheckBudgetExpired = true
+			} else if !errors.Is(recheck.err, context.Canceled) || parent.Err() == nil {
+				refreshFailureErr = recheck.err
+				result.Failures = append(result.Failures, Failure{Agent: "recheck", Error: llm.SanitizeErrorText(recheck.err.Error())})
+			}
+		case recheck.skipped:
+			if recheck.budgetExpired {
+				recheckBudgetExpired = true
+			}
+		default:
+			result.Rechecks = recheck.rechecks
+			result.Agents = append(result.Agents, recheck.report)
+			recheckErr = recheck.err
+			recheckClass = recheckFailureClass(recheckErr, recheck.report.Stats)
+			if recheck.failure != nil {
+				result.Failures = append(result.Failures, *recheck.failure)
+			}
 		}
 	} else if endpointBlocksFallback(err) && len(opts.Input.Prior) > 0 {
 		if saved, report, ok := cp.completedRecheck(opts.Input.Prior); ok {
@@ -1182,7 +1245,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			writeFailures()
 			return result, fmt.Errorf("%w: no reviewer finished (%s)", ErrReviewTimeout, timeoutReason)
 		}
-		if recheckErr != nil || (!recheckStarted && (len(opts.Input.Prior) > 0 || opts.RefreshPrior != nil)) {
+		if recheckErr != nil || recheckBudgetExpired || (!recheckStarted && (len(opts.Input.Prior) > 0 || opts.RefreshPrior != nil)) {
 			_ = manifestBuilder.SetRunFailure(store.FailureTimeout, timeoutReason)
 			result.Warnings = append(result.Warnings, "The active review budget expired before recheck completed.")
 		}
@@ -1197,6 +1260,18 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			}
 			writeFailures()
 			return result, inc
+		}
+		if refreshFailureErr != nil {
+			if completed := completedDirectionCount(); completed > 0 {
+				if !preFiltered {
+					populateCompletedFindings()
+				}
+				_ = artifacts.WriteDebugJSON("findings.json", result.Findings)
+				appendPartialPreservationWarning("timed out", completed)
+			}
+			_ = manifestBuilder.SetRunFailure(classifyFailure(refreshFailureErr), refreshFailureErr.Error())
+			writeFailures()
+			return result, refreshFailureErr
 		}
 	} else if err != nil {
 		// A terminal all-failed error already carries every cause. Only narrow

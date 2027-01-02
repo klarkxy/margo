@@ -505,6 +505,8 @@ func TestPartialFindingsPreservedOnParentCancelAndDeadline(t *testing.T) {
 		input := makeDiffInput(t, 1, 10)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
+		dirDone := make(chan struct{})
+		var dirOnce sync.Once
 		st := &routeStreamer{handler: func(req llm.Request) []llm.Event {
 			last := req.Messages[len(req.Messages)-1]
 			task := ""
@@ -525,7 +527,13 @@ func TestPartialFindingsPreservedOnParentCancelAndDeadline(t *testing.T) {
 			Client:   st,
 			Model:    "fake",
 			Language: "en",
+			Progress: func(stage string) {
+				if stage == "directions 1/1" {
+					dirOnce.Do(func() { close(dirDone) })
+				}
+			},
 			RefreshPrior: func(context.Context) ([]source.PriorFinding, error) {
+				<-dirDone
 				cancel()
 				return nil, nil
 			},

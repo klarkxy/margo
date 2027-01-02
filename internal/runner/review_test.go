@@ -580,7 +580,7 @@ func TestExecuteReviewWarnsDeprecatedGroupsPlan(t *testing.T) {
 		body := string(raw)
 		content := `{"findings":[]}`
 		switch {
-		case strings.Contains(body, "# Next task: review direction"):
+		case strings.Contains(body, "# Next task: review direction") || strings.Contains(body, "# Your task: review the change"):
 			content = `{"findings":[]}`
 		case strings.Contains(body, "# Next task: plan the review"):
 			content = `{"assessment":{"verdict":"approved","summary":"ok","direction":""},"directions":[{"name":"a","focus":"check a.go","questions":["ok?"]}]}`
@@ -739,7 +739,7 @@ func TestExecuteReviewConservativeFilterDefaultOnAndOptOut(t *testing.T) {
 			filterEffort = payload.Effort
 			filterToolChoice = payload.ToolChoice
 			content = fmt.Sprintf(`{"analysis":[{"id":%q,"protected_category":"none","repo_grounded_contradiction":false,"ground":"downgrade_unverified_dependency_or_asset","reasoning":"Dependency internals were not read."}],"comment_ids":[],"downgrade_to_investigate":[%q]}`, bugID, bugID)
-		case strings.Contains(body, "# Next task: review direction"):
+		case strings.Contains(body, "# Next task: review direction") || strings.Contains(body, "# Your task: review the change"):
 			content = fmt.Sprintf(`{"findings":[{"kind":"bug","severity":"error","path":"a.go","start_line":1,"end_line":1,"title":%q,"scenario":"speculates about third-party internals","evidence":[{"path":"a.go","start_line":1,"end_line":1,"note":"line 1"}]}]}`, bugTitle)
 		case strings.Contains(body, "# Next task: plan the review"):
 			content = `{"assessment":{"verdict":"changes-requested","summary":"issues","direction":""},"directions":[{"name":"a","focus":"check a.go","questions":["ok?"]}]}`
