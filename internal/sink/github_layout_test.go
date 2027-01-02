@@ -49,8 +49,9 @@ func TestApprovedOverview(t *testing.T) {
 		Assessment: &finding.Assessment{Verdict: finding.AssessmentApproved, Summary: "- 合并并发请求。\n- 取消请求已有测试。\n- 重试路径尚未覆盖。"}}
 	body, _, _, _ := GitHubReview(d, nil, nil)
 	const prefix = "Review: approved\nReviewer: [Margo](https://github.com/klarkxy/margo) (model high) @ `abcdef1`\n"
-	const overview = "合并并发请求。\n\n**审查摘要**\n\n- 取消请求已有测试。\n- 重试路径尚未覆盖。"
-	if !strings.HasPrefix(body, prefix) || !strings.Contains(body, overview) || strings.Contains(body, "0 条意见") || strings.Contains(body, "<details") {
+	visible := visibleReview(t, body)
+	if !strings.HasPrefix(body, prefix) || !strings.Contains(visible, "合并并发请求。") || strings.Contains(body, "审查摘要") || strings.Contains(body, "0 条意见") ||
+		strings.Contains(visible, "取消请求已有测试") || strings.Contains(visible, "重试路径尚未覆盖") || !strings.Contains(body, "取消请求已有测试。\n- 重试路径尚未覆盖。") {
 		t.Fatal(body)
 	}
 }
@@ -99,10 +100,10 @@ func TestFindingAppearsOnceWithReproduction(t *testing.T) {
 		d.Assessment = &finding.Assessment{Verdict: finding.AssessmentNeedsDecision, Direction: "Confirm the fallback.\n- Background.", Summary: "Full scope."}
 		body, comments, _, _ := GitHubReview(d, nil, nil)
 		visible := visibleReview(t, body)
-		if mode != store.InlineMinSeverityWarning && !strings.Contains(visible, "high bug") {
+		if strings.Contains(visible, "high bug") {
 			t.Fatal(visible)
 		}
-		if !strings.Contains(visible, "🔴 Changes needed before merging") || !strings.Contains(visible, "Confirm the fallback.") || !strings.Contains(visible, "Full scope.") {
+		if !strings.Contains(visible, "🔴 Changes needed before merging") || strings.Contains(visible, "Confirm the fallback.") || !strings.Contains(body, "Confirm the fallback.") || !strings.Contains(visible, "Full scope.") {
 			t.Fatal(visible)
 		}
 		combined := body
@@ -121,13 +122,14 @@ func TestFindingAppearsOnceWithReproduction(t *testing.T) {
 func TestCompactReviewKeepsHistoryAfterCurrentFindings(t *testing.T) {
 	d := foldedDraft("en")
 	d.InlineMinSeverity = store.InlineMinSeverityNone
+	d.Assessment = &finding.Assessment{Verdict: finding.AssessmentApproved, Summary: "Validate requests."}
 	d.Findings[0].Scenario = strings.Repeat("x", summaryOnlyBudget)
 	d.Rechecks = []finding.Recheck{{ID: "old", Status: finding.RecheckResolved, Title: "Previous issue"}}
 	body, _, _, _ := GitHubReview(d, nil, nil)
 	if !strings.HasPrefix(body, "Review: changes-requested\nReviewer: [Margo]") || len(ParseBodyFindingIDs(body)) != len(d.Findings) || strings.Count(body, "<details>") != strings.Count(body, "</details>") || !strings.Contains(body, "Previous issue") || strings.Index(body, "Previous issue") < strings.Index(body, "info nit") || !strings.Contains(body, "## 🔴 Changes needed before merging\n\n> [!NOTE]\n> "+labelsFor("en").disclaimer) {
 		t.Fatal("compact review lost findings, history ordering or disclaimer")
 	}
-	if visible := visibleReview(t, body); !strings.Contains(visible, "🔴 Changes needed before merging") || strings.Contains(visible, "Previous issue") {
+	if visible := visibleReview(t, body); !strings.Contains(visible, "🔴 Changes needed before merging") || !strings.Contains(visible, "Validate requests.") || strings.Contains(visible, "high bug") || strings.Contains(visible, "Previous issue") {
 		t.Fatal(visible)
 	}
 }
@@ -236,5 +238,39 @@ func TestLegacyDecisionIsNotOverwrittenByLaterBackground(t *testing.T) {
 	}
 	if lead, _ := decisionLead("There is no conflict with this rule."); lead != "" {
 		t.Fatal(lead)
+	}
+}
+
+func TestCriticalThresholdReview(t *testing.T) {
+	d := foldedDraft("zh")
+	d.InlineMinSeverity = store.InlineMinSeverityCritical
+	d.Assessment = &finding.Assessment{Verdict: finding.AssessmentNeedsDecision, Summary: "- 增加请求校验。\n- 验收缺口。", Direction: "保留旧行为吗？"}
+	d.Findings = nil
+	for i := range 32 {
+		sev := finding.SeverityInfo
+		switch {
+		case i < 3:
+			sev = finding.SeverityError
+		case i < 21:
+			sev = finding.SeverityWarning
+		}
+		id := fmt.Sprintf("item%02d", i)
+		d.Findings = append(d.Findings, finding.Finding{ID: id, Kind: finding.KindBug, Severity: sev, Title: "问题详情" + id, Path: "x.go", StartLine: 1, EndLine: 1, Inline: i%2 == 0, Example: "复现步骤"})
+	}
+	d.Rechecks = []finding.Recheck{{ID: "old", Status: finding.RecheckOpen, Severity: finding.SeverityError, Title: "旧问题", Note: "复核记录"}}
+	body, comments, _, _ := GitHubReview(d, nil, nil)
+	visible := visibleReview(t, body)
+	if len(comments) != 0 || len(ParseBodyFindingIDs(body)) != 32 || !strings.HasPrefix(body, "Review: changes-requested\nReviewer: [Margo](https://github.com/klarkxy/margo) @ `abcdef1`\n") {
+		t.Fatal(body)
+	}
+	for _, want := range []string{"建议修改后再合入", labelsFor("zh").disclaimer, "增加请求校验。", "3 error", "18 warning", "11 info", "意见详情（32）"} {
+		if !strings.Contains(visible, want) {
+			t.Fatalf("missing %q: %s", want, visible)
+		}
+	}
+	for _, hidden := range []string{"问题详情", "复现步骤", "验收缺口", "保留旧行为吗", "旧问题", "复核记录"} {
+		if strings.Contains(visible, hidden) || !strings.Contains(body, hidden) {
+			t.Fatalf("expected %q only inside details: %s", hidden, visible)
+		}
 	}
 }

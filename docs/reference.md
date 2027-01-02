@@ -153,6 +153,8 @@ The first two lines expose `Review:` and `Reviewer:` for automation. The localiz
 
 Set `inline_min_severity` to `none` to put all publishable findings, including critical ones, in a single review body per run. No inline threads are created for `/margo recheck`.
 
+The same threshold controls visibility in the review body. Findings and pending rechecks below it stay collapsed, including errors. With `none`, all findings stay collapsed. The merge recommendation, AI disclaimer, PR introduction and counts remain visible. A decision question appears only when the final recommendation asks for confirmation.
+
 `inline_min_severity` sets the lowest severity that still gets an inline review comment: `critical`, `error`, `warning`, `info` or `none`. The default is `warning`, so `info` findings go into a collapsible `<details>` block in the review summary instead of inline comments and notifications; `info` restores the previous behavior where every finding is an inline comment. Repository settings override owner settings, which override global defaults. `margo config explain --repo` reports the value and its source. The verdict still counts every finding, while local drafts, the tray detail view and `margo drafts preview` mark findings that will be folded. A published review keeps the threshold that was active when it was posted, so changing the setting later leaves existing history and reconciliation previews unchanged.
 
 In **Global settings → Publishing**, set **Minimum inline severity**. To override it, select the owner or repository in **Repositories** and open **Model and review options**.

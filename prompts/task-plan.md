@@ -19,7 +19,7 @@ Use the earlier `## Diff` section and survey as evidence, including on format re
 {{ASSESSMENT_INSTRUCTIONS}}
 
 Reply without calling a tool, with JSON in this format and nothing else:
-Choose exactly one verdict. Both summary and direction must be JSON strings. Use escaped \n between bullets. Omit optional files when unscoped. The example illustrates the shape only. Choose the actual risks, direction count and verdict from the evidence.
+Choose exactly one verdict. Both summary and direction must be JSON strings. Keep the introduction on one line. Use escaped \n for additional direction context. Omit optional files when unscoped. The example illustrates the shape only. Choose the actual risks, direction count and verdict from the evidence.
 
 ```json
 {
@@ -30,7 +30,7 @@ Choose exactly one verdict. Both summary and direction must be JSON strings. Use
   "decision_basis": { "path": "request.go", "head_start": 24 },
   "assessment": {
     "verdict": "needs-decision",
-    "summary": "- Adds request validation.\n- The cancellation contract is unresolved.",
+    "summary": "Validates requests before dispatch so malformed input never reaches workers.",
     "direction": "Which layer should own cleanup?"
   }
 }

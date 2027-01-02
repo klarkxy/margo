@@ -1086,13 +1086,13 @@ func inlineThreshold(d store.Draft) finding.Severity {
 // Summary-only mode folds every finding. Otherwise only known severities lower
 // than the threshold are folded. Unclassified findings stay inline so a
 // missing severity never hides a finding.
-func belowInlineThreshold(f finding.Finding, threshold finding.Severity) bool {
-	return threshold == store.InlineMinSeverityNone || f.Severity.Below(threshold)
+func belowInlineThreshold(severity, threshold finding.Severity) bool {
+	return threshold == store.InlineMinSeverityNone || severity.Below(threshold)
 }
 
 // inlineComment reports whether this review sends the finding as an inline comment.
 func inlineComment(f finding.Finding, threshold finding.Severity) bool {
-	return postableInline(f) && !belowInlineThreshold(f, threshold)
+	return postableInline(f) && !belowInlineThreshold(f.Severity, threshold)
 }
 
 // InlineFinding reports whether the published threshold and location allow an inline root.
@@ -1106,7 +1106,7 @@ func InlineFinding(d store.Draft, f finding.Finding) bool {
 // Summary-only reviews include prior roots in the body. Other thresholds
 // suppress duplicate announcements of previously posted inline comments.
 func foldedBefore(f finding.Finding, commentIDs map[string]int64, threshold finding.Severity) bool {
-	return threshold != store.InlineMinSeverityNone && commentIDs[f.ID] != 0 && belowInlineThreshold(f, threshold)
+	return threshold != store.InlineMinSeverityNone && commentIDs[f.ID] != 0 && belowInlineThreshold(f.Severity, threshold)
 }
 
 // PreviouslyPosted returns the IDs that would be folded into this review
@@ -1225,13 +1225,17 @@ func renderRecheckBlockers(d store.Draft, commentIDs map[string]int64, labels re
 		return "", 0
 	}
 	prURL := recheckPRURL(d)
-	var b strings.Builder
+	var b, folded strings.Builder
+	threshold := inlineThreshold(d)
 	count := 0
 	for _, recheck := range d.Rechecks {
 		if !recheckBlocksApproval(recheck) {
 			continue
 		}
-		if b.Len() == 0 {
+		out := &b
+		if belowInlineThreshold(recheck.Severity, threshold) {
+			out = &folded
+		} else if b.Len() == 0 {
 			fmt.Fprintf(&b, "#### %s\n", labels.recheckBlockers)
 		}
 		count++
@@ -1239,8 +1243,14 @@ func renderRecheckBlockers(d store.Draft, commentIDs map[string]int64, labels re
 		if recheck.Status == finding.RecheckUnclear {
 			status = labels.recheckUnclear
 		}
-		fmt.Fprintf(&b, "\n- %s **%s:** %s", severityLight(recheck.Severity), status, escapeRecheckText(recheck.Title))
-		writeRecheckDetails(&b, recheck, commentIDs[recheck.ID], prURL, labels)
+		fmt.Fprintf(out, "\n- %s **%s:** %s", severityLight(recheck.Severity), status, escapeRecheckText(recheck.Title))
+		writeRecheckDetails(out, recheck, commentIDs[recheck.ID], prURL, labels)
+	}
+	if folded.Len() > 0 {
+		if b.Len() > 0 {
+			b.WriteString("\n\n")
+		}
+		b.WriteString(reviewDetails(labels.recheckBlockers, strings.TrimSpace(folded.String())))
 	}
 	return b.String(), count
 }
@@ -1354,9 +1364,9 @@ func recheckHistory(d store.Draft, commentIDs map[string]int64, labels reportLab
 	return sections
 }
 
-// The assessment prompt puts scope first, followed by verification and limits.
-// Keep older single-paragraph assessments intact.
-func reviewOverview(l ReportLanguage, summary string) string {
+// Only the first line introduces the PR. Keep verification notes from
+// older multi-bullet assessments with the collapsed direction details.
+func reviewOverview(summary string) (string, string) {
 	lead, rest, _ := strings.Cut(summary, "\n")
 	if strings.HasPrefix(lead, "- ") {
 		plain := strings.TrimPrefix(lead, "- ")
@@ -1365,21 +1375,7 @@ func reviewOverview(l ReportLanguage, summary string) string {
 			lead = plain
 		}
 	}
-	if rest = strings.TrimSpace(rest); rest != "" {
-		return lead + "\n\n**" + l.Text("Review summary", "审查摘要", "レビュー概要") + "**\n\n" + rest
-	}
-	return lead
-}
-
-// Folded findings are already sorted by descending severity. Keep blockers
-// visible even when the repository disables inline comments.
-func visibleBlockers(findings []finding.Finding) int {
-	for i, f := range findings {
-		if f.Severity.Rank() < finding.SeverityError.Rank() {
-			return i
-		}
-	}
-	return len(findings)
+	return lead, strings.TrimSpace(rest)
 }
 
 func reviewDetails(title, content string) string {
@@ -1442,7 +1438,7 @@ func buildGitHubReview(d store.Draft, drop map[string]bool, commentIDs map[strin
 	var nonInline, folded []finding.Finding
 	inlineCount := 0
 	for i, f := range posted {
-		if belowInlineThreshold(f, threshold) {
+		if belowInlineThreshold(f.Severity, threshold) {
 			folded = append(folded, f)
 			continue
 		}
@@ -1503,7 +1499,7 @@ func buildGitHubReview(d store.Draft, drop map[string]bool, commentIDs map[strin
 	if verdict != VerdictApproved && incomplete {
 		sections = append(sections, language.Text("Review incomplete. Some changes or previous findings remain unverified.", "审查未完成，部分改动或历史意见尚未核实。", "レビュー未完了。一部の変更または過去の指摘は未確認です。"))
 	}
-	if verdict != VerdictApproved && d.Assessment != nil && (d.Assessment.Verdict == finding.AssessmentNeedsDecision || d.Assessment.Verdict == finding.AssessmentChangesRequested) {
+	if verdict == VerdictNeedsDecision && !incomplete && d.Assessment != nil && d.Assessment.Verdict == finding.AssessmentNeedsDecision {
 		// Older drafts may begin with rationale or comparison bullets.
 		// Promote a question or an explicit confirmation request, never
 		// an arbitrary first sentence from a prior approved assessment.
@@ -1513,7 +1509,7 @@ func buildGitHubReview(d store.Draft, drop map[string]bool, commentIDs map[strin
 		}
 	}
 	actions := sections[1:]
-	overview := reviewOverview(language, assessmentSummary)
+	overview, notes := reviewOverview(assessmentSummary)
 	if overview != "" {
 		sections = append(sections, overview)
 	}
@@ -1539,18 +1535,12 @@ func buildGitHubReview(d store.Draft, drop map[string]bool, commentIDs map[strin
 		for _, f := range folded {
 			parts = append(parts, renderFinding(f, labels, blobBase, true))
 		}
-		n := visibleBlockers(folded)
-		if n > 0 {
-			sections = append(sections, strings.Join(parts[:n], "\n\n---\n\n"))
-		}
-		if n < len(parts) {
-			sections = append(sections, reviewDetails(fmt.Sprintf(title, len(parts)-n), strings.Join(parts[n:], "\n\n---\n\n")))
-		}
+		sections = append(sections, reviewDetails(fmt.Sprintf(title, len(parts)), strings.Join(parts, "\n\n---\n\n")))
 	}
 	history := recheckHistory(d, commentIDs, labels, resolvedCount)
 	background := ""
-	if assessmentDirection != "" {
-		background = reviewDetails(labels.directionAssessment, assessmentDirection)
+	if context := strings.TrimSpace(notes + "\n\n" + assessmentDirection); context != "" {
+		background = reviewDetails(labels.directionAssessment, context)
 		history = append(history, background)
 	}
 	body = strings.Join(append(sections, history...), "\n\n") + "\n"
@@ -2203,7 +2193,7 @@ func DraftPreview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 	}
 	var folded []finding.Finding
 	for _, f := range posted {
-		if belowInlineThreshold(f, threshold) {
+		if belowInlineThreshold(f.Severity, threshold) {
 			folded = append(folded, f)
 		}
 	}
