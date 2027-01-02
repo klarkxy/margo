@@ -565,9 +565,9 @@ func (c *checkpointCoordinator) retainedOutputs() map[string]agent.ResultSource 
 	return maps.Clone(c.retained)
 }
 
-func (c *checkpointCoordinator) clear() {
+func (c *checkpointCoordinator) clear() error {
 	if c == nil {
-		return
+		return nil
 	}
 	c.saveMu.Lock()
 	defer c.saveMu.Unlock()
@@ -576,9 +576,11 @@ func (c *checkpointCoordinator) clear() {
 	clear(c.cp.InProgressAgents)
 	key := c.cp.Key
 	c.mu.Unlock()
-	if err := store.DeleteCheckpointFiles(c.store.dir, key); err != nil && c.logf != nil {
+	err := store.DeleteCheckpointFiles(c.store.dir, key)
+	if err != nil && c.logf != nil {
 		c.logf("delete checkpoint %s: %v", key, err)
 	}
+	return err
 }
 
 func (c *checkpointCoordinator) surveyState(common CommonPrompts, opts Options, toolset []agent.Tool) (agent.Result, AgentReport, bool) {

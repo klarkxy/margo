@@ -143,6 +143,12 @@ func (cp *Checkpoint) refreshMessages(common CommonPrompts) bool {
 			continue
 		}
 		refresh(turn.Messages)
+		if len(turn.WrapUpCauses) == 0 {
+			if inferred := inferWrapUpCauses(turn.Messages, turn.BaseHistoryLen); len(inferred) > 0 {
+				turn.WrapUpCauses = inferred
+				cp.InProgressAgents[name] = turn
+			}
+		}
 	}
 	return mayHide
 }
@@ -190,6 +196,51 @@ func restoredPlannerHistory(opts Options, common CommonPrompts, tools []agent.To
 	return nil, false
 }
 
+func wrapUpCauseForText(text string) string {
+	switch text {
+	case defaultPeerWrapUpMessage:
+		return "peer_sibling"
+	case defaultSoftBudgetWrapUpMessage, directionOutputMessage:
+		return "soft_output"
+	case defaultSoftTimeWrapUpMessage, surveyTimeMessage:
+		return "soft_time"
+	case surveyTurnMessage:
+		return "soft_turn"
+	case surveySecondTurnMessage:
+		return "soft_turn_final"
+	default:
+		return ""
+	}
+}
+
+// inferWrapUpCauses recovers WrapUpCauses from preserved historical
+// tool-result turns when an earlier timeout cleared WrapUpCauses, preventing
+// duplicate soft reminders on resume.
+func inferWrapUpCauses(messages []llm.Message, baseHistoryLen int) []string {
+	if len(messages) < 2 {
+		return nil
+	}
+	start := max(0, baseHistoryLen)
+	if start >= len(messages)-1 {
+		return nil
+	}
+	var causes []string
+	for _, msg := range messages[start : len(messages)-1] {
+		if msg.Role != "user" || len(msg.Parts) < 2 || msg.Parts[0].ToolResult == nil {
+			continue
+		}
+		for _, p := range msg.Parts[1:] {
+			if p.Kind != llm.PartText {
+				continue
+			}
+			if cause := wrapUpCauseForText(p.Text); cause != "" && !slices.Contains(causes, cause) {
+				causes = append(causes, cause)
+			}
+		}
+	}
+	return causes
+}
+
 func (cp *Checkpoint) setOwner(in *source.ReviewInput) {
 	if pr := in.PR; pr != nil {
 		id := state.NewPRKey(pr.Owner, pr.Repo, pr.Number)
@@ -216,7 +267,13 @@ func (c *checkpointCoordinator) finish(opts Options) {
 			c.logf("record checkpoint finish for %s: %v", c.cp.Key, err)
 		}
 	}
-	c.clear()
+	if err := c.clear(); err != nil && (pr == "" || head == "") {
+		// Fall back to a finish marker when local checkpoint deletion fails
+		// (e.g. transient file lock) so completed work is not reused later.
+		if markErr := c.store.recordFinishLocked(c.cp.Key, now); markErr != nil && c.logf != nil {
+			c.logf("record checkpoint finish for %s: %v", c.cp.Key, markErr)
+		}
+	}
 	if pr != "" && head != "" {
 		err := c.store.Prune(func(owner, revision string, modified time.Time) bool {
 			return strings.EqualFold(owner, pr) && strings.EqualFold(revision, head) && modified.Before(now)

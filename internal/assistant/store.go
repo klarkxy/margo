@@ -300,7 +300,7 @@ func saveConversation(dir string, conv persistedConversation) error {
 
 func writeAtomic(dir, name string, data []byte) error {
 	target := filepath.Join(dir, name)
-	return store.WriteFileAtomic(dir, "."+name+"-*.tmp", data, 0, func(tmpName string) error {
+	return store.WriteFileAtomic(dir, "."+name+"-*.tmp", data, nil, func(tmpName string) error {
 		return renameFile(tmpName, target)
 	})
 }

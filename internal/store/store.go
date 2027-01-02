@@ -1290,9 +1290,10 @@ func writeConfigData(path string, data []byte, revision string, typedOverwrite b
 		// Also protect unconditional typed writes from an external edit after validation.
 		revision = current
 	}
-	var perm os.FileMode
+	var perm *os.FileMode
 	if info != nil {
-		perm = configReplacementMode(info.Mode().Perm(), runtime.GOOS)
+		mode := configReplacementMode(info.Mode().Perm(), runtime.GOOS)
+		perm = &mode
 	}
 	checkRevision := func() error {
 		return verifyConfigReplacement(path, target, revision)
@@ -1325,9 +1326,9 @@ func CloneConfig(cfg Config) Config {
 }
 
 // WriteFileAtomic writes data to a temp file in dir, syncs and closes it, and
-// invokes replace(tmpName) to atomically move it into place. If perm != 0, the
-// temp file mode is updated before syncing.
-func WriteFileAtomic(dir, pattern string, data []byte, perm os.FileMode, replace func(tmpName string) error) error {
+// invokes replace(tmpName) to atomically move it into place. If perm != nil,
+// the temp file mode is updated to *perm before syncing.
+func WriteFileAtomic(dir, pattern string, data []byte, perm *os.FileMode, replace func(tmpName string) error) error {
 	tmp, err := os.CreateTemp(dir, pattern)
 	if err != nil {
 		return err
@@ -1343,8 +1344,8 @@ func WriteFileAtomic(dir, pattern string, data []byte, perm os.FileMode, replace
 	if _, err := tmp.Write(data); err != nil {
 		return err
 	}
-	if perm != 0 {
-		if err := tmp.Chmod(perm); err != nil {
+	if perm != nil {
+		if err := tmp.Chmod(*perm); err != nil {
 			return err
 		}
 	}

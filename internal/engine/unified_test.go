@@ -177,8 +177,7 @@ func TestUnifiedPullNextAction(t *testing.T) {
 		t.Logf("248 waiting, HTTP=%d including initial 429, reason=%s next=%s", requests.Load(), v.Reason, v.At)
 	})
 	t.Run("retry selection", func(t *testing.T) {
-		q := newPrepareQueue(t, map[string]int{"r": 1}, false)
-		q.online.Store(true)
+		q := newPrepareQueue(t, map[string]int{"healthy": 1}, false)
 		first := q.awaitStarted()
 		// Exercise batch retry selection and deduplication. Size refusals are tested separately.
 		q.finishAndWait(first.ID, ExecResult{Err: fmt.Errorf("review failed")})
@@ -190,7 +189,7 @@ func TestUnifiedPullNextAction(t *testing.T) {
 			t.Fatalf("commit: %v", err)
 		}
 		a := q.awaitStarted()
-		q.finishAndWait(a.ID, ExecResult{Draft: draftFor("o", "r", 1, a.Head)})
+		q.finishAndWait(a.ID, ExecResult{Draft: draftFor("o", "healthy", 1, a.Head)})
 		stale, err := q.engine.PreviewBatchRetry(q.ctx, BatchFilter{AttemptIDs: []string{first.ID}})
 		if err != nil || stale.Retryable != 0 {
 			t.Fatalf("stale selection=%+v err=%v", stale, err)
