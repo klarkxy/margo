@@ -439,6 +439,7 @@ func runTargetOnlyRecheck(
 		Mode:       opts.Input.Mode,
 		Diff:       &diff.Set{},
 		Rules:      opts.Input.Rules,
+		Readme:     opts.Input.Readme,
 		Checklists: opts.Input.Checklists,
 	}, opts.Language, opts.ContextWindow)
 	common.Change = "Recheck only the supplied finding at the current head."

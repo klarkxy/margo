@@ -10,11 +10,13 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/klarkxy/margo/internal/codefs"
 	"github.com/klarkxy/margo/internal/diff"
@@ -101,6 +103,7 @@ type ReviewInput struct {
 	Head              string
 	Diff              *diff.Set
 	PR                *PRRef
+	Readme            string
 	Rules             []RuleFile
 	Checklists        *ChecklistConfig
 	ChecklistWarnings []string
@@ -392,6 +395,9 @@ func prepareWorktree(ctx context.Context, dir string, opts Options) (prepared *R
 		return nil, nil, rulesErr
 	}
 	input := &ReviewInput{Mode: ModeWorktree, RepoDir: dir, MainDir: dir, Base: base, MergeBase: base, Diff: set, Rules: rules, Checklists: checklists, ChecklistWarnings: checklistWarnings}
+	if treeSnap != nil {
+		input.Readme = treeSnap.readme
+	}
 	if treeSnap != nil && treeSnap.blobsComplete {
 		input.baseTreeRev = treeSnap.rev
 		input.baseTreeBlobs = treeSnap.blobs
@@ -879,7 +885,11 @@ func committedInput(ctx context.Context, dir, path, mergeBase string, opts PROpt
 		if err != nil {
 			return nil, err
 		}
-		return &ReviewInput{Mode: ModePR, RepoDir: path, MainDir: dir, Base: mergeBase, MergeBase: mergeBase, BaseTip: opts.BaseSHA, BaseRef: opts.BaseRef, Head: opts.HeadSHA, Diff: set}, nil
+		_, readme, err := loadRepositoryContext(ctx, dir, mergeBase, false)
+		if err != nil {
+			return nil, err
+		}
+		return &ReviewInput{Mode: ModePR, RepoDir: path, MainDir: dir, Base: mergeBase, MergeBase: mergeBase, BaseTip: opts.BaseSHA, BaseRef: opts.BaseRef, Head: opts.HeadSHA, Diff: set, Readme: readme}, nil
 	}
 	input := &ReviewInput{
 		Mode:      ModeRange,
@@ -937,6 +947,9 @@ func committedInput(ctx context.Context, dir, path, mergeBase string, opts PROpt
 	input.Rules = rules
 	input.Checklists = checklists
 	input.ChecklistWarnings = checklistWarnings
+	if treeSnap != nil {
+		input.Readme = treeSnap.readme
+	}
 	if treeSnap != nil && treeSnap.blobsComplete {
 		input.baseTreeRev = treeSnap.rev
 		input.baseTreeBlobs = treeSnap.blobs
@@ -1388,7 +1401,7 @@ func loadRulesAndChecklists(ctx context.Context, dir, base string) ([]RuleFile, 
 	if base == "" || base == emptyTree {
 		return nil, nil, nil, nil, nil
 	}
-	snap, err := loadBaseTreeSnapshot(ctx, dir, base)
+	snap, err := loadBaseTreeSnapshot(ctx, dir, base, true)
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
@@ -1400,7 +1413,7 @@ func loadRulesAndChecklists(ctx context.Context, dir, base string) ([]RuleFile, 
 		checklistsErr     error
 	)
 	var wg sync.WaitGroup
-	wg.Go(func() { rules, rulesErr = loadRulesFromPaths(ctx, dir, base, snap.rulePaths) })
+	wg.Go(func() { rules, rulesErr = loadRulesFromPaths(ctx, dir, base, snap.contextPaths) })
 	wg.Go(func() {
 		checklists, checklistWarnings, checklistsErr = loadChecklistConfigFromTree(ctx, dir, base, snap)
 	})
@@ -1414,18 +1427,52 @@ func loadRulesAndChecklists(ctx context.Context, dir, base string) ([]RuleFile, 
 	if err := ctx.Err(); err != nil {
 		return nil, nil, nil, nil, err
 	}
+	rules, snap.readme = splitRepositoryFiles(rules)
 	return rules, checklists, checklistWarnings, snap, nil
 }
 
-func loadRules(ctx context.Context, dir, base string) ([]RuleFile, error) {
-	if base == "" || base == emptyTree {
-		return nil, nil
+// TrimReadme removes surrounding whitespace and a leading byte order mark.
+func TrimReadme(body string) string {
+	return strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(body), "\uFEFF"))
+}
+
+var readmeNames = []string{"readme.md", "readme", "readme.rst", "readme.txt", "readme.markdown", "readme.adoc"}
+
+func readmeRank(path string) int {
+	if strings.Contains(path, "/") {
+		return -1
 	}
-	snap, err := loadBaseTreeSnapshot(ctx, dir, base)
+	return slices.Index(readmeNames, strings.ToLower(path))
+}
+
+func loadRepositoryContext(ctx context.Context, dir, base string, includeRules bool) ([]RuleFile, string, error) {
+	snap, err := loadBaseTreeSnapshot(ctx, dir, base, includeRules)
+	if err != nil || snap == nil {
+		return nil, "", err
+	}
+	files, err := loadRulesFromPaths(ctx, dir, base, snap.contextPaths)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	return loadRulesFromPaths(ctx, dir, base, snap.rulePaths)
+	rules, readme := splitRepositoryFiles(files)
+	return rules, readme, nil
+}
+
+func splitRepositoryFiles(files []RuleFile) ([]RuleFile, string) {
+	best := len(readmeNames)
+	var readme string
+	var rules []RuleFile
+	for _, file := range files {
+		rank := readmeRank(file.Path)
+		if rank < 0 {
+			rules = append(rules, file)
+			continue
+		}
+		if rank < best && TrimReadme(file.Content) != "" && utf8.ValidString(file.Content) && !strings.ContainsRune(file.Content, 0) {
+			best, readme = rank, file.Content
+		}
+	}
+	return rules, readme
 }
 
 func loadRulesFromPaths(ctx context.Context, dir, base string, paths []string) ([]RuleFile, error) {
