@@ -10,8 +10,6 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
-
-	"charm.land/fantasy"
 )
 
 func TestProgressBeforeToolIdentityAndRedactedReasoning(t *testing.T) {
@@ -278,30 +276,31 @@ func TestOutputIdleDeadlineTracksOnlyGeneration(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
+				r, w := io.Pipe()
 				stop := make(chan struct{})
-				state := &fantasyHTTPState{}
-				state.register(func() { close(stop) }, nil)
-				stream := fantasy.StreamResponse(func(yield func(fantasy.StreamPart) bool) {
+				go func() {
+					defer w.Close()
 					for range 5 {
 						select {
 						case <-stop:
 							return
 						case <-time.After(30 * time.Second):
 						}
-						if !yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextDelta, Delta: "chunk"}) {
+						if _, err := io.WriteString(w, "data: chunk\n\n"); err != nil {
 							return
 						}
 					}
 					<-stop
-				})
-				consumer := testFantasyConsumer{
-					handle: func(_ fantasy.StreamPart, emit func(Event, error) bool) bool {
+				}()
+				resp := &http.Response{StatusCode: http.StatusOK, Body: r}
+				handler := testSSEHandler{
+					handle: func(_ string, _ []byte, emit func(Event, error) bool) bool {
 						return emit(tc.event, nil)
 					},
 				}
 				start := time.Now()
 				var got error
-				for _, err := range runFantasyStream(t.Context(), stream, time.Minute, state, consumer) {
+				for _, err := range streamSSE(t.Context(), resp, func() { close(stop) }, time.Minute, handler) {
 					if err != nil {
 						got = err
 					}

@@ -10,7 +10,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
-	"testing"
+	"sync/atomic"
 )
 
 //go:generate go run ./cmd/genmodels -out models_dev_snapshot.json
@@ -71,8 +71,9 @@ var (
 	snapshotOverrideMu sync.RWMutex
 	snapshotOverride   *ModelsSnapshot
 
-	testOfficialHostsMu sync.RWMutex
-	testOfficialHosts   = map[string]string{}
+	testOfficialHostsMu    sync.RWMutex
+	testOfficialHosts      = map[string]string{}
+	testOfficialHostsCount atomic.Int32
 )
 
 var officialProviderHosts = map[string]string{
@@ -166,26 +167,17 @@ func activeModelsSnapshot() *ModelsSnapshot {
 	return DefaultModelsSnapshot()
 }
 
-func setModelsSnapshotForTest(snap *ModelsSnapshot) func() {
-	snapshotOverrideMu.Lock()
-	prev := snapshotOverride
-	snapshotOverride = snap
-	snapshotOverrideMu.Unlock()
-	return func() {
-		snapshotOverrideMu.Lock()
-		snapshotOverride = prev
-		snapshotOverrideMu.Unlock()
-	}
+type testHostCleanup interface {
+	Helper()
+	Fatalf(format string, args ...any)
+	Cleanup(func())
 }
 
 // SetOfficialProviderHostForTest maps a local httptest server's host:port to
 // an official models.dev provider ID during tests without allowing custom
 // BaseURL hosts to match official providers in production.
-func SetOfficialProviderHostForTest(t testing.TB, rawBaseURL, providerID string) {
+func SetOfficialProviderHostForTest(t testHostCleanup, rawBaseURL, providerID string) {
 	t.Helper()
-	if !testing.Testing() {
-		panic("SetOfficialProviderHostForTest may only be called from tests")
-	}
 	u, err := url.Parse(strings.TrimSpace(rawBaseURL))
 	if err != nil || u.Host == "" {
 		t.Fatalf("invalid test base URL %q: %v", rawBaseURL, err)
@@ -195,6 +187,7 @@ func SetOfficialProviderHostForTest(t testing.TB, rawBaseURL, providerID string)
 	testOfficialHostsMu.Lock()
 	prev, hadPrev := testOfficialHosts[key]
 	testOfficialHosts[key] = pid
+	testOfficialHostsCount.Store(int32(len(testOfficialHosts)))
 	testOfficialHostsMu.Unlock()
 	t.Cleanup(func() {
 		testOfficialHostsMu.Lock()
@@ -203,6 +196,7 @@ func SetOfficialProviderHostForTest(t testing.TB, rawBaseURL, providerID string)
 		} else {
 			delete(testOfficialHosts, key)
 		}
+		testOfficialHostsCount.Store(int32(len(testOfficialHosts)))
 		testOfficialHostsMu.Unlock()
 	})
 }
@@ -216,7 +210,7 @@ func (s *ModelsSnapshot) resolveProviderID(provider Provider) string {
 		if err != nil {
 			return ""
 		}
-		if testing.Testing() && u.Host != "" {
+		if testOfficialHostsCount.Load() > 0 && u.Host != "" {
 			testOfficialHostsMu.RLock()
 			pid, ok := testOfficialHosts[strings.ToLower(u.Host)]
 			testOfficialHostsMu.RUnlock()
