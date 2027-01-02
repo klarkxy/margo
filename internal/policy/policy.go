@@ -1366,15 +1366,6 @@ func endpointLimits(err error, at time.Time, defaultCooldown time.Duration, skip
 	return limits
 }
 
-// RecordRateLimit puts the endpoint into an immediate short cooldown on HTTP 429
-// rather than waiting for 3 consecutive failures, and still counts toward the
-// longer breaker threshold (and escalation) if rate limits persist. An already-
-// elapsed Retry-After deadline neither re-cools nor escalates the endpoint.
-func (b *Breaker) RecordRateLimit(at time.Time, retryAfter time.Duration) {
-	cooldown := clampRateLimitCooldown(retryAfter, b.RateLimitCooldown)
-	b.recordRateLimitUntil(at, at.Add(cooldown), time.Time{})
-}
-
 func (b *Breaker) recordRateLimitUntil(at, until, authUntil time.Time) {
 	if !until.After(at) {
 		return
@@ -1485,19 +1476,6 @@ func (s *BreakerSet) Generations(endpoints []string) map[string]uint64 {
 	return out
 }
 
-// RecordReviewSuccess closes the ordinary breaker. A successful review
-// may have reused checkpoints or skipped the model entirely.
-func (s *BreakerSet) RecordReviewSuccess(endpoint string) {
-	if s == nil {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if b := s.breakers[normalizeEndpointKey(endpoint)]; b != nil {
-		b.resetFailures(time.Time{})
-	}
-}
-
 // RecordReviewSuccessForGeneration closes the ordinary breaker only if no newer
 // failure has advanced the endpoint's generation since request admission. It
 // never clears an unexpired authoritative scheduled reset deadline.
@@ -1565,27 +1543,6 @@ func (s *BreakerSet) Record(endpoint string, class ErrorClass, at time.Time) {
 	b.Record(class, at)
 }
 
-func (s *BreakerSet) RecordRateLimit(endpoint string, at time.Time, retryAfter time.Duration) {
-	if s == nil {
-		return
-	}
-	key := normalizeEndpointKey(endpoint)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	b, ok := s.breakers[key]
-	if !ok {
-		b = NewBreaker()
-		s.breakers[key] = b
-	}
-	b.RecordRateLimit(at, retryAfter)
-}
-
-// RecordLimit records a live rate-limit or quota observation immediately and
-// reports whether endpoint availability changed.
-func (s *BreakerSet) RecordLimit(endpoint string, err error, at time.Time) bool {
-	return s.RecordLimitForPR(endpoint, err, at, "")
-}
-
 func (s *BreakerSet) RecordLimitForPR(endpoint string, err error, at time.Time, pr string) bool {
 	if s == nil || err == nil {
 		return false
@@ -1595,12 +1552,6 @@ func (s *BreakerSet) RecordLimitForPR(endpoint string, err error, at time.Time, 
 		return false
 	}
 	return s.RecordErrorForPR(endpoint, err, class, at, pr)
-}
-
-// RecordError cools down a rejected login without scheduling a retry of the
-// rejected request. Rate limits keep their response-time anchor when known.
-func (s *BreakerSet) RecordError(endpoint string, err error, class ErrorClass, at time.Time) {
-	s.RecordErrorForPR(endpoint, err, class, at, "")
 }
 
 func (s *BreakerSet) RecordErrorForPR(endpoint string, err error, class ErrorClass, at time.Time, pr string) bool {

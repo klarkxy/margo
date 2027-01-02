@@ -222,7 +222,7 @@ func (env Env) hasVendorDir(ctx context.Context, baseDir string) bool {
 		vendorPrefix = baseDir + "/vendor"
 	}
 	if env.cache != nil {
-		if exists, ok := env.cache.getVendorDir(vendorPrefix); ok {
+		if exists, ok := env.cache.vendorDirs.get(vendorPrefix); ok {
 			return exists
 		}
 	}
@@ -272,7 +272,7 @@ func (env Env) hasVendorDir(ctx context.Context, baseDir string) bool {
 	}
 
 	if env.cache != nil {
-		env.cache.putVendorDir(vendorPrefix, exists)
+		env.cache.vendorDirs.put(vendorPrefix, exists)
 	}
 	return exists
 }

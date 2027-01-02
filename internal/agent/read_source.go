@@ -10,7 +10,6 @@ import (
 type savedResult struct {
 	name, head string
 	windows    []ReadWindow
-	copyID     string
 }
 
 type ReadPage struct {

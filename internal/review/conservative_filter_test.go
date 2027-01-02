@@ -1062,7 +1062,7 @@ func TestConservativeFilterRunsConcurrentlyWithRecheckAndSkipsHistoryCoveredDiff
 		history := []llm.Message{
 			{Role: "user", Parts: surveyInitialParts(common, "survey")},
 			{Role: "assistant", Parts: []llm.Part{{Kind: llm.PartToolUse, ToolUse: &llm.ToolUse{ID: "d1", Name: "read_diff", Args: json.RawMessage(`{"paths":["folded.go"]}`)}}}},
-			{Role: "user", Parts: []llm.Part{{Kind: llm.PartToolResult, ToolResult: &llm.ToolResult{ToolUseID: "d1", Content: diff.NumberedFile(folded, nil)}}}},
+			{Role: "user", Parts: []llm.Part{{Kind: llm.PartToolResult, ToolResult: &llm.ToolResult{ToolUseID: "d1", Content: numberedDiffFile(folded)}}}},
 			llm.TextMessage("assistant", "summary"),
 		}
 		covered := historyCoveredDiffFiles(history)

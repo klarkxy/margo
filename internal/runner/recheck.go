@@ -99,20 +99,13 @@ func threadPrior(req PRRequest, url string, row store.PRFinding, comments []gh.P
 		replies = replies[len(replies)-5:]
 	}
 	for _, c := range replies {
-		var legacy string
 		if req.Target == nil {
-			// v7 clipped the original body. The model now receives an LF
-			// excerpt with a stable rune budget across GitHub editors.
-			legacy = replyExcerpt(c.Body)
 			c.Body = replyExcerpt(gh.NormalizeText(c.Body))
-			if c.Body == legacy {
-				legacy = ""
-			}
 		}
 		if c.ID > 0 {
 			c.Author += " " + commentLink(req, url, c.ID)
 		}
-		prior.Replies = append(prior.Replies, source.ThreadReply{Author: c.Author, Body: c.Body, LegacyBody: legacy})
+		prior.Replies = append(prior.Replies, source.ThreadReply{Author: c.Author, Body: c.Body})
 	}
 	return prior, len(triggers) > 0
 }

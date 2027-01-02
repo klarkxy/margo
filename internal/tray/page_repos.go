@@ -19,7 +19,7 @@ import (
 
 const (
 	repoFilterWatched = iota
-	repoFilterExcluded
+	_
 	repoFilterAll
 	repoFilterProblem
 )

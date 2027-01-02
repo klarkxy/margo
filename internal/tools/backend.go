@@ -52,17 +52,39 @@ type headNotFoundError struct {
 func (e headNotFoundError) Error() string        { return e.msg }
 func (e headNotFoundError) Is(target error) bool { return target == os.ErrNotExist }
 
+type baseBlobCache struct {
+	mu    sync.Mutex
+	blobs map[string]FileBlob
+}
+
+func (c *baseBlobCache) getPreloadedBase(rel string) (FileBlob, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.blobs == nil {
+		return FileBlob{}, false
+	}
+	blob, ok := c.blobs[rel]
+	return blob, ok
+}
+
+func (c *baseBlobCache) putPreloadedBase(rel string, blob FileBlob) {
+	c.mu.Lock()
+	if c.blobs == nil {
+		c.blobs = map[string]FileBlob{}
+	}
+	c.blobs[rel] = blob
+	c.mu.Unlock()
+}
+
 // localBackend reads head files from the local filesystem (live working tree
 // or detached git worktree) and base/history data from Git.
 type localBackend struct {
-	env       Env
-	mu        sync.Mutex
-	baseCache map[string]FileBlob
+	env Env
+	baseBlobCache
 }
 
 var (
 	_ codefs.Backend         = (*localBackend)(nil)
-	_ codefs.Searcher        = (*localBackend)(nil)
 	_ codefs.HistoryProvider = (*localBackend)(nil)
 	_ codefs.Preloader       = (*localBackend)(nil)
 	_ codefs.QuickPeeker     = (*localBackend)(nil)
@@ -104,25 +126,6 @@ func (b *localBackend) withSensitive(paths []string) codefs.Backend {
 	env.sensitive = nil
 	env = env.withSensitivePaths()
 	return &localBackend{env: env}
-}
-
-func (b *localBackend) getPreloadedBase(rel string) (FileBlob, bool) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.baseCache == nil {
-		return FileBlob{}, false
-	}
-	blob, ok := b.baseCache[rel]
-	return blob, ok
-}
-
-func (b *localBackend) putPreloadedBase(rel string, blob FileBlob) {
-	b.mu.Lock()
-	if b.baseCache == nil {
-		b.baseCache = map[string]FileBlob{}
-	}
-	b.baseCache[rel] = blob
-	b.mu.Unlock()
 }
 
 func (b *localBackend) PreloadBase(ctx context.Context, rels []string) map[string]error {
@@ -334,16 +337,14 @@ func (b *localBackend) PeekFirstNonBlankLine(ctx context.Context, rel string, ba
 // gitTreeBackend reads committed head and base trees directly from Git object
 // storage without a checked-out worktree on disk.
 type gitTreeBackend struct {
-	checkout  CheckoutProvider
-	env       Env
-	headSHA   string
-	mu        sync.Mutex
-	baseCache map[string]FileBlob
+	checkout CheckoutProvider
+	env      Env
+	headSHA  string
+	baseBlobCache
 }
 
 var (
 	_ codefs.Backend         = (*gitTreeBackend)(nil)
-	_ codefs.Searcher        = (*gitTreeBackend)(nil)
 	_ codefs.HistoryProvider = (*gitTreeBackend)(nil)
 	_ codefs.Preloader       = (*gitTreeBackend)(nil)
 	_ codefs.QuickPeeker     = (*gitTreeBackend)(nil)
@@ -388,25 +389,6 @@ func (b *gitTreeBackend) withSensitive(paths []string) codefs.Backend {
 		return b
 	}
 	return WithCheckoutFallback(NewGitTreeBackend(b.env.RepoDir, b.env.Base, b.headSHA, paths), b.checkout)
-}
-
-func (b *gitTreeBackend) getPreloadedBase(rel string) (FileBlob, bool) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.baseCache == nil {
-		return FileBlob{}, false
-	}
-	blob, ok := b.baseCache[rel]
-	return blob, ok
-}
-
-func (b *gitTreeBackend) putPreloadedBase(rel string, blob FileBlob) {
-	b.mu.Lock()
-	if b.baseCache == nil {
-		b.baseCache = map[string]FileBlob{}
-	}
-	b.baseCache[rel] = blob
-	b.mu.Unlock()
 }
 
 func (b *gitTreeBackend) PreloadBase(ctx context.Context, rels []string) map[string]error {

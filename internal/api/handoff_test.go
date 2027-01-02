@@ -169,7 +169,7 @@ func TestHandoffFencesConfirmedManualPublication(t *testing.T) {
 	f.backend.GitHub = &gh.Client{BaseURL: remote.URL, HTTP: remote.Client()}
 	f.backend.BeginHandoff = func(ctx context.Context, _ HandoffRequest) error {
 		claims.Add(1)
-		return f.harness.Engine.BeginHandoff(ctx)
+		return f.harness.Engine.BeginHandoffIf(ctx, nil)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()

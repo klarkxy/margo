@@ -80,9 +80,6 @@ func TestManifestBuilderSealAndTransitionInvariants(t *testing.T) {
 	if err := mb.SealSelected(); err != nil {
 		t.Fatalf("SealSelected: %v", err)
 	}
-	if !mb.Sealed() {
-		t.Fatal("expected Sealed() == true")
-	}
 	// Denominator and sensitive paths cannot mutate after seal (Finding #11).
 	if err := mb.SetSensitivePaths([]string{"c.go"}); !errors.Is(err, errManifestSealed) {
 		t.Fatalf("expected errManifestSealed for SetSensitivePaths after seal, got %v", err)
@@ -94,57 +91,43 @@ func TestManifestBuilderSealAndTransitionInvariants(t *testing.T) {
 		t.Fatalf("expected errManifestSealed for exclusion after SealSelected, got %v", err)
 	}
 
-	if err := mb.MarkCompleted("a/b.go"); err != nil {
-		t.Fatalf("MarkCompleted: %v", err)
-	}
-	if err := mb.MarkCompleted("a\\b.go"); err != nil {
-		t.Fatalf("MarkCompleted backslash path: %v", err)
-	}
-	if err := mb.MarkCompleted("tool.go "); err != nil {
-		t.Fatalf("MarkCompleted trailing-space path: %v", err)
+	_ = mb.RegisterDirection("d:1", "dir 1")
+	_ = mb.RegisterDirection("d:2", "dir 2")
+	_ = mb.SealDirections()
+	if err := mb.MarkDirectionCompleted("d:1"); err != nil {
+		t.Fatalf("MarkDirectionCompleted: %v", err)
 	}
 	// Idempotent repeat.
-	if err := mb.MarkCompleted("a/b.go"); err != nil {
-		t.Fatalf("idempotent MarkCompleted: %v", err)
+	if err := mb.MarkDirectionCompleted("d:1"); err != nil {
+		t.Fatalf("idempotent MarkDirectionCompleted: %v", err)
 	}
 	// Conflicting transition rejected.
-	if err := mb.MarkFailed("a/b.go", store.FailureTimeout, "late timeout"); err == nil {
-		t.Fatal("expected error transitioning completed file to failed")
+	if err := mb.MarkDirectionFailed("d:1", store.FailureTimeout, "late timeout"); err == nil {
+		t.Fatal("expected error transitioning completed direction to failed")
 	}
-	// Skipped requires non-empty reason.
-	if err := mb.MarkSkipped("c.go", "   "); err == nil {
-		t.Fatal("expected error for skipped file with empty reason")
+	if err := mb.MarkDirectionFailed("d:2", store.FailureTimeout, "timed out"); err != nil {
+		t.Fatalf("MarkDirectionFailed: %v", err)
 	}
-	if err := mb.MarkSkipped("c.go", "group limit"); err != nil {
-		t.Fatalf("MarkSkipped: %v", err)
-	}
-	// Unknown file rejected.
-	if err := mb.MarkCompleted("unknown.go"); err == nil {
-		t.Fatal("expected error marking unknown file")
+	// Unknown direction rejected.
+	if err := mb.MarkDirectionCompleted("d:unknown"); err == nil {
+		t.Fatal("expected error marking unknown direction")
 	}
 
 	m, err := mb.Finalize(250 * time.Millisecond)
 	if err != nil {
 		t.Fatalf("Finalize: %v", err)
 	}
-	if !mb.Frozen() {
-		t.Fatal("expected Frozen() == true")
-	}
-	// Finding #2: skipped file in Selected yields partial and appears in UnreviewedFiles.
 	if m.Status != store.CoveragePartial {
 		t.Fatalf("status = %q, want %q", m.Status, store.CoveragePartial)
 	}
-	if len(m.Coverage.Selected) != 4 || len(m.Coverage.Completed) != 3 || len(m.Coverage.Skipped) != 1 || len(m.Coverage.Failed) != 0 {
+	if len(m.Coverage.Selected) != 4 || len(m.Coverage.CompletedDirections) != 1 || len(m.Coverage.FailedDirections) != 1 {
 		t.Fatalf("unexpected coverage counts: %+v", m.Coverage)
-	}
-	if sum := m.Summary(); !slices.Equal(sum.UnreviewedFiles, []string{"c.go"}) {
-		t.Fatalf("Summary.UnreviewedFiles = %v, want [c.go]", sum.UnreviewedFiles)
 	}
 	if len(m.Coverage.Excluded) != 1 || m.Coverage.Excluded[0].Path != "go.sum" {
 		t.Fatalf("expected only non-sensitive lockfile in excluded, got %+v", m.Coverage.Excluded)
 	}
 	// Post-finalize mutations fail.
-	if err := mb.MarkCompleted("c.go"); !errors.Is(err, errManifestFrozen) {
+	if err := mb.MarkDirectionCompleted("d:2"); !errors.Is(err, errManifestFrozen) {
 		t.Fatalf("expected errManifestFrozen after Finalize, got %v", err)
 	}
 	// Finalize is idempotent and returns independent clones.
@@ -160,11 +143,14 @@ func TestManifestBuilderSealAndTransitionInvariants(t *testing.T) {
 
 func TestManifestPendingFailureCauseVsRunFailure(t *testing.T) {
 	t.Run("pending failure cause with partial completion yields partial", func(t *testing.T) {
-		mb := NewManifestBuilder("groups")
+		mb := NewManifestBuilder("survey")
 		_ = mb.RegisterSelected("a.go", "")
 		_ = mb.RegisterSelected("b.go", "")
 		_ = mb.SealSelected()
-		_ = mb.MarkCompleted("a.go")
+		_ = mb.RegisterDirection("d:1", "first")
+		_ = mb.RegisterDirection("d:2", "second")
+		_ = mb.SealDirections()
+		_ = mb.MarkDirectionCompleted("d:1")
 		if err := mb.SetPendingFailureCause(store.FailureBudget, "token budget exhausted"); err != nil {
 			t.Fatalf("SetPendingFailureCause: %v", err)
 		}
@@ -186,13 +172,13 @@ func TestManifestPendingFailureCauseVsRunFailure(t *testing.T) {
 		if m.RunFailure != nil {
 			t.Fatalf("expected nil RunFailure for controlled truncation, got %+v", m.RunFailure)
 		}
-		if len(m.Coverage.Failed) != 1 || m.Coverage.Failed[0].Path != "b.go" || m.Coverage.Failed[0].Classification != store.FailureBudget {
-			t.Fatalf("unexpected failed items: %+v", m.Coverage.Failed)
+		if len(m.Coverage.FailedDirections) != 1 || m.Coverage.FailedDirections[0].ID != "d:2" || m.Coverage.FailedDirections[0].Classification != store.FailureBudget {
+			t.Fatalf("unexpected failed directions: %+v", m.Coverage.FailedDirections)
 		}
 	})
 
 	t.Run("pending failure cause with zero completions yields failed", func(t *testing.T) {
-		mb := NewManifestBuilder("groups")
+		mb := NewManifestBuilder("survey")
 		_ = mb.RegisterSelected("a.go", "")
 		_ = mb.RegisterSelected("b.go", "")
 		_ = mb.SealSelected()
@@ -213,12 +199,15 @@ func TestManifestPendingFailureCauseVsRunFailure(t *testing.T) {
 		}
 	})
 
-	t.Run("run failure forces failed while preserving completed files", func(t *testing.T) {
-		mb := NewManifestBuilder("groups")
+	t.Run("run failure forces failed while preserving completed directions", func(t *testing.T) {
+		mb := NewManifestBuilder("survey")
 		_ = mb.RegisterSelected("a.go", "")
 		_ = mb.RegisterSelected("b.go", "")
 		_ = mb.SealSelected()
-		_ = mb.MarkCompleted("a.go")
+		_ = mb.RegisterDirection("d:1", "first")
+		_ = mb.RegisterDirection("d:2", "second")
+		_ = mb.SealDirections()
+		_ = mb.MarkDirectionCompleted("d:1")
 		_ = mb.SetPendingFailureCause(store.FailureBudget, "budget")
 		if err := mb.SetRunFailure(store.FailureCancelled, "context canceled"); err != nil {
 			t.Fatalf("SetRunFailure: %v", err)
@@ -234,16 +223,16 @@ func TestManifestPendingFailureCauseVsRunFailure(t *testing.T) {
 		if m.RunFailure == nil || m.RunFailure.Classification != store.FailureCancelled {
 			t.Fatalf("unexpected run_failure: %+v", m.RunFailure)
 		}
-		if len(m.Coverage.Completed) != 1 || m.Coverage.Completed[0].Path != "a.go" {
-			t.Fatalf("completed file should be preserved: %+v", m.Coverage.Completed)
+		if len(m.Coverage.CompletedDirections) != 1 || m.Coverage.CompletedDirections[0].ID != "d:1" {
+			t.Fatalf("completed direction should be preserved: %+v", m.Coverage.CompletedDirections)
 		}
-		if len(m.Coverage.Failed) != 1 || m.Coverage.Failed[0].Classification != store.FailureCancelled {
-			t.Fatalf("run_failure should take sweep precedence over pending failure cause: %+v", m.Coverage.Failed)
+		if len(m.Coverage.FailedDirections) != 1 || m.Coverage.FailedDirections[0].Classification != store.FailureCancelled {
+			t.Fatalf("run_failure should take sweep precedence over pending failure cause: %+v", m.Coverage.FailedDirections)
 		}
 	})
 
 	t.Run("zero selected files yields skipped", func(t *testing.T) {
-		mb := NewManifestBuilder("groups")
+		mb := NewManifestBuilder("survey")
 		_ = mb.SealSelected()
 		m, err := mb.Finalize(time.Millisecond)
 		if err != nil {
@@ -256,18 +245,20 @@ func TestManifestPendingFailureCauseVsRunFailure(t *testing.T) {
 }
 
 func TestManifestReasonSanitizesControlCharsBeforeRedaction(t *testing.T) {
-	mb := NewManifestBuilder("groups")
+	mb := NewManifestBuilder("survey")
 	_ = mb.RegisterSelected("a.go", "")
 	_ = mb.SealSelected()
+	_ = mb.RegisterDirection("d:1", "first")
+	_ = mb.SealDirections()
 	raw := "auth failed: Bearer AAA\x00BBB\x1b[31m password=supersecret\nnext"
-	if err := mb.MarkFailed("a.go", store.FailureProvider, raw); err != nil {
-		t.Fatalf("MarkFailed: %v", err)
+	if err := mb.MarkDirectionFailed("d:1", store.FailureProvider, raw); err != nil {
+		t.Fatalf("MarkDirectionFailed: %v", err)
 	}
 	m, err := mb.Finalize(time.Millisecond)
 	if err != nil {
 		t.Fatalf("Finalize: %v", err)
 	}
-	reason := m.Coverage.Failed[0].Reason
+	reason := m.Coverage.FailedDirections[0].Reason
 	if strings.Contains(reason, "AAABBB") || strings.Contains(reason, "BBB") || strings.Contains(reason, "supersecret") {
 		t.Fatalf("secret leaked in manifest reason: %q", reason)
 	}
@@ -577,20 +568,6 @@ func TestClassifyFailureTypedClasses(t *testing.T) {
 		if got := classifyFailure(tc.err); got != tc.want {
 			t.Errorf("%s: classifyFailure(%v) = %q, want %q", tc.name, tc.err, got, tc.want)
 		}
-	}
-}
-
-func TestAllSelectedFilesSkippedYieldsFailed(t *testing.T) {
-	mb := NewManifestBuilder("survey")
-	_ = mb.RegisterSelected("a.go", "")
-	_ = mb.SealSelected()
-	_ = mb.MarkSkipped("a.go", "group limit")
-	m, err := mb.Finalize(time.Millisecond)
-	if err != nil {
-		t.Fatalf("Finalize: %v", err)
-	}
-	if m.Status != store.CoverageFailed {
-		t.Fatalf("status = %q, want failed when all selected files were skipped", m.Status)
 	}
 }
 

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/margo/internal/state"
+	"github.com/klarkxy/margo/internal/store"
 )
 
 var renameFile = state.RenameFile
@@ -298,31 +299,8 @@ func saveConversation(dir string, conv persistedConversation) error {
 }
 
 func writeAtomic(dir, name string, data []byte) error {
-	tmp, err := os.CreateTemp(dir, "."+name+"-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = tmp.Close()
-			_ = os.Remove(tmpName)
-		}
-	}()
-	if _, err := tmp.Write(data); err != nil {
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
 	target := filepath.Join(dir, name)
-	if err := renameFile(tmpName, target); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+	return store.WriteFileAtomic(dir, "."+name+"-*.tmp", data, 0, func(tmpName string) error {
+		return renameFile(tmpName, target)
+	})
 }

@@ -84,7 +84,7 @@ func TestCheckpointFoldedDiffDoesNotReplayDanglingReferences(t *testing.T) {
 			}}
 		full := true
 		cp.PlannerFullHistory, cp.PlannerPrefixInput = &full, 16_000
-		cp.refreshMessages(current, Options{})
+		cp.refreshMessages(current)
 		if !cp.PlannerCold || cp.PlannerFullHistory != nil || cp.PlannerPrefixInput != 0 {
 			t.Fatal("reused a planner measurement after the measured prefix was removed")
 		}
@@ -327,7 +327,7 @@ func TestCheckpointRestoredPlanBoundsWorkerRequest(t *testing.T) {
 			c, release := beginCheckpoint(opts, common, key)
 			c.recordSurveyDone(agent.Result{Text: summary, Messages: history}, AgentReport{Name: "survey"}, task)
 			c.recordDirectionsDone([]Direction{{Name: "done", Focus: "a.go"}, {Name: "pending", Focus: "x.go"}}, nil, AgentReport{Name: "planner"}, plannerCache{warm: true}, true)
-			c.recordReviewerDone("d:1", "reviewer-d1", nil, nil, AgentReport{Name: "reviewer-d1"})
+			c.recordReviewerDone("d:1", "reviewer-d1", nil, AgentReport{Name: "reviewer-d1"})
 			if endpoint == "m" {
 				tail := append(history, llm.TextMessage("user", "review direction 2"), llm.TextMessage("assistant", strings.Repeat("oversized tail", 16000)), llm.TextMessage("user", "old turn"))
 				c.saveTurn("reviewer-d2", agent.TurnCheckpoint{Model: "m", CompletedTurns: 1, BaseHistoryLen: 2, Messages: tail})

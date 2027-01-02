@@ -22,13 +22,11 @@ const (
 	directionOutputMessage         = "This direction is approaching its output-token budget, including reasoning. Finish your current check and return the verified findings as JSON now."
 	defaultSoftTimeWrapUpMessage   = "The review is approaching its time budget. Finish your current verification and return your final JSON findings now; avoid starting broad new searches."
 	recheckTimeMessage             = "The review is approaching its time budget. Finish verifying every prior finding and return the required JSON for all IDs with the required evidence. Avoid unrelated searches."
-	legacyReviewerTurnMessage      = "You have used most of your turn budget for this direction. Finish your current verification and return your final JSON findings soon; avoid starting broad new searches."
 
 	// Leave room for the survey answer, planner, reviewers and final checks.
 	// The survey can still investigate an outstanding material question.
 	surveyTimeFraction      = 0.25
 	surveyTimeMessage       = "The survey has used a quarter of the review time. Summarize the facts and open questions now, with paths and line numbers. Use another tool only if a key fact is missing. Leave the remaining checks to the reviewers."
-	legacySurveyTurnMessage = "The survey has used half its turns. Finish the shared map now. Return Purpose, Facts and Open questions as plain text. Hand off unresolved questions with exact locations instead of starting new searches."
 	surveyTurnMessage       = "First survey reminder. Finish the shared map using the evidence already collected. Only batch one last set of reads if a missing fact would change the review plan. Hand off all other checks as Open questions with paths and line numbers."
 	surveySecondTurnMessage = "Final survey reminder. Stop calling tools and return Purpose, Facts and Open questions now in plain text. Give reviewers the exact locations of unresolved checks. Use N/A if there are no open questions."
 )

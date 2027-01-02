@@ -20,7 +20,6 @@ type reviewStage string
 const (
 	stageSurvey             reviewStage = "survey"
 	stagePlanner            reviewStage = "planner"
-	stageAssessment         reviewStage = "assessment"
 	stageConservativeFilter reviewStage = "conservative-filter"
 	stageReviewer           reviewStage = "reviewer"
 	stageRecheck            reviewStage = "recheck"
@@ -30,7 +29,7 @@ const (
 // caller/config did not specify an explicit effort override.
 func defaultStageEffort(stage reviewStage, intensity string) string {
 	switch stage {
-	case stageSurvey, stageAssessment, stageConservativeFilter:
+	case stageSurvey, stageConservativeFilter:
 		return "low"
 	case stagePlanner:
 		return "medium"

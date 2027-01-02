@@ -177,30 +177,28 @@ func TestUnifiedPullNextAction(t *testing.T) {
 		t.Logf("248 waiting, HTTP=%d including initial 429, reason=%s next=%s", requests.Load(), v.Reason, v.At)
 	})
 	t.Run("retry selection", func(t *testing.T) {
-		h := newHarness(t)
-		h.cfg.Watch.Debounce = "1ms"
-		p := openPull(1, "me", "abc")
-		h.watcher.results = []watch.Result{pullResult("o/r", "o", "r", p)}
-		h.start()
-		defer h.stop()
-		h.releasePoll()
-		h.advance(time.Millisecond)
-		first := h.awaitStarted()
-		// Exercise deduplication with a retryable selection. Size refusals are tested separately.
-		h.finishAndWait(first.ID, ExecResult{Err: fmt.Errorf("review failed")})
-		sel := RetryIntent{Key: first.PR, Head: "ABC", AttemptID: first.ID}
-		if n, err := h.engine.RegisterRetries(h.ctx, []RetryIntent{sel, sel}); err != nil || n != 1 {
-			t.Fatalf("accepted=%d err=%v", n, err)
+		q := newPrepareQueue(t, map[string]int{"r": 1}, false)
+		q.online.Store(true)
+		first := q.awaitStarted()
+		// Exercise batch retry selection and deduplication. Size refusals are tested separately.
+		q.finishAndWait(first.ID, ExecResult{Err: fmt.Errorf("review failed")})
+		preview, err := q.engine.PreviewBatchRetry(q.ctx, BatchFilter{AttemptIDs: []string{first.ID, first.ID}})
+		if err != nil || preview.Retryable != 1 {
+			t.Fatalf("preview=%+v err=%v", preview, err)
 		}
-		a := h.awaitStarted()
-		h.finishAndWait(a.ID, ExecResult{Draft: draftFor("o", "r", 1, a.Head)})
-		if n, err := h.engine.RegisterRetries(h.ctx, []RetryIntent{sel}); err != nil || n != 0 {
-			t.Fatalf("stale selection=%d err=%v", n, err)
+		if _, err := q.engine.CommitBatchRetry(q.ctx, BatchCommit{PreviewID: preview.ID, Account: preview.Account, BatchID: "batch-unified", All: true}); err != nil {
+			t.Fatalf("commit: %v", err)
 		}
-		if err := h.injectOpenPull(first.PR, p); err != nil {
+		a := q.awaitStarted()
+		q.finishAndWait(a.ID, ExecResult{Draft: draftFor("o", "r", 1, a.Head)})
+		stale, err := q.engine.PreviewBatchRetry(q.ctx, BatchFilter{AttemptIDs: []string{first.ID}})
+		if err != nil || stale.Retryable != 0 {
+			t.Fatalf("stale selection=%+v err=%v", stale, err)
+		}
+		if err := q.injectOpenPull(first.PR, openPull(1, "me", "abc")); err != nil {
 			t.Fatal(err)
 		}
-		h.expectNoStart()
+		q.expectNoStart()
 	})
 	t.Run("old head", TestDiscovery_T26StaleCheckIgnored)
 	t.Run("pause", TestDiscovery_T26PauseCancelsInflightAndRefreshesOnResume)

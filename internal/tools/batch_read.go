@@ -294,10 +294,6 @@ func waterFillBudgets(sizes []int, budget int) []int {
 	return out
 }
 
-func (env Env) preloadBaseFiles(ctx context.Context, rels []string) map[string]error {
-	return preloadGitBase(ctx, env.RepoDir, env.Base, rels, false, env.cache, nil)
-}
-
 func preloadGitBase(ctx context.Context, repoDir, baseRev string, rels []string, rejectBinary bool, cache *fileReadCache, storeBlob func(string, FileBlob)) map[string]error {
 	specs := make([]string, len(rels))
 	for i, rel := range rels {

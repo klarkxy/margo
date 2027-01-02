@@ -96,7 +96,7 @@ func (h *Handler) prCache(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		detail.AttemptID = at.ID
-		detail.addUsage(at.Usage)
+		detail.AddUsage(at.Usage)
 		detail.Stages = prCacheStages(ctx, at.LogDir)
 	} else {
 		// A zero limit reads the complete PR index in one snapshot. No log I/O
@@ -106,7 +106,7 @@ func (h *Handler) prCache(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if strings.EqualFold(at.PR, detail.PR) && scope.attempt(at) {
-				detail.addUsage(at.Usage)
+				detail.AddUsage(at.Usage)
 			}
 		}
 	}
@@ -120,7 +120,7 @@ func (h *Handler) prCache(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, detail)
 }
 
-func (d *PRCacheDetail) addUsage(u *state.Usage) {
+func (d *PRCacheDetail) AddUsage(u *state.Usage) {
 	d.Attempts++
 	if u == nil {
 		return

@@ -58,9 +58,6 @@ func makeDiffInput(t *testing.T, filesCount, linesPerFile int) *source.ReviewInp
 }
 
 func TestStageTieredDefaultEffortAndExplicitOverrides(t *testing.T) {
-	if got := defaultStageEffort(stageAssessment, ""); got != "low" {
-		t.Fatalf("assessment default effort = %q, want low", got)
-	}
 	if got := defaultStageEffort(stageConservativeFilter, store.IntensityHeavy); got != "low" {
 		t.Fatalf("conservative-filter default effort = %q, want low", got)
 	}

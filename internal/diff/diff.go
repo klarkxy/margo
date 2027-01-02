@@ -547,12 +547,6 @@ func (f *File) numberedSize(offsets []int) int {
 	return n
 }
 
-func NumberedFile(f *File, hunkIndexes []int) string {
-	var b strings.Builder
-	AppendNumberedFile(&b, f, hunkIndexes)
-	return b.String()
-}
-
 // AppendNumberedFile writes all hunks (nil indexes) or just the selected
 // hunks to a shared output buffer in the requested order.
 func AppendNumberedFile(b *strings.Builder, f *File, hunkIndexes []int) {
@@ -607,15 +601,4 @@ func AppendNumberedFile(b *strings.Builder, f *File, hunkIndexes []int) {
 			}
 		}
 	}
-}
-
-func Numbered(files []*File) string {
-	var b strings.Builder
-	for i, f := range files {
-		if i != 0 {
-			b.WriteByte('\n')
-		}
-		AppendNumberedFile(&b, f, nil)
-	}
-	return b.String()
 }

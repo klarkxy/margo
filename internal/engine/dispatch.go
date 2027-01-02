@@ -20,7 +20,6 @@ const (
 	WaitReasonModelWorkerCapacity  = "model_worker_capacity"
 	WaitReasonGlobalPRCapacity     = "global_pr_capacity"
 	WaitReasonGlobalWorkerCapacity = "global_worker_capacity"
-	WaitReasonRetryBackoff         = string(policy.ReasonRetryBackoff)
 	WaitReasonModelResolveError    = string(policy.ReasonModelResolveError)
 	WaitReasonPriorityQueue        = "priority_queue"
 	WaitReasonPreflight            = "preflight"

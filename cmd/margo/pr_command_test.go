@@ -28,7 +28,7 @@ func runGitCommand(t *testing.T, dir string, args ...string) {
 	}
 }
 
-func TestRemoteEntriesAndMatchingRemote(t *testing.T) {
+func TestRemoteEntries(t *testing.T) {
 	dir := t.TempDir()
 	runGitCommand(t, dir, "init")
 	runGitCommand(t, dir, "remote", "add", "upstream", "https://github.com/other/project.git")
@@ -39,16 +39,6 @@ func TestRemoteEntriesAndMatchingRemote(t *testing.T) {
 	}
 	if len(entries) != 2 {
 		t.Fatalf("remote entries: %#v", entries)
-	}
-	remote, err := runner.MatchingRemote(context.Background(), dir, "owner", "repo")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if remote != "origin" {
-		t.Fatalf("matched remote %q", remote)
-	}
-	if _, err := runner.MatchingRemote(context.Background(), dir, "owner", "missing"); err == nil {
-		t.Fatal("expected no matching remote")
 	}
 }
 

@@ -58,19 +58,6 @@ func GitRemoteEntries(ctx context.Context, dir string) ([]RemoteEntry, error) {
 	return remotes, nil
 }
 
-func MatchingRemote(ctx context.Context, dir, owner, repo string) (string, error) {
-	remotes, err := GitRemoteEntries(ctx, dir)
-	if err != nil {
-		return "", err
-	}
-	for _, remote := range remotes {
-		if gh.MatchRemote(remote.URL, owner, repo) {
-			return remote.Name, nil
-		}
-	}
-	return "", fmt.Errorf("no git remote in %s points at github.com/%s/%s", dir, owner, repo)
-}
-
 func FindRepoEntryByName(cfg store.Config, owner, repo string) *store.RepoConfig {
 	return store.EffectiveRepo(cfg, owner+"/"+repo)
 }
@@ -95,10 +82,6 @@ func CachedRepoDir(owner, repo string) (string, error) {
 		return "", err
 	}
 	return filepath.Join(cache, "repos", safePathSegment(owner), safePathSegment(repo)), nil
-}
-
-func cachedRepoDir(owner, repo string) (string, error) {
-	return CachedRepoDir(owner, repo)
 }
 
 var windowsReservedNames = map[string]bool{
@@ -131,7 +114,7 @@ func validGitHubName(s string) bool {
 }
 
 func ensureCachedRepoClone(ctx context.Context, owner, repo string) (string, error) {
-	dir, err := cachedRepoDir(owner, repo)
+	dir, err := CachedRepoDir(owner, repo)
 	if err != nil {
 		return "", err
 	}

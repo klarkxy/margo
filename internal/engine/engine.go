@@ -580,10 +580,6 @@ func (e *Engine) breakerKey(endpoint string) string {
 	return breakerKeyFor(e.Snapshot().config, endpoint)
 }
 
-func (e *Engine) IsEndpointHealthy(endpoint string) bool {
-	return e.healthyKey(e.breakerKey(endpoint))
-}
-
 // Worker callbacks already resolved the key with the dispatch config.
 // Reinterpreting a bare key after a reload could affect a new provider.
 func (e *Engine) healthyKey(key string) bool {
@@ -592,18 +588,6 @@ func (e *Engine) healthyKey(key string) bool {
 
 func (e *Engine) healthyKeyForAttempt(key, attemptID string) bool {
 	return e.breakers.IsAvailableFor(key, attemptID, e.clock.Now())
-}
-
-func (e *Engine) recordEndpointAuth(key string, success bool) {
-	if e.breakers.RecordAuth(key, success, e.clock.Now()) {
-		e.send(func() { e.decideAndDispatch(nil) })
-	}
-}
-
-func (e *Engine) recordEndpointLimit(key string, err error) {
-	if e.breakers.RecordLimit(key, err, e.clock.Now()) {
-		e.send(func() { e.decideAndDispatch(nil) })
-	}
 }
 
 type engineProbeController struct {
@@ -694,24 +678,20 @@ func (c *engineProbeController) RecordValidatedTurn(endpoint string, generation 
 	}
 }
 
-func (e *Engine) RecordEndpointFailure(endpoint string, err error) {
-	e.recordFailureForKey(e.breakerKey(endpoint), err)
-}
-
 func (e *Engine) recordFailureForKey(endpoint string, err error) {
 	if err == nil {
 		return
 	}
 	class := policy.ClassifyError(err)
 	// Rejections can contain a typed HTTP 401 that affects the endpoint.
-	// RecordError keeps other request-specific rejections out of the breaker.
+	// RecordErrorForPR keeps other request-specific rejections out of the breaker.
 	if !policy.TripsBreaker(class) && class != policy.ErrClassProviderRejected {
 		return
 	}
 	e.send(func() {
 		now := e.clock.Now()
 		prev := e.breakers.OpenUntil(endpoint, now)
-		e.breakers.RecordError(endpoint, err, class, now)
+		e.breakers.RecordErrorForPR(endpoint, err, class, now, "")
 		if !e.breakers.OpenUntil(endpoint, now).Equal(prev) {
 			e.decideAndDispatch(nil)
 		}
