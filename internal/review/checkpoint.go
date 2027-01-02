@@ -351,6 +351,7 @@ func checkpointFingerprint(common CommonPrompts, opts Options, snap *checklistSn
 	// Bind the templates and rules independently of the rendering budget.
 	if in := opts.Input; in != nil && !legacy {
 		writePart(template("context-repo.md"))
+		writePart(in.Readme)
 		writePart(template("context-change.md"))
 		writePart(strconv.Itoa(len(in.Rules)))
 		for _, rule := range in.Rules {

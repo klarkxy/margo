@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
@@ -755,6 +756,26 @@ func TestSystemPromptPrecisionGuardrailsAndPrefixInvariance(t *testing.T) {
 		}
 		if req.Messages[0].Parts[1].Text != base.Messages[0].Parts[1].Text {
 			t.Fatalf("req[%d] L2 change prefix diverged", i+1)
+		}
+	}
+}
+
+func TestReadmeOverview(t *testing.T) {
+	in := testInput()
+	original := BuildCommon(in, "en")
+	in.Readme = "  \n"
+	if BuildCommon(in, "en").Repository != original.Repository || strings.Contains(original.Repository, "PROJECT_OVERVIEW") {
+		t.Fatal("missing README should leave no placeholder or heading")
+	}
+	in.Readme = "# 工具\r\n{{RULE_FILES}}\n" + strings.Repeat("猫", 2000) + "tail"
+	for _, window := range []int{0, 8000} {
+		got := BuildCommonWithBudget(in, "en", window)
+		if !strings.HasSuffix(got.Repository, original.Repository) || !strings.Contains(got.Repository, "> # 工具\n> {{RULE_FILES}}\n> 猫") ||
+			!strings.Contains(got.Repository, "[README truncated]") || strings.Contains(got.Repository, "tail") || !utf8.ValidString(got.Repository) {
+			t.Fatalf("unexpected README context: %q", got.Repository)
+		}
+		if got.System != original.System || got.Change != original.Change {
+			t.Fatal("README should affect repository context only")
 		}
 	}
 }

@@ -10,10 +10,12 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/klarkxy/margo/internal/codefs"
 	"github.com/klarkxy/margo/internal/diff"
@@ -101,6 +103,7 @@ type ReviewInput struct {
 	Head              string
 	Diff              *diff.Set
 	PR                *PRRef
+	Readme            string
 	Rules             []RuleFile
 	Checklists        *ChecklistConfig
 	ChecklistWarnings []string
@@ -346,7 +349,7 @@ func prepareWorktree(ctx context.Context, dir string, opts Options) (prepared *R
 	if err := applyExclusions(ctx, dir, set, opts.GeneratedGlobs); err != nil {
 		return nil, nil, err
 	}
-	rules, err := loadRules(ctx, dir, base)
+	rules, readme, err := loadRepositoryContext(ctx, dir, base)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -354,7 +357,7 @@ func prepareWorktree(ctx context.Context, dir string, opts Options) (prepared *R
 	if err != nil {
 		return nil, nil, err
 	}
-	input := &ReviewInput{Mode: ModeWorktree, RepoDir: dir, MainDir: dir, Base: base, MergeBase: base, Diff: set, Rules: rules, Checklists: checklists, ChecklistWarnings: checklistWarnings}
+	input := &ReviewInput{Mode: ModeWorktree, RepoDir: dir, MainDir: dir, Base: base, MergeBase: base, Diff: set, Rules: rules, Readme: readme, Checklists: checklists, ChecklistWarnings: checklistWarnings}
 	if opts.FSBackend == "layerfs" || opts.FSBackend == "layerfs-strict" {
 		snap, release, err := syncWorktreeSnapshot(ctx, input, head, hasHead, opts)
 		if err == nil {
@@ -819,7 +822,7 @@ func committedInput(ctx context.Context, dir, path, mergeBase string, opts PROpt
 	if err := committedExclusions(ctx, input, set, opts.GeneratedGlobs); err != nil {
 		return nil, err
 	}
-	input.Rules, err = loadRules(ctx, dir, mergeBase)
+	input.Rules, input.Readme, err = loadRepositoryContext(ctx, dir, mergeBase)
 	if err != nil {
 		return nil, err
 	}
@@ -1269,15 +1272,18 @@ func generatedAttrsViaWorktree(ctx context.Context, dir, sourceRev string, files
 	return checkGeneratedAttrs(ctx, path, "", files)
 }
 
-func loadRules(ctx context.Context, dir, base string) ([]RuleFile, error) {
+func loadRepositoryContext(ctx context.Context, dir, base string) ([]RuleFile, string, error) {
 	if base == "" || base == emptyTree {
-		return nil, nil
+		return nil, "", nil
 	}
 	out, err := gitRun(ctx, dir, "ls-tree", "-r", "-z", base)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	var paths []string
+	names := []string{"readme.md", "readme", "readme.rst", "readme.txt", "readme.markdown", "readme.adoc"}
+	best := len(names)
+	var readmePath string
 	for _, entry := range strings.Split(out, "\x00") {
 		metadata, p, ok := strings.Cut(entry, "\t")
 		mode, _, _ := strings.Cut(metadata, " ")
@@ -1287,15 +1293,39 @@ func loadRules(ctx context.Context, dir, base string) ([]RuleFile, error) {
 		if repopath.Denied(p) || strings.ContainsAny(p, "\r\n") {
 			continue
 		}
+		if !strings.Contains(p, "/") {
+			if rank := slices.Index(names, strings.ToLower(p)); rank >= 0 && rank < best {
+				best, readmePath = rank, p
+			}
+		}
 		name := filepath.Base(filepath.FromSlash(p))
 		if name == "REVIEW.md" || name == "AGENTS.md" || name == "CLAUDE.md" {
 			paths = append(paths, p)
 		}
 	}
 	sort.Strings(paths)
-	if len(paths) == 0 {
-		return nil, nil
+	// Read the root README last in the same batch, separate from scoped rules.
+	if readmePath != "" {
+		paths = append(paths, readmePath)
 	}
+	if len(paths) == 0 {
+		return nil, "", nil
+	}
+	files, err := readRepositoryFiles(ctx, dir, base, paths)
+	if err != nil {
+		return nil, "", err
+	}
+	if n := len(files); n > 0 && files[n-1].Path == readmePath {
+		body := files[n-1].Content
+		files = files[:n-1]
+		if utf8.ValidString(body) && !strings.ContainsRune(body, 0) {
+			return files, body, nil
+		}
+	}
+	return files, "", nil
+}
+
+func readRepositoryFiles(ctx context.Context, dir, base string, paths []string) ([]RuleFile, error) {
 	rules, consumed, err := batchReadBlobs(ctx, dir, base, paths)
 	if err == nil {
 		return rules, nil
