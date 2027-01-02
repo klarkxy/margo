@@ -17,14 +17,15 @@ const summaryOnlyBudget = maxGitHubReviewBodyRunes - 256
 func compactSummary(header, summary string, findings []finding.Finding, labels reportLabels, l ReportLanguage, base string, actions []string, overview, background string, d store.Draft, ids map[string]int64, resolvedCount int) string {
 	notice := l.Text("Some details were shortened to fit the review limit.", "部分详情因审查正文长度限制已精简。", "文字数制限のため一部の詳細を省略しました。")
 	title := l.Text("%d review findings", "%d 条审查意见", "%d 件のレビュー指摘")
-	n := visibleBlockers(findings)
-	opening := fmt.Sprintf("<details><summary>"+title+"</summary>", len(findings)-n)
+	opening := fmt.Sprintf("<details><summary>"+title+"</summary>", len(findings))
 	closing := "</details>"
-	if len(findings) == n {
+	if len(findings) == 0 {
 		opening = ""
 		closing = ""
 	}
 	parts := []string{header, notice}
+	parts = append(parts, actions...)
+	overviewAt := len(parts)
 	if summary != "" {
 		parts = append(parts, summary)
 	}
@@ -36,11 +37,6 @@ func compactSummary(header, summary string, findings []finding.Finding, labels r
 	}
 	// Re-render from structured fields so punctuation in a title can
 	// never be mistaken for a separator in a note or a source link.
-	for _, s := range actions {
-		parts = append(parts, s)
-		left -= utf8.RuneCountInString(s) + 2
-	}
-	overviewAt := len(parts)
 	var kept []string
 	d.Rechecks = append([]finding.Recheck(nil), d.Rechecks...)
 	for _, limit := range []int{0, 240, 120, 64, 32} {
@@ -71,6 +67,13 @@ func compactSummary(header, summary string, findings []finding.Finding, labels r
 			break
 		}
 	}
+	// Reserve the introduction before expanding individual findings.
+	if size := utf8.RuneCountInString(overview) + 2; overview != "" && size <= left {
+		parts = append(parts, "")
+		copy(parts[overviewAt+1:], parts[overviewAt:])
+		parts[overviewAt] = overview
+		left -= size
+	}
 	for i, f := range findings {
 		full := renderFinding(f, labels, base, true)
 		if extra := utf8.RuneCountInString(full) - utf8.RuneCountInString(short[i]); extra <= left {
@@ -78,18 +81,10 @@ func compactSummary(header, summary string, findings []finding.Finding, labels r
 			left -= extra
 		}
 	}
-	parts = append(parts, short[:n]...)
-	if len(short) > n {
+	if len(short) > 0 {
 		parts = append(parts, opening)
-		parts = append(parts, short[n:]...)
+		parts = append(parts, short...)
 		parts = append(parts, closing)
-	}
-	// Optional context must not displace findings or pending rechecks.
-	if size := utf8.RuneCountInString(overview) + 2; overview != "" && size <= left {
-		parts = append(parts, "")
-		copy(parts[overviewAt+1:], parts[overviewAt:])
-		parts[overviewAt] = overview
-		left -= size
 	}
 	if background != "" && utf8.RuneCountInString(background)+2 <= left {
 		kept = append(kept, background)
