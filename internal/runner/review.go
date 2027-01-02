@@ -17,38 +17,37 @@ import (
 )
 
 type ReviewOptions struct {
-	RefreshPrior           func(context.Context) ([]source.PriorFinding, error)
-	Discussions            *tools.Discussions
-	TargetOnly             bool
-	OriginalHead           string
-	Model                  string
-	Effort                 string
-	EffortSource           string
-	Language               string
-	Plan                   string
-	Intensity              string
-	ModelSource            string
-	IdleTimeout            time.Duration
-	IdleSource             string
-	TurnTimeout            time.Duration // 0 defaults to review.DefaultServiceTurnTimeout for service attempts; negative disables.
-	Timeout                time.Duration
-	shareTimeout           bool // Only service-derived defaults span all failover passes.
-	Stderr                 io.Writer
-	Progress               func(stage string)
-	OnModel                func(model, source string)
-	Pool                   *review.WorkerPool
-	Priority               bool
-	Live                   *review.LiveTracker
-	AttemptID              string
-	PR                     string
-	Checkpoints            *review.CheckpointStore
-	Fresh                  bool
-	RetriesRemaining       int
-	WorkerRetries          int // 0 uses review.DefaultWorkerRetries; negative disables in-pass retries.
-	ConservativeFilter     *bool
-	DisableSmallPRFastPath bool
-	IsEndpointHealthy      func(model string) bool
-	OnFailover             func(failedModel string, err error)
+	RefreshPrior       func(context.Context) ([]source.PriorFinding, error)
+	Discussions        *tools.Discussions
+	TargetOnly         bool
+	OriginalHead       string
+	Model              string
+	Effort             string
+	EffortSource       string
+	Language           string
+	Plan               string
+	Intensity          string
+	ModelSource        string
+	IdleTimeout        time.Duration
+	IdleSource         string
+	TurnTimeout        time.Duration // 0 defaults to review.DefaultServiceTurnTimeout for service attempts; negative disables.
+	Timeout            time.Duration
+	shareTimeout       bool // Only service-derived defaults span all failover passes.
+	Stderr             io.Writer
+	Progress           func(stage string)
+	OnModel            func(model, source string)
+	Pool               *review.WorkerPool
+	Priority           bool
+	Live               *review.LiveTracker
+	AttemptID          string
+	PR                 string
+	Checkpoints        *review.CheckpointStore
+	Fresh              bool
+	RetriesRemaining   int
+	WorkerRetries      int // 0 uses review.DefaultWorkerRetries; negative disables in-pass retries.
+	ConservativeFilter *bool
+	IsEndpointHealthy  func(model string) bool
+	OnFailover         func(failedModel string, err error)
 }
 
 // Leave time to persist the result before the service's wall-clock deadline.
@@ -491,7 +490,6 @@ func executeReviewPasses(ctx context.Context, cfg store.Config, opts ReviewOptio
 				RetryIncomplete:       opts.RetriesRemaining > 0,
 				WorkerRetries:         workerRetries,
 				DebugLogs:             logSettings.Debug,
-				SmallPRFastPath:       !opts.DisableSmallPRFastPath,
 				Experiments: review.Experiments{
 					ConservativeFilter: conservativeFilter,
 				},

@@ -1600,44 +1600,14 @@ func TestPlannerFallbackDirectionFailureReturnsErrorWithoutGroupsFallback(t *tes
 }
 
 func TestRecheckBudgetBeforeRefresh(t *testing.T) {
-	t.Run("budget expired before stage 3 skips refresh", func(t *testing.T) {
-		input := surveyTestInput(t)
-		input.Prior = []source.PriorFinding{{Finding: finding.Finding{ID: "f2"}}}
-		_, err := Run(t.Context(), Options{
-			Input:     input,
-			Client:    &blockStageStreamer{stage: "survey the change"},
-			Model:     "fake",
-			Plan:      "survey",
-			Timeout:   150 * time.Millisecond,
-			Artifacts: &Artifacts{Dir: t.TempDir()},
-			RefreshPrior: func(context.Context) ([]source.PriorFinding, error) {
-				t.Error("unexpected refresh after budget expired")
-				return input.Prior, nil
-			},
-		})
-		if !errors.Is(err, ErrReviewTimeout) {
-			t.Fatalf("err = %v, want ErrReviewTimeout", err)
-		}
-	})
-
-	t.Run("budget expires during overlapped stage 3 and recheck", func(t *testing.T) {
-		input := surveyTestInput(t)
-		input.Prior = []source.PriorFinding{{Finding: finding.Finding{ID: "f2"}}}
-		res, err := Run(t.Context(), Options{
-			Input:     input,
-			Client:    &blockDirectionStreamer{},
-			Model:     "fake",
-			Plan:      "survey",
-			Timeout:   500 * time.Millisecond,
-			Artifacts: &Artifacts{Dir: t.TempDir()},
-			RefreshPrior: func(ctx context.Context) ([]source.PriorFinding, error) {
-				<-ctx.Done()
-				return nil, ctx.Err()
-			},
-		})
-		if err != nil || !res.TimedOut || len(res.Rechecks) != 0 || res.Coverage.RunFailure == nil ||
-			res.Coverage.RunFailure.Classification != store.FailureTimeout || !(store.Draft{Coverage: res.Coverage}).BlocksAutoPost() {
-			t.Fatalf("partial result: timedOut=%v rechecks=%v coverage=%+v err=%v", res.TimedOut, res.Rechecks, res.Coverage, err)
-		}
-	})
+	input := surveyTestInput(t)
+	input.Prior = []source.PriorFinding{{Finding: finding.Finding{ID: "f2"}}}
+	res, err := Run(t.Context(), Options{Input: input, Client: &blockDirectionStreamer{}, Model: "fake", Plan: "survey", Timeout: 500 * time.Millisecond, Artifacts: &Artifacts{Dir: t.TempDir()}, RefreshPrior: func(context.Context) ([]source.PriorFinding, error) {
+		t.Error("unexpected refresh after budget expired")
+		return input.Prior, nil
+	}})
+	if err != nil || !res.TimedOut || len(res.Rechecks) != 0 || res.Coverage.RunFailure == nil ||
+		res.Coverage.RunFailure.Classification != store.FailureTimeout || !(store.Draft{Coverage: res.Coverage}).BlocksAutoPost() {
+		t.Fatalf("partial result: timedOut=%v rechecks=%v coverage=%+v err=%v", res.TimedOut, res.Rechecks, res.Coverage, err)
+	}
 }

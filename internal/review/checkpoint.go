@@ -50,7 +50,6 @@ func (e *IncompleteRetryableError) Unwrap() error {
 
 type CompletedReviewer struct {
 	Candidates []finding.Candidate `json:"candidates"`
-	Assessment *finding.Assessment `json:"assessment,omitempty"`
 	Report     AgentReport         `json:"report"`
 }
 
@@ -370,14 +369,6 @@ func computeInputFingerprintWithSnapshot(common CommonPrompts, opts Options, sna
 	writePart(template("task-direction.md"))
 	writePart(template("format-findings.md"))
 	writePart(assessmentInstructions(opts.Language))
-	var reviewed []*diff.File
-	if opts.Input != nil && opts.Input.Diff != nil {
-		reviewed = opts.Input.Diff.Reviewed()
-	}
-	if eligibleForSinglePassConfig(opts, reviewed) {
-		writePart("single-pass")
-		writePart(template("task-fastpath.md"))
-	}
 	if opts.Experiments.Any() {
 		writePart("experiments")
 		writePart(strconv.FormatBool(opts.Experiments.ConservativeFilter))
@@ -842,16 +833,11 @@ func (c *checkpointCoordinator) reviewerState(key string) (CompletedReviewer, bo
 		return CompletedReviewer{}, false
 	}
 	done.Candidates = slices.Clone(done.Candidates)
-	done.Assessment = finding.CloneAssessment(done.Assessment)
 	done.Report.Files = slices.Clone(done.Report.Files)
 	return done, true
 }
 
 func (c *checkpointCoordinator) recordReviewerDone(key, agentName string, candidates []finding.Candidate, report AgentReport) {
-	c.recordReviewerDoneWithAssessment(key, agentName, candidates, nil, report)
-}
-
-func (c *checkpointCoordinator) recordReviewerDoneWithAssessment(key, agentName string, candidates []finding.Candidate, assessment *finding.Assessment, report AgentReport) {
 	if c == nil {
 		return
 	}
@@ -859,7 +845,6 @@ func (c *checkpointCoordinator) recordReviewerDoneWithAssessment(key, agentName 
 	repCopy.Files = slices.Clone(report.Files)
 	completed := CompletedReviewer{
 		Candidates: slices.Clone(candidates),
-		Assessment: finding.CloneAssessment(assessment),
 		Report:     repCopy,
 	}
 
@@ -959,29 +944,4 @@ func (c *checkpointCoordinator) inProgressEndpoint(agentName string) string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return strings.TrimSpace(c.cp.InProgressAgents[agentName].Model)
-}
-
-func (c *checkpointCoordinator) hasMultiStageState() bool {
-	if c == nil {
-		return false
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.cp.SurveyDone || len(c.cp.Directions) > 0 {
-		return true
-	}
-	for name := range c.cp.InProgressAgents {
-		if name == "survey" || name == "planner" {
-			return true
-		}
-		if strings.HasPrefix(name, "reviewer-d") && name != "reviewer-d1" {
-			return true
-		}
-	}
-	for key := range c.cp.CompletedReviewers {
-		if key != "d:1" {
-			return true
-		}
-	}
-	return false
 }
