@@ -597,8 +597,14 @@ func (c *checkpointCoordinator) closeAsyncWriter() {
 	if c == nil {
 		return
 	}
-	c.stopAsyncWriter()
-	c.flush()
+	if c.asyncActive {
+		// writerLoop drains persistLatest once on stopWriter before closing writerDone.
+		c.stopAsyncWriter()
+		return
+	}
+	c.stopOnce.Do(func() {
+		c.flush()
+	})
 }
 
 func (c *checkpointCoordinator) persist(targetSeq uint64) {

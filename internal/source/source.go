@@ -120,10 +120,23 @@ type ReviewInput struct {
 	// Previously oversized patches currently excluded for another reason.
 	DeferredSizePaths []string
 
-	// Cached recursive base tree listing reused to pre-seed tools.treeCache.
+	// Cached recursive base tree listing reused to pre-seed tools.treeCache
+	// during Prepare, then cleared so ReviewInput never retains duplicate slices.
 	baseTreeRev   string
 	baseTreeBlobs []tools.TreeBlob
 	baseTreeBytes int
+}
+
+func (input *ReviewInput) seedAndClearBaseTree(backend codefs.Backend) {
+	if input == nil {
+		return
+	}
+	if input.baseTreeRev != "" && len(input.baseTreeBlobs) > 0 {
+		tools.SeedGitTreeCache(backend, input.baseTreeRev, input.baseTreeBlobs, input.baseTreeBytes)
+	}
+	input.baseTreeRev = ""
+	input.baseTreeBlobs = nil
+	input.baseTreeBytes = 0
 }
 
 // IsFrozen reports whether the review input is backed by an immutable snapshot
@@ -390,7 +403,9 @@ func prepareWorktree(ctx context.Context, dir string, opts Options) (prepared *R
 			var fallback codefs.Backend
 			if opts.FSBackend == "layerfs" {
 				fallback = tools.NewLocalBackend(dir, dir, base, true, input.SensitivePaths())
-				tools.SeedGitTreeCache(fallback, input.baseTreeRev, input.baseTreeBlobs, input.baseTreeBytes)
+				input.seedAndClearBaseTree(fallback)
+			} else {
+				input.seedAndClearBaseTree(nil)
 			}
 			input.FS = tools.NewLayerFSBackend(snap, fallback, dir, input.SensitivePaths())
 			return input, release, nil
@@ -405,7 +420,7 @@ func prepareWorktree(ctx context.Context, dir string, opts Options) (prepared *R
 		logf("warning: LayerFS worktree snapshot unavailable, using local filesystem: %v", err)
 	}
 	localFS := tools.NewLocalBackend(dir, dir, base, true, input.SensitivePaths())
-	tools.SeedGitTreeCache(localFS, input.baseTreeRev, input.baseTreeBlobs, input.baseTreeBytes)
+	input.seedAndClearBaseTree(localFS)
 	input.FS = localFS
 	return input, func() {}, nil
 }
@@ -779,7 +794,7 @@ func prepareCommittedRange(ctx context.Context, dir string, opts PROptions) (pre
 		}
 		if err == nil {
 			gt := tools.WithCheckoutFallback(tools.NewGitTreeBackend(dir, input.Base, headSHA, input.SensitivePaths()), lazy.get)
-			tools.SeedGitTreeCache(gt, input.baseTreeRev, input.baseTreeBlobs, input.baseTreeBytes)
+			input.seedAndClearBaseTree(gt)
 			input.FS = gt
 			return input, lazy.close, nil
 		}
@@ -798,7 +813,9 @@ func prepareCommittedRange(ctx context.Context, dir string, opts PROptions) (pre
 				var fallback codefs.Backend
 				if opts.FSBackend == "layerfs" {
 					fallback = tools.WithCheckoutFallback(tools.NewGitTreeBackend(dir, input.Base, headSHA, input.SensitivePaths()), lazy.get)
-					tools.SeedGitTreeCache(fallback, input.baseTreeRev, input.baseTreeBlobs, input.baseTreeBytes)
+					input.seedAndClearBaseTree(fallback)
+				} else {
+					input.seedAndClearBaseTree(nil)
 				}
 				input.FS = tools.NewLayerFSBackend(snap, fallback, dir, input.SensitivePaths())
 				return input, func() { lazy.close(); release() }, nil
@@ -815,7 +832,7 @@ func prepareCommittedRange(ctx context.Context, dir string, opts PROptions) (pre
 			if gtErr := verifyGitTree(ctx, dir, input.Base, headSHA); gtErr == nil {
 				logf("warning: LayerFS unavailable, using git-tree: %v", err)
 				gt := tools.WithCheckoutFallback(tools.NewGitTreeBackend(dir, input.Base, headSHA, input.SensitivePaths()), lazy.get)
-				tools.SeedGitTreeCache(gt, input.baseTreeRev, input.baseTreeBlobs, input.baseTreeBytes)
+				input.seedAndClearBaseTree(gt)
 				input.FS = gt
 				return input, lazy.close, nil
 			} else if ctx.Err() != nil {
@@ -842,7 +859,7 @@ func prepareCommittedRange(ctx context.Context, dir string, opts PROptions) (pre
 	}
 	input.WorktreeReused = reused
 	localFS := tools.NewLocalBackend(path, dir, input.Base, false, input.SensitivePaths())
-	tools.SeedGitTreeCache(localFS, input.baseTreeRev, input.baseTreeBlobs, input.baseTreeBytes)
+	input.seedAndClearBaseTree(localFS)
 	input.FS = localFS
 	return input, cleanup, nil
 }
@@ -1393,6 +1410,9 @@ func loadRulesAndChecklists(ctx context.Context, dir, base string) ([]RuleFile, 
 	}
 	if checklistsErr != nil {
 		return nil, nil, nil, snap, checklistsErr
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, nil, nil, err
 	}
 	return rules, checklists, checklistWarnings, snap, nil
 }

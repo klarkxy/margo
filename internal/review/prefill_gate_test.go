@@ -380,6 +380,7 @@ func TestWarmPlannerVerbatimBypassesPrefillGateOnSmallUncachedDelta(t *testing.T
 			Input:       input,
 			Client:      st,
 			Model:       "fake",
+			Effort:      "high",
 			Plan:        "survey",
 			Intensity:   store.IntensityHeavy,
 			Concurrency: 5,
@@ -399,7 +400,7 @@ func TestWarmPlannerVerbatimBypassesPrefillGateOnSmallUncachedDelta(t *testing.T
 		case <-ctx.Done():
 			close(st.allowFirstDelta)
 			close(st.finishGeneration)
-			<-done
+			_ = <-done
 			t.Fatalf("only %d/5 warm-verbatim reviewers started concurrently; cached prefix should not trigger prefillGate", i)
 		}
 	}
@@ -442,6 +443,7 @@ func TestWarmPlannerLargeUncachedDeltaBoundedToTwoAndDecoupledFromGeneration(t *
 			Input:       input,
 			Client:      wrapped,
 			Model:       "fake",
+			Effort:      "high",
 			Plan:        "survey",
 			Intensity:   store.IntensityHeavy,
 			Concurrency: 5,

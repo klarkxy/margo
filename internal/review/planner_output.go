@@ -83,8 +83,13 @@ func plannerValidator(reasoningFirst bool, budget reviewScaleBudget, reviewed []
 			return raw, err
 		}
 		// A retry must resolve the decision, even if it changes the verdict.
-		if (decisionPending && assessment == nil) || (assessment != nil && assessment.Verdict == finding.AssessmentNeedsDecision && !validDecisionBasis(raw, reviewed)) {
+		if assessment != nil && assessment.Verdict == finding.AssessmentNeedsDecision {
 			decisionPending = true
+			if !validDecisionBasis(raw, reviewed) {
+				obs.plannerOutput("invalid_decision_basis")
+				return raw, errDecisionBasis
+			}
+		} else if decisionPending && assessment == nil {
 			obs.plannerOutput("invalid_decision_basis")
 			return raw, errDecisionBasis
 		}

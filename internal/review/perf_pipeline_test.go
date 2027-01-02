@@ -283,7 +283,7 @@ func TestWarmPlannerBypassesLaunchGateWithOverflow(t *testing.T) {
 			t.Fatalf("review finished before both home workers started: %v", err)
 		case <-ctx.Done():
 			close(st.release)
-			<-done
+			_ = <-done
 			t.Fatal("home reviewers serialized behind launchGate despite warm Planner when Overflow was configured")
 		}
 	}

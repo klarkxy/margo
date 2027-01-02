@@ -210,7 +210,7 @@ func (r Report) validateMeasurements() error {
 		}
 		return nil
 	}
-	if f == nil || !f.Enabled || filter != (f.EvaluatedCount > 0) {
+	if f == nil || !f.Enabled || filter != (f.EvaluatedCount > 0 && !f.ShortCircuited) {
 		return fmt.Errorf("filter execution does not match experiment for %q", r.Case)
 	}
 	if f.KeptCount != r.TotalActual || f.EvaluatedCount != f.KeptCount+len(f.Removed) {

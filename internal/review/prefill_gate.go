@@ -126,8 +126,3 @@ func estimateUncachedPrefillBase(system string, tools []llm.ToolDef, history []l
 	}
 	return agent.EstimateMessageTokens(history[len(history)-1])
 }
-
-func estimateUncachedPrefillTokens(system string, tools []llm.ToolDef, history []llm.Message, taskText string, homeWarm, verbatim bool) int {
-	base := estimateUncachedPrefillBase(system, tools, history, homeWarm, verbatim)
-	return base + agent.EstimateTextTokens(taskText) + 4
-}

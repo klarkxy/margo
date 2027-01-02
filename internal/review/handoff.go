@@ -108,6 +108,13 @@ func shouldSlimSurveyHistory(opts Options, survey agent.Result, ep Endpoint, wor
 	if ep.ContextWindow > 0 && estTokens > int(float64(ep.ContextWindow)*0.45) {
 		return true
 	}
+	// On protocols that retain PartReasoning blocks (non-openai-chat), guard
+	// against extreme reasoning bloat that would exceed the safety fuse even
+	// when non-reasoning tokens fit within 45% of the window.
+	if ep.ContextWindow > 0 && !isOpenAIChatClient(opts.Client) &&
+		agent.EstimateMessagesTokens(survey.Messages) > int(float64(ep.ContextWindow)*0.70) {
+		return true
+	}
 	return false
 }
 

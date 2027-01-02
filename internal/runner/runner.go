@@ -490,7 +490,6 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	}
 	var fetchedIssues []source.LinkedIssue
 	var discoveryNote string
-	initialBody := pr.Body
 	if req.Target == nil {
 		prSnapshot := *prRef
 		metaWG.Go(func() {
@@ -542,14 +541,21 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 		pr = refreshed
 		prRef.Title, prRef.Body, prRef.Author = pr.Title, pr.Body, pr.Author
 		newHead = baselineOK && !strings.EqualFold(pr.HeadSHA, baseline.HeadSHA)
-		if !discussionStarted && len(priorRows) > 0 && (newHead || len(req.Pending) > 0) {
+		// Wait for any pre-clone metadata fetches, then refresh pull comments
+		// and linked issues against the newly verified PR state (both new reply
+		// comments and GitHub closingIssuesReferences can change without a body edit).
+		metaWG.Wait()
+		if len(priorRows) > 0 && (newHead || len(req.Pending) > 0) {
 			discussionStarted = true
+			discussionOnce = sync.Once{}
+			discussion = nil
+			discussionErr = nil
+			discussionReadFailed = false
 			metaWG.Go(func() {
 				loadDiscussion(metaCtx)
 			})
 		}
-		if req.Target == nil && pr.Body != initialBody {
-			metaWG.Wait()
+		if req.Target == nil {
 			prSnapshot := *prRef
 			metaWG.Go(func() {
 				fetchedIssues, discoveryNote = linkedIssues(metaCtx, client, prSnapshot)
@@ -2223,7 +2229,12 @@ func linkedIssues(ctx context.Context, client *gh.Client, pr source.PRRef) ([]so
 		for i, ref := range refs {
 			nums[i] = ref.Number
 		}
-		if got, err := client.GetIssues(ctx, pr.Owner, pr.Repo, nums); err == nil {
+		// Bound the batch GraphQL call so a stall still leaves budget for
+		// per-issue REST fallback within the 20s linkedIssues deadline.
+		batchCtx, cancelBatch := context.WithTimeout(ctx, 8*time.Second)
+		got, err := client.GetIssues(batchCtx, pr.Owner, pr.Repo, nums)
+		cancelBatch()
+		if err == nil {
 			batched = got
 		}
 	}

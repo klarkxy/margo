@@ -634,7 +634,10 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	}
 	defer func() {
 		if cp != nil && cp.store != nil {
-			cp.flush()
+			// Stop and drain the async writer before CloseKeeping removes
+			// unreferenced output files so no later retry can overwrite the
+			// checkpoint with an emptied OutputStore index.
+			cp.closeAsyncWriter()
 			outputs.CloseKeeping(cp.retainedOutputs())
 		} else {
 			outputs.Close()
@@ -888,7 +891,8 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 				activeDirections = directions
 				clearDirections := opts.Live.trackDirections(opts.AttemptID, directions)
 				defer clearDirections()
-				opts.homePrefixWarm = cache.warm
+				opts.homePrefixWarm = cache.warm && plannerUsage.CacheRead > 0 &&
+					plannerUsage.CacheHitRate() >= handoffMinPlannerHitRate && effortAligned
 				opts.homeVerbatim = verbatim
 				reviewers, reviewerFailures, reviewerAgents, err = runDirectionReviewersWithCheckpoint(
 					ctx, opts, common, directions, historyFor, toolset, artifacts, cp, !plannerFallback, gate, addUsage, progress, startRecheck,

@@ -84,9 +84,10 @@ func needsRawToolArgsCapture(raw []byte) bool {
 				escaped = false
 				continue
 			}
-			if b == '\\' {
+			switch b {
+			case '\\':
 				escaped = true
-			} else if b == '"' {
+			case '"':
 				inString = false
 			}
 			continue
