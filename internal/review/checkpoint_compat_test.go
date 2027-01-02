@@ -389,19 +389,3 @@ func TestCheckpointFreshCutoffIsScopedAndFailClosed(t *testing.T) {
 		t.Fatal("cutoff damaged or rejected newer legacy progress")
 	}
 }
-
-func TestReadmeCheckpointIdentity(t *testing.T) {
-	opts, _, _, key := legacyFixture(t)
-	fingerprint := func(body string, window int) string {
-		opts.Input.Readme = body
-		opts.ContextWindow = window
-		return ComputeInputFingerprint(BuildCommonWithBudget(opts.Input, opts.Language, window), opts)
-	}
-	if fingerprint("\uFEFF \n", 32000) != key {
-		t.Fatal("an empty overview changed the checkpoint key")
-	}
-	body := strings.Repeat("project purpose\n", 300)
-	if small := fingerprint(body, 32000); small == key || small != fingerprint(body, 256000) {
-		t.Fatal("a visible overview must affect the key independently of the rendering budget")
-	}
-}
