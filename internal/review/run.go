@@ -729,7 +729,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 				}
 				fresh, refreshErr := refreshPrior(recheckCtx)
 				if refreshErr != nil {
-					recheckCh <- recheckOutcome{err: refreshErr, refreshFailed: true}
+					recheckCh <- recheckOutcome{err: refreshErr, refreshFailed: true, budgetExpired: budgetFired()}
 					return
 				}
 				if len(fresh) == 0 {
@@ -1075,6 +1075,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	var recheckErr error
 	var recheckClass store.FailureClass
 	var recheckBudgetExpired bool
+	var refreshFailureErr error
 	var preCandidates []finding.Candidate
 	var preAnchored []finding.Finding
 	var preFilterAgent *AgentReport
@@ -1122,8 +1123,11 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			if err == nil {
 				err = recheck.err
 			}
-			if budgetFired() && parent.Err() == nil {
+			if recheck.budgetExpired && parent.Err() == nil {
 				recheckBudgetExpired = true
+			} else if !errors.Is(recheck.err, context.Canceled) || parent.Err() == nil {
+				refreshFailureErr = recheck.err
+				result.Failures = append(result.Failures, Failure{Agent: "recheck", Error: llm.SanitizeErrorText(recheck.err.Error())})
 			}
 		case recheck.skipped:
 			if recheck.budgetExpired {
@@ -1256,6 +1260,18 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			}
 			writeFailures()
 			return result, inc
+		}
+		if refreshFailureErr != nil {
+			if completed := completedDirectionCount(); completed > 0 {
+				if !preFiltered {
+					populateCompletedFindings()
+				}
+				_ = artifacts.WriteDebugJSON("findings.json", result.Findings)
+				appendPartialPreservationWarning("timed out", completed)
+			}
+			_ = manifestBuilder.SetRunFailure(classifyFailure(refreshFailureErr), refreshFailureErr.Error())
+			writeFailures()
+			return result, refreshFailureErr
 		}
 	} else if err != nil {
 		// A terminal all-failed error already carries every cause. Only narrow

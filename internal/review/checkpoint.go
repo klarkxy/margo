@@ -370,7 +370,7 @@ func computeInputFingerprintWithSnapshot(common CommonPrompts, opts Options, sna
 	if opts.Input != nil && opts.Input.Diff != nil {
 		reviewed = opts.Input.Diff.Reviewed()
 	}
-	if eligibleForSinglePassFastPath(opts, common, reviewed, nil) {
+	if eligibleForSinglePassConfig(opts, reviewed) {
 		writePart("single-pass")
 		writePart(template("task-fastpath.md"))
 	}

@@ -128,6 +128,28 @@ func TestEligibleForSinglePassFastPath(t *testing.T) {
 		}
 	})
 
+	t.Run("rendered requirement comment truncated in prompt", func(t *testing.T) {
+		inWithLongComment := *smallInput
+		inWithLongComment.PR = &source.PRRef{
+			Owner: "acme", Repo: "app", Number: 1,
+			Issues: []source.LinkedIssue{{
+				Number:       15,
+				Relation:     "closing",
+				CommentCount: 1,
+				Comments:     []source.IssueComment{{Author: "a", Body: strings.Repeat("requirement detail ", 80)}},
+			}},
+		}
+		opts := baseOpts
+		opts.Input = &inWithLongComment
+		rendered := BuildCommonWithBudget(&inWithLongComment, "en", 128_000)
+		if !strings.Contains(rendered.Change, "[comment truncated]") {
+			t.Fatalf("test fixture did not trigger rendered comment truncation")
+		}
+		if eligibleForSinglePassFastPath(opts, rendered, smallReviewed, nil) {
+			t.Fatal("expected rendered truncated requirement comment to opt out")
+		}
+	})
+
 	t.Run("existing multi-stage checkpoint", func(t *testing.T) {
 		cp := &checkpointCoordinator{cp: Checkpoint{SurveyDone: true}}
 		if eligibleForSinglePassFastPath(baseOpts, smallCommon, smallReviewed, cp) {
@@ -240,11 +262,16 @@ func TestSinglePassFastPathRunsOneAgentPreservesPrefixAndOutputs(t *testing.T) {
 func TestSinglePassFastPathNeedsDecisionRequiresDecisionBasis(t *testing.T) {
 	input := makeDiffInput(t, 1, 5)
 	var calls atomic.Int32
+	var retryPrompt string
 	st := &routeStreamer{handler: func(req llm.Request) []llm.Event {
 		n := calls.Add(1)
 		if n == 1 {
 			// Missing decision_basis should trigger a retry prompt.
 			return terminalEvents("", `{"findings":[],"assessment":{"verdict":"needs-decision","summary":"- Changes behavior.","direction":"Should we keep legacy fallback?"}}`)
+		}
+		last := req.Messages[len(req.Messages)-1]
+		for _, p := range last.Parts {
+			retryPrompt += p.Text
 		}
 		return terminalEvents("", `{"findings":[],"decision_basis":{"path":"f1.go","head_start":1},"assessment":{"verdict":"needs-decision","summary":"- Changes behavior.","direction":"Should we keep legacy fallback?"}}`)
 	}}
@@ -262,6 +289,9 @@ func TestSinglePassFastPathNeedsDecisionRequiresDecisionBasis(t *testing.T) {
 	}
 	if calls.Load() != 2 {
 		t.Fatalf("expected retry for missing decision_basis (2 turns), got %d", calls.Load())
+	}
+	if strings.Contains(strings.ToLower(retryPrompt), "survey") {
+		t.Fatalf("single-pass decision_basis retry must not reference skipped survey: %q", retryPrompt)
 	}
 	if res.Assessment == nil || res.Assessment.Verdict != finding.AssessmentNeedsDecision {
 		t.Fatalf("unexpected assessment: %+v", res.Assessment)
@@ -473,5 +503,15 @@ func TestSinglePassFastPathFingerprintScopedToEligiblePRs(t *testing.T) {
 	largeOn := ComputeInputFingerprint(largeCommon, Options{Input: large, Language: "en", SmallPRFastPath: true})
 	if largeOff != largeOn {
 		t.Fatal("expected ineligible multi-stage PR fingerprint to be unaffected by SmallPRFastPath")
+	}
+
+	// Cross-context-window failover (full vs folded diff) must keep the
+	// small-PR input fingerprint invariant for --fresh lease stability.
+	foldedCommon := smallCommon
+	foldedCommon.FullDiff = false
+	foldedCommon.FoldedFiles = map[string]bool{"f1.go": true}
+	smallFolded := ComputeInputFingerprint(foldedCommon, Options{Input: small, Language: "en", SmallPRFastPath: true})
+	if smallOn != smallFolded {
+		t.Fatal("expected small-PR fingerprint to remain stable across full vs folded diff budgets")
 	}
 }

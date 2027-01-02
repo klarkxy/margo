@@ -67,6 +67,8 @@ const reasoningFirstSinglePassFormat = `{
   }
 }`
 
+var errSinglePassDecisionBasis = errors.New("re-read the earlier ## Diff section. For needs-decision, supply a top-level decision_basis with the exact path and head_start from a relevant @@ head header. Ask about changed behavior, not how to conduct the review")
+
 func singlePassDirection() Direction {
 	return Direction{
 		Name:      singlePassDirectionName,
@@ -75,14 +77,14 @@ func singlePassDirection() Direction {
 	}
 }
 
-func eligibleForSinglePassFastPath(opts Options, common CommonPrompts, reviewed []*diff.File, cp *checkpointCoordinator) bool {
+// eligibleForSinglePassConfig checks model-independent criteria for the
+// small-PR single-pass fast path. Keeping checkpoint fingerprinting scoped to
+// these checks prevents cross-context-window failover from changing input keys.
+func eligibleForSinglePassConfig(opts Options, reviewed []*diff.File) bool {
 	if !opts.SmallPRFastPath || opts.TargetOnly || opts.Input == nil || len(reviewed) == 0 {
 		return false
 	}
 	if opts.effectiveScaleBudget().Tier != "small" {
-		return false
-	}
-	if !common.FullDiff || len(common.FoldedFiles) > 0 {
 		return false
 	}
 	if len(opts.Input.Prior) > 0 || opts.RefreshPrior != nil {
@@ -95,6 +97,19 @@ func eligibleForSinglePassFastPath(opts Options, common CommonPrompts, reviewed 
 		return false
 	}
 	if hasTruncatedRequirementDiscussion(opts.Input.PR) {
+		return false
+	}
+	return true
+}
+
+func eligibleForSinglePassFastPath(opts Options, common CommonPrompts, reviewed []*diff.File, cp *checkpointCoordinator) bool {
+	if !eligibleForSinglePassConfig(opts, reviewed) {
+		return false
+	}
+	if !common.FullDiff || len(common.FoldedFiles) > 0 {
+		return false
+	}
+	if hasTruncatedRenderedRequirementDiscussion(opts.Input.PR, common) {
 		return false
 	}
 	if cp != nil && cp.hasMultiStageState() {
@@ -115,6 +130,35 @@ func hasTruncatedRequirementDiscussion(pr *source.PRRef) bool {
 			return true
 		}
 		if item.CommentCount < 0 || item.CommentCount > len(item.Comments) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasTruncatedRenderedRequirementDiscussion(pr *source.PRRef, common CommonPrompts) bool {
+	if pr == nil || common.Change == "" {
+		return false
+	}
+	hasReq := false
+	for _, item := range pr.Issues {
+		if item.IsRequirement() {
+			hasReq = true
+			break
+		}
+	}
+	if !hasReq {
+		return false
+	}
+	for _, marker := range []string{
+		"[comment truncated]",
+		"[discussion truncated",
+		"[issue truncated]",
+		"[issue bodies truncated",
+		"[directory truncated]",
+		"[discussion not loaded]",
+	} {
+		if strings.Contains(common.Change, marker) {
 			return true
 		}
 	}
@@ -230,7 +274,7 @@ func singlePassValidator(reasoningFirst bool, reviewed []*diff.File, logger agen
 		}
 		if (decisionPending && assessment == nil) || (assessment != nil && assessment.Verdict == finding.AssessmentNeedsDecision && !validDecisionBasis(raw, reviewed)) {
 			decisionPending = true
-			return raw, errDecisionBasis
+			return raw, errSinglePassDecisionBasis
 		}
 		return raw, nil
 	}
@@ -341,12 +385,12 @@ func runSinglePassReview(
 		}
 		var timing workerTurnTiming
 		var tripped bool
-		slot, found, assessment, res, attemptErr, retrySpill, handled := func() (selected agentSlot, candidates []finding.Candidate, assessed *finding.Assessment, result agent.Result, attemptFailure error, spillAgain, done bool) {
+		slot, found, assessment, res, retrySpill, handled, attemptErr := func() (selected agentSlot, candidates []finding.Candidate, assessed *finding.Assessment, result agent.Result, spillAgain, done bool, attemptFailure error) {
 			slotStart := time.Now()
 			slot, err := acquireAgentSlot(ctx, opts, cp, name, priorityCritical, true)
 			obs.RecordQueueWait(time.Since(slotStart))
 			if err != nil {
-				return agentSlot{}, nil, nil, agent.Result{}, fmt.Errorf("direction %d: %w", k, err), false, true
+				return agentSlot{}, nil, nil, agent.Result{}, false, true, fmt.Errorf("direction %d: %w", k, err)
 			}
 			defer slot.release()
 			defer func() {
@@ -361,7 +405,7 @@ func runSinglePassReview(
 			}()
 			if trippedErr := opts.passTracker.trippedError(slot.Name); trippedErr != nil {
 				if slot.spilled && !opts.passTracker.isTripped(opts.checkpointEndpoint()) {
-					return agentSlot{}, nil, nil, agent.Result{}, nil, true, false
+					return agentSlot{}, nil, nil, agent.Result{}, true, false, nil
 				}
 				if retryErr != nil {
 					report.Model = ""
@@ -369,14 +413,14 @@ func runSinglePassReview(
 					if errors.As(retryErr, &epErr) {
 						report.Model = epErr.Endpoint
 					}
-					return agentSlot{}, nil, nil, agent.Result{}, fmt.Errorf("direction %d: %w", k, retryErr), false, true
+					return agentSlot{}, nil, nil, agent.Result{}, false, true, fmt.Errorf("direction %d: %w", k, retryErr)
 				}
 				report.Model = ""
 				slot.report(&report)
-				return agentSlot{}, nil, nil, agent.Result{}, fmt.Errorf("direction %d: %w", k, slot.wrap(trippedErr)), false, true
+				return agentSlot{}, nil, nil, agent.Result{}, false, true, fmt.Errorf("direction %d: %w", k, slot.wrap(trippedErr))
 			}
 			if retryErr != nil && !workerRetryFits(ctx, 0) {
-				return agentSlot{}, nil, nil, agent.Result{}, fmt.Errorf("direction %d: %w", k, retryErr), false, true
+				return agentSlot{}, nil, nil, agent.Result{}, false, true, fmt.Errorf("direction %d: %w", k, retryErr)
 			}
 			wrapUpEntered = true
 			slotName := slot.Name
@@ -427,7 +471,7 @@ func runSinglePassReview(
 			// Preserve byte-identical L0 + L1 + L2 prompt-cache prefixes.
 			initial := initialParts(common, taskText)
 			if err := opts.fitRestoredWorker(&cfg, initial); err != nil {
-				return slot, nil, nil, agent.Result{}, err, false, false
+				return slot, nil, nil, agent.Result{}, false, false, err
 			}
 			activeStart := time.Now()
 			res, err := cp.runAgent(ctx, name, slot.Client, cfg, initial, nil)
@@ -439,13 +483,13 @@ func runSinglePassReview(
 			outcome.usage.Add(res.Usage)
 			addUsage(name, res.Usage)
 			if err != nil {
-				return slot, nil, nil, res, err, false, false
+				return slot, nil, nil, res, false, false, err
 			}
 			found, assessed, err := decodeSinglePassOutput(res.Raw)
 			if err != nil {
-				return slot, nil, nil, res, fmt.Errorf("returned invalid findings JSON: %w", err), false, false
+				return slot, nil, nil, res, false, false, fmt.Errorf("returned invalid findings JSON: %w", err)
 			}
-			return slot, found, assessed, res, nil, false, false
+			return slot, found, assessed, res, false, false, nil
 		}()
 		if handled {
 			return fail(attemptErr)
@@ -486,10 +530,11 @@ func runSinglePassReview(
 		stoppedByProgress := retryProgress.recordAttempt(attemptErr, timing.advanced)
 		retryErr = slot.wrap(attemptErr)
 		// Single-pass is the sole entry stage (no completed siblings to preserve).
-		// When the endpoint fails before completing any turn, hand off immediately
-		// to runner failover / engine circuit breakers instead of burning in-pass
-		// backoff retries.
-		coldEndpointFailure := !timing.progressed && isTransientEndpointFailure(attemptErr)
+		// When the endpoint fails cold on attempt 0 before completing any turn,
+		// hand off immediately to runner failover / engine circuit breakers instead
+		// of burning in-pass backoff retries. Once any turn has completed, preserve
+		// full in-pass retry recovery.
+		coldEndpointFailure := attempt == 0 && !timing.progressed && retryProgress.maxCompletedTurn == 0 && isTransientEndpointFailure(attemptErr)
 		if tripped || !retry || coldEndpointFailure || stoppedByProgress || timing.stalled(attemptErr, slot.IdleTimeout) {
 			return fail(fmt.Errorf("direction %d: %w", k, retryErr))
 		}

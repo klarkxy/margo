@@ -280,3 +280,27 @@ func TestRefreshPriorInvalidatesStaleRecheckCheckpoint(t *testing.T) {
 		t.Fatalf("expected fresh recheck result, got %+v", res.Rechecks)
 	}
 }
+
+func TestRefreshPriorErrorNotSwallowedByLaterDirectionTimeout(t *testing.T) {
+	input := surveyTestInput(t)
+	input.Prior = []source.PriorFinding{{Finding: findingForTest("f1")}}
+	refreshBoom := errors.New("refresh backend unavailable")
+
+	res, err := Run(t.Context(), Options{
+		Input:     input,
+		Client:    &blockDirectionStreamer{},
+		Model:     "fake",
+		Plan:      "survey",
+		Timeout:   500 * time.Millisecond,
+		Artifacts: &Artifacts{Dir: t.TempDir()},
+		RefreshPrior: func(context.Context) ([]source.PriorFinding, error) {
+			return nil, refreshBoom
+		},
+	})
+	if !errors.Is(err, refreshBoom) {
+		t.Fatalf("err = %v, want %v (must not be swallowed by later timeout)", err, refreshBoom)
+	}
+	if !res.TimedOut {
+		t.Fatal("expected TimedOut=true when sibling direction timed out")
+	}
+}
