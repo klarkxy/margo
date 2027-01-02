@@ -349,7 +349,7 @@ func prepareWorktree(ctx context.Context, dir string, opts Options) (prepared *R
 	if err := applyExclusions(ctx, dir, set, opts.GeneratedGlobs); err != nil {
 		return nil, nil, err
 	}
-	rules, readme, err := loadRepositoryContext(ctx, dir, base)
+	rules, readme, err := loadRepositoryContext(ctx, dir, base, true)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -796,7 +796,11 @@ func committedInput(ctx context.Context, dir, path, mergeBase string, opts PROpt
 		if err != nil {
 			return nil, err
 		}
-		return &ReviewInput{Mode: ModePR, RepoDir: path, MainDir: dir, Base: mergeBase, MergeBase: mergeBase, BaseTip: opts.BaseSHA, BaseRef: opts.BaseRef, Head: opts.HeadSHA, Diff: set}, nil
+		_, readme, err := loadRepositoryContext(ctx, dir, mergeBase, false)
+		if err != nil {
+			return nil, err
+		}
+		return &ReviewInput{Mode: ModePR, RepoDir: path, MainDir: dir, Base: mergeBase, MergeBase: mergeBase, BaseTip: opts.BaseSHA, BaseRef: opts.BaseRef, Head: opts.HeadSHA, Diff: set, Readme: readme}, nil
 	}
 	set, err := readDiff(ctx, dir, mergeBase, opts.HeadSHA)
 	if err != nil {
@@ -822,7 +826,7 @@ func committedInput(ctx context.Context, dir, path, mergeBase string, opts PROpt
 	if err := committedExclusions(ctx, input, set, opts.GeneratedGlobs); err != nil {
 		return nil, err
 	}
-	input.Rules, input.Readme, err = loadRepositoryContext(ctx, dir, mergeBase)
+	input.Rules, input.Readme, err = loadRepositoryContext(ctx, dir, mergeBase, true)
 	if err != nil {
 		return nil, err
 	}
@@ -1272,18 +1276,21 @@ func generatedAttrsViaWorktree(ctx context.Context, dir, sourceRev string, files
 	return checkGeneratedAttrs(ctx, path, "", files)
 }
 
-func loadRepositoryContext(ctx context.Context, dir, base string) ([]RuleFile, string, error) {
+func loadRepositoryContext(ctx context.Context, dir, base string, includeRules bool) ([]RuleFile, string, error) {
 	if base == "" || base == emptyTree {
 		return nil, "", nil
 	}
-	out, err := gitRun(ctx, dir, "ls-tree", "-r", "-z", base)
+	args := []string{"ls-tree", "-z"}
+	if includeRules {
+		args = append(args, "-r")
+	}
+	out, err := gitRun(ctx, dir, append(args, base)...)
 	if err != nil {
 		return nil, "", err
 	}
 	var paths []string
 	names := []string{"readme.md", "readme", "readme.rst", "readme.txt", "readme.markdown", "readme.adoc"}
-	best := len(names)
-	var readmePath string
+	ranks := make(map[string]int)
 	for _, entry := range strings.Split(out, "\x00") {
 		metadata, p, ok := strings.Cut(entry, "\t")
 		mode, _, _ := strings.Cut(metadata, " ")
@@ -1294,20 +1301,18 @@ func loadRepositoryContext(ctx context.Context, dir, base string) ([]RuleFile, s
 			continue
 		}
 		if !strings.Contains(p, "/") {
-			if rank := slices.Index(names, strings.ToLower(p)); rank >= 0 && rank < best {
-				best, readmePath = rank, p
+			if rank := slices.Index(names, strings.ToLower(p)); rank >= 0 {
+				ranks[p] = rank
+				paths = append(paths, p)
+				continue
 			}
 		}
 		name := filepath.Base(filepath.FromSlash(p))
-		if name == "REVIEW.md" || name == "AGENTS.md" || name == "CLAUDE.md" {
+		if includeRules && (name == "REVIEW.md" || name == "AGENTS.md" || name == "CLAUDE.md") {
 			paths = append(paths, p)
 		}
 	}
 	sort.Strings(paths)
-	// Read the root README last in the same batch, separate from scoped rules.
-	if readmePath != "" {
-		paths = append(paths, readmePath)
-	}
 	if len(paths) == 0 {
 		return nil, "", nil
 	}
@@ -1315,14 +1320,22 @@ func loadRepositoryContext(ctx context.Context, dir, base string) ([]RuleFile, s
 	if err != nil {
 		return nil, "", err
 	}
-	if n := len(files); n > 0 && files[n-1].Path == readmePath {
-		body := files[n-1].Content
-		files = files[:n-1]
-		if utf8.ValidString(body) && !strings.ContainsRune(body, 0) {
-			return files, body, nil
+	// Rank only usable blobs. Oversized files may be absent from the batch.
+	best := len(names)
+	var readme string
+	var rules []RuleFile
+	for _, file := range files {
+		rank, ok := ranks[file.Path]
+		if !ok {
+			rules = append(rules, file)
+			continue
+		}
+		body := strings.TrimSpace(strings.TrimPrefix(file.Content, "\uFEFF"))
+		if rank < best && body != "" && utf8.ValidString(file.Content) && !strings.ContainsRune(file.Content, 0) {
+			best, readme = rank, file.Content
 		}
 	}
-	return files, "", nil
+	return rules, readme, nil
 }
 
 func readRepositoryFiles(ctx context.Context, dir, base string, paths []string) ([]RuleFile, error) {

@@ -351,7 +351,10 @@ func checkpointFingerprint(common CommonPrompts, opts Options, snap *checklistSn
 	// Bind the templates and rules independently of the rendering budget.
 	if in := opts.Input; in != nil && !legacy {
 		writePart(template("context-repo.md"))
-		writePart(in.Readme)
+		// Keep the original v8 finish key whenever the README adds no context.
+		if overview := renderReadme(in.Readme, 4096); overview != "" {
+			writePart(overview)
+		}
 		writePart(template("context-change.md"))
 		writePart(strconv.Itoa(len(in.Rules)))
 		for _, rule := range in.Rules {

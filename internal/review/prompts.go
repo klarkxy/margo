@@ -205,10 +205,8 @@ func BuildCommonWithBudget(input *source.ReviewInput, language string, contextWi
 func buildCommonWithPullRequest(input *source.ReviewInput, language string, contextWindow int, pullRequest string) CommonPrompts {
 	system := render(template("system.md"), map[string]string{"LANGUAGE": languageName(language)})
 	ruleBudget := ruleFilesBudget(contextWindow)
-	repo := render(template("context-repo.md"), map[string]string{
-		"PROJECT_OVERVIEW": renderReadme(input.Readme, min(4096, ruleBudget/8)),
-		"RULE_FILES":       renderRuleFilesWithCap(input, ruleBudget),
-	})
+	repo := renderReadme(input.Readme, min(4096, ruleBudget/8)) +
+		render(template("context-repo.md"), map[string]string{"RULE_FILES": renderRuleFilesWithCap(input, ruleBudget)})
 	manifestSet := input.Diff
 	if input.Anchor != nil {
 		manifestSet = input.Anchor

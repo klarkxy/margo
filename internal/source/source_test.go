@@ -322,7 +322,7 @@ func TestLoadRulesSkipsTrackedSymlinks(t *testing.T) {
 	runGit(t, dir, "update-index", "--add", "--cacheinfo", "120000,"+blob+",CLAUDE.md")
 	runGit(t, dir, "update-index", "--add", "--cacheinfo", "120000,"+blob+",README.md")
 	runGit(t, dir, "commit", "-m", "rules")
-	rules, readme, err := loadRepositoryContext(t.Context(), dir, "HEAD")
+	rules, readme, err := loadRepositoryContext(t.Context(), dir, "HEAD", true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1302,5 +1302,32 @@ func TestExcludeFilesChecksBothOldAndNewPaths(t *testing.T) {
 		if f.ExcludedReason != sensitivePathReason || len(f.Hunks) != 0 || f.ChangedLines() != 0 {
 			t.Fatalf("sensitive file kept hunks/counts: %#v", f)
 		}
+	}
+}
+
+func TestReadmeFallbackAndTargetOnly(t *testing.T) {
+	store.IsolateUserDirsForTest(t)
+	dir := initRepo(t)
+	writeFile(t, dir, "README.md", "\uFEFF \n")
+	writeFile(t, dir, "README", "binary\x00text")
+	writeFile(t, dir, "README.rst", "\xff")
+	writeFile(t, dir, "README.txt", strings.Repeat("x", MaxRuleFileBytes+1))
+	writeFile(t, dir, "README.markdown", "base purpose")
+	writeFile(t, dir, "AGENTS.md", "rule")
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-m", "base")
+	base := gitOutput(t, dir, "rev-parse", "HEAD")
+	writeFile(t, dir, "README.md", "head purpose")
+	runGit(t, dir, "commit", "-am", "head")
+	rules, readme, err := loadRepositoryContext(t.Context(), dir, base, true)
+	if err != nil || readme != "base purpose" || len(rules) != 1 || rules[0].Path != "AGENTS.md" {
+		t.Fatalf("unexpected repository context: %q, %d rules, %v", readme, len(rules), err)
+	}
+	input, err := committedInput(t.Context(), dir, dir, base, PROptions{TargetOnly: true, HeadSHA: gitOutput(t, dir, "rev-parse", "HEAD")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if input.Readme != readme || len(input.Rules) != 0 {
+		t.Fatalf("target-only review got %q and %d rules", input.Readme, len(input.Rules))
 	}
 }
