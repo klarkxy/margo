@@ -297,6 +297,14 @@ func (r *recheckFileReader) ReadOnly() bool {
 	return ok && t.ReadOnly()
 }
 
+func (r *recheckFileReader) PreloadReads(ctx context.Context, args []json.RawMessage) {
+	if p, ok := r.Tool.(interface {
+		PreloadReads(context.Context, []json.RawMessage)
+	}); ok {
+		p.PreloadReads(ctx, args)
+	}
+}
+
 func (r *recheckFileReader) Call(ctx context.Context, raw json.RawMessage) (string, error) {
 	output, err := r.Tool.Call(ctx, raw)
 	if r.deferToOnToolResults || err != nil || len(output) > r.effectiveOutputLimit() || strings.ContainsRune(output, 0) {
@@ -308,6 +316,11 @@ func (r *recheckFileReader) Call(ctx context.Context, raw json.RawMessage) (stri
 		r.mu.Unlock()
 	}
 	return output, nil
+}
+
+func (r *recheckBatchFileReader) ReadOnly() bool {
+	t, ok := r.Tool.(interface{ ReadOnly() bool })
+	return ok && t.ReadOnly()
 }
 
 func (r *recheckBatchFileReader) Call(ctx context.Context, raw json.RawMessage) (string, error) {
