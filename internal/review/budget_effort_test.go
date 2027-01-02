@@ -181,8 +181,8 @@ func TestDiffScaleAdaptiveCapsAndIntensityScaling(t *testing.T) {
 	survPrompt := SurveyTask(small, "en")
 	planPrompt := PlanTask(small, "en")
 	dirPrompt := DirectionTaskForInput(small, []Direction{{Name: "d1", Focus: "f1.go", Questions: []string{"ok?"}}}, 1, "en")
-	if !strings.Contains(survPrompt, "The ceiling is 20 model turns.") {
-		t.Fatalf("survey prompt missing default turn cap:\n%s", survPrompt)
+	if !strings.Contains(survPrompt, "The ceiling is 8 model turns.") {
+		t.Fatalf("survey prompt missing tier-scaled turn cap:\n%s", survPrompt)
 	}
 	if !strings.Contains(planPrompt, "(small).") {
 		t.Fatalf("plan prompt missing change tier:\n%s", planPrompt)
@@ -200,46 +200,87 @@ func TestDiffScaleAdaptiveCapsAndIntensityScaling(t *testing.T) {
 	}
 }
 
-func TestPlannerAllowsArbitraryDirectionCount(t *testing.T) {
+func TestPlannerEnforcesTierDirectionCapAndPreservesOverride(t *testing.T) {
 	input := makeDiffInput(t, 1, 20)
-	const wantDirections = 16
-	var plannerCalls atomic.Int32
-	streamer := &routeStreamer{handler: func(req llm.Request) []llm.Event {
-		last := req.Messages[len(req.Messages)-1]
-		task := ""
-		for _, p := range last.Parts {
-			task += p.Text
-		}
-		switch {
-		case strings.Contains(task, "# Your task: survey the change"):
-			return terminalEvents("", "1. Purpose: test.\n2. Facts: f1.go:1.\n3. Open questions: none.")
-		case strings.Contains(task, "# Next task: plan the review"), strings.Contains(task, "could not be used"):
-			plannerCalls.Add(1)
-			return terminalEvents("", directionsJSON(wantDirections))
-		default:
-			return terminalEvents("", `{"findings":[]}`)
-		}
-	}}
+	const overrideDirections = 16
+	t.Run("default tier cap rejects excessive fanout", func(t *testing.T) {
+		var plannerCalls atomic.Int32
+		streamer := &routeStreamer{handler: func(req llm.Request) []llm.Event {
+			last := req.Messages[len(req.Messages)-1]
+			task := ""
+			for _, p := range last.Parts {
+				task += p.Text
+			}
+			switch {
+			case strings.Contains(task, "# Your task: survey the change"):
+				return terminalEvents("", "1. Purpose: test.\n2. Facts: f1.go:1.\n3. Open questions: none.")
+			case strings.Contains(task, "# Next task: plan the review"), strings.Contains(task, "could not be used"):
+				if plannerCalls.Add(1) == 1 {
+					return terminalEvents("", directionsJSON(5))
+				}
+				return terminalEvents("", directionsJSON(2))
+			default:
+				return terminalEvents("", `{"findings":[]}`)
+			}
+		}}
 
-	res, err := Run(t.Context(), Options{
-		Input:    input,
-		Client:   streamer,
-		Model:    "fake",
-		Language: "en",
+		res, err := Run(t.Context(), Options{
+			Input:    input,
+			Client:   streamer,
+			Model:    "fake",
+			Language: "en",
+		})
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if plannerCalls.Load() != 2 {
+			t.Fatalf("plannerCalls = %d, want 2 (1 rejection + 1 capped retry)", plannerCalls.Load())
+		}
+		if res.Manifest == nil || len(res.Manifest.Coverage.CompletedDirections) != 2 {
+			t.Fatalf("completed directions = %d, want 2", len(res.Manifest.Coverage.CompletedDirections))
+		}
 	})
-	if err != nil {
-		t.Fatalf("Run failed: %v", err)
-	}
-	if plannerCalls.Load() != 1 {
-		t.Fatalf("plannerCalls = %d, want 1", plannerCalls.Load())
-	}
-	planner := agentReportByName(t, res, "planner")
-	if planner.Stats.FormatRetries != 0 {
-		t.Fatalf("planner FormatRetries = %d, want 0", planner.Stats.FormatRetries)
-	}
-	if res.Manifest == nil || len(res.Manifest.Coverage.CompletedDirections) != wantDirections {
-		t.Fatalf("completed directions = %d, want %d", len(res.Manifest.Coverage.CompletedDirections), wantDirections)
-	}
+
+	t.Run("explicit MaxDirections override is respected", func(t *testing.T) {
+		var plannerCalls atomic.Int32
+		streamer := &routeStreamer{handler: func(req llm.Request) []llm.Event {
+			last := req.Messages[len(req.Messages)-1]
+			task := ""
+			for _, p := range last.Parts {
+				task += p.Text
+			}
+			switch {
+			case strings.Contains(task, "# Your task: survey the change"):
+				return terminalEvents("", "1. Purpose: test.\n2. Facts: f1.go:1.\n3. Open questions: none.")
+			case strings.Contains(task, "# Next task: plan the review"), strings.Contains(task, "could not be used"):
+				plannerCalls.Add(1)
+				return terminalEvents("", directionsJSON(overrideDirections))
+			default:
+				return terminalEvents("", `{"findings":[]}`)
+			}
+		}}
+
+		res, err := Run(t.Context(), Options{
+			Input:         input,
+			Client:        streamer,
+			Model:         "fake",
+			Language:      "en",
+			MaxDirections: overrideDirections,
+		})
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if plannerCalls.Load() != 1 {
+			t.Fatalf("plannerCalls = %d, want 1", plannerCalls.Load())
+		}
+		planner := agentReportByName(t, res, "planner")
+		if planner.Stats.FormatRetries != 0 {
+			t.Fatalf("planner FormatRetries = %d, want 0", planner.Stats.FormatRetries)
+		}
+		if res.Manifest == nil || len(res.Manifest.Coverage.CompletedDirections) != overrideDirections {
+			t.Fatalf("completed directions = %d, want %d", len(res.Manifest.Coverage.CompletedDirections), overrideDirections)
+		}
+	})
 }
 
 func TestSoftOutputBudgetTriggersGracefulDirectionWrapUp(t *testing.T) {

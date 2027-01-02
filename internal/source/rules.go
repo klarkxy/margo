@@ -7,10 +7,12 @@ import (
 	"fmt"
 	pathpkg "path"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/klarkxy/margo/internal/repopath"
+	"github.com/klarkxy/margo/internal/tools"
 )
 
 // MaxRuleFileBytes caps any single repository rule or checklist override file.
@@ -152,22 +154,92 @@ func countBraceExpansions(s string, limit int) (int, error) {
 	return total, nil
 }
 
+// maxPreseedTreeBytes caps the raw ls-tree output retained for pre-seeding
+// tools.treeCache so huge monorepos never retain excessive memory.
+const maxPreseedTreeBytes = 8 << 20
+
+type baseTreeSnapshot struct {
+	rev           string
+	meta          map[string]gitBlobMeta
+	rulePaths     []string
+	blobs         []tools.TreeBlob
+	blobsComplete bool
+	rawBytes      int
+}
+
+// loadBaseTreeSnapshot runs a single recursive git ls-tree -l -z --full-tree
+// on base so loadRules, loadChecklistConfig, and tools.treeCache all share one
+// git subprocess instead of spawning separate ls-tree invocations.
+func loadBaseTreeSnapshot(ctx context.Context, dir, base string) (*baseTreeSnapshot, error) {
+	if base == "" || base == emptyTree {
+		return nil, nil
+	}
+	raw, err := gitRun(ctx, dir, "--literal-pathspecs", "ls-tree", "-r", "-l", "-z", "--full-tree", base)
+	if err != nil {
+		return nil, err
+	}
+	keepBlobs := len(raw) <= maxPreseedTreeBytes
+	snap := &baseTreeSnapshot{
+		rev:           base,
+		meta:          make(map[string]gitBlobMeta),
+		blobsComplete: keepBlobs,
+		rawBytes:      len(raw),
+	}
+	for entry := range strings.SplitSeq(raw, "\x00") {
+		meta, p, ok := strings.Cut(entry, "\t")
+		if !ok {
+			continue
+		}
+		fields := strings.Fields(meta)
+		if len(fields) < 4 || fields[1] != "blob" || (fields[0] != "100644" && fields[0] != "100755") {
+			continue
+		}
+		sz, err := strconv.ParseInt(fields[3], 10, 64)
+		if err != nil || sz < 0 {
+			continue
+		}
+		snap.meta[p] = gitBlobMeta{size: sz}
+		if keepBlobs {
+			snap.blobs = append(snap.blobs, tools.TreeBlob{Path: p, OID: fields[2]})
+		}
+		if repopath.Denied(p) || strings.ContainsAny(p, "\r\n") {
+			continue
+		}
+		name := filepath.Base(filepath.FromSlash(p))
+		if name == "REVIEW.md" || name == "AGENTS.md" || name == "CLAUDE.md" {
+			snap.rulePaths = append(snap.rulePaths, p)
+		}
+	}
+	sort.Strings(snap.rulePaths)
+	return snap, nil
+}
+
 // loadChecklistConfig reads .margo/checklists.json and referenced rule files
 // from the trusted base revision in git, rejecting symlinks, denied paths, and
 // blobs larger than MaxRuleFileBytes. Non-fatal config errors are returned as
 // observable warnings rather than aborting Prepare.
 func loadChecklistConfig(ctx context.Context, dir, base string) (*ChecklistConfig, []string, error) {
+	return loadChecklistConfigFromTree(ctx, dir, base, nil)
+}
+
+func loadChecklistConfigFromTree(ctx context.Context, dir, base string, tree *baseTreeSnapshot) (*ChecklistConfig, []string, error) {
 	if base == "" || base == emptyTree {
 		return nil, nil, nil
 	}
-	meta, err := lsTreeRegularBlobs(ctx, dir, base, []string{ChecklistConfigPath})
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil, nil, ctx.Err()
+	var cfgMeta gitBlobMeta
+	var ok bool
+	if tree != nil {
+		cfgMeta, ok = tree.meta[ChecklistConfigPath]
+	} else {
+		meta, err := lsTreeRegularBlobs(ctx, dir, base, []string{ChecklistConfigPath})
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, nil, ctx.Err()
+			}
+			return nil, []string{fmt.Sprintf("could not inspect %s from base revision: %v (built-in checklists remain enabled)", ChecklistConfigPath, err)}, nil
 		}
-		return nil, []string{fmt.Sprintf("could not inspect %s from base revision: %v (built-in checklists remain enabled)", ChecklistConfigPath, err)}, nil
+		cfgMeta, ok = meta[ChecklistConfigPath]
 	}
-	cfgMeta, ok := meta[ChecklistConfigPath]
 	if !ok {
 		return nil, nil, nil
 	}
@@ -238,7 +310,13 @@ func loadChecklistConfig(ctx context.Context, dir, base string) (*ChecklistConfi
 
 	docCache := make(map[string]string, len(uniqueRefs))
 	if len(uniqueRefs) > 0 {
-		refMeta, err := lsTreeRegularBlobs(ctx, dir, base, uniqueRefs)
+		var refMeta map[string]gitBlobMeta
+		var err error
+		if tree != nil {
+			refMeta = tree.meta
+		} else {
+			refMeta, err = lsTreeRegularBlobs(ctx, dir, base, uniqueRefs)
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, nil, ctx.Err()

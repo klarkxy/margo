@@ -107,3 +107,27 @@ func toolDefsForEstimate(tools []agent.Tool) []llm.ToolDef {
 	}
 	return defs
 }
+
+// estimateUncachedPrefillBase estimates the shared uncached prefix tokens that
+// each home direction reviewer will prefill before its own task message.
+// When the home prefix is warm and verbatim, L0+L1+L2+Survey are already
+// KV-cached (0 uncached base tokens). When warm but non-verbatim (slimmed),
+// only the newly synthesized final assistant message is uncached. When cold,
+// the full prompt prefix is uncached.
+func estimateUncachedPrefillBase(system string, tools []llm.ToolDef, history []llm.Message, homeWarm, verbatim bool) int {
+	if !homeWarm {
+		return agent.EstimatePromptTokens(system, tools, history)
+	}
+	if verbatim {
+		return 0
+	}
+	if len(history) == 0 {
+		return agent.EstimatePromptTokens(system, tools, nil)
+	}
+	return agent.EstimateMessageTokens(history[len(history)-1])
+}
+
+func estimateUncachedPrefillTokens(system string, tools []llm.ToolDef, history []llm.Message, taskText string, homeWarm, verbatim bool) int {
+	base := estimateUncachedPrefillBase(system, tools, history, homeWarm, verbatim)
+	return base + agent.EstimateTextTokens(taskText) + 4
+}

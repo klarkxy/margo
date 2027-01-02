@@ -56,7 +56,7 @@ func (x *admissionExecutor) Run(ctx context.Context, cfg store.Config, a Attempt
 	_, err := review.Run(ctx, review.Options{
 		Input:  &source.ReviewInput{Mode: source.ModePR, Head: a.Head, Diff: &diff.Set{Files: []*diff.File{file}}},
 		Client: stream, Model: model, Pool: x.pool, Priority: a.Priority,
-		Intensity: store.IntensityHeavy, DisableBuiltInChecklists: true,
+		Intensity: store.IntensityHeavy, MaxDirections: -1, DisableBuiltInChecklists: true,
 	})
 	return ExecResult{Err: err}
 }

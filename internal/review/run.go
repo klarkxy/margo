@@ -52,6 +52,7 @@ type Options struct {
 	Intensity                string
 	SurveyTurns              store.TurnLimits
 	ReviewerTurns            store.ReviewerTurns
+	MaxDirections            int
 	Concurrency              int
 	Pool                     *WorkerPool
 	Priority                 bool
@@ -89,6 +90,8 @@ type Options struct {
 	scaleBudget    reviewScaleBudget
 	budgetTracker  *softBudgetTracker
 	passTracker    *passEndpointTracker
+	homePrefixWarm bool
+	homeVerbatim   bool
 }
 
 type Failure struct {
@@ -362,6 +365,14 @@ func (opts Options) effectiveScaleBudget() reviewScaleBudget {
 	if opts.SoftOutputTokenBudget > 0 {
 		b.SoftOutputTokenLimit = opts.SoftOutputTokenBudget
 	}
+	if opts.MaxDirections > 0 {
+		b.MaxDirections = opts.MaxDirections
+		if b.Tier == "xlarge" && b.MaxDirections < 2 {
+			b.MaxDirections = 2
+		}
+	} else if opts.MaxDirections < 0 {
+		b.MaxDirections = 0
+	}
 	return b
 }
 
@@ -578,7 +589,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		}
 	}()
 	opts.ContextWindow = effectiveContextWindow(opts.Model, opts.ContextWindow)
-	opts.scaleBudget = reviewScaleBudgetFor(opts.Input, opts.Intensity)
+	opts.scaleBudget = opts.effectiveScaleBudget()
 	if opts.SoftOutputTokenBudget > 0 {
 		opts.scaleBudget.SoftOutputTokenLimit = opts.SoftOutputTokenBudget
 		opts.budgetTracker = newSoftBudgetTracker()
@@ -623,6 +634,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 	}
 	defer func() {
 		if cp != nil && cp.store != nil {
+			cp.flush()
 			outputs.CloseKeeping(cp.retainedOutputs())
 		} else {
 			outputs.Close()
@@ -633,6 +645,7 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		Outputs:        outputs,
 		OutputCap:      agent.ProgramOutputCap,
 		PageCap:        reviewToolOutputCap,
+		BatchCap:       reviewTurnOutputCap,
 		FS:             opts.Input.FS,
 		RepoDir:        opts.Input.RepoDir,
 		MainDir:        opts.Input.MainDir,
@@ -791,7 +804,9 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 			surveyRes, surveyReport, err = runSurvey(ctx, opts, common, toolset, artifacts, cp, addUsage)
 			result.Agents = append(result.Agents, surveyReport)
 			if err == nil {
+				metrics.RecordSurveyMessages(surveyRes.Messages)
 				filterHistoryStage = stageSurvey
+				surveyRes.Messages = stripOpenAIChatSurveyReasoning(opts.Client, surveyRes.Messages)
 				surveyRes.Messages = markLastPartCache(surveyRes.Messages)
 				cp.recordSurveyDone(surveyRes, surveyReport, opts.surveyTaskText)
 			}
@@ -799,7 +814,9 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 		if err != nil {
 			result.Failures = append(result.Failures, Failure{Agent: "survey", Error: llm.SanitizeErrorText(err.Error())})
 		} else {
-			metrics.RecordSurveyMessages(surveyRes.Messages)
+			if surveyRestored {
+				metrics.RecordSurveyMessages(surveyRes.Messages)
+			}
 			var directions []Direction
 			var plannerAssessment *finding.Assessment
 			var plannerReport AgentReport
@@ -849,16 +866,18 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 				if saved == nil && !plannerFallback {
 					cp.recordDirectionsDone(directions, plannerAssessment, plannerReport, cache, verbatim)
 				}
-				// A successful, single-turn Planner just warmed this exact prefix.
-				// Keep the barrier for new prefixes, spillover, effort mismatches
-				// (including non-effort-scoped in-turn stream drop step-downs),
-				// low reuse, and unknown usage.
+				// A successful, single-turn Planner just warmed this exact prefix on
+				// the home endpoint. Bypass launchGate on home even when overflow
+				// endpoints are configured (spilled workers use separate pools and
+				// already hand off launchGate immediately). Keep the barrier for new
+				// prefixes, effort mismatches (including non-effort-scoped in-turn
+				// stream drop step-downs), low reuse, and unknown usage.
 				plannerEffort := opts.stageEffort(opts.Effort, stagePlanner)
 				reviewerEffort := opts.stageEffort(opts.Effort, stageReviewer)
 				effortScoped := agent.EffortScopedCache(opts.Client, opts.Model)
 				effortAligned := plannerEffort == reviewerEffort && (effortScoped || plannerReport.Stats.StreamDrops == 0)
 				if verbatim && cache.warm && plannerUsage.CacheRead > 0 && plannerUsage.CacheHitRate() >= handoffWarmPlannerHitRate &&
-					plannerReport.Stats.Turns == 1 && len(opts.Overflow) == 0 && effortAligned {
+					plannerReport.Stats.Turns == 1 && effortAligned {
 					gate = nil
 				}
 				for i, direction := range directions {
@@ -869,6 +888,8 @@ func runReview(ctx context.Context, opts Options) (out Result, runErr error) {
 				activeDirections = directions
 				clearDirections := opts.Live.trackDirections(opts.AttemptID, directions)
 				defer clearDirections()
+				opts.homePrefixWarm = cache.warm
+				opts.homeVerbatim = verbatim
 				reviewers, reviewerFailures, reviewerAgents, err = runDirectionReviewersWithCheckpoint(
 					ctx, opts, common, directions, historyFor, toolset, artifacts, cp, !plannerFallback, gate, addUsage, progress, startRecheck,
 				)
@@ -1811,12 +1832,12 @@ func runDirectionReviewersWithCheckpoint(
 		reviewed = opts.Input.Diff.Reviewed()
 	}
 	progress(fmt.Sprintf("directions %d/%d", done, len(directions)))
-	// Bound concurrent large initial reviewer prefills on the home endpoint
-	// per review (covering both gate != nil and the warm-Planner gate == nil
-	// path) while keeping small reviews (<=2 live directions) and small prompts
-	// zero-overhead. Prompt size is intentionally estimated against the home
-	// endpoint history because spilled overflow workers release the home
-	// prefill permit once assigned to an overflow endpoint.
+	// Bound concurrent large uncached initial reviewer prefills on the home
+	// endpoint per review while keeping small reviews (<=2 live directions) and
+	// small uncached deltas (such as warm verbatim L0+L1+L2+Survey prefixes)
+	// zero-overhead. Prompt delta is estimated against the home endpoint history
+	// because spilled overflow workers release the home prefill permit once
+	// assigned to an overflow endpoint.
 	var prefill *prefillGate
 	var prefillBaseTokens int
 	var prefillHomeHistory []llm.Message
@@ -1825,7 +1846,7 @@ func runDirectionReviewersWithCheckpoint(
 		if historyFor != nil {
 			prefillHomeHistory = historyFor(opts.homeEndpoint())
 		}
-		prefillBaseTokens = agent.EstimatePromptTokens(common.System, toolDefsForEstimate(toolset), prefillHomeHistory)
+		prefillBaseTokens = estimateUncachedPrefillBase(common.System, toolDefsForEstimate(toolset), prefillHomeHistory, opts.homePrefixWarm, opts.homeVerbatim)
 	}
 	firstLiveDir := -1
 	var firstGateLease launchGateLease
@@ -1929,7 +1950,7 @@ func runDirectionReviewersWithCheckpoint(
 				if estTokens < defaultLargePrefillMinTokens {
 					homeChecklists := snap.directionChecklistForHistory(directions[k-1], reviewed, prefillHomeHistory)
 					taskText := directionTaskWithBudget(directions, k, opts.Language, homeChecklists, opts.Experiments.ReasoningFirst, turns)
-					estTokens += agent.EstimateTextTokens(taskText)
+					estTokens += agent.EstimateTextTokens(taskText) + 4
 				}
 				usePrefillGate = estTokens >= defaultLargePrefillMinTokens
 			}

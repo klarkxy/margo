@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/klarkxy/margo/internal/codefs"
@@ -118,6 +119,11 @@ type ReviewInput struct {
 	IncrementalReason string
 	// Previously oversized patches currently excluded for another reason.
 	DeferredSizePaths []string
+
+	// Cached recursive base tree listing reused to pre-seed tools.treeCache.
+	baseTreeRev   string
+	baseTreeBlobs []tools.TreeBlob
+	baseTreeBytes int
 }
 
 // IsFrozen reports whether the review input is backed by an immutable snapshot
@@ -334,32 +340,57 @@ func prepareWorktree(ctx context.Context, dir string, opts Options) (prepared *R
 			return nil, nil, fmt.Errorf("--base %s and HEAD have no common ancestor", opts.Base)
 		}
 	}
-	set, err := readDiff(ctx, dir, base)
-	if err != nil {
-		return nil, nil, err
+	var (
+		set               *diff.Set
+		diffErr           error
+		rules             []RuleFile
+		checklists        *ChecklistConfig
+		checklistWarnings []string
+		treeSnap          *baseTreeSnapshot
+		rulesErr          error
+	)
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		s, err := readDiff(ctx, dir, base)
+		if err != nil {
+			diffErr = err
+			return
+		}
+		if err := addUntracked(ctx, dir, s); err != nil {
+			diffErr = err
+			return
+		}
+		s.Sort()
+		if err := applyExclusions(ctx, dir, s, opts.GeneratedGlobs); err != nil {
+			diffErr = err
+			return
+		}
+		set = s
+	})
+	wg.Go(func() {
+		r, c, w, snap, err := loadRulesAndChecklists(ctx, dir, base)
+		rules, checklists, checklistWarnings, treeSnap, rulesErr = r, c, w, snap, err
+	})
+	wg.Wait()
+	if diffErr != nil {
+		return nil, nil, diffErr
 	}
-	if err := addUntracked(ctx, dir, set); err != nil {
-		return nil, nil, err
-	}
-	set.Sort()
-	if err := applyExclusions(ctx, dir, set, opts.GeneratedGlobs); err != nil {
-		return nil, nil, err
-	}
-	rules, err := loadRules(ctx, dir, base)
-	if err != nil {
-		return nil, nil, err
-	}
-	checklists, checklistWarnings, err := loadChecklistConfig(ctx, dir, base)
-	if err != nil {
-		return nil, nil, err
+	if rulesErr != nil {
+		return nil, nil, rulesErr
 	}
 	input := &ReviewInput{Mode: ModeWorktree, RepoDir: dir, MainDir: dir, Base: base, MergeBase: base, Diff: set, Rules: rules, Checklists: checklists, ChecklistWarnings: checklistWarnings}
+	if treeSnap != nil && treeSnap.blobsComplete {
+		input.baseTreeRev = treeSnap.rev
+		input.baseTreeBlobs = treeSnap.blobs
+		input.baseTreeBytes = treeSnap.rawBytes
+	}
 	if opts.FSBackend == "layerfs" || opts.FSBackend == "layerfs-strict" {
 		snap, release, err := syncWorktreeSnapshot(ctx, input, head, hasHead, opts)
 		if err == nil {
 			var fallback codefs.Backend
 			if opts.FSBackend == "layerfs" {
 				fallback = tools.NewLocalBackend(dir, dir, base, true, input.SensitivePaths())
+				tools.SeedGitTreeCache(fallback, input.baseTreeRev, input.baseTreeBlobs, input.baseTreeBytes)
 			}
 			input.FS = tools.NewLayerFSBackend(snap, fallback, dir, input.SensitivePaths())
 			return input, release, nil
@@ -373,7 +404,9 @@ func prepareWorktree(ctx context.Context, dir string, opts Options) (prepared *R
 		fallbackErr = err
 		logf("warning: LayerFS worktree snapshot unavailable, using local filesystem: %v", err)
 	}
-	input.FS = tools.NewLocalBackend(dir, dir, base, true, input.SensitivePaths())
+	localFS := tools.NewLocalBackend(dir, dir, base, true, input.SensitivePaths())
+	tools.SeedGitTreeCache(localFS, input.baseTreeRev, input.baseTreeBlobs, input.baseTreeBytes)
+	input.FS = localFS
 	return input, func() {}, nil
 }
 
@@ -661,15 +694,40 @@ func prepareRange(ctx context.Context, dir string, opts Options) (*ReviewInput, 
 var verifyGitTree = verifyGitTreeObjects
 
 func verifyGitTreeObjects(ctx context.Context, dir, baseSHA, headSHA string) error {
-	for _, rev := range []string{baseSHA, headSHA} {
-		if rev == "" {
-			return fmt.Errorf("missing commit SHA")
+	if baseSHA == "" || headSHA == "" {
+		return fmt.Errorf("missing commit SHA")
+	}
+	specs := [4]string{
+		baseSHA + "^{commit}",
+		baseSHA + "^{tree}",
+		headSHA + "^{commit}",
+		headSHA + "^{tree}",
+	}
+	wantTypes := [4]string{"commit", "tree", "commit", "tree"}
+	cmd, err := gitx.Command(ctx, dir, "cat-file", "--batch-check=%(objecttype)")
+	if err != nil {
+		return err
+	}
+	cmd.WaitDelay = gitWaitDelay
+	cmd.Stdin = strings.NewReader(strings.Join(specs[:], "\n") + "\n")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := perf.Run(ctx, cmd); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = err.Error()
 		}
-		if _, err := gitRun(ctx, dir, "cat-file", "-e", rev+"^{commit}"); err != nil {
-			return err
-		}
-		if _, err := gitRun(ctx, dir, "cat-file", "-e", rev+"^{tree}"); err != nil {
-			return err
+		return fmt.Errorf("git cat-file --batch-check: %s", msg)
+	}
+	lines := strings.Split(strings.TrimRight(stdout.String(), "\r\n"), "\n")
+	if len(lines) != len(specs) {
+		return fmt.Errorf("git cat-file --batch-check: got %d lines, want %d", len(lines), len(specs))
+	}
+	for i, line := range lines {
+		got := strings.TrimSpace(line)
+		if got != wantTypes[i] {
+			return fmt.Errorf("git cat-file %s: got %q, want %q", specs[i], got, wantTypes[i])
 		}
 	}
 	return nil
@@ -709,13 +767,20 @@ func prepareCommittedRange(ctx context.Context, dir string, opts PROptions) (pre
 	}
 	switch opts.FSBackend {
 	case "git-tree":
-		err := verifyGitTree(ctx, dir, mergeBase, headSHA)
+		var verifyErr, inputErr error
 		var input *ReviewInput
+		var wg sync.WaitGroup
+		wg.Go(func() { verifyErr = verifyGitTree(ctx, dir, mergeBase, headSHA) })
+		wg.Go(func() { input, inputErr = committedInput(ctx, dir, dir, mergeBase, opts) })
+		wg.Wait()
+		err := verifyErr
 		if err == nil {
-			input, err = committedInput(ctx, dir, dir, mergeBase, opts)
+			err = inputErr
 		}
 		if err == nil {
-			input.FS = tools.WithCheckoutFallback(tools.NewGitTreeBackend(dir, input.Base, headSHA, input.SensitivePaths()), lazy.get)
+			gt := tools.WithCheckoutFallback(tools.NewGitTreeBackend(dir, input.Base, headSHA, input.SensitivePaths()), lazy.get)
+			tools.SeedGitTreeCache(gt, input.baseTreeRev, input.baseTreeBlobs, input.baseTreeBytes)
+			input.FS = gt
 			return input, lazy.close, nil
 		}
 		if ctx.Err() != nil {
@@ -733,6 +798,7 @@ func prepareCommittedRange(ctx context.Context, dir string, opts PROptions) (pre
 				var fallback codefs.Backend
 				if opts.FSBackend == "layerfs" {
 					fallback = tools.WithCheckoutFallback(tools.NewGitTreeBackend(dir, input.Base, headSHA, input.SensitivePaths()), lazy.get)
+					tools.SeedGitTreeCache(fallback, input.baseTreeRev, input.baseTreeBlobs, input.baseTreeBytes)
 				}
 				input.FS = tools.NewLayerFSBackend(snap, fallback, dir, input.SensitivePaths())
 				return input, func() { lazy.close(); release() }, nil
@@ -748,7 +814,9 @@ func prepareCommittedRange(ctx context.Context, dir string, opts PROptions) (pre
 		if input != nil {
 			if gtErr := verifyGitTree(ctx, dir, input.Base, headSHA); gtErr == nil {
 				logf("warning: LayerFS unavailable, using git-tree: %v", err)
-				input.FS = tools.WithCheckoutFallback(tools.NewGitTreeBackend(dir, input.Base, headSHA, input.SensitivePaths()), lazy.get)
+				gt := tools.WithCheckoutFallback(tools.NewGitTreeBackend(dir, input.Base, headSHA, input.SensitivePaths()), lazy.get)
+				tools.SeedGitTreeCache(gt, input.baseTreeRev, input.baseTreeBlobs, input.baseTreeBytes)
+				input.FS = gt
 				return input, lazy.close, nil
 			} else if ctx.Err() != nil {
 				return nil, nil, ctx.Err()
@@ -773,7 +841,9 @@ func prepareCommittedRange(ctx context.Context, dir string, opts PROptions) (pre
 		return nil, nil, err
 	}
 	input.WorktreeReused = reused
-	input.FS = tools.NewLocalBackend(path, dir, input.Base, false, input.SensitivePaths())
+	localFS := tools.NewLocalBackend(path, dir, input.Base, false, input.SensitivePaths())
+	tools.SeedGitTreeCache(localFS, input.baseTreeRev, input.baseTreeBlobs, input.baseTreeBytes)
+	input.FS = localFS
 	return input, cleanup, nil
 }
 
@@ -794,37 +864,66 @@ func committedInput(ctx context.Context, dir, path, mergeBase string, opts PROpt
 		}
 		return &ReviewInput{Mode: ModePR, RepoDir: path, MainDir: dir, Base: mergeBase, MergeBase: mergeBase, BaseTip: opts.BaseSHA, BaseRef: opts.BaseRef, Head: opts.HeadSHA, Diff: set}, nil
 	}
-	set, err := readDiff(ctx, dir, mergeBase, opts.HeadSHA)
-	if err != nil {
-		return nil, err
-	}
-	set.Sort()
-	freshness := inspectBaseFreshness(ctx, dir, opts.BaseSHA, mergeBase, opts.HeadSHA)
 	input := &ReviewInput{
-		Mode:            ModeRange,
-		RepoDir:         path,
-		MainDir:         dir,
-		Base:            mergeBase,
-		MergeBase:       mergeBase,
-		BaseTip:         opts.BaseSHA,
-		BaseRef:         opts.BaseRef,
-		BehindBase:      freshness.BehindBase,
-		BehindBaseKnown: freshness.BehindBaseKnown,
-		MergeStatus:     freshness.MergeStatus,
-		ConflictFiles:   freshness.ConflictFiles,
-		Head:            opts.HeadSHA,
-		Diff:            set,
+		Mode:      ModeRange,
+		RepoDir:   path,
+		MainDir:   dir,
+		Base:      mergeBase,
+		MergeBase: mergeBase,
+		BaseTip:   opts.BaseSHA,
+		BaseRef:   opts.BaseRef,
+		Head:      opts.HeadSHA,
 	}
-	if err := committedExclusions(ctx, input, set, opts.GeneratedGlobs); err != nil {
-		return nil, err
+	var (
+		set               *diff.Set
+		diffErr           error
+		freshness         baseFreshness
+		rules             []RuleFile
+		checklists        *ChecklistConfig
+		checklistWarnings []string
+		treeSnap          *baseTreeSnapshot
+		rulesErr          error
+	)
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		s, err := readDiff(ctx, dir, mergeBase, opts.HeadSHA)
+		if err != nil {
+			diffErr = err
+			return
+		}
+		s.Sort()
+		if err := committedExclusions(ctx, input, s, opts.GeneratedGlobs); err != nil {
+			diffErr = err
+			return
+		}
+		set = s
+	})
+	wg.Go(func() {
+		freshness = inspectBaseFreshness(ctx, dir, opts.BaseSHA, mergeBase, opts.HeadSHA)
+	})
+	wg.Go(func() {
+		r, c, w, snap, err := loadRulesAndChecklists(ctx, dir, mergeBase)
+		rules, checklists, checklistWarnings, treeSnap, rulesErr = r, c, w, snap, err
+	})
+	wg.Wait()
+	if diffErr != nil {
+		return nil, diffErr
 	}
-	input.Rules, err = loadRules(ctx, dir, mergeBase)
-	if err != nil {
-		return nil, err
+	if rulesErr != nil {
+		return nil, rulesErr
 	}
-	input.Checklists, input.ChecklistWarnings, err = loadChecklistConfig(ctx, dir, mergeBase)
-	if err != nil {
-		return nil, err
+	input.Diff = set
+	input.BehindBase = freshness.BehindBase
+	input.BehindBaseKnown = freshness.BehindBaseKnown
+	input.MergeStatus = freshness.MergeStatus
+	input.ConflictFiles = freshness.ConflictFiles
+	input.Rules = rules
+	input.Checklists = checklists
+	input.ChecklistWarnings = checklistWarnings
+	if treeSnap != nil && treeSnap.blobsComplete {
+		input.baseTreeRev = treeSnap.rev
+		input.baseTreeBlobs = treeSnap.blobs
+		input.baseTreeBytes = treeSnap.rawBytes
 	}
 	if opts.PR != nil {
 		prCopy := *opts.PR
@@ -1268,30 +1367,48 @@ func generatedAttrsViaWorktree(ctx context.Context, dir, sourceRev string, files
 	return checkGeneratedAttrs(ctx, path, "", files)
 }
 
+func loadRulesAndChecklists(ctx context.Context, dir, base string) ([]RuleFile, *ChecklistConfig, []string, *baseTreeSnapshot, error) {
+	if base == "" || base == emptyTree {
+		return nil, nil, nil, nil, nil
+	}
+	snap, err := loadBaseTreeSnapshot(ctx, dir, base)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	var (
+		rules             []RuleFile
+		rulesErr          error
+		checklists        *ChecklistConfig
+		checklistWarnings []string
+		checklistsErr     error
+	)
+	var wg sync.WaitGroup
+	wg.Go(func() { rules, rulesErr = loadRulesFromPaths(ctx, dir, base, snap.rulePaths) })
+	wg.Go(func() {
+		checklists, checklistWarnings, checklistsErr = loadChecklistConfigFromTree(ctx, dir, base, snap)
+	})
+	wg.Wait()
+	if rulesErr != nil {
+		return nil, nil, nil, snap, rulesErr
+	}
+	if checklistsErr != nil {
+		return nil, nil, nil, snap, checklistsErr
+	}
+	return rules, checklists, checklistWarnings, snap, nil
+}
+
 func loadRules(ctx context.Context, dir, base string) ([]RuleFile, error) {
 	if base == "" || base == emptyTree {
 		return nil, nil
 	}
-	out, err := gitRun(ctx, dir, "ls-tree", "-r", "-z", base)
+	snap, err := loadBaseTreeSnapshot(ctx, dir, base)
 	if err != nil {
 		return nil, err
 	}
-	var paths []string
-	for _, entry := range strings.Split(out, "\x00") {
-		metadata, p, ok := strings.Cut(entry, "\t")
-		mode, _, _ := strings.Cut(metadata, " ")
-		if !ok || mode != "100644" && mode != "100755" {
-			continue
-		}
-		if repopath.Denied(p) || strings.ContainsAny(p, "\r\n") {
-			continue
-		}
-		name := filepath.Base(filepath.FromSlash(p))
-		if name == "REVIEW.md" || name == "AGENTS.md" || name == "CLAUDE.md" {
-			paths = append(paths, p)
-		}
-	}
-	sort.Strings(paths)
+	return loadRulesFromPaths(ctx, dir, base, snap.rulePaths)
+}
+
+func loadRulesFromPaths(ctx context.Context, dir, base string, paths []string) ([]RuleFile, error) {
 	if len(paths) == 0 {
 		return nil, nil
 	}

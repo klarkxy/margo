@@ -74,6 +74,7 @@ type FilteredFindingRecord struct {
 // ConservativeFilterReport summarizes the outcome of the conservative filter.
 type ConservativeFilterReport struct {
 	Enabled            bool                    `json:"enabled"`
+	ShortCircuited     bool                    `json:"short_circuited,omitempty"`
 	EvaluatedCount     int                     `json:"evaluated_count"`
 	KeptCount          int                     `json:"kept_count"`
 	Removed            []FilteredFindingRecord `json:"removed,omitempty"`
@@ -1052,6 +1053,58 @@ func historyCoveredDiffFiles(history []llm.Message) map[string]bool {
 	return covered
 }
 
+func findingHasUnverifiedRefs(findingID string, evidence *EvidenceVerificationReport) bool {
+	if evidence == nil || findingID == "" || evidence.UnverifiedRefs == 0 {
+		return false
+	}
+	for _, fc := range evidence.Findings {
+		if fc.FindingID == findingID {
+			return fc.UnverifiedRefs > 0
+		}
+	}
+	return false
+}
+
+// canShortCircuitConservativeFilter reports whether every candidate finding is
+// deterministically immune to both removal and downgrade so invoking the
+// secondary filter LLM cannot alter the output.
+func canShortCircuitConservativeFilter(findings []finding.Finding, input *source.ReviewInput, evidence *EvidenceVerificationReport) bool {
+	if len(findings) == 0 {
+		return false
+	}
+	var diffIdx *diffEvidenceIndex
+	hasDiff := input != nil && (input.Diff != nil || input.Anchor != nil)
+	for _, f := range findings {
+		// Only deterministically protected findings have an unconditional
+		// removal veto covering Grounds A, B, and C.
+		if DetectProtectedCategory(f) == ProtectedNone {
+			return false
+		}
+		if findingHasUnverifiedRefs(f.ID, evidence) {
+			return false
+		}
+		if f.Kind == finding.KindInvestigate {
+			continue
+		}
+		// Non-investigate protected findings can still be downgraded unless
+		// both downgrade grounds are deterministically blocked.
+		if !hasDiff {
+			return false
+		}
+		if diffIdx == nil {
+			idx := buildDiffEvidenceIndex(input)
+			diffIdx = &idx
+		}
+		if !findingTouchesDiffHunk(f, input, *diffIdx) {
+			return false
+		}
+		if !externalDepActionBlocked(f, GroundUnverifiedDependencyOrAsset, FilterAnalysisEntry{}, evidence) {
+			return false
+		}
+	}
+	return true
+}
+
 func runConservativeFilter(
 	ctx context.Context,
 	opts Options,
@@ -1073,6 +1126,14 @@ func runConservativeFilter(
 			Enabled:        true,
 			EvaluatedCount: 0,
 			KeptCount:      0,
+		}, nil, nil
+	}
+	if canShortCircuitConservativeFilter(findings, opts.Input, evidence) {
+		return findings, ConservativeFilterReport{
+			Enabled:        true,
+			ShortCircuited: true,
+			EvaluatedCount: eligibleCount,
+			KeptCount:      len(findings),
 		}, nil, nil
 	}
 

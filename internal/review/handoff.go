@@ -98,7 +98,7 @@ func shouldSlimSurveyHistory(opts Options, survey agent.Result, ep Endpoint, wor
 	if !plannerWarm {
 		return true
 	}
-	estTokens := agent.EstimateMessagesTokens(survey.Messages)
+	estTokens := estimateNonReasoningMessagesTokens(survey.Messages)
 	if estTokens > handoffSurveyTokenCap(ep.ContextWindow) {
 		return true
 	}
@@ -154,6 +154,65 @@ func estimateNonReasoningMessagesTokens(msgs []llm.Message) int {
 		total += estimateNonReasoningMessageTokens(m)
 	}
 	return total
+}
+
+func isOpenAIChatClient(client agent.Streamer) bool {
+	if client == nil {
+		return false
+	}
+	if c, ok := client.(*llm.Client); ok {
+		return c.Provider.Protocol == "" || c.Provider.Protocol == llm.ProtocolOpenAIChat
+	}
+	if p, ok := client.(interface{ WireProtocol() string }); ok {
+		proto := p.WireProtocol()
+		return proto == "" || proto == llm.ProtocolOpenAIChat
+	}
+	return false
+}
+
+// stripOpenAIChatSurveyReasoning drops historical PartReasoning blocks from
+// Survey assistant turns at the Survey->Planner handoff when running over the
+// openai-chat wire protocol. Message 0 (L1/L2/task) is never modified so
+// L0/L1/L2 prefix invariance is strictly preserved, and Planner + all
+// downstream reviewers inherit the same reasoning-free Survey prefix.
+func stripOpenAIChatSurveyReasoning(client agent.Streamer, messages []llm.Message) []llm.Message {
+	if !isOpenAIChatClient(client) || len(messages) <= 1 {
+		return messages
+	}
+	var out []llm.Message
+	for i := 1; i < len(messages); i++ {
+		msg := messages[i]
+		if msg.Role != "assistant" {
+			continue
+		}
+		hasReasoning := false
+		hasOther := false
+		for _, p := range msg.Parts {
+			if p.Kind == llm.PartReasoning {
+				hasReasoning = true
+			} else {
+				hasOther = true
+			}
+		}
+		if !hasReasoning || !hasOther {
+			continue
+		}
+		if out == nil {
+			out = make([]llm.Message, len(messages))
+			copy(out, messages)
+		}
+		filtered := make([]llm.Part, 0, len(msg.Parts))
+		for _, p := range msg.Parts {
+			if p.Kind != llm.PartReasoning {
+				filtered = append(filtered, p)
+			}
+		}
+		out[i].Parts = filtered
+	}
+	if out == nil {
+		return messages
+	}
+	return out
 }
 
 // Avoid rewriting a large warm prefix for negligible savings. Count only
